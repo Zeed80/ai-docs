@@ -45,7 +45,8 @@ PROMPT = (
     "«Б (4:1)», «Вид В», подпись рисунка) — укажи номер той рамки в of;\n"
     "Если рамка — лишь часть изображения, которое продолжается в другой рамке, "
     "дай ей ту же роль и в of — номер рамки с основной частью этого изображения.\n"
-    "other — прочее (размерная надпись, оторванная от вида, рамка листа).\n"
+    "other — прочее (размерная надпись, колонка размеров или выносных линий без "
+    "контура детали, рамка листа). Никогда не называй колонку размеров view или main.\n"
     "Для видов, разрезов и сечений дай name — как этот вид назвал бы инженер "
     "(«главный вид», «вид слева», «А-А», «Б (4:1)») — и part — название детали, "
     "к которой он относится (если на листе несколько деталей — разные названия).\n"
@@ -174,7 +175,7 @@ def propose_regions(gray: Any) -> list[tuple[int, int, int, int]]:
     g = np.asarray(gray)
     height, width = g.shape
     threshold, _ = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    ink = (g < min(threshold, 200)).astype(np.uint8)
+    ink = (g < max(1.0, min(float(threshold), 200.0))).astype(np.uint8)
     work = ink & (1 - cv2.dilate(_frame_lines(ink), np.ones((5, 5), np.uint8)))
     runs: list[int] = []
     for y in range(0, height, max(1, height // 200)):
@@ -204,7 +205,47 @@ def propose_regions(gray: Any) -> list[tuple[int, int, int, int]]:
                 )
         return found
 
-    pictures = clusters(main, 0.002)
+    def _merge_collinear(
+        items: list[tuple[int, int, int, int]],
+    ) -> list[tuple[int, int, int, int]]:
+        """Склеить фрагменты одного вида, разорванного на куски по оси.
+
+        Длинный вал с канавками или разрывами часто распадается на несколько
+        рамок вдоль одной оси (shaft_detail: 9 рамок на один вал). Объединяем
+        соседние блоки, если они сильно перекрываются поперёк и близки вдоль.
+        """
+        merged = list(items)
+        max_dist = int(2.5 * gap)
+        changed = True
+        while changed:
+            changed = False
+            i = 0
+            while i < len(merged):
+                ax0, ay0, ax1, ay1 = merged[i]
+                aw, ah = max(1, ax1 - ax0), max(1, ay1 - ay0)
+                j = i + 1
+                while j < len(merged):
+                    bx0, by0, bx1, by1 = merged[j]
+                    bw, bh = max(1, bx1 - bx0), max(1, by1 - by0)
+                    ov_y = min(ay1, by1) - max(ay0, by0)
+                    ov_x = min(ax1, bx1) - max(ax0, bx0)
+                    dx = max(0, max(ax0 - bx1, bx0 - ax1))
+                    dy = max(0, max(ay0 - by1, by0 - ay1))
+                    horiz_chain = ov_y >= 0.55 * min(ah, bh) and dx <= max_dist
+                    vert_chain = ov_x >= 0.55 * min(aw, bw) and dy <= max_dist
+                    if horiz_chain or vert_chain:
+                        ax0, ay0 = min(ax0, bx0), min(ay0, by0)
+                        ax1, ay1 = max(ax1, bx1), max(ay1, by1)
+                        aw, ah = max(1, ax1 - ax0), max(1, ay1 - ay0)
+                        merged[i] = (ax0, ay0, ax1, ay1)
+                        merged.pop(j)
+                        changed = True
+                        continue
+                    j += 1
+                i += 1
+        return merged
+
+    pictures = _merge_collinear(clusters(main, 0.002))
     rest = work.copy()
     for x0, y0, x1, y1 in pictures:
         rest[max(0, y0 - gap) : y1 + gap, max(0, x0 - gap) : x1 + gap] = 0

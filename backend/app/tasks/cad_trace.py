@@ -2930,6 +2930,28 @@ async def _run_views_method(
             path = f"{prefix}.{extension}"
             upload_file(payload, path, content_type)
             paths[suffix] = path
+    # Этап E1: перепроекция построенного тела на исходный вид + наложение для оператора.
+    try:
+        from app.ai.cad_views.reprojection import evaluate_reprojection
+
+        reproj = evaluate_reprojection(gray, result)
+        overlay_png = reproj.pop("overlay_png", None)
+        if overlay_png:
+            overlay_path = f"{prefix}_overlay.png"
+            upload_file(overlay_png, overlay_path, "image/png")
+            paths["overlay"] = overlay_path
+            reproj["overlay_available"] = True
+        report["reprojection"] = reproj
+        if reproj.get("status") in ("passed", "mismatch"):
+            await record(
+                "views.reprojection",
+                "completed" if reproj.get("ok") else "warning",
+                f"Перепроекция на лист: рёбра тела подтверждены {round(100 * (reproj.get('body_supported') or 0))}%, "
+                f"линии листа объяснены {round(100 * (reproj.get('sheet_explained') or 0))}%",
+                reproj,
+            )
+    except Exception:  # noqa: BLE001 — диагностика перепроекции не роняет прогон
+        logger.warning("cad_views_reprojection_failed", generation_id=generation_id)
     await record(
         "kernel.compile",
         "completed",

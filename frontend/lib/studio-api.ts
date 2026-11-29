@@ -787,7 +787,7 @@ export function diagnosticsPackageUrl(id: string): string {
 /** Incomplete, non-releasable solid produced only for visual review. */
 export function solidPreviewUrl(
   id: string,
-  kind: "stl" | "step" | "iges" | "topology" = "stl",
+  kind: "stl" | "step" | "iges" | "topology" | "overlay" = "stl",
 ): string {
   return `${BASE}/${id}/solid-preview?kind=${encodeURIComponent(kind)}`;
 }

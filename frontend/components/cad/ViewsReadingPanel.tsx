@@ -18,10 +18,11 @@ export type ViewsReading = {
   ok?: boolean;
   reason?: string;
   profile?: {
-    kind?: "extrude";
+    kind?: "extrude" | "prismatic";
     main_view?: string | number;
     role?: string;
     thickness_mm?: number;
+    bounds_mm?: number[];
   };
   features?: unknown[];
   scales?: Record<string, number>;
@@ -30,6 +31,13 @@ export type ViewsReading = {
     explained?: string[];
     missing?: string[];
     share?: number | null;
+  };
+  reprojection?: {
+    ok?: boolean;
+    status?: string;
+    body_supported?: number;
+    sheet_explained?: number;
+    overlay_available?: boolean;
   };
 };
 
@@ -44,6 +52,21 @@ export default function ViewsReadingPanel({
   const coverage = reading.coverage ?? {};
   const found = coverage.explained?.length ?? 0;
   const missing = coverage.missing ?? [];
+  const reproj = reading.reprojection;
+  const baseText =
+    reading.profile?.kind === "extrude"
+      ? t("vector.views_base_extrude", {
+          thickness: reading.profile?.thickness_mm ?? "?",
+        })
+      : reading.profile?.kind === "prismatic"
+        ? t("vector.views_base_prismatic", {
+            bounds: (reading.profile?.bounds_mm ?? [])
+              .map((v) => Math.round(v * 10) / 10)
+              .join(" × ") || "?",
+          })
+        : t("vector.views_base_revolve", {
+            view: String(reading.profile?.main_view ?? "?"),
+          });
   return (
     <section
       className="rounded border border-white/10 bg-zinc-950/60 p-3 text-xs"
@@ -57,13 +80,7 @@ export default function ViewsReadingPanel({
       </h3>
       {reading.ok ? (
         <p className="text-zinc-300">
-          {reading.profile?.kind === "extrude"
-            ? t("vector.views_base_extrude", {
-                thickness: reading.profile?.thickness_mm ?? "?",
-              })
-            : t("vector.views_base_revolve", {
-                view: String(reading.profile?.main_view ?? "?"),
-              })}
+          {baseText}
           {reading.features?.length
             ? ` · ${t("vector.views_features", { count: reading.features.length })}`
             : ""}
@@ -78,6 +95,16 @@ export default function ViewsReadingPanel({
           className={`mt-1 ${missing.length ? "text-amber-300" : "text-emerald-300"}`}
         >
           {t("vector.views_coverage", { found, total: found + missing.length })}
+        </p>
+      ) : null}
+      {reproj && (reproj.status === "passed" || reproj.status === "mismatch") ? (
+        <p
+          className={`mt-1 ${reproj.ok ? "text-emerald-300" : "text-amber-300"}`}
+        >
+          {t("vector.views_reprojection", {
+            supported: Math.round(100 * (reproj.body_supported ?? 0)),
+            explained: Math.round(100 * (reproj.sheet_explained ?? 0)),
+          })}
         </p>
       ) : null}
       {missing.length ? (
@@ -116,9 +143,29 @@ export function ViewsResultView({
   solid?: { built?: boolean; paths?: Record<string, string> };
 }) {
   const t = useTranslations("studio");
+  const hasOverlay = Boolean(
+    solid?.built && (solid.paths?.overlay || reading.reprojection?.overlay_available),
+  );
   return (
     <div className="flex flex-col gap-3 pb-24 sm:pb-0">
       <ViewsReadingPanel reading={reading} t={t} />
+      {hasOverlay ? (
+        <section className="rounded border border-white/10 bg-zinc-950/60 p-3 text-xs">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-zinc-200">
+              {t("vector.views_overlay_title")}
+            </span>
+            <span className="text-[11px] text-zinc-400">
+              {t("vector.views_overlay_legend")}
+            </span>
+          </div>
+          <img
+            src={solidPreviewUrl(generationId, "overlay")}
+            alt={t("vector.views_overlay_title")}
+            className="max-h-[420px] w-full rounded border border-white/10 bg-zinc-950 object-contain"
+          />
+        </section>
+      ) : null}
       {solid?.built && solid.paths?.stl ? (
         <section className="rounded border border-white/10 bg-zinc-950/60 p-3">
           <div className="flex flex-wrap gap-2 text-xs">

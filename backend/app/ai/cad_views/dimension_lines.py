@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -330,3 +331,216 @@ def scale_from_spans(
             if best is None or key[:2] > best[:2]:
                 best = key
     return (best[2], best[0]) if best else (None, 0)
+
+
+SPAN_LABELS_PROMPT = (
+    "На картинке — пронумерованные фрагменты технического чертежа (#1, #2, …). "
+    "В каждом фрагменте показана ОДНА горизонтальная размерная линия со стрелками "
+    "и размерная надпись прямо над ней (или рядом). "
+    "Для КАЖДОГО номера выпиши ТОЛЬКО размерную надпись этой размерной линии, "
+    "точно как написано (с запятой/точкой, допусками, Ø/R/M, если они есть). "
+    "Не выписывай соседние чужие размеры, которые случайно попали в край кадра. "
+    "Если над этой размерной линией числа нет или оно неразборчиво — верни null. "
+    'Ответ — ОДНОЙ строкой JSON: {"items": [{"n": 1, "text": "16"}, ...]}'
+)
+
+SPAN_LABELS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "n": {"type": "integer"},
+                    "text": {"type": ["string", "null"]},
+                },
+                "required": ["n", "text"],
+            },
+        }
+    },
+    "required": ["items"],
+}
+
+
+def _dedupe_spans(spans: list[AxialSpan], line: float) -> list[AxialSpan]:
+    """Схлопнуть почти совпадающие размерные линии (одна и та же пара выносных)."""
+    ordered = sorted(spans, key=lambda s: (round(s.row), round(s.a), round(s.b)))
+    out: list[AxialSpan] = []
+    tol = max(2.0 * line, 4.0)
+    for span in ordered:
+        if any(
+            abs(span.a - other.a) <= tol
+            and abs(span.b - other.b) <= tol
+            and abs(span.row - other.row) <= 2.0 * tol
+            for other in out
+        ):
+            continue
+        out.append(span)
+    return out
+
+
+def build_span_contact_sheet(
+    image: Any,
+    spans: list[AxialSpan],
+    line: float,
+    *,
+    max_spans: int = 20,
+    tile_w: int = 420,
+    tile_h: int = 130,
+) -> tuple[Any, list[AxialSpan]]:
+    """Собрать пронумерованный контакт-лист вырезов над найденными размерными линиями.
+
+    Возвращает ``(PIL.Image, selected_spans)``, где номер ``i + 1`` на картинке
+    соответствует ``selected_spans[i]``.
+    """
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    g = np.asarray(image)
+    height, width = g.shape[:2]
+    selected = _dedupe_spans(spans, line)[:max_spans]
+    if not selected:
+        return Image.new("RGB", (tile_w, tile_h), (255, 255, 255)), []
+
+    cols = 2 if len(selected) <= 10 else 3
+    rows = (len(selected) + cols - 1) // cols
+    margin = 10
+    canvas_w = cols * tile_w + (cols + 1) * margin
+    canvas_h = rows * tile_h + (rows + 1) * margin
+    canvas = np.full((canvas_h, canvas_w, 3), 245, dtype=np.uint8)
+
+    band_above = max(12.0 * line, 48.0)
+    band_below = max(4.0 * line, 18.0)
+    for idx, span in enumerate(selected):
+        span_len = max(1.0, span.b - span.a)
+        pad_x = max(6.0 * line, 0.14 * span_len, 24.0)
+        x0 = int(max(0, math.floor(span.a - pad_x)))
+        x1 = int(min(width, math.ceil(span.b + pad_x)))
+        y0 = int(max(0, math.floor(span.row - band_above)))
+        y1 = int(min(height, math.ceil(span.row + band_below)))
+        if x1 - x0 < 4 or y1 - y0 < 4:
+            continue
+        crop_gray = g[y0:y1, x0:x1]
+        crop_bgr = cv2.cvtColor(crop_gray, cv2.COLOR_GRAY2BGR)
+        # Подсветить саму целевую размерную линию тонкой синей полосой под ней,
+        # чтобы модель точно знала, к какой линии относится номер.
+        line_y = int(round(span.row - y0))
+        ax = int(round(span.a - x0))
+        bx = int(round(span.b - x0))
+        if 0 <= line_y < crop_bgr.shape[0]:
+            cv2.line(
+                crop_bgr,
+                (max(0, ax), min(crop_bgr.shape[0] - 1, line_y + 2)),
+                (min(crop_bgr.shape[1] - 1, bx), min(crop_bgr.shape[0] - 1, line_y + 2)),
+                (220, 120, 40),
+                max(1, int(round(line * 0.4))),
+            )
+        ch, cw = crop_bgr.shape[:2]
+        inner_w, inner_h = tile_w - 8, tile_h - 8
+        scale = min(inner_w / max(1, cw), inner_h / max(1, ch))
+        nw, nh = max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))
+        resized = cv2.resize(
+            crop_bgr,
+            (nw, nh),
+            interpolation=cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA,
+        )
+        r_idx, c_idx = divmod(idx, cols)
+        tx = margin + c_idx * (tile_w + margin)
+        ty = margin + r_idx * (tile_h + margin)
+        tile = np.full((tile_h, tile_w, 3), 255, dtype=np.uint8)
+        ox = (tile_w - nw) // 2
+        oy = (tile_h - nh) // 2
+        tile[oy : oy + nh, ox : ox + nw] = resized
+        cv2.rectangle(tile, (0, 0), (tile_w - 1, tile_h - 1), (180, 180, 180), 1)
+        badge = f"#{idx + 1}"
+        (tw, th), _ = cv2.getTextSize(badge, cv2.FONT_HERSHEY_SIMPLEX, 0.65, 2)
+        cv2.rectangle(tile, (2, 2), (tw + 10, th + 10), (0, 0, 220), -1)
+        cv2.putText(
+            tile,
+            badge,
+            (6, th + 6),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (255, 255, 255),
+            2,
+        )
+        canvas[ty : ty + tile_h, tx : tx + tile_w] = tile
+
+    return Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)), selected
+
+
+def scale_from_direct_spans(
+    direct_spans: list[tuple[float, float, float]], share: float = 0.025
+) -> tuple[float | None, int]:
+    """(мм/px, число согласных пар) — осевой масштаб по напрямую прочитанным линиям.
+
+    В отличие от слепого перебора ``scale_from_spans``, каждая пара уже знает
+    своё число: берётся медиана наибольшего кластера отношений ``value / px``.
+    """
+    import statistics
+
+    ratios = [
+        (value / (b - a), a, b, value) for a, b, value in direct_spans if b - a > 1.0 and value > 0
+    ]
+    if not ratios:
+        return None, 0
+    best_cluster: list[float] = []
+    for base, _a, _b, _v in ratios:
+        cluster = [r for r, _, _, _ in ratios if abs(r - base) <= share * base]
+        if len(cluster) > len(best_cluster):
+            best_cluster = cluster
+    if not best_cluster:
+        return None, 0
+    return float(statistics.median(best_cluster)), len(best_cluster)
+
+
+async def read_span_labels(
+    image: Any,
+    spans: list[AxialSpan],
+    line: float,
+    *,
+    router: Any = None,
+    confidential: bool = True,
+) -> tuple[list[tuple[float, float, float]], list[str]]:
+    """Прочитать надписи прямо над найденными размерными линиями одним вызовом VLM.
+
+    Возвращает ``([(a, b, linear_mm), ...], raw_texts)``.
+    """
+    from app.ai.cad_recognize.spec_fragments import _ask
+    from app.ai.cad_views.labels import parse_label
+
+    if not spans:
+        return [], []
+    if router is None:
+        from app.ai.router import ai_router
+
+        router = ai_router
+    sheet_img, selected = build_span_contact_sheet(image, spans, line)
+    if not selected:
+        return [], []
+    answer = await _ask(
+        SPAN_LABELS_PROMPT,
+        sheet_img,
+        router=router,
+        confidential=confidential,
+        num_predict=1500,
+        schema=SPAN_LABELS_SCHEMA,
+        timeout_seconds=120.0,
+    )
+    direct: list[tuple[float, float, float]] = []
+    raw_texts: list[str] = []
+    for item in (answer or {}).get("items") or []:
+        if not isinstance(item, dict) or not isinstance(item.get("n"), int):
+            continue
+        idx = item["n"] - 1
+        text = str(item.get("text") or "").strip()
+        if not (0 <= idx < len(selected)) or not text:
+            continue
+        raw_texts.append(text)
+        label = parse_label(text)
+        if label.kind == "linear" and label.value and label.value > 0:
+            span = selected[idx]
+            direct.append((span.a, span.b, float(label.value)))
+    return direct, raw_texts

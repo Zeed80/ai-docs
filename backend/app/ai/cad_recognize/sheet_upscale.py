@@ -117,6 +117,10 @@ def main_line_px(gray: Any) -> float:
     return float(np.percentile(weights, 90))
 
 
+_MIN_SMALL_SHEET_SIDE = 1100
+_TARGET_SMALL_SHEET_SIDE = 1600
+
+
 def upscale_factor(
     line_px: float, shape: tuple[int, int], min_line_px: float, max_factor: int = _MAX_FACTOR
 ) -> int:
@@ -127,12 +131,24 @@ def upscale_factor(
     утончает линию до ~0,82 простого увеличения (живой part_02: лист 600 px,
     линия 0,77 px; ×7 дало 4,44 px при пороге 4,5). Прежнее «не больше ×4»
     давало там 2,7 px — все проверки «не измеримо».
+
+    Мелкий размытый лист (< 1100 px по длинной стороне, например 350–550 px
+    nut/screw) часто имеет «раздутую» линию 4,8 px >= 4,5, но шрифт и зазоры
+    там нечитаемы — такие листы увеличиваются минимум до ~1600 px.
     """
-    if line_px <= 0.0 or line_px >= min_line_px:
-        return 0
+    longest = max(shape) if shape else 0
     ceiling = max(2, min(int(max_factor), _MAX_FACTOR))
-    factor = min(ceiling, max(3, math.ceil(min_line_px / (_SR_THINNING * line_px))))
-    while factor >= 2 and max(shape) * factor > MAX_SIDE_PX:
+    small_sheet = 0 < longest < _MIN_SMALL_SHEET_SIDE
+    if line_px <= 0.0:
+        return 0
+    if line_px >= min_line_px and not small_sheet:
+        return 0
+    factor_by_line = (
+        max(3, math.ceil(min_line_px / (_SR_THINNING * line_px))) if line_px < min_line_px else 0
+    )
+    factor_by_size = max(2, math.ceil(_TARGET_SMALL_SHEET_SIDE / longest)) if small_sheet else 0
+    factor = min(ceiling, max(factor_by_line, factor_by_size))
+    while factor >= 2 and longest * factor > MAX_SIDE_PX:
         factor -= 1
     return factor if factor >= 2 else 0
 

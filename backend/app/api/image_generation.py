@@ -1901,13 +1901,14 @@ _ARTIFACT_MEDIA_TYPES = {
     # Ф3.1/3.2: per-face topology mesh (content-stable face keys) for the
     # interactive 3D viewer's raycasting.
     "topology": "application/json",
+    "overlay": "image/png",
 }
 
 
 @router.get("/{generation_id}/solid-preview")
 async def get_solid_preview(
     generation_id: uuid.UUID,
-    kind: Literal["step", "iges", "stl", "topology"] = "stl",
+    kind: Literal["step", "iges", "stl", "topology", "overlay"] = "stl",
     db: AsyncSession = Depends(get_db),
     user: UserInfo = Depends(get_current_user),
 ) -> Response:

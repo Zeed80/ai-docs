@@ -52,6 +52,8 @@ class ViewsResult:
     notes: list[str] = field(default_factory=list)
     # E1: надписи листа, найденные / не найденные на построенном теле.
     coverage: dict[str, Any] = field(default_factory=dict)
+    # C1: контекст найденных размерных линий для прямого чтения контакт-листом.
+    span_context: dict[str, Any] = field(default_factory=dict)
 
 
 def _line_px(gray: Any) -> float:
@@ -899,6 +901,8 @@ def _axial_matches(
     axial: float,
     labels: list[float],
     interpolate: bool = False,
+    direct_spans: list[tuple[float, float, float]] | None = None,
+    span_context: dict[str, Any] | None = None,
 ) -> tuple[list[tuple[float, float, float]], float | None]:
     """Размерные линии вдоль оси с надписями: ([(a, b, мм)], масштаб) — a и b
     столбцы выреза, масштаб (мм/px выреза) — по самим линиям, если он
@@ -909,7 +913,12 @@ def _axial_matches(
     столбцы выреза."""
     import numpy as np
 
-    from app.ai.cad_views.dimension_lines import axial_spans, match_spans, scale_from_spans
+    from app.ai.cad_views.dimension_lines import (
+        axial_spans,
+        match_spans,
+        scale_from_direct_spans,
+        scale_from_spans,
+    )
 
     g = np.asarray(gray)
     if vertical:
@@ -953,43 +962,71 @@ def _axial_matches(
         reach=max(rs) + max(0.3 * length_px, max(rs)),
         stations=xs,
     )
+    if span_context is not None and spans:
+        span_context["spans"] = spans
+        span_context["vertical"] = vertical
+        span_context["line_sheet"] = line / factor
     pairs = [(s.a, s.b) for s in spans]
     sheet_scale = axial * factor
     found = None
+    direct = list(direct_spans or [])
     if not interpolate:
-        # Масштаб по самим размерным линиям, если они объясняют больше
-        # надписей, чем масштаб профиля (часть линий — от чужих выносных).
-        by_lines, hits = scale_from_spans(pairs, labels)
-        current = sum(
-            1
-            for a, b in pairs
-            if any(abs((b - a) * sheet_scale - v) <= 0.015 * v for v in labels if v > 0)
-        )
-        # И длина профиля с ним — габарит (наибольшая надпись): плотный ряд
-        # надписей даёт и случайные совпадения линий (p121, z4-r4).
+        # C1: если надписи прочитаны прямо с размерных линий, масштаб по ним
+        # не зависит от перебора чужих пар чисел.
         overall = max((v for v in labels if v > 0), default=None)
         length_px = (profile.x1 - profile.x0) / factor
-        if (
-            by_lines is not None
-            and hits >= 3
-            and hits > current
-            and overall is not None
-            and abs(length_px * by_lines - overall) <= 0.01 * overall
-            # и с ним габарит сходится лучше, чем с прежним (shaft-4: 221,6
-            # против 219,9 при 220 — прежний верен).
-            and abs(length_px * by_lines - overall) < abs(length_px * sheet_scale - overall)
-        ):
-            sheet_scale = by_lines
-            found = by_lines / factor
+        if direct:
+            by_direct, direct_hits = scale_from_direct_spans(direct)
+            if (
+                by_direct is not None
+                and direct_hits >= 2
+                and (overall is None or abs(length_px * by_direct - overall) <= 0.02 * overall)
+            ):
+                sheet_scale = by_direct
+                found = by_direct / factor
+        if found is None:
+            # Масштаб по самим размерным линиям, если они объясняют больше
+            # надписей, чем масштаб профиля (часть линий — от чужих выносных).
+            by_lines, hits = scale_from_spans(pairs, labels)
+            current = sum(
+                1
+                for a, b in pairs
+                if any(abs((b - a) * sheet_scale - v) <= 0.015 * v for v in labels if v > 0)
+            )
+            # И длина профиля с ним — габарит (наибольшая надпись): плотный ряд
+            # надписей даёт и случайные совпадения линий (p121, z4-r4).
+            if (
+                by_lines is not None
+                and hits >= 3
+                and hits > current
+                and overall is not None
+                and abs(length_px * by_lines - overall) <= 0.01 * overall
+                # и с ним габарит сходится лучше, чем с прежним (shaft-4: 221,6
+                # против 219,9 при 220 — прежний верен).
+                and abs(length_px * by_lines - overall) < abs(length_px * sheet_scale - overall)
+            ):
+                sheet_scale = by_lines
+                found = by_lines / factor
     # В масштабе размер обязан сойтись с масштабом листа (±10 %): по одному
     # порядку длин «56» ложилось на звено 18 мм.
-    matched = match_spans(
+    heuristic = match_spans(
         pairs,
         labels,
         scale=None if interpolate else sheet_scale,
         spread=2.0 if interpolate else 1.1,
         slack_px=2.0 * line / factor,
     )
+    if direct:
+        # Напрямую прочитанные спаны имеют приоритет; эвристикой добираем
+        # только те линии, которые не были прочитаны напрямую.
+        span_tol = max(2.0 * line / factor, 4.0)
+        merged_spans = list(direct)
+        for a, b, v in heuristic:
+            if not any(abs(a - da) <= span_tol and abs(b - db) <= span_tol for da, db, _ in direct):
+                merged_spans.append((a, b, v))
+        matched = merged_spans
+    else:
+        matched = heuristic
     return [((a - along0) * factor, (b - along0) * factor, v) for a, b, v in matched], found
 
 
@@ -1203,6 +1240,89 @@ def _ordinal_diameters(
     return apply(outer, mapping_outer), apply(bore, mapping_bore)
 
 
+def _unbreak_shaft(
+    outer: list[dict[str, float]],
+    bore: list[dict[str, float]],
+    linear: list[float],
+) -> tuple[list[dict[str, float]], list[dict[str, float]], str] | None:
+    """Восстановление длинного вала с разрывом (ГОСТ 2.305).
+
+    На чертеже длинного вала/винта с разрывом неразорванные ступени нарисованы
+    в масштабе листа ``radial``, а одна цилиндрическая ступень укорочена на
+    вырезанный кусок ``delta = overall - drawn``. Пробуем удлинить каждую
+    достаточно длинную цилиндрическую ступень на ``delta`` и принимаем вариант
+    только при заметном росте числа объяснённых линейных надписей листа.
+    """
+    if len(outer) < 2 or not linear:
+        return None
+    drawn = max((float(p["z"]) for p in outer), default=0.0)
+    unique_lin = sorted({float(v) for v in linear if v > 0})
+    if not unique_lin or drawn <= 1.0:
+        return None
+    overall = unique_lin[-1]
+    if not (1.15 * drawn < overall <= 5.0 * drawn):
+        return None
+    delta = overall - drawn
+
+    def count_hits(pts: list[dict[str, float]]) -> int:
+        zs = sorted({round(float(p["z"]), 3) for p in pts})
+        diffs = [b - a for i, a in enumerate(zs) for b in zs[i + 1 :] if b - a > 0.3]
+        hits = 0
+        for v in unique_lin:
+            tol = max(0.025 * v, 0.8)
+            if any(abs(d - v) <= tol for d in diffs):
+                hits += 1
+        return hits
+
+    base_hits = count_hits(outer)
+    best: tuple[int, float, int, list[dict[str, float]], list[dict[str, float]], float] | None = (
+        None
+    )
+    for idx in range(len(outer) - 1):
+        a, b = outer[idx], outer[idx + 1]
+        za, zb = float(a["z"]), float(b["z"])
+        ra, rb = float(a["r"]), float(b["r"])
+        seg_len = zb - za
+        if seg_len < max(0.12 * drawn, 2.0):
+            continue
+        if abs(ra - rb) > 0.02 * max(ra, rb, 1.0):
+            continue
+        split_z = 0.5 * (za + zb)
+        new_outer = [
+            {
+                "z": round(float(p["z"]) + (delta if float(p["z"]) > split_z else 0.0), 4),
+                "r": float(p["r"]),
+            }
+            for p in outer
+        ]
+        new_bore = [
+            {
+                "z": round(float(p["z"]) + (delta if float(p["z"]) > split_z else 0.0), 4),
+                "r": float(p["r"]),
+            }
+            for p in bore
+        ]
+        hits = count_hits(new_outer)
+        key = (hits, seg_len, -idx)
+        if best is None or key > best[:3]:
+            best = (*key, new_outer, new_bore, 2.0 * ra)
+
+    if best is None:
+        return None
+    best_hits, _seg_len, _neg_idx, new_outer, new_bore, diam = best
+    # Предохранитель: вариант с разрывом обязан объяснить минимум +2 надписи
+    # сверх базового (или ≥ половины всех линейных при ≥ 3 надписях).
+    if best_hits < max(base_hits + 2, 3) and not (
+        len(unique_lin) >= 3 and best_hits >= 0.5 * len(unique_lin) and best_hits > base_hits
+    ):
+        return None
+    note = (
+        f"разрыв вала (ГОСТ 2.305): ступень Ø{diam:g} удлинена на +{delta:.1f} мм "
+        f"до габарита {overall:g} (объяснено {base_hits} → {best_hits} длин)"
+    )
+    return new_outer, new_bore, note
+
+
 def build_revolve(
     gray: Any,
     reading: Any,
@@ -1211,6 +1331,7 @@ def build_revolve(
     part: str | None = None,
     region_labels: dict[int, list[str]] | None = None,
     unscaled: bool = False,
+    direct_spans: list[tuple[float, float, float]] | None = None,
 ) -> ViewsResult:
     """Тело вращения по главному изображению и связанным видам листа.
 
@@ -1610,6 +1731,7 @@ def build_revolve(
     axial = axial or radial
     # Размерные линии вдоль оси: надписи листа и изображения — объединением
     # с кратностью (одна надпись в обоих списках — один размер).
+    span_ctx: dict[str, Any] = {}
     try:
         matched, by_lines = _axial_matches(
             gray,
@@ -1622,6 +1744,8 @@ def build_revolve(
             axial,
             list((Counter(sheet_sets[3]) | Counter(linear)).elements()),
             interpolate=unscaled,
+            direct_spans=direct_spans,
+            span_context=span_ctx,
         )
     except Exception:  # noqa: BLE001 — размерные линии не обязательны
         matched, by_lines = [], None
@@ -1642,6 +1766,17 @@ def build_revolve(
             axial, _ = fit_axial_scale(profile, linear, near=None if unscaled else radial)
             axial = axial or radial
     outer, bore = revolve_points(profile, axial, radial)
+    broken_shaft = False
+    if not unscaled:
+        # ГОСТ 2.305: длинный вал с разрывом — пробуем в истинном масштабе
+        # `radial`, удлиняя только разорванную ступень до габарита.
+        radial_outer, radial_bore = revolve_points(profile, radial, radial)
+        unbroken = _unbreak_shaft(radial_outer, radial_bore, [*sheet_sets[3], *linear])
+        if unbroken is not None:
+            outer, bore, break_note = unbroken
+            axial = radial
+            broken_shaft = True
+            notes.append(break_note)
     # C2: станции и Ø площадок — номиналы надписей (перечерчивание инженером).
     from app.ai.cad_views.nominals import nominal_revolve
 
@@ -1896,6 +2031,7 @@ def build_revolve(
             "main_view": main.name or main.n,
             "role": main.role,
             "source_box": list(main.box),
+            **({"broken_shaft": True} if broken_shaft else {}),
         },
         features=features,
         scales={
@@ -1905,6 +2041,7 @@ def build_revolve(
             "diameters_explained": hits,
         },
         notes=notes,
+        span_context=span_ctx,
     )
 
 
@@ -2005,6 +2142,8 @@ def choose_body(
     labels: list[str],
     region_labels: dict[int, list[str]],
     merged: list[str],
+    *,
+    direct_spans: list[tuple[float, float, float]] | None = None,
 ) -> ViewsResult:
     """Обе основы (вращение, выдавливание) — берётся та, на которой больше
     надписей листа (E1); если и на лучшей их мало — честный отказ."""
@@ -2024,7 +2163,9 @@ def choose_body(
             False,
             f"похоже на сборочный чертёж: номера позиций 1…{run} — деталь по нему не строится",
         )
-    revolved = build_revolve(gray, reading, labels, region_labels=region_labels)
+    revolved = build_revolve(
+        gray, reading, labels, region_labels=region_labels, direct_spans=direct_spans
+    )
     extruded = build_extrude(gray, reading, labels, region_labels=region_labels)
     prismatic = build_prismatic(gray, reading, labels, region_labels=region_labels)
     built = [r for r in (revolved, extruded, prismatic) if r.ok]
@@ -2053,26 +2194,59 @@ def choose_body(
         if lab.kind in ("diameter", "thread") and lab.value
     }
 
-    def rank(result: ViewsResult) -> tuple[bool, bool, bool, float]:
+    # E1: когда конкурируют ≥ 2 гипотезы, перепроекция на исходный лист
+    # отсекает геометрически неверную основу (даже если числа случайно совпали).
+    reproj_by_id: dict[int, dict[str, Any]] = {}
+    if len(built) >= 2:
+        from app.ai.cad_views.reprojection import evaluate_reprojection
+
+        for candidate in built:
+            try:
+                rp = evaluate_reprojection(gray, candidate, render_overlay=False)
+                if rp.get("status") in ("passed", "mismatch"):
+                    reproj_by_id[id(candidate)] = rp
+            except Exception:  # noqa: BLE001 — диагностика не должна ронять выбор
+                pass
+
+    def _geom_score(result: ViewsResult) -> float | None:
+        rp = reproj_by_id.get(id(result))
+        if not rp:
+            return None
+        return 0.65 * float(rp.get("body_supported") or 0.0) + 0.35 * float(
+            rp.get("sheet_explained") or 0.0
+        )
+
+    def rank(result: ViewsResult) -> tuple[bool, bool, bool, bool, float, float]:
         parsed = [parse_label(t) for t in result.coverage.get("explained") or []]
         explained = {lab.value for lab in parsed if lab.kind == "linear"}
         round_ok = len(diameters) < 2 or any(
             lab.kind in ("diameter", "thread") and lab.value for lab in parsed
         )
         share = result.coverage.get("share") or 0.0
-        # Только среди правдоподобных: габарит вне надписей бывает и у
-        # верного тела (793539cc_p012: 0,78 у вала против 0,35 у «призмы»).
-        # Тело, на котором нет ни одного Ø листа с несколькими Ø, габаритом
-        # не выигрывает: «699» — прочитанное «6P9» допуска паза — отдало вал
-        # part_01 (79 % надписей) «призме» 818 мм без единого Ø (48 %).
+        rp = reproj_by_id.get(id(result))
+        # Явный геометрический провал (рёбра тела не лежат на линиях листа)
+        # понижает приоритет гипотезы при наличии конкурента с валидной посадкой.
+        geom_not_failed = not (rp and float(rp.get("body_supported") or 0.0) < 0.50)
+        gscore = _geom_score(result) or 0.0
+        # При близком покрытии надписей (округление до 0.08) исход решает
+        # геометрическая точность посадки 3D-тела на исходный лист.
+        share_bucket = round(share / 0.08) * 0.08 if reproj_by_id else share
         return (
             share >= _MIN_COVERAGE,
             round_ok,
+            geom_not_failed,
             largest is None or largest in explained,
-            share,
+            share_bucket,
+            gscore if reproj_by_id else share,
         )
 
     best = max(built, key=rank)
+    if id(best) in reproj_by_id:
+        rp = reproj_by_id[id(best)]
+        best.notes.append(
+            f"выбор основы подтверждён перепроекцией: рёбра {rp['body_supported']:.0%}, "
+            f"линии листа {rp['sheet_explained']:.0%}"
+        )
     names = {
         id(revolved): "тело вращения",
         id(extruded): "выдавливание",
@@ -2096,19 +2270,33 @@ def choose_body(
         and coverage.get("share") is not None
         and coverage["share"] < _MIN_COVERAGE
     )
+
+    def has_largest(result: ViewsResult) -> bool:
+        if largest is None:
+            return True
+        parsed = [parse_label(t) for t in result.coverage.get("explained") or []]
+        return largest in {lab.value for lab in parsed if lab.kind == "linear"}
+
     # Габарит вне тела — построена часть детали (рамка обрезала вал, масштаб
     # подобран по надписям этой части: шпиндель 22 мм из 127).
-    partial = total >= _COVERAGE_MIN_LABELS and not rank(best)[2]
+    partial = total >= _COVERAGE_MIN_LABELS and not has_largest(best)
     if weak or partial:
         # Лист не в масштабе — форма с листа, числа надписями; принимается,
         # только если такое тело надписи объясняет (и габарит, если его не
         # объяснило тело в масштабе).
-        sketch = build_revolve(gray, reading, labels, region_labels=region_labels, unscaled=True)
+        sketch = build_revolve(
+            gray,
+            reading,
+            labels,
+            region_labels=region_labels,
+            unscaled=True,
+            direct_spans=direct_spans,
+        )
         if sketch.ok:
             sketch.coverage = label_coverage(sketch, merged)
             share = sketch.coverage.get("share") or 0.0
             if share >= _MIN_COVERAGE and (
-                weak or (rank(sketch)[2] and share >= (coverage.get("share") or 0.0))
+                weak or (has_largest(sketch) and share >= (coverage.get("share") or 0.0))
             ):
                 sketch.notes.append(f"в масштабе листа надписей на теле {coverage['share']:.0%}")
                 return sketch
@@ -2123,12 +2311,125 @@ def choose_body(
             f"{total} (нет: {', '.join(coverage['missing'][:8])})",
             notes=best.notes,
             coverage=coverage,
+            span_context=best.span_context,
         )
     return best
 
 
+VERIFY_MISSING_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "checked": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "original": {"type": "string"},
+                    "status": {"type": "string", "enum": ["valid", "corrected", "not_a_dimension"]},
+                    "corrected": {"type": ["string", "null"]},
+                },
+                "required": ["original", "status"],
+            },
+        }
+    },
+    "required": ["checked"],
+}
+
+
+async def verify_missing_labels(
+    gray: Any,
+    missing: list[str],
+    *,
+    source_box: tuple[int, int, int, int] | None = None,
+    router: Any = None,
+    confidential: bool = True,
+) -> dict[str, str | None]:
+    """Этап F1: точечный переспрос спорных/пропущенных надписей по вырезу.
+
+    Возвращает словарь замен ``{original: corrected_or_None}``, где ``None``
+    означает, что исходная строка была ошибкой чтения / не размером (например,
+    допуск «6P9», прочитанный как «699», или текст из штампа).
+    """
+    from PIL import Image
+
+    from app.ai.cad_recognize.spec_fragments import _ask
+
+    if not missing:
+        return {}
+    if router is None:
+        from app.ai.router import ai_router
+
+        router = ai_router
+    height, width = gray.shape[:2]
+    if source_box and len(source_box) == 4:
+        x0, y0, x1, y1 = (int(v) for v in source_box)
+        pad = int(0.35 * max(x1 - x0, y1 - y0))
+        crop = gray[
+            max(0, y0 - pad) : min(height, y1 + pad),
+            max(0, x0 - pad) : min(width, x1 + pad),
+        ]
+    else:
+        crop = gray
+    image = Image.fromarray(crop)
+    image.thumbnail((2200, 2200))
+    listed = ", ".join(f"«{m}»" for m in missing[:12])
+    prompt = (
+        f"При проверке чертежа эти надписи не нашлись на построенной детали: {listed}. "
+        "Внимательно проверь КАЖДУЮ из них на чертеже:\n"
+        "- valid: надпись действительно есть на виде детали и прочитана точно;\n"
+        "- corrected: надпись на чертеже прочитана с ошибкой (перевёрнутый Ø, "
+        "перепутанные цифры, например «699» вместо «6P9» или «95Ø» вместо «Ø56») — "
+        "укажи верный текст в corrected;\n"
+        "- not_a_dimension: это не размер детали (текст таблицы, штампа, номер позиции, "
+        "шероховатость, несуществующая надпись).\n"
+        'Ответ — ОДНОЙ строкой JSON: {"checked": [{"original": "...", "status": "...", "corrected": null}]}'
+    )
+    answer = await _ask(
+        prompt,
+        image,
+        router=router,
+        confidential=confidential,
+        num_predict=1500,
+        schema=VERIFY_MISSING_SCHEMA,
+        timeout_seconds=120.0,
+    )
+    edits: dict[str, str | None] = {}
+    missing_set = set(missing)
+    for item in (answer or {}).get("checked") or []:
+        if not isinstance(item, dict):
+            continue
+        orig = str(item.get("original") or "").strip()
+        status = item.get("status")
+        if orig not in missing_set:
+            continue
+        if status == "not_a_dimension":
+            edits[orig] = None
+        elif status == "corrected":
+            fixed = str(item.get("corrected") or "").strip()
+            if fixed and fixed != orig:
+                edits[orig] = fixed
+    return edits
+
+
+def _apply_label_edits(texts: list[str], edits: dict[str, str | None]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for text in texts:
+        replacement = edits.get(text, text)
+        if replacement is None or not str(replacement).strip():
+            continue
+        val = str(replacement).strip()
+        if val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
 async def digitize_revolve(gray: Any, *, router: Any = None) -> tuple[ViewsResult, Any, list[str]]:
     """Лист → (результат, прочтение ролей, надписи)."""
+    import numpy as np
+
+    from app.ai.cad_views.dimension_lines import read_span_labels
     from app.ai.cad_views.sheet_reading import read_sheet
 
     reading = await read_sheet(gray, router=router)
@@ -2143,11 +2444,81 @@ async def digitize_revolve(gray: Any, *, router: Any = None) -> tuple[ViewsResul
                 seen.add(text)
                 merged.append(text)
     result = choose_body(gray, reading, labels, region_labels, merged)
+
+    # C1: прямое чтение надписей прямо с найденных размерных линий (контакт-лист).
+    direct_spans: list[tuple[float, float, float]] = []
+    spans = result.span_context.get("spans") or []
+    if len(spans) >= 2:
+        try:
+            span_img = (
+                np.ascontiguousarray(np.rot90(np.asarray(gray)))
+                if result.span_context.get("vertical")
+                else np.asarray(gray)
+            )
+            direct_spans, span_texts = await read_span_labels(
+                span_img,
+                spans,
+                float(result.span_context.get("line_sheet") or 3.0),
+                router=router,
+            )
+            if direct_spans:
+                for text in span_texts:
+                    if text not in seen:
+                        seen.add(text)
+                        merged.append(text)
+                refined = choose_body(
+                    gray,
+                    reading,
+                    labels,
+                    region_labels,
+                    merged,
+                    direct_spans=direct_spans,
+                )
+                old_share = (result.coverage or {}).get("share") or 0.0
+                new_share = (refined.coverage or {}).get("share") or 0.0
+                if refined.ok and (not result.ok or new_share >= old_share - 0.02):
+                    refined.notes.append(f"размерные линии прочитаны напрямую: {len(direct_spans)}")
+                    result = refined
+        except Exception:  # noqa: BLE001 — прямое чтение линий не должно ронять прогон
+            pass
+
+    # F1: точечный переспрос пропущенных надписей (исправление ошибок OCR/мусора).
+    missing = (result.coverage or {}).get("missing") or []
+    if missing:
+        try:
+            edits = await verify_missing_labels(
+                gray,
+                missing,
+                source_box=result.profile.get("source_box"),
+                router=router,
+            )
+            if edits:
+                clean_labels = _apply_label_edits(labels, edits)
+                clean_region = {k: _apply_label_edits(v, edits) for k, v in region_labels.items()}
+                clean_merged = _apply_label_edits(merged, edits)
+                rechecked = choose_body(
+                    gray,
+                    reading,
+                    clean_labels,
+                    clean_region,
+                    clean_merged,
+                    direct_spans=direct_spans or None,
+                )
+                old_share = (result.coverage or {}).get("share") or 0.0
+                new_share = (rechecked.coverage or {}).get("share") or 0.0
+                if rechecked.ok and (not result.ok or new_share > old_share):
+                    rechecked.notes.append(f"переспрос спорных надписей: уточнено {len(edits)}")
+                    result = rechecked
+                    labels, region_labels, merged = clean_labels, clean_region, clean_merged
+        except Exception:  # noqa: BLE001 — переспрос не обязателен
+            pass
+
     # Для повторной сверки без модели (scripts/eval_views_elements.py): метод
     # пользуется и надписями каждого изображения, без них повтор расходится
     # с живым прогоном.
     reading.sheet_labels = labels
     reading.region_labels = region_labels
+    reading.direct_spans = direct_spans
     return result, reading, merged
 
 
