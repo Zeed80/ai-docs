@@ -276,6 +276,26 @@ def parse_model_table(
             )
     if not families or not variants:
         raise StrataCatalogSourceError("В ответе Strata нет поддерживаемых приложением моделей")
+    # Preserve Project Maya families and variants across Strata MCP refreshes:
+    # Strata's MCP only knows upstream Strata families and must never retire Maya entries.
+    seen_family_ids = {f.id for f in families}
+    seen_variant_ids = {v.id for v in variants}
+    for source_fam in (*previous.families, *bundled.families):
+        if source_fam.engine == "maya" and source_fam.id not in seen_family_ids:
+            families.append(source_fam.model_copy(deep=True))
+            seen_family_ids.add(source_fam.id)
+    maya_family_ids = {f.id for f in families if f.engine == "maya"}
+    for source_var in (*previous.variants, *bundled.variants):
+        is_maya_var = source_var.engine == "maya" or (
+            source_var.engine is None and source_var.family in maya_family_ids
+        )
+        if (
+            is_maya_var
+            and source_var.id not in seen_variant_ids
+            and source_var.family in seen_family_ids
+        ):
+            variants.append(source_var.model_copy(deep=True))
+            seen_variant_ids.add(source_var.id)
     catalog = StrataCatalogV1(
         schema_version=1,
         source="official_mcp",

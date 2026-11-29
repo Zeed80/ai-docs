@@ -1,0 +1,401 @@
+"use client";
+
+import { useState } from "react";
+import { useToast } from "@/components/ui/primitives/Toast";
+import { input, select } from "@/components/ui/primitives/tokens";
+import {
+  strataInstall,
+  strataLoad,
+  strataRefreshCatalog,
+  strataStopInstall,
+} from "@/lib/models/api";
+import type { StrataEngine, StrataQuant, StrataStatus } from "@/lib/models/types";
+import {
+  btnSecondary,
+  EngineBadge,
+  errText,
+  olderThan,
+  QuantDelete,
+  RAM_MODE,
+} from "./shared";
+
+export function StrataCatalogTab({
+  st,
+  params,
+  onStatus,
+}: {
+  st: StrataStatus;
+  params: { context: number; vision: boolean } | null;
+  onStatus: (s: StrataStatus) => void;
+}) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const [search, setSearch] = useState("");
+  const [engineFilter, setEngineFilter] = useState<"all" | StrataEngine>("all");
+  const [onlyFits, setOnlyFits] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
+  const [expanded, setExpanded] = useState<Set<string>>(() => {
+    // By default expand the family of the currently selected model.
+    return new Set([st.desired.family]);
+  });
+
+  const installer = st.installer;
+  const downloading =
+    installer?.stage === "downloading" ? installer.variant : null;
+  const notCreated = st.phase === "not_created";
+
+  const toggleFamily = (family: string) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(family)) next.delete(family);
+      else next.add(family);
+      return next;
+    });
+  };
+
+  const refreshCatalog = async () => {
+    setBusy(true);
+    try {
+      const result = await strataRefreshCatalog();
+      onStatus(await (await import("@/lib/models/api")).strataStatus());
+      toast.ok(
+        "Каталог Strata перечитан",
+        `Новых: ${result.added}; обновлено: ${result.updated}; снято с публикации: ${result.retired}`,
+      );
+    } catch (e) {
+      toast.error("Каталог не обновлён; прежний список сохранён", errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const loadModel = async (q: StrataQuant) => {
+    setBusy(true);
+    try {
+      const r = await strataLoad(q.id);
+      onStatus(r.status);
+      toast.ok(
+        `Выбрана ${q.id}`,
+        r.restarted
+          ? "Модель загружается (1–3 мин)"
+          : "Загрузится при следующем включении",
+      );
+    } catch (e) {
+      toast.error("Модель не загружена", errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const download = async (q: StrataQuant) => {
+    setBusy(true);
+    try {
+      const r = await strataInstall({
+        id: q.id,
+        context: params?.context,
+        vision: params?.vision,
+      });
+      onStatus(r.status);
+      toast.ok(
+        `Скачивание ${q.id} началось`,
+        "Работа сервера не прерывается; при остановке скачивание продолжится с места разрыва",
+      );
+    } catch (e) {
+      toast.error("Скачивание не запущено", errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stopDownload = async () => {
+    setBusy(true);
+    try {
+      const r = await strataStopInstall();
+      onStatus(r.status);
+      toast.ok("Скачивание остановлено", "Повторный запуск продолжит");
+    } catch (e) {
+      toast.error("Не удалось остановить", errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const query = search.trim().toLowerCase();
+  const visibleQuants = st.quants.filter((q) => {
+    const eng = q.engine ?? "strata";
+    if (engineFilter !== "all" && eng !== engineFilter) return false;
+    if (onlyFits && q.fits_ram === false) return false;
+    const isArchived =
+      q.origin === "retired" || q.origin === "orphan" || !q.supported;
+    if (!showArchived && isArchived && !q.installed) return false;
+    if (query) {
+      const fam = st.families.find((f) => f.family === q.family);
+      const hay = `${q.id} ${q.model} ${q.label} ${fam?.title ?? ""}`.toLowerCase();
+      if (!hay.includes(query)) return false;
+    }
+    return true;
+  });
+
+  const archivedCount = st.quants.filter(
+    (q) =>
+      !q.installed &&
+      (q.origin === "retired" || q.origin === "orphan" || !q.supported),
+  ).length;
+
+  const familyGroups = st.quants.some((q) => q.origin === "orphan")
+    ? [
+        ...st.families,
+        {
+          family: "legacy",
+          title: "Локальные конфигурации",
+          about: "вне официального каталога",
+          catalog_key: "",
+          engine: "strata" as StrataEngine,
+        },
+      ]
+    : st.families;
+
+  return (
+    <div className="space-y-3">
+      {/* Панель поиска и фильтров */}
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <input
+          type="search"
+          placeholder="Поиск модели или кванта…"
+          className={`${input} !w-48 !py-1 text-xs`}
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+        <select
+          aria-label="Фильтр по движку"
+          className={`${select} !w-auto !py-1 text-xs`}
+          value={engineFilter}
+          onChange={(e) =>
+            setEngineFilter(e.target.value as "all" | StrataEngine)
+          }
+        >
+          <option value="all">Все движки</option>
+          <option value="strata">Только Strata</option>
+          <option value="maya">Только Project Maya</option>
+        </select>
+        <label className="flex items-center gap-1.5 text-slate-300">
+          <input
+            type="checkbox"
+            checked={onlyFits}
+            onChange={(e) => setOnlyFits(e.target.checked)}
+          />
+          Помещаются в память
+        </label>
+        {archivedCount > 0 && (
+          <label className="flex items-center gap-1.5 text-slate-400">
+            <input
+              type="checkbox"
+              checked={showArchived}
+              onChange={(e) => setShowArchived(e.target.checked)}
+            />
+            Архивные / неподтверждённые ({archivedCount})
+          </label>
+        )}
+        <button
+          type="button"
+          className={`${btnSecondary} ml-auto`}
+          disabled={busy || notCreated}
+          title={
+            notCreated
+              ? "Сначала установите Strata"
+              : "Перечитать каталог из установленной версии Strata"
+          }
+          onClick={() => void refreshCatalog()}
+        >
+          Перечитать каталог
+        </button>
+      </div>
+
+      {st.catalog.stale && (
+        <div className="text-xs text-amber-300">
+          Каталог Strata устарел относительно образа — нажмите «Перечитать каталог».
+        </div>
+      )}
+      {st.catalog.last_error && (
+        <div className="text-xs text-amber-300">
+          Последняя ошибка каталога: {st.catalog.last_error}
+        </div>
+      )}
+
+      {/* Семейства в виде компактных аккордеонов */}
+      <div className="space-y-1.5">
+        {familyGroups.map((fam) => {
+          const items = visibleQuants.filter((q) => q.family === fam.family);
+          if (!items.length) return null;
+          const isOpen = expanded.has(fam.family) || query.length > 0;
+          const installedCount = items.filter((q) => q.installed).length;
+          return (
+            <div
+              key={fam.family}
+              className="rounded border border-slate-800 bg-slate-900/30 overflow-hidden"
+            >
+              <button
+                type="button"
+                aria-expanded={isOpen}
+                onClick={() => toggleFamily(fam.family)}
+                className="w-full flex flex-wrap items-center gap-2 px-3 py-2 text-left text-xs hover:bg-slate-800/40 transition-colors"
+              >
+                <span className="text-slate-400 w-3">
+                  {isOpen ? "▾" : "▸"}
+                </span>
+                <EngineBadge engine={fam.engine} />
+                <span className="font-medium text-slate-100">{fam.title}</span>
+                {fam.supports_vision === false && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                    текст
+                  </span>
+                )}
+                {installedCount > 0 && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300">
+                    скачано: {installedCount}
+                  </span>
+                )}
+                <span className="text-slate-500 truncate flex-1 min-w-0">
+                  {fam.about}
+                </span>
+                <span className="text-slate-500 shrink-0">
+                  {items.length} вар.
+                </span>
+              </button>
+
+              {isOpen && (
+                <div className="p-2 pt-0 grid grid-cols-1 sm:grid-cols-2 gap-2 border-t border-slate-800/60">
+                  {items.map((q) => {
+                    const selected = q.id === st.desired.id;
+                    const isDownloading = downloading === q.id;
+                    const tooOld =
+                      q.engine !== "maya" &&
+                      olderThan(st.server?.current?.version, q.min_version);
+                    const engineMissing =
+                      q.engine === "maya"
+                        ? !st.maya_server?.installed
+                        : notCreated;
+                    return (
+                      <div
+                        key={q.id}
+                        className={`flex flex-wrap items-start gap-2 rounded border p-2 text-xs min-w-0 mt-2 ${
+                          selected
+                            ? "border-blue-600 bg-blue-950/30"
+                            : "border-slate-700/80"
+                        }`}
+                      >
+                        <div className="flex-1 min-w-0">
+                          <div className="text-slate-100 font-medium">
+                            {q.label}
+                            {selected && (
+                              <span className="ml-1.5 text-blue-300 font-normal">
+                                выбрана
+                              </span>
+                            )}
+                            {q.installed && !selected && (
+                              <span className="ml-1.5 text-emerald-300 font-normal">
+                                скачана
+                              </span>
+                            )}
+                            {q.origin === "retired" && (
+                              <span className="ml-1.5 text-amber-300 font-normal">
+                                архивная
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-slate-400 mt-0.5">
+                            {isDownloading
+                              ? `скачивается: ${installer?.size_on_disk_gb ?? 0} из ~${Math.round(q.disk_need_gb ?? 0)} ГБ`
+                              : q.installed
+                                ? `на диске ${q.size_on_disk_gb ?? "?"} ГБ`
+                                : `~${q.download_gb} ГБ (диск ~${Math.round(q.disk_need_gb ?? 0)} ГБ)`}
+                            {q.ram_gb != null && ` · ОЗУ ~${q.ram_gb} ГБ`}
+                            {q.ram_mode &&
+                              RAM_MODE[q.ram_mode] &&
+                              ` · ${RAM_MODE[q.ram_mode]}`}
+                          </div>
+                          {tooOld && (
+                            <div className="text-amber-300">
+                              нужна Strata {q.min_version}+
+                            </div>
+                          )}
+                          {q.fits_ram === false && (
+                            <div className="text-amber-300">
+                              не помещается в ОЗУ/VRAM (будет streaming с диска)
+                            </div>
+                          )}
+                          {q.unsupported_reason && (
+                            <div className="text-amber-300">
+                              {q.unsupported_reason}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {q.installed && !selected && q.loadable && (
+                            <button
+                              type="button"
+                              className={btnSecondary}
+                              disabled={busy || tooOld}
+                              aria-label={`Загрузить ${q.id}`}
+                              onClick={() => void loadModel(q)}
+                            >
+                              Загрузить
+                            </button>
+                          )}
+                          {!q.installed && !isDownloading && (
+                            <button
+                              type="button"
+                              className={btnSecondary}
+                              disabled={
+                                busy ||
+                                !!downloading ||
+                                tooOld ||
+                                engineMissing ||
+                                !q.downloadable
+                              }
+                              title={
+                                engineMissing
+                                  ? q.engine === "maya"
+                                    ? "Сначала установите Project Maya на вкладке «Движки»"
+                                    : "Сначала установите Strata на вкладке «Движки»"
+                                  : (q.download_blocker ??
+                                    (downloading
+                                      ? `Сейчас скачивается ${downloading}`
+                                      : "Скачать без простоя"))
+                              }
+                              aria-label={`Скачать ${q.id}`}
+                              onClick={() => void download(q)}
+                            >
+                              Скачать
+                            </button>
+                          )}
+                          {isDownloading && (
+                            <button
+                              type="button"
+                              className={btnSecondary}
+                              disabled={busy}
+                              onClick={() => void stopDownload()}
+                            >
+                              Остановить
+                            </button>
+                          )}
+                          {q.installed && !selected && q.deletable && (
+                            <QuantDelete
+                              model={q.id}
+                              sizeGb={q.size_on_disk_gb}
+                              onDeleted={onStatus}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}

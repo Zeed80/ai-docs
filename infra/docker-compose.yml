@@ -835,7 +835,7 @@ services:
         PY=/opt/strata/terminal/python/bin/python3
         FAMILY="$${FAMILY:-qwen}"
         MODEL="$${MODEL:-IQ2_XS}"
-        case "$$FAMILY" in qwen) prefix="" ;; *) prefix="$${FAMILY}-" ;; esac
+        case "$$FAMILY" in qwen) prefix="" ;; ornith) prefix="ornith-1.5-35b-a3b-" ;; *) prefix="$${FAMILY}-" ;; esac
         tag="$${prefix}$$(printf '%s' "$$MODEL" | tr 'A-Z' 'a-z')"
         cfg="/data/install/strata-$$tag.json"
         case "$$(printf '%s' "$${VISION:-yes}" | tr 'A-Z' 'a-z')" in no|off|false|0) vis=no ;; *) vis=yes ;; esac

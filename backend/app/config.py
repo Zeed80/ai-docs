@@ -187,6 +187,11 @@ class Settings(BaseSettings):
     strata_host_port: int = 8090
     # The ready-made image flavor: cuda13 needs NVIDIA driver 580+, cuda12 575+.
     strata_image_flavor: str = "cuda13"
+    # Project Maya fork (mw00/project-maya): mutually exclusive GPU engine sharing
+    # the strata_data volume (/data/Strata-data/models) for DeepSeek/GLM/MiniMax.
+    maya_url: str = "http://maya:8080"
+    maya_service_name: str = "maya"
+    maya_cuda_archs: str = "86"
 
     # ComfyUI (image generation / editing — drawings studio). On-prem only.
     # Default targets the optional compose service; override: COMFYUI_URL=http://host:8188

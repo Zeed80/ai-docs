@@ -82,8 +82,17 @@ VARIANT_IDS = {
             "UD-IQ1_S",
             "UD-IQ1_M",
             "UD-Q8_K_XL",
+            "maya-xs",
+            "maya-s",
         )
     },
+    *{f"ornith-1.5-35b-a3b-{model}" for model in ("Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0")},
+    "glm-maya-xs",
+    "glm-maya-s24",
+    "glm-maya-s",
+    "glm-maya-m",
+    "minimax-maya-xs",
+    "minimax-maya-s",
 }
 
 FAMILY_IDS = {
@@ -92,11 +101,14 @@ FAMILY_IDS = {
     "coder",
     "unsloth",
     "qwen36",
+    "ornith",
     "gyro",
     "nvfp4",
     "hy4-flash",
     "inkling-2-mini",
     "deepseek41",
+    "glm53_flash",
+    "minimax_m31",
 }
 
 EXPECTED_SIZES = {
@@ -199,11 +211,48 @@ EXPECTED_CAPABILITIES = {
         "Pictures through Unsloth's mmproj (Strata 0.1.45+). Read invoices well "
         "as qwen3.6:35b on Ollama. Exclusive with GPU-Ollama.",
     ),
+    "ornith": _capability(
+        0.86,
+        0.8,
+        "Ornith-1.5-35B-A3B (35B MoE, 3B active) via Strata's own engine path "
+        "(identical architecture and tokenizer to Qwen3.6-35B-A3B). Vision through mmproj. "
+        "Exclusive with GPU-Ollama.",
+    ),
     "gyro": {},
     "nvfp4": {},
     "hy4-flash": {},
     "inkling-2-mini": {},
-    "deepseek41": {},
+    "deepseek41": {
+        **_capability(
+            0.96,
+            0.4,
+            "DeepSeek-V4.1-Flash-1017 (748B MoE) via Project Maya (maya-ds4). "
+            "Built-in vision tower (BF16 on RTX 30/A100+). Exclusive with GPU-Ollama and Strata.",
+        ),
+        "status": "candidate",
+        "max_context_tokens": 131072,
+    },
+    "glm53_flash": {
+        **_capability(
+            0.95,
+            0.5,
+            "GLM-5.3-Flash (321B MoE) via Project Maya (maya engine). "
+            "Vision via maya-vision encoder. Exclusive with GPU-Ollama and Strata.",
+        ),
+        "status": "candidate",
+        "max_context_tokens": 131072,
+    },
+    "minimax_m31": {
+        **_capability(
+            0.94,
+            0.45,
+            "MiniMax-M3.1-Flash (428B MoE) via Project Maya (maya-mm3). "
+            "Text-only. Exclusive with GPU-Ollama and Strata.",
+        ),
+        "status": "candidate",
+        "modalities": ["text", "tool_calling"],
+        "max_context_tokens": 131072,
+    },
 }
 
 
@@ -255,23 +304,25 @@ def test_bundled_snapshot_is_exact_and_legacy_compatible():
     assert catalog.source == "bundled"
     assert catalog.source_revision == "official-v0.2.20"
     assert {family.id for family in catalog.families} == FAMILY_IDS
-    assert len(catalog.variants) == 50
+    assert len(catalog.variants) == 62
     assert {variant.id for variant in catalog.variants} == VARIANT_IDS
-    assert all(variant.id == variant.setup_id for variant in catalog.variants)
+    assert all(
+        variant.id == variant.setup_id
+        for variant in catalog.variants
+        if variant.engine != "maya" or variant.family != "deepseek41"
+    )
     assert all(
         variant.upstream_present and variant.origin == "bundled"
         for variant in catalog.variants
-        if variant.family != "deepseek41"
+        if variant.family != "deepseek41" or variant.engine == "maya"
     )
     assert all(
-        family.upstream_present and family.origin == "bundled"
-        for family in catalog.families
-        if family.id != "deepseek41"
+        family.upstream_present and family.origin == "bundled" for family in catalog.families
     )
     assert all(
         not variant.upstream_present and variant.origin == "retired"
         for variant in catalog.variants
-        if variant.family == "deepseek41"
+        if variant.family == "deepseek41" and variant.engine == "strata"
     )
 
     families = family_map(catalog)
@@ -279,6 +330,7 @@ def test_bundled_snapshot_is_exact_and_legacy_compatible():
     assert set(families) == FAMILY_IDS
     assert set(variants) == VARIANT_IDS
     assert families["qwen36"]["min_version"] == "0.1.45"
+    assert families["ornith"]["runtime_profile"] == "qwen36_own"
     assert families["qwen"]["setup_policy"] == "disable_experimental_speed_projection"
     assert families["coder"]["setup_policy"] == "disable_experimental_speed_projection"
     assert families["qwen"]["runtime_profile"] == "flash_next_pack"
@@ -288,7 +340,10 @@ def test_bundled_snapshot_is_exact_and_legacy_compatible():
     assert families["nvfp4"]["runtime_profile"] == "nvfp4_pack"
     assert families["hy4-flash"]["runtime_profile"] == "hy4_shape"
     assert families["inkling-2-mini"]["runtime_profile"] == "inkling_shape"
-    assert families["deepseek41"]["runtime_profile"] == "unknown"
+    assert families["deepseek41"]["runtime_profile"] == "maya_ds4"
+    assert families["deepseek41"]["engine"] == "maya"
+    assert families["glm53_flash"]["runtime_profile"] == "maya_glm"
+    assert families["minimax_m31"]["runtime_profile"] == "maya_mm3"
     assert variants["hy4-flash-SQ-64"]["default_context"] == 131072
     assert variants["inkling-2-mini-SQ-20"]["default_context"] == 32768
     assert variants["inkling-2-mini-UD-IQ1_S"]["min_version"] == "0.2.20"
@@ -319,12 +374,9 @@ def test_bundled_curated_capabilities_match_registry_values():
         assert capability.provider is ProviderKind.STRATA
         assert capability.provider_model == family.served_name
         if family.capability:
-            assert capability.status is ModelStatus.PRODUCTION
-            assert capability.modalities == {
-                Modality.TEXT,
-                Modality.VISION,
-                Modality.TOOL_CALLING,
-            }
+            expected_status = ModelStatus(family.capability["status"])
+            assert capability.status is expected_status
+            assert capability.modalities == {Modality(m) for m in family.capability["modalities"]}
         else:
             assert capability.status is ModelStatus.CANDIDATE
             assert capability.capabilities_unknown is True
@@ -343,7 +395,7 @@ def test_merge_adds_new_family_and_quant_without_mutating_previous():
     merged, counts = merge_catalogs(previous, incoming)
 
     assert counts == {"added": 2, "updated": 0, "retired": 0, "changed": True}
-    assert len(previous.families) == 10 and len(previous.variants) == 50
+    assert len(previous.families) == 13 and len(previous.variants) == 62
     assert set(family_map(merged)) == set(family_map(previous)) | {"newfam"}
     assert set(variant_map(merged)) == set(variant_map(previous)) | {"newfam-Q8_0"}
     assert merged.variants[-1].default_context == 65536
@@ -368,7 +420,7 @@ def test_bundled_upgrade_adds_history_and_promotes_without_retiring_existing():
     merged, counts = merge_curated_bundled(previous)
 
     assert counts["retired"] == 0 and counts["changed"] is True
-    assert len(merged.families) == 10 and len(merged.variants) == 50
+    assert len(merged.families) == 13 and len(merged.variants) == 62
     assert merged.source_revision == previous.source_revision
     promoted = next(family for family in merged.families if family.id == "gyro")
     assert promoted.runtime_profile == "gyro_gguf"
@@ -377,7 +429,7 @@ def test_bundled_upgrade_adds_history_and_promotes_without_retiring_existing():
         variant.label != "discovered" for variant in merged.variants if variant.family == "gyro"
     )
     deepseek = next(family for family in merged.families if family.id == "deepseek41")
-    assert deepseek.origin == "retired" and not deepseek.upstream_present
+    assert deepseek.engine == "maya" and deepseek.runtime_profile == "maya_ds4"
 
     repeated, repeated_counts = merge_curated_bundled(merged)
     assert repeated_counts["changed"] is False
@@ -393,7 +445,7 @@ def test_merge_retires_missing_entries_and_reactivates_returned_ones():
 
     # One family and its three variants become tombstones; nothing is deleted.
     assert counts == {"added": 0, "updated": 0, "retired": 4, "changed": True}
-    assert len(retired.families) == 10 and len(retired.variants) == 50
+    assert len(retired.families) == 13 and len(retired.variants) == 62
     retired_family = next(family for family in retired.families if family.id == "swift")
     assert retired_family.origin == "retired" and not retired_family.upstream_present
     assert all(
@@ -401,21 +453,19 @@ def test_merge_retires_missing_entries_and_reactivates_returned_ones():
         for variant in retired.variants
         if variant.family == "swift"
     )
-    assert all(family.upstream_present for family in previous.families if family.id != "deepseek41")
+    assert all(family.upstream_present for family in previous.families)
 
     repeated, repeated_counts = merge_catalogs(retired, incoming)
     assert repeated_counts == {"added": 0, "updated": 0, "retired": 0, "changed": False}
-    assert len(repeated.families) == 10 and len(repeated.variants) == 50
+    assert len(repeated.families) == 13 and len(repeated.variants) == 62
 
     reactivated, reactivated_counts = merge_catalogs(retired, _incoming(previous))
     assert reactivated_counts == {"added": 0, "updated": 4, "retired": 0, "changed": True}
-    assert all(
-        family.upstream_present for family in reactivated.families if family.id != "deepseek41"
-    )
+    assert all(family.upstream_present for family in reactivated.families)
     assert all(
         variant.upstream_present
         for variant in reactivated.variants
-        if variant.family != "deepseek41"
+        if not (variant.family == "deepseek41" and variant.engine == "strata")
     )
 
 

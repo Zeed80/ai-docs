@@ -408,6 +408,52 @@ export const strataDeleteQuant = (model: string) =>
     { method: "DELETE" },
   );
 
+export const strataCleanupPartial = (model: string) =>
+  request<{ ok: boolean; freed_gb: number; status: StrataStatus }>(
+    `/api/local-models/strata/quants/${encodeURIComponent(model)}/partial`,
+    { method: "DELETE" },
+  );
+
+export const mayaCheckUpdate = () =>
+  request<import("./types").MayaServerInfo>(
+    "/api/local-models/strata/maya/update?refresh=true",
+  );
+
+export const mayaInstallServer = (archs?: string) =>
+  request<{ ok: boolean; status: StrataStatus }>(
+    "/api/local-models/strata/maya/server",
+    { method: "POST", body: JSON.stringify(archs ? { archs } : {}) },
+  );
+
+export const mayaUpdate = (archs?: string) =>
+  request<{ ok: boolean; status: StrataStatus }>(
+    "/api/local-models/strata/maya/update",
+    { method: "POST", body: JSON.stringify(archs ? { archs } : {}) },
+  );
+
+export const mayaRetryApply = () =>
+  request<{ ok: boolean; status: StrataStatus }>(
+    "/api/local-models/strata/maya/update/retry",
+    { method: "POST" },
+  );
+
+export const mayaDismissJob = () =>
+  request<{ ok: boolean; status: StrataStatus }>(
+    "/api/local-models/strata/maya/update/job",
+    { method: "DELETE" },
+  );
+
+export const mayaUninstall = (wipeModels: boolean) =>
+  request<{
+    ok: boolean;
+    restored: string[];
+    removed_images: string[];
+    freed_gb: number;
+    status: StrataStatus;
+  }>(`/api/local-models/strata/maya/server?wipe_models=${wipeModels}`, {
+    method: "DELETE",
+  });
+
 // ── Вход через сайт провайдера (OAuth) ──────────────────────────────────────
 
 export const oauthStart = (

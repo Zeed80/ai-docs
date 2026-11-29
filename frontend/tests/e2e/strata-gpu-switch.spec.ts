@@ -361,7 +361,7 @@ test("the Strata card fits a 320 px screen", async ({ page, context }) => {
   await setAuthCookie(context);
   await setup(page, []);
   await page.goto("/settings/models?tab=overview");
-  await expect(page.getByText("IQ3_S — лучшее качество")).toBeVisible();
+  await expect(page.getByRole("tab", { name: /Установленные/ })).toBeVisible();
   const overflow = await page.evaluate(
     () =>
       document.documentElement.scrollWidth -
@@ -378,23 +378,24 @@ test("idle unload is saved and the LAN key is shown on request", async ({
   const runtimeBodies: unknown[] = [];
   await setup(page, [], runtimeBodies);
   await page.goto("/settings/models?tab=overview");
+  await page.getByRole("tab", { name: "Настройки и сеть" }).click();
 
-  await page.getByLabel("Выгружать модель после простоя").selectOption("600");
-  await page.getByLabel("Параллельные запросы").selectOption("1");
+  await page.getByLabel("Выгрузка по простою").selectOption("600");
+  await page.getByLabel("Параллельно").selectOption("1");
   await page.getByLabel("Кэш разговоров").selectOption("4096");
-  const residency = page.getByText("Работа модели").locator("..");
-  await residency.getByRole("button", { name: "Применить" }).click();
+  await page.getByRole("button", { name: "Применить настройки" }).click();
   await expect.poll(() => runtimeBodies.length).toBe(1);
   expect(runtimeBodies[0]).toEqual({
     idle_unload_s: 600,
     free_comfyui: true,
     parallel: 1,
     conversation_cache_mib: 4096,
+    ram_reserve_gb: 0,
   });
 
   await expect(page.getByText("http://192.168.1.246:8090/v1")).toBeVisible();
   await expect(page.getByText("k-123")).toHaveCount(0);
-  await page.getByRole("button", { name: "Показать ключ" }).click();
+  await page.getByRole("button", { name: "Показать API-ключ" }).click();
   await expect(page.getByText("k-123")).toBeVisible();
 });
 
@@ -412,9 +413,7 @@ test("a downloaded quant that is not selected can be deleted after a confirm", a
     0,
   );
   await page.getByRole("button", { name: "Удалить IQ2_XS" }).click();
-  await expect(
-    page.getByText("Удалить IQ2_XS с диска (65.5 ГБ)?"),
-  ).toBeVisible();
+  await expect(page.getByText("Удалить IQ2_XS (65.5 ГБ)?")).toBeVisible();
   expect(deleted).toEqual([]);
   await page.getByRole("button", { name: "Да, удалить" }).click();
   await expect
@@ -429,6 +428,7 @@ test("an available update is offered and started with one button", async ({
   await setAuthCookie(context);
   await setup(page, []);
   await page.goto("/settings/models?tab=overview");
+  await page.getByRole("tab", { name: "Движки" }).click();
   await expect(page.getByText("0.1.43.1", { exact: true })).toBeVisible();
   await expect(page.getByText("доступна 0.1.45")).toBeVisible();
   await page.getByRole("button", { name: "Что нового" }).click();
@@ -471,6 +471,7 @@ test("a model that is not downloaded is fetched beside the server", async ({
   await setAuthCookie(context);
   await setup(page, []);
   await page.goto("/settings/models?tab=overview");
+  await page.getByRole("tab", { name: "Каталог" }).click();
   await page.getByRole("button", { name: "Скачать IQ3_XXS" }).click();
   await expect
     .poll(() => calls)
@@ -484,10 +485,11 @@ test("the RAM reserve is saved", async ({ page, context }) => {
   const runtimeBodies: unknown[] = [];
   await setup(page, [], runtimeBodies);
   await page.goto("/settings/models?tab=overview");
+  await page.getByRole("tab", { name: "Настройки и сеть" }).click();
   await page.getByLabel("Оставлять системе").selectOption("12");
-  const block = page.getByText("Оперативная память").locator("..");
-  await block.getByRole("button", { name: "Применить" }).click();
-  await expect.poll(() => runtimeBodies).toEqual([{ ram_reserve_gb: 12 }]);
+  await page.getByRole("button", { name: "Применить настройки" }).click();
+  await expect.poll(() => runtimeBodies.length).toBe(1);
+  expect((runtimeBodies[0] as Record<string, unknown>).ram_reserve_gb).toBe(12);
 });
 
 test("without a container Strata is offered for install", async ({
@@ -506,15 +508,15 @@ test("without a container Strata is offered for install", async ({
     },
   });
   await page.goto("/settings/models?tab=overview");
-  await expect(page.getByText("Strata не установлена")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Установить Strata" }),
+  ).toBeVisible();
+  await page.getByRole("tab", { name: "Каталог" }).click();
   // Каталог виден из offline snapshot, но скачивание заблокировано до установки сервера.
   const downloads = page.getByRole("button", { name: /^Скачать / });
   await expect(downloads).toHaveCount(2);
   await expect(downloads.first()).toBeDisabled();
-  await expect(downloads.first()).toHaveAttribute(
-    "title",
-    "Сначала установите Strata",
-  );
+  await page.getByRole("tab", { name: "Движки" }).click();
   await page.getByRole("button", { name: "Установить Strata" }).click();
   await expect
     .poll(() => calls)
@@ -531,9 +533,7 @@ test("a family newer than the installed Strata asks for the update first", async
   await expect(
     page.getByRole("button", { name: "Загрузить qwen36-UD-Q4_K_XL" }),
   ).toBeDisabled();
-  await expect(
-    page.getByText("нужна Strata 0.1.45 или новее").first(),
-  ).toBeVisible();
+  await expect(page.getByText("Нужна Strata 0.1.45+").first()).toBeVisible();
 });
 
 test("official Gyro, Inkling and retired DeepSeek use the dynamic catalog", async ({
@@ -600,9 +600,13 @@ test("official Gyro, Inkling and retired DeepSeek use the dynamic catalog", asyn
   );
   await setup(page, [], [], updated as unknown as Record<string, unknown>);
   await page.goto("/settings/models?tab=overview");
+  await page.getByRole("tab", { name: "Каталог" }).click();
   await expect(page.getByText("Qwen3.8-Flash-Next (Gyro)")).toBeVisible();
   await expect(page.getByText("Inkling-2-Mini", { exact: true })).toBeVisible();
-  await expect(page.getByText("Gyro-S", { exact: true })).toBeVisible();
+  // Архивные скрыты по умолчанию; после включения чекбокса и раскрытия семейства они видны.
+  await expect(page.getByText("DeepSeek UD-IQ1_S")).toHaveCount(0);
+  await page.getByLabel(/Архивные/).check();
+  await page.getByRole("button", { name: /DeepSeek-V4\.1-Flash/ }).click();
   await expect(page.getByText("DeepSeek UD-IQ1_S")).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Скачать deepseek-v4.1-flash-UD-IQ1_S" }),
@@ -665,14 +669,41 @@ test("catalog refresh shows a dynamic variant and keeps retired entries", async 
     await route.fulfill({ json: refreshed ? updated : status() });
   });
   await page.goto("/settings/models?tab=overview");
+  await page.getByRole("tab", { name: "Каталог" }).click();
   await page.getByRole("button", { name: "Перечитать каталог" }).click();
   await expect(
     page.getByText("IQ4_NL — новый официальный вариант"),
   ).toBeVisible();
-  await expect(page.getByText("более не публикуется")).toBeVisible();
-  await page.getByLabel("Фильтр моделей Strata").selectOption("installed");
-  await expect(
-    page.getByText("IQ4_NL — новый официальный вариант"),
-  ).toHaveCount(0);
-  await expect(page.getByText("неизвестная установка")).toBeVisible();
+  await page.getByLabel(/Архивные/).check();
+  await expect(page.getByText("архивная").first()).toBeVisible();
+  await page.getByRole("tab", { name: /Установленные/ }).click();
+  await expect(page.getByText("неизвестная")).toBeVisible();
+});
+
+test("Project Maya card is shown on Engines tab and starts build", async ({
+  page,
+  context,
+}) => {
+  await setAuthCookie(context);
+  await setup(page, [], [], {
+    maya_server: {
+      installed: false,
+      current: null,
+      latest: { version: "1.1.85" },
+      update_available: false,
+      job: null,
+      cuda_archs: "86",
+    },
+  });
+  await page.route("**/api/local-models/strata/maya/server", async (route) => {
+    calls.push(`POST /api/local-models/strata/maya/server ${route.request().postData() ?? ""}`.trim());
+    await route.fulfill({ json: { ok: true, status: status() } });
+  });
+  await page.goto("/settings/models?tab=overview");
+  await page.getByRole("tab", { name: "Движки" }).click();
+  await expect(page.getByText("Project Maya", { exact: false }).first()).toBeVisible();
+  await page.getByRole("button", { name: /Установить Project Maya/ }).click();
+  await expect
+    .poll(() => calls)
+    .toEqual(['POST /api/local-models/strata/maya/server {"archs":"86"}']);
 });

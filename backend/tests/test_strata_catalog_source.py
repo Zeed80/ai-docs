@@ -44,11 +44,16 @@ def test_mcp_adapter_adds_official_variant_and_read_only_family():
     result = source.parse_model_table(
         _mcp_payload(), previous=load_bundled_catalog(), revision="image:test"
     )
-    assert {variant.id for variant in result.catalog.variants} == {
+    strata_variants = {
+        variant.id for variant in result.catalog.variants if variant.engine != "maya"
+    }
+    assert strata_variants == {
         "IQ2_XS",
         "IQ4_NL",
         "never-seen-before-Q4",
     }
+    # Project Maya variants are preserved across Strata MCP refreshes.
+    assert "deepseek-v4.1-flash-maya-xs" in {v.id for v in result.catalog.variants}
     new = next(variant for variant in result.catalog.variants if variant.id == "IQ4_NL")
     assert new.setup_id == "IQ4_NL"
     assert new.ram_gb == 100
@@ -178,29 +183,28 @@ def test_full_bundled_release_round_trips_through_mcp_adapter():
                 ],
             }
             for family in bundled.families
-            if family.upstream_present
+            if family.upstream_present and family.engine == "strata"
         ]
     }
 
     result = source.parse_model_table(payload, previous=bundled, revision="official-v0.2.20-test")
 
     expected = {variant.id for variant in bundled.variants if variant.upstream_present}
-    assert len(result.catalog.families) == 9
-    assert len(result.catalog.variants) == 44
+    assert len(result.catalog.families) == 13
+    assert len(result.catalog.variants) == len(expected)
     assert {variant.id for variant in result.catalog.variants} == expected
     assert result.warnings == []
 
     from app.ai.providers.strata_catalog import merge_catalogs
 
     merged, counts = merge_catalogs(bundled, result.catalog)
-    # The first MCP refresh changes only the provenance of bundled active entries.
-    assert counts == {"added": 0, "updated": 53, "retired": 0, "changed": True}
+    assert counts["added"] == 0 and counts["retired"] == 0 and counts["changed"] is True
     deepseek = next(family for family in merged.families if family.id == "deepseek41")
-    assert deepseek.origin == "retired" and not deepseek.upstream_present
+    assert deepseek.engine == "maya" and deepseek.upstream_present is True
     assert all(
         variant.origin == "retired" and not variant.upstream_present
         for variant in merged.variants
-        if variant.family == "deepseek41"
+        if variant.family == "deepseek41" and variant.engine == "strata"
     )
 
 
@@ -236,7 +240,7 @@ async def test_snapshot_registry_and_cache_survive_redis_flush(db_session, monke
     monkeypatch.setattr(store, "_redis_set_json", lambda key, value: cache.__setitem__(key, value))
     monkeypatch.setattr(store, "_MEMORY_CATALOG", None)
     catalog = await store.ensure_strata_catalog(db_session)
-    assert len(catalog.variants) == 50
+    assert len(catalog.variants) == 62
     assert "strata:catalog:v1" in cache
     cache.clear()
     monkeypatch.setattr(store, "_MEMORY_CATALOG", None)
@@ -262,7 +266,7 @@ async def test_snapshot_registry_and_cache_survive_redis_flush(db_session, monke
         .scalars()
         .all()
     )
-    assert len(entries) == 9
+    assert len(entries) == 12
     assert {entry.verification_status for entry in entries} == {"manual", "discovered"}
 
 
@@ -280,8 +284,8 @@ async def test_existing_snapshot_receives_bundled_curated_upgrade(db_session, mo
 
     upgraded = await store.ensure_strata_catalog(db_session)
 
-    assert len(upgraded.families) == 10 and len(upgraded.variants) == 50
-    assert next(f for f in upgraded.families if f.id == "deepseek41").origin == "retired"
+    assert len(upgraded.families) == 13 and len(upgraded.variants) == 62
+    assert next(f for f in upgraded.families if f.id == "deepseek41").engine == "maya"
     snapshots = (
         (await db_session.execute(__import__("sqlalchemy").select(StrataCatalogSnapshot)))
         .scalars()

@@ -1,0 +1,799 @@
+"""Project Maya container lifecycle: build from release, update, uninstall, side downloads.
+
+Project Maya (https://github.com/mw00/project-maya) is a fork of Strata adding
+engines for DeepSeek-V4.1-Flash (maya-ds4), GLM-5.3-Flash (maya) and
+MiniMax-M3.1-Flash (maya-mm3). It shares the ``strata_data`` volume with Strata:
+- ``/data/Strata-data/models/`` — shared weights (no duplicate downloads);
+- ``/data/maya/configs/`` and ``/data/maya/packs/`` — Maya-specific configs/packs.
+
+Maya and Strata are mutually exclusive on the GPU (and with GPU-Ollama). Only
+one GPU engine container runs at a time.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import time
+
+import httpx
+import structlog
+
+from app.ai import gpu_runtime
+from app.ai.providers import strata_lifecycle, strata_manager
+from app.ai.providers.strata_manager import StrataError
+from app.config import settings
+
+logger = structlog.get_logger()
+
+REPO = "mw00/project-maya"
+IMAGE_REPO = "ai-workspace/project-maya"
+CURRENT_TAG = "current"
+BUILDER_IMAGE = "docker:29-cli"
+
+LABEL_ROLE = "aiw.maya.role"  # server | builder | installer
+LABEL_VERSION = "aiw.maya.version"
+LABEL_COMMIT = "aiw.maya.commit"
+LABEL_TARGET_IMAGE = "aiw.maya.target_image"
+LABEL_THEN = "aiw.maya.then"  # apply | create | prepare
+LABEL_ARCHS = "aiw.maya.archs"
+LABEL_VARIANT = "aiw.maya.variant"
+
+_RELEASE_KEY = "maya:latest_release"
+_RELEASE_TTL_S = 6 * 3600
+_RELEASE_ERROR_TTL_S = 1800
+_JOB_ERROR_KEY = "maya:job_error"
+_APPLY_LOCK_KEY = "maya:apply_lock"
+_UNSET = object()
+
+SHM_BYTES = 2 * 1024**3
+STOP_TIMEOUT_S = 120
+
+NOT_INSTALLED = (
+    "Project Maya не установлена: контейнера нет. Установите её на вкладке «Движки» "
+    "в «Модели → Провайдеры»."
+)
+
+# Build Project Maya from a release tag using its official docker/build.sh.
+# DOCKER_BUILDKIT=1 enables the Dockerfile's ccache cache mount so rebuilds on
+# new releases recompile only changed kernels.
+# $0 release tag (vX.Y.Z), $1 cuda major (13|12), $2 cuda archs (e.g. "86"), $3 target image
+BUILD_FROM_RELEASE = (
+    "set -e; apk add --no-cache bash git python3 tar coreutils >/dev/null; "
+    'git clone -q --depth 1 --branch "$0" https://github.com/' + REPO + " /src; "
+    'v="${0#v}"; built="' + IMAGE_REPO + ':$v-cuda$1"; '
+    'DOCKER_BUILDKIT=1 bash /src/docker/build.sh --ref "$0" --cuda "$1" --archs "$2" '
+    "--image " + IMAGE_REPO + "; "
+    'docker tag "$built" "$3"; [ "$built" = "$3" ] || docker rmi "$built" >/dev/null'
+)
+
+MAYA_ENTRYPOINT_SCRIPT = r"""gid="${STRATA_SHARED_GID:-10001}"
+mkdir -p /data/Strata-data/models /data/maya/configs /data/maya/packs
+chgrp "$gid" /data /data/aiw*.env /data/aiw-runtime.json 2>/dev/null || true
+chmod g+rw /data/aiw*.env /data/aiw-runtime.json 2>/dev/null || true
+for d in /data/maya /data/maya/configs /data/maya/packs /data/Strata-data/models; do
+  chgrp -R "$gid" "$d" 2>/dev/null || true
+  chmod -R g+rwX "$d" 2>/dev/null || true
+  find "$d" -type d -exec chmod g+s {} + 2>/dev/null || true
+done
+umask 002
+envfile="${AIW_ENV_FILE:-/data/aiw.env}"
+set -a
+[ -f "$envfile" ] && . "$envfile"
+set +a
+[ -f "$envfile" ] && sed -i '/^REINSTALL=/d' "$envfile"
+PY=/opt/maya/.venv/bin/python
+SETUP_ID="${SETUP_ID:-${MODEL:-glm-maya-xs}}"
+FAMILY="${FAMILY:-glm53_flash}"
+CONTEXT="${CONTEXT:-65536}"
+VISION="${VISION:-yes}"
+PARALLEL="${PARALLEL:-1}"
+case "$FAMILY" in
+  deepseek41) MAYA_ENGINE="maya-ds4" ;;
+  minimax_m31) MAYA_ENGINE="maya-mm3" ;;
+  *) MAYA_ENGINE="maya" ;;
+esac
+cfg="/data/maya/configs/maya-$(printf '%s' "$SETUP_ID" | tr 'A-Z' 'a-z').json"
+if [ "${INSTALL_ONLY:-0}" = "1" ] || [ ! -f "$cfg" ]; then
+  "$PY" - "$SETUP_ID" "$FAMILY" "$MAYA_ENGINE" "$CONTEXT" "$VISION" "$cfg" <<'PY'
+import json, os, pathlib, subprocess, sys
+setup_id, family, engine, context, vision, cfg_path = sys.argv[1:7]
+models_dir = pathlib.Path("/data/Strata-data/models")
+pack_dir = pathlib.Path("/data/maya/packs") / setup_id.lower()
+pack_dir.mkdir(parents=True, exist_ok=True)
+cfg_file = pathlib.Path(cfg_path)
+cfg_file.parent.mkdir(parents=True, exist_ok=True)
+cmd = [
+    sys.executable, "/opt/maya/maya.py",
+    "--setup", "--plain", "--yes",
+    "--model", setup_id,
+    "--context", str(context),
+    "--models-dir", str(models_dir),
+    "--download-model",
+    "--no-start",
+]
+if str(vision).lower() in ("no", "off", "false", "0"):
+    cmd.append("--no-vision")
+env = dict(os.environ, MAYA_DOCKER_SKIP_BUILD="1", MAYA_PACK_DIR=str(pack_dir), MAYA_CONFIG_OUT=str(cfg_file))
+res = subprocess.run(cmd, cwd="/opt/maya", env=env)
+if res.returncode != 0:
+    sys.exit(res.returncode)
+if not cfg_file.is_file():
+    # Relocate config written next to /opt/maya if maya.py wrote it there
+    candidate = pathlib.Path("/opt/maya") / cfg_file.name
+    if candidate.is_file():
+        cfg_file.write_text(candidate.read_text(encoding="utf-8"), encoding="utf-8")
+PY
+  rc=$?
+  [ "$rc" -ne 0 ] && exit "$rc"
+  [ "${INSTALL_ONLY:-0}" = "1" ] && exit 0
+fi
+"$PY" - "$cfg" <<'PY'
+import json, pathlib, sys
+cfg = pathlib.Path(sys.argv[1])
+rt = pathlib.Path("/data/aiw-runtime.json")
+if cfg.exists() and rt.exists():
+    body = json.loads(rt.read_text(encoding="utf-8"))
+    keys = body.get("config_keys") or {}
+    c = json.loads(cfg.read_text(encoding="utf-8"))
+    for k, v in keys.items():
+        if v is None:
+            c.pop(k, None)
+        else:
+            c[k] = v
+    cfg.write_text(json.dumps(c, indent=1), encoding="utf-8")
+PY
+set -- "$PY" /opt/maya/serve/server.py --engine "$MAYA_ENGINE" --config "$cfg" --host 0.0.0.0 --port "${PORT:-8080}"
+[ -n "${API_KEY:-}" ] && set -- "$@" --api-key "$API_KEY"
+exec "$@"
+"""
+
+
+def _redis():
+    from app.utils.redis_client import get_sync_redis
+
+    return get_sync_redis()
+
+
+async def _by_role(role: str) -> dict | None:
+    if not os.path.exists(strata_manager._DOCKER_SOCK):
+        return None
+    filters = json.dumps({"label": [f"{LABEL_ROLE}={role}"]})
+    r = await strata_lifecycle._get("/containers/json", all="true", filters=filters)
+    if r.status_code != 200:
+        return None
+    rows = r.json()
+    return rows[0] if rows else None
+
+
+async def find_container() -> dict | None:
+    if not os.path.exists(strata_manager._DOCKER_SOCK):
+        return None
+    filters = json.dumps({"label": [f"com.docker.compose.service={settings.maya_service_name}"]})
+    async with strata_manager._docker() as client:
+        r = await client.get("/containers/json", params={"filters": filters, "all": "true"})
+        r.raise_for_status()
+        rows = [
+            row for row in r.json() if not any("-retired-" in n for n in row.get("Names") or [])
+        ]
+        if rows:
+            return rows[0]
+    return await _by_role("server")
+
+
+async def server_version(container: dict | None = None) -> dict | None:
+    container = container or await find_container()
+    if not container:
+        return None
+    image_id = container.get("ImageID") or ""
+    info = await strata_lifecycle._image(image_id) if image_id else None
+    labels = (info or {}).get("Config", {}).get("Labels") or {}
+    c_labels = container.get("Labels") or {}
+    version = (
+        c_labels.get(LABEL_VERSION)
+        or labels.get(LABEL_VERSION)
+        or labels.get(strata_lifecycle.OCI_VERSION_LABEL)
+    )
+    commit = c_labels.get(LABEL_COMMIT) or labels.get(LABEL_COMMIT)
+    image = container.get("Image") or ""
+    if not version and ":" in image:
+        tag = image.rsplit(":", 1)[1]
+        if tag != CURRENT_TAG:
+            version = tag.split("-", 1)[0]
+    return {"version": version, "commit": commit, "image": image, "image_id": image_id}
+
+
+async def latest_release(*, force: bool = False) -> dict:
+    """Newest Project Maya release on GitHub (cached for 6 hours)."""
+    if not force:
+        try:
+            raw = _redis().get(_RELEASE_KEY)
+            if raw:
+                return json.loads(raw)
+        except Exception:  # noqa: BLE001
+            pass
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "ai-workspace-maya"}
+    try:
+        async with httpx.AsyncClient(timeout=10.0, headers=headers) as client:
+            r = await client.get(f"https://api.github.com/repos/{REPO}/releases/latest")
+            r.raise_for_status()
+            rel = r.json()
+            tag = rel["tag_name"]
+            c = await client.get(f"https://api.github.com/repos/{REPO}/commits/{tag}")
+            c.raise_for_status()
+            version = tag.lstrip("v")
+            out = {
+                "version": version,
+                "tag": tag,
+                "commit": c.json()["sha"],
+                "published_at": rel.get("published_at"),
+                "name": rel.get("name") or tag,
+                "notes": (rel.get("body") or "")[:4000],
+                "url": rel.get("html_url"),
+                "checked_at": int(time.time()),
+                "flavor": settings.strata_image_flavor,
+                "image_version": version,
+                "install_method": "build",
+                "image_commit": c.json()["sha"],
+                "supported": True,
+            }
+        ttl = _RELEASE_TTL_S
+    except Exception as exc:  # noqa: BLE001
+        out = {"error": f"GitHub недоступен: {str(exc)[:200]}", "checked_at": int(time.time())}
+        ttl = _RELEASE_ERROR_TTL_S
+    try:
+        _redis().set(_RELEASE_KEY, json.dumps(out), ex=ttl)
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _cuda_major() -> str:
+    m = re.search(r"(\d+)", settings.strata_image_flavor or "cuda13")
+    return m.group(1) if m and m.group(1) in ("12", "13") else "13"
+
+
+def target_image(version: str) -> str:
+    return f"{IMAGE_REPO}:{version}"
+
+
+def _clear_job_error() -> None:
+    try:
+        _redis().delete(_JOB_ERROR_KEY)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _job_error() -> str | None:
+    try:
+        raw = _redis().get(_JOB_ERROR_KEY)
+        return raw.decode() if isinstance(raw, bytes) else raw
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def job_status() -> dict | None:
+    c = await _by_role("builder")
+    if not c:
+        return None
+    labels = c.get("Labels") or {}
+    info = await strata_lifecycle._inspect(c["Id"])
+    state = info.get("State") or {}
+    if state.get("Running"):
+        stage = "building"
+    elif state.get("ExitCode") == 0 and state.get("FinishedAt", "").startswith("0001"):
+        stage = "building"
+    elif state.get("ExitCode") == 0:
+        stage = "built"
+    else:
+        stage = "failed"
+    error = _job_error()
+    if stage == "built" and error:
+        stage = "apply_failed"
+    try:
+        logs = await strata_manager.log_tail(30 if stage != "building" else 12, c["Id"])
+    except Exception:  # noqa: BLE001
+        logs = []
+    return {
+        "stage": stage,
+        "version": labels.get(LABEL_VERSION),
+        "commit": labels.get(LABEL_COMMIT),
+        "image": labels.get(LABEL_TARGET_IMAGE),
+        "then": labels.get(LABEL_THEN),
+        "method": "build",
+        "archs": labels.get(LABEL_ARCHS),
+        "started_at": state.get("StartedAt"),
+        "exit_code": state.get("ExitCode"),
+        "error": error,
+        "log_tail": logs,
+    }
+
+
+async def update_info() -> dict:
+    container = await find_container()
+    current = await server_version(container) if container else None
+    latest = await latest_release()
+    job = await job_status()
+    if job and job["stage"] in ("building", "built"):
+        watch()
+    target = latest.get("image_version")
+    available = bool(
+        current
+        and current.get("version")
+        and target
+        and strata_lifecycle.version_tuple(target)
+        > strata_lifecycle.version_tuple(current["version"])
+    )
+    return {
+        "installed": container is not None,
+        "container_state": container.get("State") if container else None,
+        "current": current,
+        "latest": latest,
+        "update_available": available,
+        "update_blocked": None,
+        "job": job,
+        "cuda_archs": settings.maya_cuda_archs,
+    }
+
+
+async def start_build(*, version: str, commit: str, then: str, archs: str | None = None) -> dict:
+    current = await _by_role("builder")
+    if current and current.get("State") == "running":
+        raise StrataError("Образ Project Maya уже собирается")
+    if current:
+        await strata_lifecycle._remove(current["Id"])
+    _clear_job_error()
+    cuda_archs = (archs or settings.maya_cuda_archs or "86").strip()
+    if not re.fullmatch(r"[0-9]+(?:;[0-9]+)*", cuda_archs):
+        raise StrataError(f"Некорректный список CUDA-архитектур: {cuda_archs}")
+    image = target_image(version)
+    if await strata_lifecycle._image(image):
+        if then != "prepare":
+            await _finish(image, then, version=version, commit=commit)
+        return {"image": image, "built": True}
+    await strata_lifecycle._ensure_builder_image()
+    try:
+        project = strata_lifecycle._project_name(await strata_lifecycle._self())
+    except StrataError:
+        project = "infra"
+    tag = f"v{version.lstrip('v')}"
+    cmd = ["sh", "-c", BUILD_FROM_RELEASE, tag, _cuda_major(), cuda_archs, image]
+    body = {
+        "Image": BUILDER_IMAGE,
+        "Cmd": cmd,
+        "Labels": {
+            LABEL_ROLE: "builder",
+            LABEL_VERSION: version,
+            LABEL_COMMIT: commit,
+            LABEL_TARGET_IMAGE: image,
+            LABEL_THEN: then,
+            LABEL_ARCHS: cuda_archs,
+        },
+        "HostConfig": {"Binds": ["/var/run/docker.sock:/var/run/docker.sock"]},
+    }
+    created = strata_lifecycle._ok(
+        await strata_lifecycle._post(
+            "/containers/create", json_body=body, name=f"{project}-maya-builder"
+        ),
+        "create maya builder",
+    ).json()
+    strata_lifecycle._ok(
+        await strata_lifecycle._post(f"/containers/{created['Id']}/start"),
+        "start maya builder",
+        204,
+        304,
+    )
+    logger.info("maya_image_build_started", version=version, archs=cuda_archs, then=then)
+    watch()
+    return {"image": image, "built": False}
+
+
+async def _finish(
+    image: str, then: str, *, version: str | None = None, commit: str | None = None
+) -> None:
+    strata_lifecycle._ok(
+        await strata_lifecycle._post(f"/images/{image}/tag", repo=IMAGE_REPO, tag=CURRENT_TAG),
+        "tag maya",
+        201,
+        200,
+    )
+    if await find_container() is None:
+        await create_server(f"{IMAGE_REPO}:{CURRENT_TAG}", version=version, commit=commit)
+    else:
+        await recreate_server(image=f"{IMAGE_REPO}:{CURRENT_TAG}", version=version, commit=commit)
+    builder = await _by_role("builder")
+    if builder:
+        await strata_lifecycle._remove(builder["Id"])
+    _clear_job_error()
+    logger.info("maya_image_applied", image=image, then=then)
+
+
+async def advance_job() -> dict | None:
+    job = await job_status()
+    if not job or job["stage"] != "built":
+        return job
+    if job["then"] == "prepare":
+        builder = await _by_role("builder")
+        if builder:
+            await strata_lifecycle._remove(builder["Id"])
+        return None
+    try:
+        got = _redis().set(_APPLY_LOCK_KEY, "1", nx=True, ex=900)
+    except Exception:  # noqa: BLE001
+        got = True
+    if not got:
+        return job
+    try:
+        await _finish(
+            job["image"],
+            job["then"] or "apply",
+            version=job.get("version"),
+            commit=job.get("commit"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        msg = str(exc)[:400]
+        logger.warning("maya_apply_failed", image=job["image"], error=msg)
+        try:
+            _redis().set(_JOB_ERROR_KEY, msg)
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        try:
+            _redis().delete(_APPLY_LOCK_KEY)
+        except Exception:  # noqa: BLE001
+            pass
+    return await job_status()
+
+
+async def retry_apply() -> dict | None:
+    _clear_job_error()
+    return await advance_job()
+
+
+async def dismiss_job() -> None:
+    c = await _by_role("builder")
+    if c and c.get("State") == "running":
+        await strata_lifecycle._post(f"/containers/{c['Id']}/stop", t="5")
+    if c:
+        await strata_lifecycle._remove(c["Id"])
+    _clear_job_error()
+
+
+_watcher: asyncio.Task | None = None
+
+
+def watch() -> None:
+    global _watcher
+    if _watcher and not _watcher.done():
+        return
+
+    async def _loop() -> None:
+        while True:
+            try:
+                job = await job_status()
+                if not job or job["stage"] != "building":
+                    await advance_job()
+                    return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("maya_build_watch_failed", error=str(exc)[:200])
+            await asyncio.sleep(20)
+
+    try:
+        _watcher = asyncio.get_running_loop().create_task(_loop())
+    except RuntimeError:
+        _watcher = None
+
+
+async def resume() -> None:
+    try:
+        if await _by_role("builder"):
+            watch()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("maya_build_resume_failed", error=str(exc)[:200])
+
+
+async def install_server(*, archs: str | None = None) -> dict:
+    if await find_container():
+        raise StrataError("Project Maya уже установлена")
+    existing = await strata_lifecycle._image(f"{IMAGE_REPO}:{CURRENT_TAG}")
+    if existing:
+        await create_server(f"{IMAGE_REPO}:{CURRENT_TAG}")
+        return {"built": True}
+    latest = await latest_release(force=True)
+    if latest.get("error"):
+        raise StrataError(latest["error"])
+    target = latest.get("image_version")
+    if not target:
+        raise StrataError("Не удалось определить последний релиз Project Maya")
+    return await start_build(
+        version=target,
+        commit=latest.get("image_commit") or "",
+        then="create",
+        archs=archs,
+    )
+
+
+async def start_update(*, archs: str | None = None) -> dict:
+    latest = await latest_release(force=True)
+    if latest.get("error"):
+        raise StrataError(latest["error"])
+    container = await find_container()
+    if container is None:
+        raise StrataError(NOT_INSTALLED)
+    target = latest.get("image_version")
+    if not target:
+        raise StrataError("Не удалось определить последний релиз Project Maya")
+    current = await server_version(container)
+    if (
+        current
+        and current.get("version")
+        and strata_lifecycle.version_tuple(current["version"])
+        >= strata_lifecycle.version_tuple(target)
+    ):
+        raise StrataError(f"Уже установлена последняя версия Project Maya {current['version']}")
+    return await start_build(
+        version=target,
+        commit=latest.get("image_commit") or "",
+        then="apply",
+        archs=archs,
+    )
+
+
+async def create_server(
+    image: str, *, version: str | None = None, commit: str | None = None
+) -> None:
+    me = await strata_lifecycle._self()
+    project = strata_lifecycle._project_name(me)
+    mounts = me.get("Mounts") or []
+    volume = next(
+        (
+            m.get("Name")
+            for m in mounts
+            if m.get("Destination") == settings.strata_data_dir and m.get("Name")
+        ),
+        None,
+    )
+    if not volume:
+        raise StrataError(
+            f"У бэкенда нет тома Strata ({settings.strata_data_dir}). Пересоберите стек."
+        )
+    nets = list(((me.get("NetworkSettings") or {}).get("Networks") or {}).keys())
+    network = next((n for n in nets if n.endswith("_app")), nets[0] if nets else None)
+    name = f"{project}-maya-1"
+    labels = {
+        "com.docker.compose.project": project,
+        "com.docker.compose.service": settings.maya_service_name,
+        "com.docker.compose.container-number": "1",
+        "com.docker.compose.oneoff": "False",
+        LABEL_ROLE: "server",
+    }
+    if version:
+        labels[LABEL_VERSION] = version
+    if commit:
+        labels[LABEL_COMMIT] = commit
+    key = settings.strata_api_key or ""
+    bind = settings.strata_bind if key else "127.0.0.1"
+    env = [
+        "NVIDIA_VISIBLE_DEVICES=all",
+        "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
+        "PORT=8080",
+        f"API_KEY={key}",
+    ]
+    host = {
+        "Binds": [f"{volume}:/data"],
+        "Runtime": "nvidia",
+        "Ulimits": [{"Name": "memlock", "Soft": -1, "Hard": -1}],
+        "ShmSize": SHM_BYTES,
+        "PortBindings": {
+            "8080/tcp": [{"HostIp": bind, "HostPort": str(settings.strata_host_port)}]
+        },
+        "ExtraHosts": ["host-gateway:host-gateway"],
+        "RestartPolicy": {"Name": "no"},
+    }
+    spec = {
+        "Image": image,
+        "Env": env,
+        "Labels": labels,
+        "ExposedPorts": {"8080/tcp": {}},
+        "Entrypoint": ["/bin/sh", "-c"],
+        "Cmd": [MAYA_ENTRYPOINT_SCRIPT],
+        "StopTimeout": STOP_TIMEOUT_S,
+        "HostConfig": strata_lifecycle._memory(host, strata_lifecycle.wanted_memory_bytes()),
+        "NetworkingConfig": {
+            "EndpointsConfig": {network: {"Aliases": [settings.maya_service_name, name]}}
+            if network
+            else {}
+        },
+    }
+    strata_lifecycle._ok(
+        await strata_lifecycle._post("/containers/create", json_body=spec, name=name),
+        "create maya server",
+    )
+    logger.info("maya_server_created", image=image, name=name, volume=volume)
+
+
+async def recreate_server(
+    *,
+    image: str | None = None,
+    memory=_UNSET,
+    start: bool | None = None,
+    version: str | None = None,
+    commit: str | None = None,
+) -> None:
+    c = await find_container()
+    if c is None:
+        raise StrataError(NOT_INSTALLED)
+    info = await strata_lifecycle._inspect(c["Id"])
+    was_running = bool((info.get("State") or {}).get("Running"))
+    run = was_running if start is None else start
+    if was_running:
+        await stop_server()
+    target = image or (info.get("Config") or {}).get("Image") or f"{IMAGE_REPO}:{CURRENT_TAG}"
+    old_labels = (info.get("Config") or {}).get("Labels") or {}
+    await strata_lifecycle._remove(c["Id"])
+    await create_server(
+        target,
+        version=version or old_labels.get(LABEL_VERSION),
+        commit=commit or old_labels.get(LABEL_COMMIT),
+    )
+    if run:
+        await start_server()
+
+
+async def start_server() -> None:
+    c = await find_container()
+    if c is None:
+        raise StrataError(NOT_INSTALLED)
+    async with strata_manager._docker() as client:
+        r = await client.post(f"/containers/{c['Id']}/start", timeout=30.0)
+        if r.status_code not in (204, 304):
+            raise StrataError(f"docker start maya: HTTP {r.status_code} {r.text[:200]}")
+
+
+async def stop_server() -> None:
+    c = await find_container()
+    if c and c.get("State") == "running":
+        async with strata_manager._docker() as client:
+            r = await client.post(f"/containers/{c['Id']}/stop", params={"t": "60"}, timeout=70.0)
+            if r.status_code not in (204, 304):
+                raise StrataError(f"docker stop maya: HTTP {r.status_code} {r.text[:200]}")
+
+
+async def restart_server() -> None:
+    c = await find_container()
+    if c is None:
+        raise StrataError(NOT_INSTALLED)
+    async with strata_manager._docker() as client:
+        r = await client.post(f"/containers/{c['Id']}/restart", params={"t": "60"}, timeout=70.0)
+        if r.status_code not in (204, 304):
+            raise StrataError(f"docker restart maya: HTTP {r.status_code} {r.text[:200]}")
+
+
+async def run_installer(vid: str, env_file: str) -> None:
+    server = await find_container()
+    if server is None:
+        raise StrataError(NOT_INSTALLED)
+    old = await _by_role("installer")
+    if old:
+        if old.get("State") == "running":
+            raise StrataError("Скачивание модели Project Maya уже идёт")
+        await strata_lifecycle._remove(old["Id"])
+    info = await strata_lifecycle._inspect(server["Id"])
+    cfg = info.get("Config") or {}
+    hc = info.get("HostConfig") or {}
+    nets = list(((info.get("NetworkSettings") or {}).get("Networks") or {}).keys())
+    name = info["Name"].lstrip("/").rsplit("-", 1)[0] + "-installer"
+    spec = {
+        "Image": cfg.get("Image"),
+        "Env": [
+            "NVIDIA_VISIBLE_DEVICES=all",
+            "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
+            f"AIW_ENV_FILE={env_file}",
+        ],
+        "Labels": {LABEL_ROLE: "installer", LABEL_VARIANT: vid},
+        "Entrypoint": ["/bin/sh", "-c"],
+        "Cmd": [MAYA_ENTRYPOINT_SCRIPT],
+        "HostConfig": {
+            "Binds": hc.get("Binds"),
+            "Mounts": hc.get("Mounts"),
+            "Runtime": hc.get("Runtime"),
+            "DeviceRequests": hc.get("DeviceRequests"),
+            "NetworkMode": nets[0] if nets else "bridge",
+        },
+    }
+    created = strata_lifecycle._ok(
+        await strata_lifecycle._post("/containers/create", json_body=spec, name=name),
+        "create maya installer",
+    ).json()
+    strata_lifecycle._ok(
+        await strata_lifecycle._post(f"/containers/{created['Id']}/start"),
+        "start maya installer",
+        204,
+        304,
+    )
+
+
+async def installer_status() -> dict | None:
+    c = await _by_role("installer")
+    if not c:
+        return None
+    vid = (c.get("Labels") or {}).get(LABEL_VARIANT)
+    info = await strata_lifecycle._inspect(c["Id"])
+    state = info.get("State") or {}
+    if state.get("Running"):
+        stage = "downloading"
+    elif state.get("ExitCode") == 0 and vid in strata_manager.installed_quants():
+        await strata_lifecycle._remove(c["Id"])
+        return None
+    else:
+        stage = "failed"
+    try:
+        logs = await strata_manager.log_tail(14 if stage == "downloading" else 30, c["Id"])
+    except Exception:  # noqa: BLE001
+        logs = []
+    return {
+        "variant": vid,
+        "engine": "maya",
+        "stage": stage,
+        "exit_code": state.get("ExitCode"),
+        "size_on_disk_gb": strata_manager._size_on_disk_gb(vid)
+        if vid in strata_manager.QUANTS
+        else None,
+        "disk_need_gb": strata_manager.disk_need_gb(vid) if vid in strata_manager.QUANTS else None,
+        "log_tail": logs,
+    }
+
+
+async def installer_variant() -> str | None:
+    try:
+        c = await _by_role("installer")
+    except Exception:  # noqa: BLE001
+        return None
+    if not c or c.get("State") != "running":
+        return None
+    return (c.get("Labels") or {}).get(LABEL_VARIANT)
+
+
+async def stop_installer() -> None:
+    c = await _by_role("installer")
+    if not c:
+        return
+    if c.get("State") == "running":
+        await strata_lifecycle._post(f"/containers/{c['Id']}/stop", t="10")
+    await strata_lifecycle._remove(c["Id"])
+
+
+async def uninstall(*, wipe_models: bool) -> dict:
+    for role in ("installer", "builder"):
+        c = await _by_role(role)
+        if c:
+            await strata_lifecycle._remove(c["Id"])
+    server = await find_container()
+    if server:
+        if server.get("State") == "running":
+            await stop_server()
+        await strata_lifecycle._remove(server["Id"])
+    if gpu_runtime.strata_engine() == "maya":
+        gpu_runtime.set_strata_engine("strata")
+        gpu_runtime.set_owner(gpu_runtime.OLLAMA)
+    removed_images = []
+    filters = json.dumps({"reference": [IMAGE_REPO]})
+    r = await strata_lifecycle._get("/images/json", filters=filters)
+    for img in r.json() if r.status_code == 200 else []:
+        d = await strata_lifecycle._delete(f"/images/{img['Id']}", force="true")
+        if d.status_code == 200:
+            removed_images += img.get("RepoTags") or [img["Id"][:19]]
+    freed = 0.0
+    if wipe_models:
+        maya_dir = strata_manager.data_dir() / "maya"
+        if maya_dir.is_dir():
+            freed += strata_manager._dir_size_gb(maya_dir) or 0.0
+            try:
+                shutil.rmtree(maya_dir)
+            except PermissionError as exc:
+                raise StrataError(f"Нет прав на удаление {maya_dir}") from exc
+    logger.info("maya_uninstalled", images=removed_images, wipe_models=wipe_models, freed_gb=freed)
+    return {"removed_images": removed_images, "freed_gb": round(freed, 1)}

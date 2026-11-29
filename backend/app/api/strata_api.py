@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai import gpu_runtime, model_runtime_store
 from app.ai.providers import (
+    maya_lifecycle,
     strata_catalog_source,
     strata_catalog_store,
     strata_lifecycle,
@@ -477,6 +478,16 @@ async def strata_delete_quant(model: str) -> dict:
     return {"ok": True, "freed_gb": freed, "status": await strata_manager.status()}
 
 
+@router.delete("/quants/{model}/partial", dependencies=_admin)
+async def strata_cleanup_partial(model: str) -> dict:
+    try:
+        freed = await strata_manager.cleanup_partial(model)
+    except strata_manager.StrataError as exc:
+        logger.warning("strata_partial_cleanup_rejected", model=model, error=str(exc))
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True, "freed_gb": freed, "status": await strata_manager.status()}
+
+
 def _vision_slots_on(key: str) -> list[str]:
     from app.api import providers_api as pa
 
@@ -642,8 +653,12 @@ async def strata_load(
         desired = strata_manager.read_desired()
         if vid == desired["id"]:
             raise strata_manager.StrataError(f"{vid} уже выбрана")
-        current = await strata_lifecycle.server_version()
-        strata_manager.check_version(vid, (current or {}).get("version"))
+        if strata_manager.variant_engine(vid) == "maya":
+            if await maya_lifecycle.find_container() is None:
+                raise strata_manager.StrataError(maya_lifecycle.NOT_INSTALLED)
+        else:
+            current = await strata_lifecycle.server_version()
+            strata_manager.check_version(vid, (current or {}).get("version"))
         context, vision = _load_settings(vid)
         blockers = _follow_blockers(strata_manager.catalog_key(vid), vision)
         if blockers:
@@ -691,6 +706,7 @@ async def strata_install(body: InstallIn | None = None) -> dict:
 async def strata_install_stop() -> dict:
     try:
         await strata_lifecycle.stop_installer()
+        await maya_lifecycle.stop_installer()
     except strata_manager.StrataError as exc:
         raise HTTPException(409, str(exc)) from exc
     return {"ok": True, "status": await strata_manager.status()}
@@ -882,3 +898,68 @@ async def strata_logs(lines: int = 200) -> dict:
         return {"lines": await strata_manager.log_tail(max(10, min(lines, 2000)))}
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(502, str(exc)[:300]) from exc
+
+
+# ── Project Maya (mw00/project-maya) lifecycle ──────────────────────────────
+
+
+class MayaInstallIn(BaseModel):
+    archs: str | None = None
+
+
+@router.get("/maya/update", dependencies=_admin)
+async def maya_update_info(refresh: bool = False) -> dict:
+    if refresh:
+        await maya_lifecycle.latest_release(force=True)
+    return await maya_lifecycle.update_info()
+
+
+@router.post("/maya/update", dependencies=_admin)
+async def maya_update(body: MayaInstallIn | None = None) -> dict:
+    try:
+        result = await maya_lifecycle.start_update(archs=body.archs if body else None)
+    except strata_manager.StrataError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True, **result, "status": await strata_manager.status()}
+
+
+@router.post("/maya/update/retry", dependencies=_admin)
+async def maya_update_retry() -> dict:
+    await maya_lifecycle.retry_apply()
+    return {"ok": True, "status": await strata_manager.status()}
+
+
+@router.delete("/maya/update/job", dependencies=_admin)
+async def maya_update_dismiss() -> dict:
+    await maya_lifecycle.dismiss_job()
+    return {"ok": True, "status": await strata_manager.status()}
+
+
+@router.post("/maya/server", dependencies=_admin)
+async def maya_server_install(body: MayaInstallIn | None = None) -> dict:
+    try:
+        result = await maya_lifecycle.install_server(archs=body.archs if body else None)
+    except strata_manager.StrataError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True, **result, "status": await strata_manager.status()}
+
+
+@router.delete("/maya/server", dependencies=_admin)
+async def maya_server_uninstall(
+    wipe_models: bool = False,
+    db: AsyncSession = Depends(get_db),
+    user: UserInfo = Depends(get_current_user),
+) -> dict:
+    restored: list[str] = []
+    try:
+        if (
+            gpu_runtime.current_owner() == gpu_runtime.STRATA
+            and gpu_runtime.strata_engine() == "maya"
+        ):
+            await strata_manager.stop_strata()
+            restored = await _restore_slots(db, user) + await _restore_tasks(db)
+        result = await maya_lifecycle.uninstall(wipe_models=wipe_models)
+    except strata_manager.StrataError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    logger.info("maya_uninstall", wipe_models=wipe_models, restored=restored, by=user.sub)
+    return {"ok": True, "restored": restored, **result, "status": await strata_manager.status()}

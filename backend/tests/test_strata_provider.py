@@ -63,6 +63,7 @@ def test_desired_settings_roundtrip(tmp_path, monkeypatch):
         "low_ram": "auto",
         "known": True,
         "valid": True,
+        "engine": "strata",
         "origin": "bundled",
         "setup_id": "IQ2_XS",
         "catalog_key": "strata_qwen3_8_flash_next",

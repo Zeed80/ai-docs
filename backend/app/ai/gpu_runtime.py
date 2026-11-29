@@ -29,6 +29,9 @@ OWNERS = (OLLAMA, STRATA)
 # Strata answers to ANY model name, so a slot left on another Strata family
 # would silently get this one; the guard refuses it with the reason instead.
 STRATA_MODEL_KEY = "gpu_runtime:strata_model"
+# Active Strata-family engine: "strata" (Niko1221/Strata) or "maya" (mw00/project-maya).
+STRATA_ENGINE_KEY = "gpu_runtime:strata_engine"
+STRATA_ENGINES = ("strata", "maya")
 
 
 class GpuRuntimeUnavailable(RuntimeError):
@@ -77,6 +80,29 @@ def set_strata_model(name: str) -> None:
     from app.utils.redis_client import get_sync_redis
 
     get_sync_redis().set(STRATA_MODEL_KEY, name)
+
+
+def strata_engine() -> str:
+    """Active Strata-family engine: ``"strata"`` or ``"maya"`` (defaults to ``"strata"``)."""
+    try:
+        from app.utils.redis_client import get_sync_redis
+
+        raw = get_sync_redis().get(STRATA_ENGINE_KEY)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("gpu_runtime_strata_engine_unreadable", error=str(exc)[:200])
+        return "strata"
+    if not raw:
+        return "strata"
+    value = raw.decode() if isinstance(raw, bytes) else str(raw)
+    return value if value in STRATA_ENGINES else "strata"
+
+
+def set_strata_engine(engine: str) -> None:
+    if engine not in STRATA_ENGINES:
+        raise ValueError(f"unknown Strata engine: {engine}")
+    from app.utils.redis_client import get_sync_redis
+
+    get_sync_redis().set(STRATA_ENGINE_KEY, engine)
 
 
 def _norm(url: str | None) -> str:

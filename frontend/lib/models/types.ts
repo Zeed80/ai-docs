@@ -288,6 +288,8 @@ export type GpuOwner = "ollama" | "strata";
 export type StrataPhase =
   "not_created" | "stopped" | "installing" | "loading" | "ready" | "unloaded";
 
+export type StrataEngine = "strata" | "maya";
+
 export type StrataRamMode =
   | "auto"
   | "off"
@@ -296,12 +298,14 @@ export type StrataRamMode =
   | "budget"
   | "own"
   | "mem_total"
-  | "shape";
+  | "shape"
+  | "maya";
 
 export interface StrataQuant {
   /** Имя варианта у setup Strata: «IQ3_S», «qwen36-UD-Q4_K_XL». */
   id: string;
   family: string;
+  engine?: StrataEngine;
   model: string;
   label: string;
   download_gb: number | null;
@@ -310,6 +314,8 @@ export interface StrataQuant {
   ram_gb: number | null;
   installed: boolean;
   size_on_disk_gb: number | null;
+  partial_on_disk_gb?: number | null;
+  supports_vision?: boolean;
   low_ram_mode: boolean;
   ram_mode: StrataRamMode | null;
   fits_ram: boolean | null;
@@ -334,6 +340,8 @@ export interface StrataFamily {
   title: string;
   about: string;
   catalog_key: string;
+  engine?: StrataEngine;
+  supports_vision?: boolean;
 }
 
 export interface StrataRamPlan {
@@ -401,9 +409,17 @@ export interface StrataInstaller {
   log_tail: string[];
 }
 
+export interface MayaServerInfo extends StrataServerInfo {
+  installed?: boolean;
+  container_state?: string | null;
+  cuda_archs?: string;
+}
+
 export interface StrataStatus {
   owner: GpuOwner | null;
+  active_engine?: StrataEngine;
   server: StrataServerInfo;
+  maya_server?: MayaServerInfo | null;
   installer: StrataInstaller | null;
   container: string | null;
   docker_error: string | null;

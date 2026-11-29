@@ -32,7 +32,8 @@ _SAFE_TAG = re.compile(r"^(?:[A-Za-z0-9][A-Za-z0-9._-]*)?$")
 _VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+){0,3}(?:[-+][0-9A-Za-z.-]+)?$")
 _CAPABILITY_FIELDS = set(ModelCapability.model_fields) - {"name", "provider", "provider_model"}
 
-FamilyKind = Literal["pack", "budget", "own", "mem_total", "shape", "unknown"]
+EngineKind = Literal["strata", "maya"]
+FamilyKind = Literal["pack", "budget", "own", "mem_total", "shape", "maya", "unknown"]
 RuntimeProfile = Literal[
     "flash_next_pack",
     "unsloth_budget",
@@ -41,10 +42,13 @@ RuntimeProfile = Literal[
     "nvfp4_pack",
     "hy4_shape",
     "inkling_shape",
+    "maya_glm",
+    "maya_ds4",
+    "maya_mm3",
     "unknown",
 ]
 SetupPolicy = Literal["default", "disable_experimental_speed_projection", "unknown"]
-DiskLayout = Literal["strata_standard", "unknown"]
+DiskLayout = Literal["strata_standard", "maya_shared", "unknown"]
 CatalogOrigin = Literal["official", "retired", "bundled"]
 
 
@@ -74,6 +78,7 @@ class StrataFamily(_CatalogModel):
     title: str = Field(min_length=1, max_length=300)
     about: str = Field(max_length=4000)
     tag: str = Field(max_length=160)
+    engine: EngineKind = "strata"
     kind: FamilyKind
     catalog_key: str = Field(min_length=1, max_length=200)
     served_name: str = Field(min_length=1, max_length=240)
@@ -144,6 +149,7 @@ class StrataVariant(_CatalogModel):
     recommended_context: int | None = Field(default=None, gt=0, le=MAX_CONTEXT_TOKENS)
     min_version: str | None = Field(default=None, max_length=80)
     engine_min: str | None = Field(default=None, max_length=80)
+    engine: EngineKind | None = None
     upstream_present: bool
     origin: CatalogOrigin
 
@@ -270,7 +276,14 @@ _FAMILY_IDENTITY = (
 _VARIANT_IDENTITY = ("id", "setup_id", "family", "model")
 
 
-def _check_identity(previous: Any, incoming: Any, fields: tuple[str, ...], kind: str) -> None:
+def _check_identity(
+    previous: Any,
+    incoming: Any,
+    fields: tuple[str, ...],
+    kind: str,
+    *,
+    promoted_families: set[str] | None = None,
+) -> None:
     # A family discovered by an older backend was deliberately persisted with
     # placeholder identity and runtime="unknown". A later backend may promote
     # that same official family through its local curated profile. This is the
@@ -282,11 +295,17 @@ def _check_identity(previous: Any, incoming: Any, fields: tuple[str, ...], kind:
         and previous.kind == "unknown"
         and incoming.kind != "unknown"
     )
+    variant_promotion = (
+        kind == "variant" and bool(promoted_families) and previous.family in promoted_families
+    )
     promotable = {"catalog_key", "served_name", "runtime_profile", "setup_policy", "disk_layout"}
     for field in fields:
         old_value = getattr(previous, field)
         new_value = getattr(incoming, field)
-        if old_value != new_value and not (profile_promotion and field in promotable):
+        if old_value != new_value and not (
+            (profile_promotion and field in promotable)
+            or (variant_promotion and field == "setup_id")
+        ):
             raise CatalogValidationError(
                 f"immutable {kind} identity changed for {previous.id!r}: "
                 f"{field} {old_value!r} -> {new_value!r}"
@@ -308,7 +327,12 @@ def _retired(entry: Any) -> Any:
 
 
 def _merge_entries(
-    previous: list[Any], incoming: list[Any], identity: tuple[str, ...], kind: str
+    previous: list[Any],
+    incoming: list[Any],
+    identity: tuple[str, ...],
+    kind: str,
+    *,
+    promoted_families: set[str] | None = None,
 ) -> tuple[list[Any], int, int, int]:
     old_by_id = {entry.id: entry for entry in previous}
     new_by_id = {entry.id: entry for entry in incoming}
@@ -322,7 +346,7 @@ def _merge_entries(
             if replacement.model_dump(mode="json") != old.model_dump(mode="json"):
                 retired += 1
         else:
-            _check_identity(old, new, identity, kind)
+            _check_identity(old, new, identity, kind, promoted_families=promoted_families)
             replacement = _active(new) if new.upstream_present else _retired(new)
             if replacement.model_dump(mode="json") != old.model_dump(mode="json"):
                 updated += 1
@@ -347,11 +371,23 @@ def merge_catalogs(
     """
     old = _as_catalog(previous)
     new = _as_catalog(incoming)
+    new_fams = {f.id: f for f in new.families}
+    promoted_families = {
+        f.id
+        for f in old.families
+        if f.runtime_profile == "unknown"
+        and f.id in new_fams
+        and new_fams[f.id].runtime_profile != "unknown"
+    }
     families, families_added, families_updated, families_retired = _merge_entries(
         old.families, new.families, _FAMILY_IDENTITY, "family"
     )
     variants, variants_added, variants_updated, variants_retired = _merge_entries(
-        old.variants, new.variants, _VARIANT_IDENTITY, "variant"
+        old.variants,
+        new.variants,
+        _VARIANT_IDENTITY,
+        "variant",
+        promoted_families=promoted_families,
     )
     payload = new.model_dump()
     payload["families"] = [entry.model_dump() for entry in families]
@@ -380,8 +416,10 @@ def merge_curated_bundled(
     incoming = old.model_copy(deep=True)
     bundled_families = {family.id: family for family in bundled.families}
     bundled_variants = {variant.setup_id: variant for variant in bundled.variants}
+    bundled_by_pair = {(variant.family, variant.model): variant for variant in bundled.variants}
     old_families = {family.id: family for family in old.families}
     old_variants = {variant.setup_id: variant for variant in old.variants}
+    old_pairs = {(variant.family, variant.model) for variant in old.variants}
     promoted: set[str] = set()
 
     families = []
@@ -389,17 +427,20 @@ def merge_curated_bundled(
         curated = bundled_families.get(family.id)
         if curated and family.runtime_profile == "unknown" and curated.runtime_profile != "unknown":
             promoted.add(family.id)
-            families.append(
-                curated.model_copy(
-                    update={
-                        "upstream_present": family.upstream_present,
-                        "origin": family.origin,
-                        "available": family.available,
-                        "unavailable_reason": family.unavailable_reason,
-                        "feed": family.feed,
-                    }
+            if curated.engine == "maya":
+                families.append(curated.model_copy(deep=True))
+            else:
+                families.append(
+                    curated.model_copy(
+                        update={
+                            "upstream_present": family.upstream_present,
+                            "origin": family.origin,
+                            "available": family.available,
+                            "unavailable_reason": family.unavailable_reason,
+                            "feed": family.feed,
+                        }
+                    )
                 )
-            )
         else:
             families.append(family.model_copy(deep=True))
     families.extend(
@@ -408,7 +449,9 @@ def merge_curated_bundled(
 
     variants = []
     for variant in old.variants:
-        curated = bundled_variants.get(variant.setup_id)
+        curated = bundled_variants.get(variant.setup_id) or bundled_by_pair.get(
+            (variant.family, variant.model)
+        )
         if variant.family in promoted and curated:
             variants.append(
                 curated.model_copy(
@@ -426,7 +469,7 @@ def merge_curated_bundled(
     variants.extend(
         variant.model_copy(deep=True)
         for variant in bundled.variants
-        if variant.setup_id not in old_variants
+        if variant.setup_id not in old_variants and (variant.family, variant.model) not in old_pairs
     )
     incoming.families = families
     incoming.variants = variants

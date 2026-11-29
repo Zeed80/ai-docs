@@ -40,11 +40,23 @@ _ENV_URL_OVERRIDE = {
     ProviderKind.COMFYUI: "COMFYUI_URL",
 }
 
+
+def _strata_default_url() -> str:
+    try:
+        from app.ai import gpu_runtime
+
+        if gpu_runtime.strata_engine() == "maya":
+            return settings.maya_url
+    except Exception:  # noqa: BLE001
+        pass
+    return settings.strata_url
+
+
 # Static fallback base_urls (mirror model_registry.yaml providers section).
 _YAML_DEFAULT_URL = {
     ProviderKind.OLLAMA: lambda: settings.ollama_url,
     ProviderKind.LLAMACPP: lambda: settings.llamacpp_url,
-    ProviderKind.STRATA: lambda: settings.strata_url,
+    ProviderKind.STRATA: _strata_default_url,
     ProviderKind.VLLM: lambda: os.environ.get("VLLM_URL", "http://localhost:8000"),
     ProviderKind.COMFYUI: lambda: settings.comfyui_url,
     ProviderKind.OPENAI_COMPATIBLE: lambda: "http://localhost:8080",
@@ -387,7 +399,27 @@ def select_instance(
                 return inst
 
     if kind not in _LOCAL_KINDS or len(instances) == 1 or not provider_model:
-        return instances[0]
+        chosen = instances[0]
+        if kind == ProviderKind.STRATA:
+            try:
+                from app.ai import gpu_runtime
+
+                if gpu_runtime.strata_engine() == "maya" and chosen.base_url.rstrip(
+                    "/"
+                ) == settings.strata_url.rstrip("/"):
+                    return ResolvedProvider(
+                        kind=chosen.kind,
+                        instance_id=chosen.instance_id,
+                        name=chosen.name,
+                        base_url=settings.maya_url,
+                        api_key=chosen.api_key,
+                        is_local=chosen.is_local,
+                        auth_mode=chosen.auth_mode,
+                        extra=chosen.extra,
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+        return chosen
 
     # While the GPU is switched to Strata the GPU-Ollama node refuses calls
     # (gpu_runtime); the SAME model on another Ollama node (the CPU node for

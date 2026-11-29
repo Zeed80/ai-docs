@@ -118,6 +118,26 @@ def catalog_key(vid: str) -> str:
     return FAMILIES[QUANTS[vid]["family"]]["catalog_key"]
 
 
+def variant_engine(vid: str) -> str:
+    """Which GPU engine serves ``vid``: ``"strata"`` or ``"maya"``."""
+    q = QUANTS.get(vid)
+    if not q:
+        return "strata"
+    return q.get("engine") or FAMILIES.get(q["family"], {}).get("engine") or "strata"
+
+
+def family_supports_vision(family_id: str) -> bool:
+    from app.ai.providers.strata_catalog_store import current_catalog
+
+    for fam in current_catalog().families:
+        if fam.id == family_id:
+            mods = (fam.capability or {}).get("modalities")
+            if mods is not None:
+                return "vision" in mods
+            return fam.engine == "strata"
+    return True
+
+
 def variant_supported(vid: str) -> bool:
     family = FAMILIES[QUANTS[vid]["family"]]
     return all(
@@ -165,10 +185,15 @@ IDLE_CHOICES = (0, 60, 300, 600, 1800)
 # 60K tokens for 28 s (4 parked chats took 3 GB of the 6 GB budget).
 PARALLEL_CHOICES = (1, 2)
 INKLING_PARALLEL_CHOICES = (1, 4, 8, 32, 64)
+MAYA_PARALLEL_CHOICES = (1, 2, 4)
 SHAPE_RUNTIME_PROFILES = {"hy4_shape", "inkling_shape"}
+MAYA_RUNTIME_PROFILES = {"maya_glm", "maya_ds4", "maya_mm3"}
 _RUNTIME_CONTEXTS = {
     "hy4_shape": (8192, 32768, 65536, 131072),
     "inkling_shape": (8192, 32768, 65536, 131072, 262144),
+    "maya_glm": (32768, 65536, 131072, 262144),
+    "maya_ds4": (32768, 65536, 131072, 262144),
+    "maya_mm3": (32768, 65536, 131072),
 }
 
 
@@ -181,10 +206,13 @@ def context_choices(vid: str) -> tuple[int, ...]:
 
 
 def parallel_choices(vid: str) -> tuple[int, ...]:
-    if _runtime_profile(vid) == "hy4_shape":
+    profile = _runtime_profile(vid)
+    if profile == "hy4_shape":
         return (1,)
-    if _runtime_profile(vid) == "inkling_shape":
+    if profile == "inkling_shape":
         return INKLING_PARALLEL_CHOICES
+    if profile in MAYA_RUNTIME_PROFILES:
+        return MAYA_PARALLEL_CHOICES
     return PARALLEL_CHOICES
 
 
@@ -229,6 +257,8 @@ def data_dir() -> Path:
 STRATA_DATA = "Strata-data"
 INSTALL_DIR = "install"
 LEGACY_CONFIG_DIR = "config"
+MAYA_CONFIG_DIR = "maya/configs"
+MAYA_PACKS_DIR = "maya/packs"
 
 
 def models_dir() -> Path:
@@ -247,11 +277,15 @@ def _model_dir(model: str) -> Path:
 
 def _pack_dir(model: str) -> Path:
     setup_id = _setup_id(model)
+    if variant_engine(model) == "maya":
+        return data_dir() / MAYA_PACKS_DIR / _tag(setup_id)
     new = data_dir() / STRATA_DATA / "packs" / _tag(setup_id)
     return new if new.exists() else data_dir() / "packs" / _tag(setup_id)
 
 
 def _config_path(model: str) -> Path:
+    if variant_engine(model) == "maya":
+        return data_dir() / MAYA_CONFIG_DIR / f"maya-{_tag(_setup_id(model))}.json"
     return data_dir() / INSTALL_DIR / f"strata-{_tag(_setup_id(model))}.json"
 
 
@@ -305,6 +339,7 @@ def read_desired() -> dict:
         "low_ram": values.get("LOW_RAM", "auto"),
         "known": known,
         "valid": valid,
+        "engine": variant_engine(vid) if known else "strata",
         "origin": quant.get("origin", "official") if known else "unknown",
         "setup_id": quant.get("setup_id", vid) if known else None,
         "catalog_key": catalog_key(vid) if known else None,
@@ -325,9 +360,10 @@ def _env_lines(vid: str, context: int, vision: bool, ram: dict | None) -> list[s
     parallel = _parallel_for(vid, read_runtime())
     lines = [
         "# Written by the AI workspace backend (strata_manager). Sourced by the",
-        "# strata container before `strata launch` (Strata's entrypoint.sh).",
+        "# strata/maya container before launch.",
         f"FAMILY={q['family']}",
         f"MODEL={q['model']}",
+        f"SETUP_ID={_setup_id(vid)}",
         f"CONTEXT={context}",
         f"VISION={'yes' if vision else 'no'}",
         f"PARALLEL={parallel}",
@@ -380,9 +416,10 @@ def write_install_env(vid: str, context: int, vision: bool) -> str:
 
 
 def _publish_served(vid: str) -> None:
-    """Tell every process (workers too) which model Strata serves: gpu_runtime refuses others."""
+    """Tell every process (workers too) which model and engine Strata serves."""
     try:
         gpu_runtime.set_strata_model(served_name(vid))
+        gpu_runtime.set_strata_engine(variant_engine(vid))
     except Exception as exc:  # noqa: BLE001 — the guard then refuses nothing, as without an owner
         logger.warning("strata_served_model_unpublished", error=str(exc)[:200])
 
@@ -439,7 +476,7 @@ def ram_plan(
     }
     if ram is None:
         return out
-    arena = q["experts_gb"]
+    arena = q.get("experts_gb") or q["ram_gb"]
     if kind == "own":
         out["mode"] = "own"
         out["fits"] = ram >= q["ram_gb"]
@@ -455,6 +492,11 @@ def ram_plan(
         out["mode"] = "shape"
         # Their official fit is a combined RAM+VRAM residency estimate; the
         # engine may still stream experts from SSD when this is false.
+        out["fits"] = ram + vram >= q["ram_gb"]
+        return out
+    if kind == "maya":
+        # Project Maya streams cold experts from NVMe SSD across VRAM -> RAM -> NVMe.
+        out["mode"] = "maya"
         out["fits"] = ram + vram >= q["ram_gb"]
         return out
     if kind == "budget":
@@ -621,8 +663,10 @@ def write_runtime(
         runtime["parallel"] = parallel
     if conversation_cache_mib is not None:
         desired = read_desired()
-        if desired["known"] and _runtime_profile(desired["id"]) in SHAPE_RUNTIME_PROFILES:
-            raise StrataError("Этот движок Strata не поддерживает общий кэш разговоров")
+        if desired["known"] and _runtime_profile(desired["id"]) in (
+            SHAPE_RUNTIME_PROFILES | MAYA_RUNTIME_PROFILES
+        ):
+            raise StrataError("Этот движок не поддерживает общий кэш разговоров")
         if conversation_cache_mib not in CONVERSATION_CACHE_CHOICES:
             raise StrataError(
                 "Кэш разговоров: "
@@ -690,7 +734,7 @@ def _config_keys(runtime: dict, vid: str | None = None) -> dict:
 def _config_args(runtime: dict, vid: str | None = None) -> dict:
     """Engine flags in the run config's "args"; None means "remove the flag and its value"."""
     mib = int(runtime["conversation_cache_mib"])
-    if _runtime_profile(vid or DEFAULT_QUANT) in SHAPE_RUNTIME_PROFILES:
+    if _runtime_profile(vid or DEFAULT_QUANT) in (SHAPE_RUNTIME_PROFILES | MAYA_RUNTIME_PROFILES):
         mib = 0
     return {
         "--conversation-cache-mib": str(mib) if mib else None,
@@ -855,6 +899,8 @@ def _dir_size_gb(path: Path) -> float | None:
                 total += os.path.getsize(os.path.join(root, f))
             except OSError:
                 pass
+    if total == 0:
+        return None
     return round(total / 1e9, 1)
 
 
@@ -875,6 +921,8 @@ def _shape_variant_size_gb(model: str) -> float | None:
                 total += os.path.getsize(os.path.join(root, name))
             except OSError:
                 pass
+    if total == 0:
+        return None
     return round(total / 1e9, 1)
 
 
@@ -1102,14 +1150,22 @@ def _phase(
 
 
 async def status() -> dict:
+    from app.ai.providers import maya_lifecycle, strata_lifecycle
+    from app.ai.providers.strata_catalog_store import catalog_status
+
+    desired = read_desired()
+    active_engine = desired["engine"]
     container = None
     docker_error = None
     try:
-        container = await _find_container()
+        container = (
+            await maya_lifecycle.find_container()
+            if active_engine == "maya"
+            else await _find_container()
+        )
     except Exception as exc:  # noqa: BLE001
         docker_error = str(exc)[:200]
     state = container.get("State") if container else None
-    desired = read_desired()
     h = await health() if state == "running" and not desired["install_only"] else None
     logs: list[str] = []
     # Running but not answering yet (setup, load) — or stopped while the GPU is
@@ -1117,9 +1173,18 @@ async def status() -> dict:
     crashed = state not in (None, "running") and gpu_runtime.current_owner() == gpu_runtime.STRATA
     if (state == "running" and h is None) or crashed:
         try:
-            logs = await log_tail(40)
+            logs = await log_tail(40, container["Id"] if container else None)
         except Exception:  # noqa: BLE001
             logs = []
+    try:
+        server = await strata_lifecycle.update_info()
+    except Exception as exc:  # noqa: BLE001 — the panel still shows the rest
+        server = {"error": str(exc)[:200]}
+    try:
+        maya_server = await maya_lifecycle.update_info()
+    except Exception as exc:  # noqa: BLE001
+        maya_server = {"installed": False, "error": str(exc)[:200]}
+    maya_installed = bool(maya_server.get("installed"))
     installed = installed_quants()
     orphans = _orphan_installs([vid for vid in installed if vid in QUANTS])
     ram = ram_total_gb()
@@ -1128,6 +1193,7 @@ async def status() -> dict:
     quants = []
     for vid, meta in QUANTS.items():
         supported = variant_supported(vid)
+        eng = variant_engine(vid)
         plan = (
             ram_plan(vid, desired["context"], reserve_gb=runtime["ram_reserve_gb"], total_gb=ram)
             if supported
@@ -1135,20 +1201,31 @@ async def status() -> dict:
         )
         family = FAMILIES[meta["family"]]
         available = bool(meta.get("available", True) and family.get("available", True))
-        downloadable = bool(meta.get("upstream_present", True)) and supported and available
+        engine_ready = maya_installed if eng == "maya" else True
+        downloadable = (
+            bool(meta.get("upstream_present", True)) and supported and available and engine_ready
+        )
+        size_on_disk = _size_on_disk_gb(vid)
+        is_installed = vid in installed
+        partial_gb = (
+            size_on_disk if (not is_installed and size_on_disk and size_on_disk > 0) else None
+        )
         quants.append(
             {
                 "id": vid,
                 "family": meta["family"],
+                "engine": eng,
                 "model": meta["model"],
                 "label": meta["label"],
                 "download_gb": meta["download_gb"],
                 "disk_need_gb": disk_need_gb(vid) if supported else None,
                 "experts_gb": meta.get("experts_gb"),
                 "ram_gb": meta["ram_gb"],
-                "installed": vid in installed,
+                "installed": is_installed,
                 # Model files + the expert pack built from them.
-                "size_on_disk_gb": _size_on_disk_gb(vid),
+                "size_on_disk_gb": size_on_disk if is_installed else None,
+                "partial_on_disk_gb": partial_gb,
+                "supports_vision": family_supports_vision(meta["family"]),
                 # Below setup's own figure the model runs in the low-RAM mode
                 # (slower: the GPU holds the hot experts, the rest is in RAM).
                 "low_ram_mode": bool(plan and plan["mode"] in ("resident", "mmap")),
@@ -1156,7 +1233,7 @@ async def status() -> dict:
                 "fits_ram": plan["fits"] if plan else None,
                 "catalog_key": catalog_key(vid),
                 "min_version": meta.get("min_version") or family.get("min_version"),
-                "installed_settings": installed_settings(vid) if vid in installed else None,
+                "installed_settings": installed_settings(vid) if is_installed else None,
                 "origin": meta.get("origin", "official"),
                 "upstream_present": meta.get("upstream_present", True),
                 "supported": supported,
@@ -1166,13 +1243,15 @@ async def status() -> dict:
                     else "Runtime profile этого семейства приложением не подтверждён"
                 ),
                 "downloadable": downloadable,
-                "loadable": vid in installed and supported,
-                "deletable": vid in installed and supported,
+                "loadable": is_installed and supported and engine_ready,
+                "deletable": is_installed and supported,
                 "download_blocker": (
                     "Runtime profile не подтверждён"
                     if not supported
                     else "Модель более не публикуется Strata"
                     if not meta.get("upstream_present", True)
+                    else "Сначала установите движок Project Maya на вкладке «Движки»"
+                    if not engine_ready
                     else meta.get("unavailable_reason")
                     or family.get("unavailable_reason")
                     or "Strata не разрешает скачивание в этой конфигурации"
@@ -1182,15 +1261,17 @@ async def status() -> dict:
                 "load_blocker": (
                     "Runtime profile не подтверждён"
                     if not supported
+                    else "Сначала установите движок Project Maya на вкладке «Движки»"
+                    if not engine_ready
                     else None
-                    if vid in installed
+                    if is_installed
                     else "Модель ещё не скачана"
                 ),
                 "delete_blocker": (
                     "Runtime profile не подтверждён"
                     if not supported
                     else None
-                    if vid in installed
+                    if is_installed
                     else "Модель ещё не скачана"
                 ),
             }
@@ -1211,8 +1292,11 @@ async def status() -> dict:
                     )
                 },
                 **orphan,
+                "engine": "strata",
                 "installed": True,
                 "size_on_disk_gb": None,
+                "partial_on_disk_gb": None,
+                "supports_vision": False,
                 "low_ram_mode": False,
                 "ram_mode": None,
                 "fits_ram": None,
@@ -1228,13 +1312,6 @@ async def status() -> dict:
             }
         )
     owner = gpu_runtime.current_owner()
-    from app.ai.providers import strata_lifecycle
-    from app.ai.providers.strata_catalog_store import catalog_status
-
-    try:
-        server = await strata_lifecycle.update_info()
-    except Exception as exc:  # noqa: BLE001 — the panel still shows the rest
-        server = {"error": str(exc)[:200]}
     catalog = catalog_status()
     current_image = (server.get("current") or {}).get("image_id")
     catalog["stale"] = bool(
@@ -1251,6 +1328,7 @@ async def status() -> dict:
     expected_served = {served_name(desired["id"])} if desired["known"] else set()
     if desired["known"]:
         expected_served.add(f"{served_name(desired['id'])}-{desired['model'].lower()}")
+        expected_served.add(_setup_id(desired["id"]).lower())
     active_variant_id = (
         desired["id"]
         if desired["known"] and h and h.get("loaded", True) and served_name_now in expected_served
@@ -1263,10 +1341,21 @@ async def status() -> dict:
         if desired["known"] and variant_supported(desired["id"])
         else None
     )
+    installer = None
     try:
         installer = await strata_lifecycle.installer_status()
     except Exception as exc:  # noqa: BLE001
         installer = {"stage": "failed", "variant": None, "log_tail": [str(exc)[:200]]}
+    if installer is None:
+        try:
+            installer = await maya_lifecycle.installer_status()
+        except Exception as exc:  # noqa: BLE001
+            installer = {
+                "stage": "failed",
+                "variant": None,
+                "engine": "maya",
+                "log_tail": [str(exc)[:200]],
+            }
     runtime_view = dict(runtime)
     if desired["known"]:
         runtime_view["parallel"] = _parallel_for(desired["id"], runtime)
@@ -1274,12 +1363,15 @@ async def status() -> dict:
     parallels = parallel_choices(desired["id"]) if desired["known"] else PARALLEL_CHOICES
     cache_choices = (
         []
-        if desired["known"] and _runtime_profile(desired["id"]) in SHAPE_RUNTIME_PROFILES
+        if desired["known"]
+        and _runtime_profile(desired["id"]) in (SHAPE_RUNTIME_PROFILES | MAYA_RUNTIME_PROFILES)
         else list(CONVERSATION_CACHE_CHOICES)
     )
     return {
         "owner": owner,
+        "active_engine": active_engine,
         "server": server,
+        "maya_server": maya_server,
         "installer": installer,
         "container": state,
         "docker_error": docker_error,
@@ -1298,7 +1390,14 @@ async def status() -> dict:
         "log_tail": logs[-12:],
         "runtime": runtime_view,
         "families": [
-            {"family": k, "title": v["title"], "about": v["about"], "catalog_key": v["catalog_key"]}
+            {
+                "family": k,
+                "title": v["title"],
+                "about": v["about"],
+                "catalog_key": v["catalog_key"],
+                "engine": v.get("engine", "strata"),
+                "supports_vision": family_supports_vision(k),
+            }
             for k, v in FAMILIES.items()
         ],
         "served_catalog_key": catalog_key(desired["id"]) if desired["known"] else None,
@@ -1347,6 +1446,8 @@ def disk_need_gb(model: str) -> float:
     meta = QUANTS[model]
     profile = _runtime_profile(model)
     kind = FAMILIES[meta["family"]]["kind"]
+    if kind == "maya":
+        return round(meta["download_gb"], 1)
     if profile in SHAPE_RUNTIME_PROFILES:
         # MCP download_gb already includes the native build/GGUF, drafter and
         # vision. Hy4 also includes its shared Engram shard; no pack is built.
@@ -1399,13 +1500,8 @@ def check_quant_fits_disk(model: str) -> None:
 
 
 async def start_strata() -> list[str]:
-    """Give the GPU to Strata: block GPU-Ollama, unload its models, start the container.
-
-    The owner flips FIRST so no new Ollama load can sneak in between the unload
-    and Strata sizing its expert cache from the free VRAM. Returns the unloaded
-    Ollama models.
-    """
-    from app.ai.providers import strata_lifecycle
+    """Give the GPU to Strata or Project Maya: block GPU-Ollama, unload its models, start the active engine."""
+    from app.ai.providers import maya_lifecycle, strata_lifecycle
 
     desired = read_desired()
     if not desired["known"] or not desired["valid"]:
@@ -1413,20 +1509,25 @@ async def start_strata() -> list[str]:
             f"В {ENV_FILE_NAME} сохранена неизвестная модель {desired['family']}/{desired['model']}. "
             "Выберите известную модель явно; автоматическая подмена запрещена."
         )
-    downloading = await strata_lifecycle.installer_variant()
+    eng = desired["engine"]
+    downloading = (
+        await maya_lifecycle.installer_variant()
+        if eng == "maya"
+        else await strata_lifecycle.installer_variant()
+    )
     if downloading == desired["id"]:
         raise StrataError(
-            f"{desired['id']} ещё скачивается. Дождитесь окончания — иначе Strata начнёт "
+            f"{desired['id']} ещё скачивается. Дождитесь окончания — иначе сервер начнёт "
             "качать те же файлы вторым потоком."
         )
     check_quant_fits_disk(desired["id"])
-    container = await _find_container()
+    container = await maya_lifecycle.find_container() if eng == "maya" else await _find_container()
     if container is None:
-        raise StrataError(NOT_INSTALLED)
+        raise StrataError(maya_lifecycle.NOT_INSTALLED if eng == "maya" else NOT_INSTALLED)
     if desired["install_only"]:
         if container.get("State") == "running":
             raise StrataError(
-                "Идёт скачивание Strata. Дождитесь окончания (или остановите его) и переключите снова."
+                "Идёт скачивание модели. Дождитесь окончания (или остановите его) и переключите снова."
             )
         write_desired(
             family=desired["family"],
@@ -1443,11 +1544,19 @@ async def start_strata() -> list[str]:
         unloaded = await unload_all_ollama_models(exclude_pinned=False)
         apply_runtime_keys()
         _publish_served(desired["id"])
-        await strata_lifecycle.start_server()
+        # Ensure the peer engine is stopped before starting the active one (shared GPU + port 8090).
+        if eng == "maya":
+            sc = await _find_container()
+            if sc and sc.get("State") == "running":
+                await _container_action("stop", timeout=60)
+            await maya_lifecycle.start_server()
+        else:
+            await maya_lifecycle.stop_server()
+            await strata_lifecycle.start_server()
     except Exception:
         gpu_runtime.set_owner(previous or gpu_runtime.OLLAMA)
         raise
-    logger.info("strata_started", model=desired["id"], ollama_unloaded=unloaded)
+    logger.info("strata_started", model=desired["id"], engine=eng, ollama_unloaded=unloaded)
     return unloaded
 
 
@@ -1458,15 +1567,8 @@ NOT_INSTALLED = (
 
 
 async def delete_quant(model: str) -> float:
-    """Remove one quant's files from the volume; returns the GB freed.
-
-    Only what belongs to that quant goes: its model files, the pack setup built
-    from them and its run config. The image encoder, the MTP draft layer and
-    the expert profile are shared by every quant and stay. The selected quant
-    cannot be deleted (the next start would download it again), nor one that
-    is being downloaded right now.
-    """
-    from app.ai.providers import strata_lifecycle
+    """Remove one quant's files from the volume; returns the GB freed."""
+    from app.ai.providers import maya_lifecycle, strata_lifecycle
 
     if model not in QUANTS:
         raise StrataError(f"Неизвестное квантование: {model}")
@@ -1474,9 +1576,34 @@ async def delete_quant(model: str) -> float:
         raise StrataError(f"Runtime profile {model} не подтверждён — удаление запрещено")
     desired = read_desired()
     if model == desired["id"]:
-        raise StrataError(f"{model} выбрана для запуска. Сначала загрузите в Strata другую модель.")
-    if await strata_lifecycle.installer_variant() == model:
+        raise StrataError(f"{model} выбрана для запуска. Сначала загрузите другую модель.")
+    eng = variant_engine(model)
+    running_dl = (
+        await maya_lifecycle.installer_variant()
+        if eng == "maya"
+        else await strata_lifecycle.installer_variant()
+    )
+    if running_dl == model:
         raise StrataError(f"{model} сейчас скачивается. Остановите скачивание, затем удаляйте.")
+    if eng == "maya":
+        targets = [_pack_dir(model), _config_path(model)]
+        if not any(t.exists() for t in targets):
+            raise StrataError(f"{model} не скачана — удалять нечего")
+        root = data_dir().resolve()
+        for target in targets:
+            if target.is_symlink() or not target.resolve(strict=False).is_relative_to(root):
+                raise StrataError(f"Небезопасный путь установки {model}: {target.name}")
+        freed = _size_on_disk_gb(model) or 0.0
+        try:
+            for target in targets:
+                if target.is_dir():
+                    shutil.rmtree(target)
+                elif target.exists():
+                    target.unlink()
+        except PermissionError as exc:
+            raise StrataError(f"Нет прав на удаление файлов {model} в томе Strata.") from exc
+        logger.info("maya_quant_deleted", model=model, freed_gb=freed)
+        return freed
     current = await strata_lifecycle.server_version()
     if strata_lifecycle.version_tuple((current or {}).get("version")) >= (0, 2):
         from app.ai.providers.strata_catalog_source import (
@@ -1523,17 +1650,49 @@ async def delete_quant(model: str) -> float:
     return freed
 
 
+async def cleanup_partial(model: str) -> float:
+    """Remove leftover/interrupted files for a variant that has no run config."""
+    from app.ai.providers import maya_lifecycle, strata_lifecycle
+
+    if model not in QUANTS:
+        raise StrataError(f"Неизвестное квантование: {model}")
+    if model in installed_quants():
+        raise StrataError(f"{model} установлена полностью — используйте обычное удаление")
+    if model in (
+        await strata_lifecycle.installer_variant(),
+        await maya_lifecycle.installer_variant(),
+    ):
+        raise StrataError(f"{model} сейчас скачивается. Сначала остановите скачивание.")
+    if _runtime_profile(model) in SHAPE_RUNTIME_PROFILES:
+        raise StrataError(
+            f"Для {model} файлы лежат в общей папке семейства — очистка остатков не поддерживается"
+        )
+    targets = [_model_dir(model), _pack_dir(model)]
+    existing = [t for t in targets if t.exists()]
+    if not existing:
+        raise StrataError(f"Остаточных файлов {model} на диске не найдено")
+    root = data_dir().resolve()
+    for target in existing:
+        if target.is_symlink() or not target.resolve(strict=False).is_relative_to(root):
+            raise StrataError(f"Небезопасный путь {model}: {target.name}")
+    freed = _size_on_disk_gb(model) or 0.0
+    try:
+        for target in existing:
+            if target.is_dir():
+                shutil.rmtree(target)
+            elif target.exists():
+                target.unlink()
+    except PermissionError as exc:
+        raise StrataError(f"Нет прав на очистку остатков {model} в томе Strata.") from exc
+    logger.info("strata_partial_cleaned", model=model, freed_gb=freed)
+    return freed
+
+
 async def install_strata(
     vid: str | None = None, *, context: int | None = None, vision: bool | None = None
 ) -> str:
-    """Download and set up a variant without serving it, beside a running Strata.
-
-    A separate one-shot container (strata_lifecycle's installer) runs Strata's
-    setup only, from its own env file, and exits: the server keeps serving
-    whatever it serves, and the GPU stays with whoever has it, so an
-    hour-long download costs no downtime. Returns the variant id.
-    """
-    from app.ai.providers import strata_lifecycle
+    """Download and set up a variant without serving it, beside a running server."""
+    from app.ai.providers import maya_lifecycle, strata_lifecycle
 
     desired = read_desired()
     vid = vid or desired["id"]
@@ -1542,17 +1701,35 @@ async def install_strata(
     if not variant_supported(vid):
         raise StrataError(f"Runtime profile {vid} не подтверждён — скачивание запрещено")
     if not QUANTS[vid].get("upstream_present", True):
-        raise StrataError(f"{vid} более не публикуется Strata — повторное скачивание недоступно")
+        raise StrataError(f"{vid} более не публикуется — повторное скачивание недоступно")
     family = FAMILIES[QUANTS[vid]["family"]]
     if not QUANTS[vid].get("available", True) or not family.get("available", True):
         reason = QUANTS[vid].get("unavailable_reason") or family.get("unavailable_reason")
-        raise StrataError(reason or f"{vid} недоступна в установленной версии Strata")
+        raise StrataError(reason or f"{vid} недоступна в текущей конфигурации")
     if vid in installed_quants():
         raise StrataError(f"{vid} уже скачана")
-    running = await strata_lifecycle.installer_variant()
+    running = (await strata_lifecycle.installer_variant()) or (
+        await maya_lifecycle.installer_variant()
+    )
     if running:
         raise StrataError(f"Уже скачивается {running}. Дождитесь окончания или остановите его.")
     check_quant_fits_disk(vid)
+    eng = variant_engine(vid)
+    context = context or desired["context"]
+    vision = desired["vision"] if vision is None else vision
+    choices = context_choices(vid)
+    if context not in choices:
+        context = max((choice for choice in choices if choice <= context), default=choices[0])
+    if eng == "maya":
+        maya_c = await maya_lifecycle.find_container()
+        if maya_c is None:
+            raise StrataError(maya_lifecycle.NOT_INSTALLED)
+        if not family_supports_vision(QUANTS[vid]["family"]):
+            vision = False
+        env_file = write_install_env(vid, context, vision)
+        await maya_lifecycle.run_installer(vid, env_file)
+        logger.info("maya_install_started", model=vid)
+        return vid
     container = await _find_container()
     current = await strata_lifecycle.server_version(container) if container else None
     check_version(vid, (current or {}).get("version"))
@@ -1560,18 +1737,8 @@ async def install_strata(
         raise StrataError(
             f"Strata запущена с {vid} и скачивает её сама. Дождитесь, пока она загрузится."
         )
-    context = context or desired["context"]
-    vision = desired["vision"] if vision is None else vision
-    choices = context_choices(vid)
-    if context not in choices:
-        # The panel edits the selected model's context. A side download of
-        # another family must clamp it to that family's nearest lower choice
-        # instead of failing after the official install preflight.
-        context = max((choice for choice in choices if choice <= context), default=choices[0])
     rec = recommended_context(vid)
     if rec and context > rec:
-        # The panel offers the loaded model's context (Flash-Next: up to 256K);
-        # Qwen3.6's cache is ~40x heavier per token — take setup's own pick.
         context = rec
     check_vram_fit(vid, context, vision=vision)
     from app.ai.providers.strata_catalog_source import (
@@ -1579,9 +1746,6 @@ async def install_strata(
         validate_install_plan,
     )
 
-    # Bundled membership is only offline availability, not proof that the
-    # installed Strata release accepts this family/variant. Every first install
-    # gets the official dry-run; no server or download is started by it.
     try:
         await validate_install_plan(dict(QUANTS[vid]))
     except StrataCatalogSourceError as exc:
@@ -1593,38 +1757,70 @@ async def install_strata(
 
 
 async def stop_strata() -> None:
-    """Give the GPU back to Ollama: stop the container (frees VRAM and RAM)."""
+    """Give the GPU back to Ollama: stop both Strata and Project Maya containers."""
+    from app.ai.providers import maya_lifecycle
+
     c = await _find_container()
     if c and c.get("State") == "running":
-        # Strata ends the engine on SIGTERM; give it time to release pinned RAM.
         await _container_action("stop", timeout=60)
+    await maya_lifecycle.stop_server()
     gpu_runtime.set_owner(gpu_runtime.OLLAMA)
     logger.info("strata_stopped")
 
 
 async def restart_if_running() -> bool:
-    from app.ai.providers import strata_lifecycle
+    """Apply desired model/engine if GPU is currently owned by Strata/Maya (or a container runs)."""
+    from app.ai.providers import maya_lifecycle, strata_lifecycle
 
-    c = await _find_container()
-    if c and c.get("State") == "running":
-        if not read_desired()["install_only"]:
-            apply_runtime_keys()
-        await strata_lifecycle.restart_server()
-        return True
-    return False
+    desired = read_desired()
+    eng = desired["engine"]
+    sc = await _find_container()
+    mc = await maya_lifecycle.find_container()
+    strata_running = bool(sc and sc.get("State") == "running")
+    maya_running = bool(mc and mc.get("State") == "running")
+    if not (strata_running or maya_running):
+        return False
+    if not desired["install_only"]:
+        apply_runtime_keys()
+    _publish_served(desired["id"])
+    if eng == "maya":
+        if strata_running:
+            await _container_action("stop", timeout=60)
+        if maya_running:
+            await maya_lifecycle.restart_server()
+        else:
+            await maya_lifecycle.start_server()
+    else:
+        if maya_running:
+            await maya_lifecycle.stop_server()
+        if strata_running:
+            await strata_lifecycle.restart_server()
+        else:
+            await strata_lifecycle.start_server()
+    return True
 
 
 async def reconcile_owner() -> str | None:
-    """At startup: the container's state is the truth about who holds the GPU."""
+    """At startup: the running container (Strata or Project Maya) is the truth about GPU ownership."""
+    from app.ai.providers import maya_lifecycle
+
     try:
-        c = await _find_container()
+        sc = await _find_container()
+        mc = await maya_lifecycle.find_container()
     except Exception as exc:  # noqa: BLE001
         logger.warning("strata_reconcile_failed", error=str(exc)[:200])
         return None
     desired = read_desired()
-    serving = c and c.get("State") == "running" and not desired["install_only"]
+    strata_serving = bool(sc and sc.get("State") == "running" and not desired["install_only"])
+    maya_serving = bool(mc and mc.get("State") == "running" and not desired["install_only"])
+    serving = strata_serving or maya_serving
     owner = gpu_runtime.STRATA if serving else gpu_runtime.OLLAMA
-    _publish_served(desired["id"])
+    if desired["known"]:
+        _publish_served(desired["id"])
+    if maya_serving and not strata_serving:
+        gpu_runtime.set_strata_engine("maya")
+    elif strata_serving and not maya_serving:
+        gpu_runtime.set_strata_engine("strata")
     try:
         if gpu_runtime.current_owner() != owner:
             gpu_runtime.set_owner(owner)
