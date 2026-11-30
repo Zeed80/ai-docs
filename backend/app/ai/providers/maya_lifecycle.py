@@ -98,16 +98,70 @@ case "$FAMILY" in
 esac
 cfg="/data/maya/configs/maya-$(printf '%s' "$SETUP_ID" | tr 'A-Z' 'a-z').json"
 if [ "${INSTALL_ONLY:-0}" = "1" ] || [ ! -f "$cfg" ]; then
-  "$PY" - "$SETUP_ID" "$FAMILY" "$MAYA_ENGINE" "$CONTEXT" "$VISION" "$cfg" <<'PY'
-import json, os, pathlib, subprocess, sys
+  attempt=0
+  max_attempts=20
+  rc=1
+  trap 'exit 143' TERM INT
+  while [ "$attempt" -lt "$max_attempts" ]; do
+    attempt=$((attempt + 1))
+    "$PY" - "$SETUP_ID" "$FAMILY" "$MAYA_ENGINE" "$CONTEXT" "$VISION" "$cfg" <<'PY'
+import glob, json, os, pathlib, shutil, sys
 setup_id, family, engine, context, vision, cfg_path = sys.argv[1:7]
 models_dir = pathlib.Path("/data/Strata-data/models")
 pack_dir = pathlib.Path("/data/maya/packs") / setup_id.lower()
 pack_dir.mkdir(parents=True, exist_ok=True)
 cfg_file = pathlib.Path(cfg_path)
 cfg_file.parent.mkdir(parents=True, exist_ok=True)
-cmd = [
-    sys.executable, "/opt/maya/maya.py",
+
+sys.path.insert(0, "/opt/maya")
+os.chdir("/opt/maya")
+import maya  # type: ignore[import-not-found]
+
+# Engines (/opt/maya/build/maya, maya-ds4, maya-mm3) and .venv are already
+# pre-built in this Docker image; bypass host compiler/build checks so setup
+# runs official download, SHA-256 verification, packing, and config generation.
+_orig_which = shutil.which
+def _fake_which(cmd, *args, **kwargs):
+    if cmd in ("g++", "nvcc"):
+        return f"/usr/bin/{cmd}"
+    return _orig_which(cmd, *args, **kwargs)
+
+_orig_out = maya.S.out
+def _fake_out(cmd, *args, **kwargs):
+    if cmd and cmd[0] in ("g++", "/usr/bin/g++"):
+        return "g++ (prebuilt in Docker image) 13.3.0"
+    if cmd and ("nvcc" in str(cmd[0])):
+        return "Cuda compilation tools, release 13.0, V13.0.0"
+    return _orig_out(cmd, *args, **kwargs)
+
+_orig_tool_ver = getattr(maya, "tool_version", None)
+def _fake_tool_ver(path, *args, **kwargs):
+    if path and "nvcc" in str(path):
+        return (13, 0)
+    return _orig_tool_ver(path, *args, **kwargs) if _orig_tool_ver else (0, 0)
+
+maya.shutil.which = _fake_which
+if hasattr(maya.S, "find_nvcc"):
+    maya.S.find_nvcc = lambda *a, **kw: ("/usr/local/cuda/bin/nvcc", (13, 0))
+if hasattr(maya, "find_nvcc"):
+    maya.find_nvcc = lambda *a, **kw: ("/usr/local/cuda/bin/nvcc", (13, 0))
+maya.S.out = _fake_out
+if hasattr(maya, "tool_version"):
+    maya.tool_version = _fake_tool_ver
+if hasattr(maya.S, "tool_version"):
+    maya.S.tool_version = _fake_tool_ver
+maya.tools_step = lambda a, packages=None: pathlib.Path("/opt/maya/third_party/llama.cpp")
+maya.build_step = lambda a, pc, llama, target="maya": {
+    "backend": "cuda",
+    "archs": pc.get("archs", ["86"]),
+    "targets": ["maya", "maya-ds4", "maya-mm3"],
+}
+if hasattr(maya, "compile_vision"):
+    maya.compile_vision = lambda *a, **kw: False
+
+before = set(glob.glob("/opt/maya/*.json"))
+argv = [
+    "/opt/maya/maya.py",
     "--setup", "--plain", "--yes",
     "--model", setup_id,
     "--context", str(context),
@@ -116,18 +170,26 @@ cmd = [
     "--no-start",
 ]
 if str(vision).lower() in ("no", "off", "false", "0"):
-    cmd.append("--no-vision")
-env = dict(os.environ, MAYA_DOCKER_SKIP_BUILD="1", MAYA_PACK_DIR=str(pack_dir), MAYA_CONFIG_OUT=str(cfg_file))
-res = subprocess.run(cmd, cwd="/opt/maya", env=env)
-if res.returncode != 0:
-    sys.exit(res.returncode)
-if not cfg_file.is_file():
-    # Relocate config written next to /opt/maya if maya.py wrote it there
-    candidate = pathlib.Path("/opt/maya") / cfg_file.name
-    if candidate.is_file():
-        cfg_file.write_text(candidate.read_text(encoding="utf-8"), encoding="utf-8")
+    argv.append("--no-vision")
+sys.argv = argv
+rc = maya.main()
+if rc:
+    sys.exit(rc)
+after = set(glob.glob("/opt/maya/*.json"))
+created = sorted(after - before, key=lambda p: os.path.getmtime(p), reverse=True)
+candidate = pathlib.Path("/opt/maya") / cfg_file.name
+if candidate.is_file():
+    cfg_file.write_text(candidate.read_text(encoding="utf-8"), encoding="utf-8")
+elif created:
+    cfg_file.write_text(pathlib.Path(created[0]).read_text(encoding="utf-8"), encoding="utf-8")
 PY
-  rc=$?
+    rc=$?
+    [ "$rc" -eq 0 ] && break
+    if [ "$attempt" -lt "$max_attempts" ]; then
+      echo "[aiw] download/setup interrupted (exit $rc); auto-resuming in 15s (attempt $((attempt + 1))/$max_attempts)..."
+      sleep 15
+    fi
+  done
   [ "$rc" -ne 0 ] && exit "$rc"
   [ "${INSTALL_ONLY:-0}" = "1" ] && exit 0
 fi
@@ -146,7 +208,7 @@ if cfg.exists() and rt.exists():
             c[k] = v
     cfg.write_text(json.dumps(c, indent=1), encoding="utf-8")
 PY
-set -- "$PY" /opt/maya/serve/server.py --engine "$MAYA_ENGINE" --config "$cfg" --host 0.0.0.0 --port "${PORT:-8080}"
+set -- "$PY" /opt/maya/serve/server.py --engine maya --config "$cfg" --host 0.0.0.0 --port "${PORT:-8080}"
 [ -n "${API_KEY:-}" ] && set -- "$@" --api-key "$API_KEY"
 exec "$@"
 """
@@ -734,15 +796,21 @@ async def installer_status() -> dict | None:
         logs = await strata_manager.log_tail(14 if stage == "downloading" else 30, c["Id"])
     except Exception:  # noqa: BLE001
         logs = []
+    size_gb = strata_manager._size_on_disk_gb(vid) if vid in strata_manager.QUANTS else None
+    need_gb = strata_manager.disk_need_gb(vid) if vid in strata_manager.QUANTS else None
+    metrics = (
+        strata_manager.installer_progress_metrics(size_gb, need_gb, state.get("StartedAt"))
+        if stage == "downloading"
+        else {"progress_pct": None, "speed_mb_s": None, "eta_s": None}
+    )
     return {
         "variant": vid,
         "engine": "maya",
         "stage": stage,
         "exit_code": state.get("ExitCode"),
-        "size_on_disk_gb": strata_manager._size_on_disk_gb(vid)
-        if vid in strata_manager.QUANTS
-        else None,
-        "disk_need_gb": strata_manager.disk_need_gb(vid) if vid in strata_manager.QUANTS else None,
+        "size_on_disk_gb": size_gb,
+        "disk_need_gb": need_gb,
+        **metrics,
         "log_tail": logs,
     }
 

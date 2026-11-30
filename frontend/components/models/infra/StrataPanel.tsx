@@ -17,6 +17,7 @@ import {
   cardHeader as cardH,
 } from "@/components/ui/primitives/tokens";
 import {
+  strataInstall,
   strataSlotPlan,
   strataStatus,
   strataStopInstall,
@@ -24,6 +25,7 @@ import {
 } from "@/lib/models/api";
 import type { StrataSlotPlanItem, StrataStatus } from "@/lib/models/types";
 import {
+  btnPrimary,
   btnSecondary,
   ctxLabel,
   EngineBadge,
@@ -35,6 +37,15 @@ import { StrataEnginesTab } from "./strata/StrataEnginesTab";
 import { StrataInstalledTab } from "./strata/StrataInstalledTab";
 import { StrataSettingsTab } from "./strata/StrataSettingsTab";
 import { StrataSwitchDialog } from "./strata/StrataSwitchDialog";
+
+const formatEta = (sec: number) => {
+  if (sec < 60) return `${sec} с`;
+  const m = Math.round(sec / 60);
+  if (m < 60) return `${m} мин`;
+  const h = Math.floor(m / 60);
+  const rem = m % 60;
+  return rem ? `${h} ч ${rem} мин` : `${h} ч`;
+};
 
 type PanelTab = "installed" | "catalog" | "engines" | "settings";
 
@@ -135,6 +146,23 @@ export function StrataPanel() {
       }
     } catch (e) {
       toast.error("Переключение не выполнено", errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resumeDownload = async (variant: string) => {
+    setBusy(true);
+    try {
+      const r = await strataInstall({
+        id: variant,
+        context: params?.context,
+        vision: params?.vision,
+      });
+      setSt(r.status);
+      toast.ok(`Скачивание ${variant} продолжено`);
+    } catch (e) {
+      toast.error("Не удалось продолжить скачивание", errText(e));
     } finally {
       setBusy(false);
     }
@@ -268,11 +296,29 @@ export function StrataPanel() {
         {st.installer?.stage === "downloading" && (
           <div className="rounded border border-amber-900/70 bg-amber-950/20 p-2.5 space-y-2 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2 text-amber-200">
-              <span>
-                Скачивается {st.installer.variant}
-                {st.installer.size_on_disk_gb != null &&
-                  ` — ${st.installer.size_on_disk_gb} из ~${Math.round(st.installer.disk_need_gb ?? 0)} ГБ`}
-              </span>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <span className="font-medium">
+                  Скачивается {st.installer.variant}
+                </span>
+                <span>
+                  {st.installer.size_on_disk_gb != null
+                    ? `${st.installer.size_on_disk_gb} / ~${Math.round(st.installer.disk_need_gb ?? 0)} ГБ`
+                    : "подготовка…"}
+                  {st.installer.progress_pct != null &&
+                    ` (${st.installer.progress_pct}%)`}
+                </span>
+                {st.installer.speed_mb_s != null &&
+                  st.installer.speed_mb_s > 0 && (
+                    <span className="text-amber-300/80">
+                      ~{st.installer.speed_mb_s} МБ/с
+                    </span>
+                  )}
+                {st.installer.eta_s != null && st.installer.eta_s > 0 && (
+                  <span className="text-amber-300/80">
+                    · осталось ~{formatEta(st.installer.eta_s)}
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 className={btnSecondary}
@@ -282,6 +328,16 @@ export function StrataPanel() {
                 Остановить
               </button>
             </div>
+            {st.installer.progress_pct != null && (
+              <div className="h-2 w-full rounded bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-amber-500 transition-all duration-500"
+                  style={{
+                    width: `${Math.max(1, Math.min(100, st.installer.progress_pct))}%`,
+                  }}
+                />
+              </div>
+            )}
             {st.installer.log_tail.length > 0 && (
               <pre className="text-[11px] font-mono bg-slate-950 border border-slate-800 rounded p-2 max-h-28 overflow-auto whitespace-pre-wrap break-all text-slate-400">
                 {st.installer.log_tail.join("\n")}
@@ -297,14 +353,28 @@ export function StrataPanel() {
                 {st.installer.exit_code}). Повторный запуск продолжит с места
                 остановки.
               </span>
-              <button
-                type="button"
-                className={btnSecondary}
-                disabled={busy}
-                onClick={() => void stopDownload()}
-              >
-                Закрыть
-              </button>
+              <div className="flex items-center gap-2">
+                {st.installer.variant && (
+                  <button
+                    type="button"
+                    className={btnPrimary}
+                    disabled={busy}
+                    onClick={() =>
+                      void resumeDownload(st.installer?.variant ?? "")
+                    }
+                  >
+                    Продолжить
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={btnSecondary}
+                  disabled={busy}
+                  onClick={() => void stopDownload()}
+                >
+                  Закрыть
+                </button>
+              </div>
             </div>
             {st.installer.log_tail.length > 0 && (
               <pre className="text-[11px] font-mono bg-slate-950 border border-slate-800 rounded p-2 max-h-32 overflow-auto whitespace-pre-wrap break-all text-slate-400">

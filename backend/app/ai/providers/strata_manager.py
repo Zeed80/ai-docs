@@ -184,7 +184,7 @@ IDLE_CHOICES = (0, 60, 300, 600, 1800)
 # RAM: an agent turn after a foreign request read 0.5 s instead of re-reading
 # 60K tokens for 28 s (4 parked chats took 3 GB of the 6 GB budget).
 PARALLEL_CHOICES = (1, 2)
-INKLING_PARALLEL_CHOICES = (1, 4, 8, 32, 64)
+INKLING_PARALLEL_CHOICES = (1, 2, 4, 8, 32, 64)
 MAYA_PARALLEL_CHOICES = (1, 2, 4)
 SHAPE_RUNTIME_PROFILES = {"hy4_shape", "inkling_shape"}
 MAYA_RUNTIME_PROFILES = {"maya_glm", "maya_ds4", "maya_mm3"}
@@ -610,6 +610,28 @@ def ram_setup_needed(vid: str, plan: dict) -> bool:
     return current != plan["mode"]
 
 
+def _ds4_pack_has_vision(args: list) -> bool:
+    """DeepSeek (maya-ds4) embeds its vision tower in the pack's ds4.txt instead of a --vision flag."""
+    if "--pack" not in args:
+        return False
+    try:
+        raw_pack = str(args[args.index("--pack") + 1])
+    except IndexError:
+        return False
+    if raw_pack.startswith("/data/"):
+        pack_path = data_dir() / raw_pack.removeprefix("/data/")
+    else:
+        pack_path = Path(raw_pack)
+    ds4_txt = pack_path / "ds4.txt"
+    try:
+        return any(
+            line.startswith("vision.num_hidden_layers ")
+            for line in ds4_txt.read_text(encoding="utf-8", errors="replace").splitlines()
+        )
+    except OSError:
+        return False
+
+
 def installed_settings(vid: str) -> dict:
     """Context and images an installed variant was set up with (None: unknown)."""
     cfg = _installed_config(vid)
@@ -622,7 +644,7 @@ def installed_settings(vid: str) -> dict:
             context = None
     vision = None
     if cfg:
-        vision = bool(cfg.get("vision")) or "--vision" in args
+        vision = bool(cfg.get("vision")) or "--vision" in args or _ds4_pack_has_vision(args)
     return {"context": context, "vision": vision}
 
 
@@ -926,13 +948,96 @@ def _shape_variant_size_gb(model: str) -> float | None:
     return round(total / 1e9, 1)
 
 
-def _size_on_disk_gb(model: str) -> float | None:
-    if _runtime_profile(model) in SHAPE_RUNTIME_PROFILES:
+_MAYA_OWN_DIRS: dict[str, tuple[str, ...]] = {
+    "deepseek-v4.1-flash-maya-xs": ("DeepSeek-V4.1-Flash-1017-GGUF/Maya-XS",),
+    "deepseek-v4.1-flash-maya-s": ("DeepSeek-V4.1-Flash-1017-GGUF/Maya-S",),
+    "glm-maya-xs": ("Maya-XS", "GLM-5.3-Flash/Maya-XS"),
+    "glm-maya-s24": ("Maya-S24", "GLM-5.3-Flash/Maya-S24"),
+    "glm-maya-s": ("Maya-S-v2-IQ2_XXS", "GLM-5.3-Flash/Maya-S-v2-IQ2_XXS"),
+    "glm-maya-m": ("Maya-M", "GLM-5.3-Flash/Maya-M"),
+    "minimax-maya-xs": ("MiniMax-M3.1-Flash-GGUF/Maya-XS", "MiniMax-M3.1-Flash/Maya-XS"),
+    "minimax-maya-s": ("MiniMax-M3.1-Flash-GGUF/Maya-S", "MiniMax-M3.1-Flash/Maya-S"),
+}
+_MAYA_SHARED_DIRS: dict[str, tuple[str, ...]] = {
+    "deepseek-v4.1-flash-maya-xs": (
+        "DeepSeek-V4.1-Flash-1017-GGUF/Engram-Q6_K",
+        "DeepSeek-V4.1-Flash-1017-GGUF/vision",
+    ),
+    "deepseek-v4.1-flash-maya-s": (
+        "DeepSeek-V4.1-Flash-1017-GGUF/Engram-Q6_K",
+        "DeepSeek-V4.1-Flash-1017-GGUF/vision",
+    ),
+}
+
+
+def _sum_rel_dirs_gb(rel_dirs: tuple[str, ...]) -> float | None:
+    total = 0
+    for rel in rel_dirs:
+        d = models_dir() / rel
+        if not d.is_dir():
+            continue
+        for root, _dirs, files in os.walk(d):
+            for f in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+    if total == 0:
+        return None
+    return round(total / 1e9, 1)
+
+
+def _maya_dirs_size_gb(model: str, *, include_shared: bool = True) -> float | None:
+    own_rel = _MAYA_OWN_DIRS.get(model)
+    if not own_rel:
+        return _dir_size_gb(_model_dir(model))
+    own_gb = _sum_rel_dirs_gb(own_rel)
+    if not include_shared or own_gb is None:
+        return own_gb
+    shared_gb = _sum_rel_dirs_gb(_MAYA_SHARED_DIRS.get(model, ()))
+    return round(own_gb + (shared_gb or 0.0), 1)
+
+
+def _size_on_disk_gb(model: str, *, include_shared: bool = True) -> float | None:
+    if variant_engine(model) == "maya":
+        parts = [
+            _maya_dirs_size_gb(model, include_shared=include_shared),
+            _dir_size_gb(_pack_dir(model)),
+        ]
+    elif _runtime_profile(model) in SHAPE_RUNTIME_PROFILES:
         parts = [_shape_variant_size_gb(model), _dir_size_gb(_pack_dir(model))]
     else:
         parts = [_dir_size_gb(_model_dir(model)), _dir_size_gb(_pack_dir(model))]
     found = [p for p in parts if p is not None]
     return round(sum(found), 1) if found else None
+
+
+def installer_progress_metrics(
+    size_gb: float | None, need_gb: float | None, started_at: str | None
+) -> dict:
+    """Compute progress %, average speed (MB/s), and ETA (s) for an active download."""
+    from datetime import UTC, datetime
+
+    pct: float | None = None
+    speed_mb_s: float | None = None
+    eta_s: int | None = None
+    if size_gb is not None and need_gb and need_gb > 0:
+        pct = min(99.0, round((size_gb / need_gb) * 100.0, 1))
+    if size_gb and size_gb > 0 and started_at:
+        try:
+            iso = started_at.replace("Z", "+00:00")
+            # Docker timestamps can have 9 fractional digits; trim to 6 for fromisoformat.
+            if "." in iso and "+" in iso:
+                head, tz = iso.rsplit("+", 1)
+                sec, frac = head.split(".", 1)
+                iso = f"{sec}.{frac[:6]}+{tz}"
+            elapsed = max(1.0, (datetime.now(UTC) - datetime.fromisoformat(iso)).total_seconds())
+            speed_mb_s = round((size_gb * 1000.0) / elapsed, 1)
+            if need_gb and need_gb > size_gb and speed_mb_s > 0.1:
+                eta_s = int(((need_gb - size_gb) * 1000.0) / speed_mb_s)
+        except Exception:  # noqa: BLE001
+            pass
+    return {"progress_pct": pct, "speed_mb_s": speed_mb_s, "eta_s": eta_s}
 
 
 def disk_free_gb() -> float | None:

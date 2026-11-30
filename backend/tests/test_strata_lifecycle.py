@@ -44,7 +44,7 @@ def test_shape_launch_disables_generic_parallel_and_auto_conversation_cache(data
         "--conversation-cache-mib": None,
         "--conversation-cache-slots": None,
     }
-    assert strata_manager.parallel_choices("inkling-2-mini-SQ-20") == (1, 4, 8, 32, 64)
+    assert strata_manager.parallel_choices("inkling-2-mini-SQ-20") == (1, 2, 4, 8, 32, 64)
     assert "hy4-flash|inkling-2-mini) export STRATA_NO_AUTO_CONVERSATION_CACHE=1" in (
         strata_lifecycle.ENTRYPOINT_SCRIPT
     )

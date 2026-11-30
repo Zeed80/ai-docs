@@ -402,10 +402,14 @@ export interface StrataServerInfo {
 
 export interface StrataInstaller {
   variant: string | null;
+  engine?: StrataEngine;
   stage: "downloading" | "failed";
   exit_code?: number | null;
   size_on_disk_gb?: number | null;
   disk_need_gb?: number | null;
+  progress_pct?: number | null;
+  speed_mb_s?: number | null;
+  eta_s?: number | null;
   log_tail: string[];
 }
 

@@ -725,3 +725,201 @@ async def test_deleting_a_document_attached_to_chat_case_and_catalog(
     assert resp.status_code in (200, 204), resp.text
     await db_session.refresh(attachment)
     assert attachment.document_id is None and attachment.file_name == "attached.pdf"
+
+
+@pytest.mark.asyncio
+async def test_deleting_document_with_drawing_features_and_process_plan_children(
+    client: AsyncClient, db_session
+):
+    """Deleting a document with drawing feature children and process-plan children
+    (BlankSpec, GostFormData, NormControlCheck, SurfaceMachiningSpec, Feature*)
+    must cascade cleanly without ForeignKeyViolationError."""
+    import uuid as _uuid
+
+    from sqlalchemy import select as _select
+
+    from app.db.models import (
+        BlankSpec,
+        Document,
+        DocumentLink,
+        DocumentStatus,
+        Drawing,
+        DrawingFeature,
+        DrawingFeatureType,
+        DrawingTPLink,
+        FeatureContour,
+        FeatureDimension,
+        FeatureDimType,
+        FeatureGDT,
+        FeaturePrimitiveType,
+        FeatureSurface,
+        GostFormData,
+        ManufacturingOperation,
+        ManufacturingProcessPlan,
+        NormControlCheck,
+        RoughnessType,
+        SurfaceMachiningSpec,
+    )
+
+    doc = Document(
+        file_name="shaft.dxf",
+        file_hash=_uuid.uuid4().hex,
+        file_size=128,
+        mime_type="application/dxf",
+        storage_path="t/shaft.dxf",
+        status=DocumentStatus.approved,
+    )
+    other_doc = Document(
+        file_name="spec.pdf",
+        file_hash=_uuid.uuid4().hex,
+        file_size=64,
+        mime_type="application/pdf",
+        storage_path="t/spec.pdf",
+        status=DocumentStatus.approved,
+    )
+    db_session.add_all([doc, other_doc])
+    await db_session.flush()
+
+    # Reverse link from other_doc -> doc
+    db_session.add(
+        DocumentLink(
+            document_id=other_doc.id,
+            linked_entity_type="document",
+            linked_entity_id=doc.id,
+            link_type="drawing_for",
+        )
+    )
+
+    drawing = Drawing(
+        document_id=doc.id,
+        filename="shaft.dxf",
+        format="dxf",
+    )
+    db_session.add(drawing)
+    await db_session.flush()
+
+    feature = DrawingFeature(
+        drawing_id=drawing.id,
+        feature_type=DrawingFeatureType.hole,
+        name="Отверстие D40",
+    )
+    db_session.add(feature)
+    await db_session.flush()
+
+    db_session.add_all(
+        [
+            FeatureContour(
+                feature_id=feature.id,
+                primitive_type=FeaturePrimitiveType.circle,
+                params={"cx": 0, "cy": 0, "r": 20},
+            ),
+            FeatureDimension(
+                feature_id=feature.id,
+                dim_type=FeatureDimType.diameter,
+                nominal=40.0,
+            ),
+            FeatureSurface(
+                feature_id=feature.id,
+                roughness_type=RoughnessType.Ra,
+                value=1.6,
+            ),
+            FeatureGDT(
+                feature_id=feature.id,
+                symbol="cylindricity",
+                tolerance_value=0.01,
+            ),
+        ]
+    )
+
+    plan = ManufacturingProcessPlan(
+        document_id=doc.id,
+        drawing_id=drawing.id,
+        product_name="Вал",
+    )
+    db_session.add(plan)
+    await db_session.flush()
+
+    op = ManufacturingOperation(
+        process_plan_id=plan.id,
+        sequence_no=5,
+        name="Токарная",
+    )
+    db_session.add(op)
+    await db_session.flush()
+
+    db_session.add_all(
+        [
+            BlankSpec(
+                process_plan_id=plan.id,
+                blank_type="прокат",
+                material_grade="Сталь 45",
+            ),
+            GostFormData(
+                process_plan_id=plan.id,
+                operation_id=op.id,
+                form_type="МК",
+                gost_code="ГОСТ 3.1118",
+            ),
+            NormControlCheck(
+                process_plan_id=plan.id,
+                operation_id=op.id,
+                gost_code="ГОСТ 3.1118",
+                check_code="ESTD_MK_001",
+                severity="warning",
+                message="Test warning",
+            ),
+            SurfaceMachiningSpec(
+                process_plan_id=plan.id,
+                operation_id=op.id,
+                drawing_feature_id=feature.id,
+                surface_type="external_cylindrical",
+                machining_method="turning",
+            ),
+            DrawingTPLink(
+                drawing_id=drawing.id,
+                process_plan_id=plan.id,
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    resp = await client.delete(f"/api/documents/{doc.id}")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["deleted"] == 1
+
+    # Reverse link from other_doc must also be cleaned up
+    remaining_links = (
+        (
+            await db_session.execute(
+                _select(DocumentLink).where(DocumentLink.linked_entity_id == doc.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert remaining_links == []
+
+
+@pytest.mark.asyncio
+async def test_purge_all_succeeds_with_supplier_requisite_history(client: AsyncClient, db_session):
+    """Full purge must delete SupplierRequisiteHistory before Party."""
+    from app.db.models import Party, SupplierRequisiteHistory
+
+    party = Party(name="ООО Тест Поставщик", inn="7700000123")
+    db_session.add(party)
+    await db_session.flush()
+    db_session.add(
+        SupplierRequisiteHistory(
+            party_id=party.id,
+            field_name="kpp",
+            old_value="770001001",
+            new_value="770001002",
+        )
+    )
+    await db_session.commit()
+
+    resp = await client.post(
+        "/api/documents/dev/purge-all",
+        json={"confirm": "DELETE ALL DOCUMENT DATA", "delete_files": False},
+    )
+    assert resp.status_code == 200, resp.text

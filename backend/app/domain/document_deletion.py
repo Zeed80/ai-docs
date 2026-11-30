@@ -13,6 +13,7 @@ from app.db.models import (
     Approval,
     AuditLog,
     AuditTimelineEvent,
+    BlankSpec,
     BOMLine,
     CaseDocument,
     CatalogPage,
@@ -37,7 +38,12 @@ from app.db.models import (
     EvidenceSpan,
     ExportJob,
     ExtractionField,
+    FeatureContour,
+    FeatureDimension,
+    FeatureGDT,
+    FeatureSurface,
     FeatureToolBinding,
+    GostFormData,
     GraphBuildStatus,
     GraphReviewItem,
     ImageGeneration,
@@ -55,6 +61,7 @@ from app.db.models import (
     NormativeDocument,
     NormativeDocumentVersion,
     NormativeRequirement,
+    NormControlCheck,
     NTDCheckFinding,
     NTDCheckRun,
     Party,
@@ -66,6 +73,8 @@ from app.db.models import (
     StockMovement,
     SupplierContract,
     SupplierProfile,
+    SupplierRequisiteHistory,
+    SurfaceMachiningSpec,
     TechnologyCorrection,
     ToolCatalogEntry,
     WarehouseReceipt,
@@ -221,17 +230,55 @@ async def hard_delete_document(
         .scalars()
         .all()
     )
+    if version_ids:
+        ntd_check_ids.update(
+            (
+                await db.execute(
+                    select(NTDCheckRun.id).where(NTDCheckRun.document_version_id.in_(version_ids))
+                )
+            )
+            .scalars()
+            .all()
+        )
 
     chunk_ids = set(
         (await db.execute(select(DocumentChunk.id).where(DocumentChunk.document_id == document_id)))
         .scalars()
         .all()
     )
+    if version_ids:
+        chunk_ids.update(
+            (
+                await db.execute(
+                    select(DocumentChunk.id).where(
+                        DocumentChunk.document_version_id.in_(version_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
     evidence_ids = set(
         (await db.execute(select(EvidenceSpan.id).where(EvidenceSpan.document_id == document_id)))
         .scalars()
         .all()
     )
+    if version_ids:
+        evidence_ids.update(
+            (
+                await db.execute(
+                    select(EvidenceSpan.id).where(EvidenceSpan.document_version_id.in_(version_ids))
+                )
+            )
+            .scalars()
+            .all()
+        )
+    if chunk_ids:
+        evidence_ids.update(
+            (await db.execute(select(EvidenceSpan.id).where(EvidenceSpan.chunk_id.in_(chunk_ids))))
+            .scalars()
+            .all()
+        )
     node_ids = set(
         (
             await db.execute(
@@ -247,11 +294,55 @@ async def hard_delete_document(
         .scalars()
         .all()
     )
+    if version_ids:
+        node_ids.update(
+            (
+                await db.execute(
+                    select(KnowledgeNode.id).where(
+                        KnowledgeNode.source_document_version_id.in_(version_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
     mention_ids = set(
         (await db.execute(select(EntityMention.id).where(EntityMention.document_id == document_id)))
         .scalars()
         .all()
     )
+    if version_ids:
+        mention_ids.update(
+            (
+                await db.execute(
+                    select(EntityMention.id).where(
+                        EntityMention.document_version_id.in_(version_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    if chunk_ids:
+        mention_ids.update(
+            (
+                await db.execute(
+                    select(EntityMention.id).where(EntityMention.chunk_id.in_(chunk_ids))
+                )
+            )
+            .scalars()
+            .all()
+        )
+    if evidence_ids:
+        mention_ids.update(
+            (
+                await db.execute(
+                    select(EntityMention.id).where(EntityMention.evidence_span_id.in_(evidence_ids))
+                )
+            )
+            .scalars()
+            .all()
+        )
     embedding_points = (
         await db.execute(
             select(
@@ -270,6 +361,18 @@ async def hard_delete_document(
         .scalars()
         .all()
     )
+    if version_ids:
+        edge_ids.update(
+            (
+                await db.execute(
+                    select(KnowledgeEdge.id).where(
+                        KnowledgeEdge.source_document_version_id.in_(version_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
     if node_ids:
         edge_ids.update(
             (
@@ -331,7 +434,8 @@ async def hard_delete_document(
         if not conditions:
             return
         result = await db.execute(delete(model).where(*conditions))
-        counts[model.__tablename__] = int(result.rowcount or 0)
+        key = model.__tablename__
+        counts[key] = int(counts.get(key, 0) or 0) + int(result.rowcount or 0)
 
     await remove(GraphReviewItem, GraphReviewItem.document_id == document_id)
     if edge_ids:
@@ -366,23 +470,89 @@ async def hard_delete_document(
         await remove(DocumentChunk, DocumentChunk.id.in_(chunk_ids))
 
     await remove(GraphBuildStatus, GraphBuildStatus.document_id == document_id)
+    if version_ids:
+        await remove(GraphBuildStatus, GraphBuildStatus.document_version_id.in_(version_ids))
     await remove(DocumentProcessingJob, DocumentProcessingJob.document_id == document_id)
     await remove(DocumentArtifact, DocumentArtifact.document_id == document_id)
     await remove(DocumentLink, DocumentLink.document_id == document_id)
+    await remove(
+        DocumentLink,
+        DocumentLink.linked_entity_type == "document",
+        DocumentLink.linked_entity_id == document_id,
+    )
     await remove(QuarantineEntry, QuarantineEntry.document_id == document_id)
 
     if ntd_check_ids:
         await remove(NTDCheckFinding, NTDCheckFinding.check_id.in_(ntd_check_ids))
     await remove(NTDCheckFinding, NTDCheckFinding.document_id == document_id)
+    if ntd_check_ids:
+        await remove(NTDCheckRun, NTDCheckRun.id.in_(ntd_check_ids))
     await remove(NTDCheckRun, NTDCheckRun.document_id == document_id)
 
+    normative_clause_ids: set[uuid.UUID] = set()
+    if normative_doc_ids:
+        normative_clause_ids.update(
+            (
+                await db.execute(
+                    select(NormativeClause.id).where(
+                        NormativeClause.normative_document_id.in_(normative_doc_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    if normative_version_ids:
+        normative_clause_ids.update(
+            (
+                await db.execute(
+                    select(NormativeClause.id).where(
+                        NormativeClause.version_id.in_(normative_version_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    normative_req_ids: set[uuid.UUID] = set()
+    if normative_doc_ids:
+        normative_req_ids.update(
+            (
+                await db.execute(
+                    select(NormativeRequirement.id).where(
+                        NormativeRequirement.normative_document_id.in_(normative_doc_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    if normative_clause_ids:
+        normative_req_ids.update(
+            (
+                await db.execute(
+                    select(NormativeRequirement.id).where(
+                        NormativeRequirement.clause_id.in_(normative_clause_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    if normative_req_ids:
+        await remove(NTDCheckFinding, NTDCheckFinding.requirement_id.in_(normative_req_ids))
+        await remove(NormativeRequirement, NormativeRequirement.id.in_(normative_req_ids))
+    if normative_clause_ids:
+        await remove(NTDCheckFinding, NTDCheckFinding.clause_id.in_(normative_clause_ids))
+        # Clear self-referencing parent_clause_id before deleting clauses.
+        await db.execute(
+            NormativeClause.__table__.update()  # type: ignore[attr-defined]
+            .where(NormativeClause.parent_clause_id.in_(normative_clause_ids))
+            .values(parent_clause_id=None)
+        )
+        await remove(NormativeClause, NormativeClause.id.in_(normative_clause_ids))
     if normative_doc_ids:
         await remove(NTDCheckFinding, NTDCheckFinding.normative_document_id.in_(normative_doc_ids))
-        await remove(
-            NormativeRequirement,
-            NormativeRequirement.normative_document_id.in_(normative_doc_ids),
-        )
-        await remove(NormativeClause, NormativeClause.normative_document_id.in_(normative_doc_ids))
         await remove(
             NormativeDocumentVersion,
             NormativeDocumentVersion.normative_document_id.in_(normative_doc_ids),
@@ -395,6 +565,14 @@ async def hard_delete_document(
         )
 
     if process_plan_ids:
+        await remove(BlankSpec, BlankSpec.process_plan_id.in_(process_plan_ids))
+        await remove(GostFormData, GostFormData.process_plan_id.in_(process_plan_ids))
+        await remove(NormControlCheck, NormControlCheck.process_plan_id.in_(process_plan_ids))
+        await remove(
+            SurfaceMachiningSpec,
+            SurfaceMachiningSpec.process_plan_id.in_(process_plan_ids),
+        )
+        await remove(DrawingTPLink, DrawingTPLink.process_plan_id.in_(process_plan_ids))
         await remove(
             ManufacturingCheckResult,
             ManufacturingCheckResult.process_plan_id.in_(process_plan_ids),
@@ -404,6 +582,12 @@ async def hard_delete_document(
             ManufacturingNormEstimate.process_plan_id.in_(process_plan_ids),
         )
     if operation_ids:
+        await remove(GostFormData, GostFormData.operation_id.in_(operation_ids))
+        await remove(NormControlCheck, NormControlCheck.operation_id.in_(operation_ids))
+        await remove(
+            SurfaceMachiningSpec,
+            SurfaceMachiningSpec.operation_id.in_(operation_ids),
+        )
         await remove(
             ManufacturingCheckResult,
             ManufacturingCheckResult.operation_id.in_(operation_ids),
@@ -412,6 +596,7 @@ async def hard_delete_document(
             ManufacturingNormEstimate,
             ManufacturingNormEstimate.operation_id.in_(operation_ids),
         )
+        await remove(TechnologyCorrection, TechnologyCorrection.operation_id.in_(operation_ids))
         await remove(ManufacturingOperation, ManufacturingOperation.id.in_(operation_ids))
     if process_plan_ids:
         await remove(
@@ -422,6 +607,17 @@ async def hard_delete_document(
     await remove(TechnologyCorrection, TechnologyCorrection.source_document_id == document_id)
 
     if bom_ids:
+        # Nullify self-referencing source_bom_id and other process plans' bom_id FKs.
+        await db.execute(
+            BOM.__table__.update()  # type: ignore[attr-defined]
+            .where(BOM.source_bom_id.in_(bom_ids))
+            .values(source_bom_id=None)
+        )
+        await db.execute(
+            ManufacturingProcessPlan.__table__.update()  # type: ignore[attr-defined]
+            .where(ManufacturingProcessPlan.bom_id.in_(bom_ids))
+            .values(bom_id=None)
+        )
         await remove(BOMLine, BOMLine.bom_id.in_(bom_ids))
         await remove(BOM, BOM.id.in_(bom_ids))
 
@@ -467,6 +663,27 @@ async def hard_delete_document(
             .where(ManufacturingProcessPlan.drawing_id.in_(drawing_ids))
             .values(drawing_id=None)
         )
+        feature_ids = set(
+            (
+                await db.execute(
+                    select(DrawingFeature.id).where(DrawingFeature.drawing_id.in_(drawing_ids))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if feature_ids:
+            # Nullify nullable drawing_feature_id FK in surface specs from *other* documents
+            await db.execute(
+                SurfaceMachiningSpec.__table__.update()  # type: ignore[attr-defined]
+                .where(SurfaceMachiningSpec.drawing_feature_id.in_(feature_ids))
+                .values(drawing_feature_id=None)
+            )
+            await remove(FeatureContour, FeatureContour.feature_id.in_(feature_ids))
+            await remove(FeatureDimension, FeatureDimension.feature_id.in_(feature_ids))
+            await remove(FeatureGDT, FeatureGDT.feature_id.in_(feature_ids))
+            await remove(FeatureSurface, FeatureSurface.feature_id.in_(feature_ids))
+            await remove(FeatureToolBinding, FeatureToolBinding.feature_id.in_(feature_ids))
         # Delete child tables of Drawing (all have NOT NULL FK to drawings.id)
         await remove(DrawingFeature, DrawingFeature.drawing_id.in_(drawing_ids))
         await remove(DrawingViewSection, DrawingViewSection.drawing_id.in_(drawing_ids))
@@ -633,8 +850,17 @@ async def _purge_supplier_data(db: AsyncSession) -> None:
     await db.execute(
         WarehouseReceipt.__table__.update().values(supplier_id=None)  # type: ignore[attr-defined]
     )
+    await db.execute(
+        Invoice.__table__.update().values(buyer_id=None, supplier_id=None)  # type: ignore[attr-defined]
+    )
     # Delete in FK-safe order
-    for model in (SupplierContract, PriceHistoryEntry, SupplierProfile, Party):
+    for model in (
+        SupplierContract,
+        PriceHistoryEntry,
+        SupplierRequisiteHistory,
+        SupplierProfile,
+        Party,
+    ):
         await db.execute(delete(model))
     logger.info("supplier_data_purged")
 

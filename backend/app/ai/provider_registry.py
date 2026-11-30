@@ -402,23 +402,19 @@ def select_instance(
         chosen = instances[0]
         if kind == ProviderKind.STRATA:
             try:
+                from dataclasses import replace
+
                 from app.ai import gpu_runtime
 
-                if gpu_runtime.strata_engine() == "maya" and chosen.base_url.rstrip(
-                    "/"
-                ) == settings.strata_url.rstrip("/"):
-                    return ResolvedProvider(
-                        kind=chosen.kind,
-                        instance_id=chosen.instance_id,
-                        name=chosen.name,
-                        base_url=settings.maya_url,
-                        api_key=chosen.api_key,
-                        is_local=chosen.is_local,
-                        auth_mode=chosen.auth_mode,
-                        extra=chosen.extra,
-                    )
-            except Exception:  # noqa: BLE001
-                pass
+                raw_url = chosen.base_url.rstrip("/")
+                has_v1 = raw_url.endswith("/v1")
+                if gpu_runtime.strata_engine() == "maya" and raw_url.removesuffix(
+                    "/v1"
+                ) == settings.strata_url.rstrip("/").removesuffix("/v1"):
+                    maya_base = settings.maya_url.rstrip("/").removesuffix("/v1")
+                    return replace(chosen, base_url=f"{maya_base}/v1" if has_v1 else maya_base)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("strata_maya_url_route_failed", error=str(exc)[:200])
         return chosen
 
     # While the GPU is switched to Strata the GPU-Ollama node refuses calls

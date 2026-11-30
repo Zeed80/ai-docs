@@ -760,6 +760,32 @@ async def refresh_catalog(*, only_if_image_changed: bool = False) -> None:
         logger.warning("strata_catalog_automatic_refresh_failed", error=str(exc)[:500])
 
 
+async def _prune_old_images(keep_image: str) -> list[str]:
+    """Remove older ``ai-workspace/strata:<tag>`` images after a successful upgrade.
+
+    Keeps ``keep_image`` and ``ai-workspace/strata:current``. Best-effort: never
+    raises so a cleanup failure cannot turn a working upgrade into an error.
+    """
+    keep_tags = {keep_image, f"{IMAGE_REPO}:{CURRENT_TAG}"}
+    removed: list[str] = []
+    try:
+        r = await _get("/images/json", filters=json.dumps({"reference": [IMAGE_REPO]}))
+        if r.status_code != 200:
+            return removed
+        for img in r.json() or []:
+            for tag in img.get("RepoTags") or []:
+                if not tag or tag in keep_tags or not tag.startswith(f"{IMAGE_REPO}:"):
+                    continue
+                dr = await _delete(f"/images/{tag}")
+                if dr.status_code in (200, 204):
+                    removed.append(tag)
+        if removed:
+            logger.info("strata_old_images_pruned", removed=removed, kept=keep_image)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("strata_old_images_prune_failed", error=str(exc)[:300])
+    return removed
+
+
 async def _finish(image: str, then: str) -> None:
     """Point :current at ``image`` and put the server on it (create it for an install)."""
     built = await _image(image)
@@ -782,6 +808,7 @@ async def _finish(image: str, then: str) -> None:
     if builder:
         await _remove(builder["Id"])
     _clear_job_error()
+    await _prune_old_images(image)
     logger.info("strata_image_applied", image=image, then=then)
     await refresh_catalog()
 
@@ -1145,14 +1172,20 @@ async def installer_status() -> dict | None:
         logs = await strata_manager.log_tail(14 if stage == "downloading" else 30, c["Id"])
     except Exception:  # noqa: BLE001
         logs = []
+    size_gb = strata_manager._size_on_disk_gb(vid) if vid in strata_manager.QUANTS else None
+    need_gb = strata_manager.disk_need_gb(vid) if vid in strata_manager.QUANTS else None
+    metrics = (
+        strata_manager.installer_progress_metrics(size_gb, need_gb, state.get("StartedAt"))
+        if stage == "downloading"
+        else {"progress_pct": None, "speed_mb_s": None, "eta_s": None}
+    )
     return {
         "variant": vid,
         "stage": stage,
         "exit_code": state.get("ExitCode"),
-        "size_on_disk_gb": strata_manager._size_on_disk_gb(vid)
-        if vid in strata_manager.QUANTS
-        else None,
-        "disk_need_gb": strata_manager.disk_need_gb(vid) if vid in strata_manager.QUANTS else None,
+        "size_on_disk_gb": size_gb,
+        "disk_need_gb": need_gb,
+        **metrics,
         "log_tail": logs,
     }
 
