@@ -172,7 +172,7 @@ export default function DocumentPage() {
     setSaving(true);
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      await docsApi.update(doc.id, { status: "rejected" } as any);
+      await docsApi.update(doc.id, { status: "rejected", reject_reason: rejectReason || undefined } as any);
       setShowRejectDialog(false);
       router.push("/inbox");
     } catch {
@@ -246,6 +246,20 @@ export default function DocumentPage() {
             className="px-3 py-1.5 text-sm bg-slate-600 text-slate-100 rounded-md hover:bg-slate-8000"
           >
             Переслать →
+          </button>
+          <button
+            onClick={() =>
+              window.dispatchEvent(
+                new CustomEvent("aidocs:ask", {
+                  detail: {
+                    text: `Проанализируй документ @документ:${doc.id} (${doc.file_name}): проверь ключевые поля, риски и связи.`,
+                  },
+                }),
+              )
+            }
+            className="px-3 py-1.5 text-sm bg-indigo-600 text-white rounded-md hover:bg-indigo-500 font-medium"
+          >
+            Спросить Свету
           </button>
           <button
             onClick={() => setShowShareModal(true)}
@@ -359,14 +373,37 @@ export default function DocumentPage() {
           {/* Links */}
           {(doc.links?.length ?? 0) > 0 && (
             <div className="bg-slate-900 border border-slate-700 rounded-lg p-4">
-              <h3 className="text-sm font-semibold mb-3">Links</h3>
-              <ul className="space-y-1 text-sm">
-                {(doc.links ?? []).map((l) => (
-                  <li key={l.id} className="text-slate-300">
-                    {l.link_type}: {l.linked_entity_type}{" "}
-                    {l.linked_entity_id.slice(0, 8)}...
-                  </li>
-                ))}
+              <h3 className="text-sm font-semibold mb-3">Связи</h3>
+              <ul className="space-y-1.5 text-sm">
+                {(doc.links ?? []).map((l) => {
+                  const href =
+                    l.linked_entity_type === "document"
+                      ? `/documents/${l.linked_entity_id}`
+                      : l.linked_entity_type === "invoice"
+                        ? `/invoices/${l.linked_entity_id}`
+                        : l.linked_entity_type === "supplier"
+                          ? `/suppliers/${l.linked_entity_id}`
+                          : l.linked_entity_type === "anomaly"
+                            ? `/anomalies`
+                            : null;
+                  return (
+                    <li key={l.id} className="text-slate-300 flex items-center justify-between gap-2">
+                      <span className="text-xs text-slate-400">{l.link_type}</span>
+                      {href ? (
+                        <button
+                          onClick={() => router.push(href)}
+                          className="text-blue-400 hover:underline text-left truncate"
+                        >
+                          {l.linked_entity_type} #{l.linked_entity_id.slice(0, 8)}
+                        </button>
+                      ) : (
+                        <span>
+                          {l.linked_entity_type} {l.linked_entity_id.slice(0, 8)}...
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           )}

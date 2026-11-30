@@ -506,11 +506,11 @@ _OPERATIONS = {
         "external",
         False,
     ),
-    "procurement.list_contracts": ("GET", "/api/compare", [], "read", False),
-    "procurement.create_contract": ("POST", "/api/compare", [], "write", False),
+    "procurement.list_contracts": ("GET", "/api/supplier-contracts", [], "read", False),
+    "procurement.create_contract": ("POST", "/api/supplier-contracts", [], "write", False),
     "procurement.get_contract": (
         "GET",
-        "/api/compare/{contract_id}",
+        "/api/supplier-contracts/{contract_id}",
         ["contract_id"],
         "read",
         False,
@@ -780,6 +780,7 @@ _OPERATIONS = {
         False,
     ),
     "memory.prune": ("POST", "/api/memory/prune", [], "delete", False),
+    "memory.find_nodes": ("GET", "/api/graph/nodes", [], "read", False),
     "memory.neighborhood": (
         "GET",
         "/api/graph/nodes/{node_id}/neighborhood",

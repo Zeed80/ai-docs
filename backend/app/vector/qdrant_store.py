@@ -127,6 +127,11 @@ def ensure_collection(
         for field, schema_type in [
             ("doc_type", PayloadSchemaType.KEYWORD),
             ("status", PayloadSchemaType.KEYWORD),
+            ("content_type", PayloadSchemaType.KEYWORD),
+            ("document_id", PayloadSchemaType.KEYWORD),
+            ("acl.owner", PayloadSchemaType.KEYWORD),
+            ("acl.dept", PayloadSchemaType.KEYWORD),
+            ("acl.shared", PayloadSchemaType.BOOL),
         ]:
             client.create_payload_index(
                 collection_name=collection_name,

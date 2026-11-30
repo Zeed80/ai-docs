@@ -945,6 +945,100 @@ async def ingest_document(
             await db.rollback()
             logger.warning("eml_attachment_split_failed", doc_id=str(doc.id), error=str(exc))
 
+    # .zip → safely unpack archive entries as linked child documents
+    if file_ext_lower == ".zip":
+        try:
+            import io as _io
+            import mimetypes as _mimetypes
+            import zipfile as _zipfile
+
+            from app.domain.file_types import DEFAULT_ALLOWED_EXTENSIONS as _ALLOWED_EXTS
+            from app.storage import upload_file as _upload_file
+
+            max_files = 50
+            max_total_bytes = 200 * 1024 * 1024
+            total_bytes = 0
+            zip_children: list[Document] = []
+
+            with _zipfile.ZipFile(_io.BytesIO(content)) as zf:
+                for info in zf.infolist():
+                    if len(zip_children) >= max_files:
+                        break
+                    if info.is_dir():
+                        continue
+                    raw_name = info.filename
+                    # Skip macOS metadata / hidden files / zip-slip attempts
+                    if (
+                        "__MACOSX" in raw_name
+                        or raw_name.startswith("/")
+                        or ".." in Path(raw_name).parts
+                    ):
+                        continue
+                    base_name = Path(raw_name).name
+                    if not base_name or base_name.startswith("."):
+                        continue
+                    child_ext = Path(base_name).suffix.lower()
+                    if child_ext == ".zip" or child_ext not in _ALLOWED_EXTS:
+                        continue
+                    if info.file_size <= 0 or total_bytes + info.file_size > max_total_bytes:
+                        continue
+                    child_bytes = zf.read(info)
+                    total_bytes += len(child_bytes)
+                    child_hash = hashlib.sha256(child_bytes).hexdigest()
+                    existing_child = (
+                        await db.execute(select(Document).where(Document.file_hash == child_hash))
+                    ).scalar_one_or_none()
+                    if existing_child:
+                        continue
+                    child_mime = _mimetypes.guess_type(base_name)[0] or "application/octet-stream"
+                    child_id = uuid.uuid4()
+                    child_path = f"documents/{child_id}/{base_name}"
+                    _upload_file(child_bytes, child_path, content_type=child_mime)
+                    child_doc = Document(
+                        id=child_id,
+                        file_name=base_name,
+                        file_hash=child_hash,
+                        file_size=len(child_bytes),
+                        mime_type=child_mime,
+                        storage_path=child_path,
+                        source_channel=doc.source_channel,
+                        owner_sub=doc.owner_sub,
+                        department_id=doc.department_id,
+                        status=DocumentStatus.ingested,
+                        metadata_={"extracted_from_zip": str(doc.id)},
+                    )
+                    db.add(child_doc)
+                    db.add(
+                        DocumentLink(
+                            document_id=child_id,
+                            linked_entity_type="document",
+                            linked_entity_id=doc.id,
+                            link_type="attachment",
+                        )
+                    )
+                    zip_children.append(child_doc)
+
+            if zip_children:
+                doc.status = DocumentStatus.approved
+                doc.metadata_ = {
+                    **(doc.metadata_ or {}),
+                    "zip_extracted_count": len(zip_children),
+                }
+                await db.commit()
+                from app.tasks.extraction import process_document as _process_doc
+
+                for child in zip_children:
+                    try:
+                        _process_doc.delay(str(child.id))
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "zip_child_queue_failed", doc_id=str(child.id), error=str(exc)
+                        )
+                logger.info("zip_entries_ingested", doc_id=str(doc.id), count=len(zip_children))
+        except Exception as exc:  # noqa: BLE001
+            await db.rollback()
+            logger.warning("zip_unpack_failed", doc_id=str(doc.id), error=str(exc))
+
     # Only unambiguous vector/CAD formats auto-route to drawing analysis (see
     # DRAWING_AUTO_ROUTE_EXTENSIONS). Raster/PDF go through normal classification.
     fmt = file_ext_lower.lstrip(".")
@@ -1075,7 +1169,7 @@ async def list_document_workspace(
     search: str | None = None,
     sort_by: str = Query("created_desc", pattern="^(created_desc|created_asc|updated_desc)$"),
     offset: int = 0,
-    limit: int = Query(50, le=500),
+    limit: int = Query(50, le=2000),
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
 ):
@@ -1201,7 +1295,7 @@ async def list_all_document_ids(
     source_channel: str | None = None,
     search: str | None = None,
     db: AsyncSession = Depends(get_db),
-    _user: UserInfo = Depends(get_current_user),
+    current_user: UserInfo = Depends(get_current_user),
 ):
     """Return all document UUIDs matching the given filters (max 5 000).
 
@@ -1222,6 +1316,9 @@ async def list_all_document_ids(
                 Document.file_hash.ilike(f"%{search}%"),
             )
         )
+    clause = await document_visibility_filter(db, current_user)
+    if clause is not None:
+        query = query.where(clause)
     result = await db.execute(query.order_by(Document.created_at.desc()).limit(5000))
     ids = [str(row) for row in result.scalars().all()]
     return {"ids": ids, "total": len(ids)}
@@ -1346,9 +1443,11 @@ async def get_document_invoice(
 async def get_document(
     document_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
 ):
     """Skill: doc.get — Get document with extractions and links."""
-    result = await db.execute(
+    visibility = await document_visibility_filter(db, current_user)
+    stmt = (
         select(Document)
         .where(Document.id == document_id)
         .options(
@@ -1356,6 +1455,9 @@ async def get_document(
             selectinload(Document.links),
         )
     )
+    if visibility is not None:
+        stmt = stmt.where(visibility)
+    result = await db.execute(stmt)
     doc = result.scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
@@ -1415,22 +1517,32 @@ class DocumentTextOut(BaseModel):
 async def read_document_text(
     document_id: uuid.UUID,
     offset: int = Query(0, ge=0),
-    limit: int = Query(6000, ge=200, le=20000),
+    limit: int = Query(4000, ge=200, le=20000),
+    page: int | None = Query(None, ge=1, description="1-based page number to read"),
+    page_from: int | None = Query(None, ge=1, description="1-based start page"),
+    page_to: int | None = Query(None, ge=1, description="1-based end page (inclusive)"),
+    query: str | None = Query(None, description="Search term to jump to matching passages"),
     db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
 ):
     """Skill: doc.read — Read a document's text (PDF text layer, OCR chunks or extraction).
 
-    The agent could list, search, extract and summarize a document but not
-    read it: asked for an e-mail written in a contract, it re-ran extraction
-    and stopped on a queued job (E50 live run). A summary may drop exactly
-    the address or number asked for, so the text itself is returned, in pages.
+    Supports character offset/limit, 1-based page selection (``page`` or
+    ``page_from..page_to``), and within-document passage search (``query``).
+    Merges OCR chunks when a PDF mixes text and scanned pages.
     """
-    doc = await db.get(Document, document_id)
+    visibility = await document_visibility_filter(db, current_user)
+    stmt = select(Document).where(Document.id == document_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
+    doc = (await db.execute(stmt)).scalar_one_or_none()
     if doc is None:
         raise HTTPException(status_code=404, detail="Document not found")
+
     text, source = "", "none"
     pages_total: int | None = None
     blank_pages: list[int] = []
+    pdf_pages: list[tuple[int, str]] = []
     if doc.mime_type == "application/pdf":
         try:
             from app.ai.pdf_processor import extract_pdf
@@ -1441,9 +1553,13 @@ async def read_document_text(
             source = "pdf_text_layer" if text.strip() else source
             pages_total = pdf.page_count
             blank_pages = [p.page_number + 1 for p in pdf.pages if not p.text.strip()]
+            pdf_pages = [(p.page_number + 1, p.text or "") for p in pdf.pages]
         except Exception:  # noqa: BLE001 — fall through to stored text
             text = ""
-    if not text.strip():
+
+    # Load stored OCR chunks / cached OCR text if text is empty OR if PDF has blank scanned pages
+    ocr_text = ""
+    if not text.strip() or blank_pages:
         chunks = list(
             await db.scalars(
                 select(DocumentChunk.text)
@@ -1451,8 +1567,26 @@ async def read_document_text(
                 .order_by(DocumentChunk.chunk_index)
             )
         )
-        text = "\n\n".join(c for c in chunks if c)
-        source = "ocr_chunks" if text.strip() else source
+        ocr_text = "\n\n".join(c for c in chunks if c)
+        if not ocr_text.strip() and getattr(doc, "storage_path", None):
+            try:
+                from app.storage import download_file
+
+                raw_cache = download_file(f"{doc.storage_path}.ocr.txt")
+                if raw_cache:
+                    ocr_text = raw_cache.decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+
+    if not text.strip() and ocr_text.strip():
+        text = ocr_text
+        source = "ocr_chunks"
+    elif source == "pdf_text_layer" and blank_pages and len(ocr_text.strip()) > len(text.strip()):
+        # Mixed text+scan PDF where OCR captured the scanned pages too
+        text = ocr_text
+        source = "ocr_chunks"
+        blank_pages = []
+
     if not text.strip():
         extraction = await db.scalar(
             select(DocumentExtraction)
@@ -1468,10 +1602,44 @@ async def read_document_text(
         source = "extraction" if text.strip() else source
     if not text.strip():
         raise HTTPException(status_code=422, detail="No text available for this document")
-    page = text[offset : offset + limit]
-    end = offset + len(page)
-    # A scan inside a text PDF was read as if the document ended before it
-    # (hermes-agent warns the same way); the reader must know what it missed.
+
+    # Page-range selection when PDF pages are available
+    if (
+        (page is not None or page_from is not None or page_to is not None)
+        and pdf_pages
+        and source == "pdf_text_layer"
+    ):
+        p_start = page if page is not None else (page_from or 1)
+        p_end = page if page is not None else (page_to or len(pdf_pages))
+        selected = [
+            f"--- Стр. {pnum} ---\n{ptxt}" for pnum, ptxt in pdf_pages if p_start <= pnum <= p_end
+        ]
+        if selected:
+            text = "\n\n".join(selected)
+
+    # Within-document passage search when `query` is provided
+    if query and query.strip():
+        import re as _re
+
+        needle = query.strip()
+        matches = [m.start() for m in _re.finditer(_re.escape(needle), text, flags=_re.IGNORECASE)]
+        if matches:
+            snippets: list[str] = []
+            used_until = -1
+            for pos in matches:
+                s = max(0, pos - 350)
+                e = min(len(text), pos + len(needle) + 450)
+                if s < used_until:
+                    continue
+                snippets.append(text[s:e].strip())
+                used_until = e
+                if sum(len(x) for x in snippets) >= limit:
+                    break
+            text = "\n\n[...]\n\n".join(snippets)
+            offset = 0
+
+    slice_text = text[offset : offset + limit]
+    end = offset + len(slice_text)
     warning = None
     if source == "pdf_text_layer" and blank_pages:
         warning = (
@@ -1485,7 +1653,7 @@ async def read_document_text(
         source=source,
         total_chars=len(text),
         offset=offset,
-        text=page,
+        text=slice_text,
         next_offset=end if end < len(text) else None,
         pages_total=pages_total,
         pages_without_text=blank_pages if source == "pdf_text_layer" else [],
@@ -1646,7 +1814,7 @@ async def batch_rebuild_document_memory(
                 text=text,
                 build_scope=payload.build_scope,
                 actor="user",
-                clear_existing=True,
+                rebuild=True,
             )
             await db.commit()
             results.append(DocumentBatchActionResult(document_id=document_id, status="completed"))
@@ -1660,6 +1828,48 @@ async def batch_rebuild_document_memory(
                 )
             )
     return DocumentBatchActionResponse(action="memory-rebuild", results=results)
+
+
+@router.post("/batch/approve", response_model=DocumentBatchActionResponse)
+async def batch_approve_documents(
+    payload: DocumentBatchRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    """Bulk-approve documents in needs_review (or ingested) and queue post-approval processing."""
+    from app.tasks.extraction import process_approved_document
+
+    visibility = await document_visibility_filter(db, current_user)
+    results: list[DocumentBatchActionResult] = []
+    for document_id in payload.document_ids:
+        stmt = select(Document).where(Document.id == document_id)
+        if visibility is not None:
+            stmt = stmt.where(visibility)
+        doc = (await db.execute(stmt)).scalar_one_or_none()
+        if not doc:
+            results.append(DocumentBatchActionResult(document_id=document_id, status="missing"))
+            continue
+        if doc.status == DocumentStatus.approved:
+            results.append(DocumentBatchActionResult(document_id=document_id, status="skipped"))
+            continue
+        doc.status = DocumentStatus.approved
+        await add_timeline_event(
+            db,
+            entity_type="document",
+            entity_id=document_id,
+            event_type="approved",
+            summary="Документ утверждён (массовое утверждение)",
+            actor=current_user.sub or "user",
+        )
+        await db.commit()
+        try:
+            process_approved_document.delay(str(document_id))
+            results.append(DocumentBatchActionResult(document_id=document_id, status="queued"))
+        except Exception as exc:
+            results.append(
+                DocumentBatchActionResult(document_id=document_id, status="failed", detail=str(exc))
+            )
+    return DocumentBatchActionResponse(action="approve", results=results)
 
 
 @router.post("/batch/ntd-check", response_model=DocumentBatchActionResponse)
@@ -1761,11 +1971,14 @@ async def purge_warehouse(
 async def get_document_management_summary(
     document_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
 ):
     """Skill: doc.management — Read document pipeline, memory, graph and NTD status."""
-    result = await db.execute(
-        select(Document).where(Document.id == document_id).options(selectinload(Document.links))
-    )
+    visibility = await document_visibility_filter(db, current_user)
+    stmt = select(Document).where(Document.id == document_id).options(selectinload(Document.links))
+    if visibility is not None:
+        stmt = stmt.where(visibility)
+    result = await db.execute(stmt)
     doc = result.scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
@@ -1782,20 +1995,31 @@ async def update_document(
     document_id: uuid.UUID,
     payload: DocumentUpdate,
     db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
 ):
     """Skill: doc.update — Update document fields."""
-    result = await db.execute(select(Document).where(Document.id == document_id))
+    visibility = await document_visibility_filter(db, current_user)
+    stmt = select(Document).where(Document.id == document_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
+    result = await db.execute(stmt)
     doc = result.scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
     update_data = payload.model_dump(exclude_unset=True)
     manual_override = update_data.pop("manual_doc_type_override", None)
+    reject_reason = update_data.pop("reject_reason", None)
     for field, value in update_data.items():
         if field == "metadata_":
             doc.metadata_ = value
         else:
             setattr(doc, field, value)
+
+    if reject_reason is not None:
+        metadata = dict(doc.metadata_ or {})
+        metadata["reject_reason"] = str(reject_reason).strip()
+        doc.metadata_ = metadata
 
     if manual_override is not None:
         metadata = dict(doc.metadata_ or {})
@@ -2343,6 +2567,16 @@ async def correct_extraction_field(
     )
     await db.commit()
 
+    # Keep Qdrant vector index in sync with human field corrections
+    try:
+        from app.tasks.embedding import embed_document
+
+        embed_document.delay(str(document_id))
+    except Exception as exc:
+        logger.warning(
+            "correct_field_embed_queue_failed", document_id=str(document_id), error=str(exc)
+        )
+
     return FieldCorrectionResponse(
         field_name=payload.field_name,
         old_value=old_value,
@@ -2358,14 +2592,19 @@ async def correct_extraction_field(
 async def summarize_document(
     document_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
 ):
     """Skill: doc.summarize — Generate AI summary of a document."""
-    result = await db.execute(select(Document).where(Document.id == document_id))
+    visibility = await document_visibility_filter(db, current_user)
+    stmt = select(Document).where(Document.id == document_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
+    result = await db.execute(stmt)
     doc = result.scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    # Get document text
+    # Get document text (PDF text layer → stored OCR chunks → extraction raw_output)
     text = ""
     if doc.mime_type == "application/pdf":
         try:
@@ -2378,7 +2617,17 @@ async def summarize_document(
         except Exception:
             pass
 
-    if not text:
+    if not text.strip():
+        chunks = list(
+            await db.scalars(
+                select(DocumentChunk.text)
+                .where(DocumentChunk.document_id == document_id)
+                .order_by(DocumentChunk.chunk_index)
+            )
+        )
+        text = "\n\n".join(c for c in chunks if c)
+
+    if not text.strip():
         # Try from latest extraction raw output
         from app.db.models import DocumentExtraction
 
@@ -2392,12 +2641,12 @@ async def summarize_document(
         if ext and ext.raw_output:
             text = str(ext.raw_output)
 
-    if not text:
+    if not text.strip():
         raise HTTPException(status_code=422, detail="No text available for summarization")
 
     from app.ai.router import ai_router
 
-    summary_data = await ai_router.summarize_document(text)
+    summary_data = await ai_router.summarize_document(text[:24000])
 
     await log_action(
         db,

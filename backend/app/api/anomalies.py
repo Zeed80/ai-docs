@@ -78,10 +78,8 @@ async def check_all_anomalies(
     if price_spike:
         anomalies.append(price_spike)
 
-    # Detector 5: Unknown items (not in canonical catalog)
-    unknown = await _detect_unknown_items(db, invoice)
-    if unknown:
-        anomalies.append(unknown)
+    # Note: unmapped invoice lines are intentionally NOT flagged as anomalies;
+    # existing CanonicalItem catalog items are linked opportunistically on approval.
 
     # Persist anomalies
     for a in anomalies:

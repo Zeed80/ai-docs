@@ -814,11 +814,9 @@ def _store_attachment(
         storage_path=storage_path,
         source_channel="email",
         source_email_id=email_message_id,
-        # Ф6.1: mail defaults to "auto up to Needs Review" — a human approves.
-        # The per-document flag is what tasks/extraction.py::extract_invoice
-        # reads, so this overrides the global auto_verify only for e-mail, and
-        # only when the mailbox has not opted into auto-approval.
-        metadata_={"auto_verify": bool(auto_approve)},
+        # Inherit global auto_verify_enabled policy by default; if the mailbox
+        # explicitly enabled auto_approve_invoices, force auto_verify=True.
+        metadata_={"auto_verify": True} if auto_approve else {},
         # Attachments from a personal mailbox stay owned by that employee, so the
         # existing row-level visibility (app/domain/access.py) keeps them out of
         # the company-wide document flow, search and RAG.

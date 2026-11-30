@@ -57,7 +57,9 @@ function SearchPageInner() {
   const [query, setQuery] = useState(searchParams.get("q") ?? "");
   const [results, setResults] = useState<SearchResult[]>([]);
   const [loading, setLoading] = useState(false);
-  const [mode, setMode] = useState<"text" | "nl" | "similar">("text");
+  const [mode, setMode] = useState<"text" | "nl" | "similar">("similar");
+  const [docTypeFilter, setDocTypeFilter] = useState<string>("");
+  const [statusFilter, setStatusFilter] = useState<string>("");
   const [parsedFilter, setParsedFilter] = useState<NLFilter | null>(null);
   const [total, setTotal] = useState<number | null>(null);
   const [savedQueries, setSavedQueries] = useState<SavedQuery[]>([]);
@@ -127,7 +129,12 @@ function SearchPageInner() {
           const res = await mutFetch(`${API}/api/search/hybrid`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ query: q, limit: 50 }),
+            body: JSON.stringify({
+              query: q,
+              doc_type: docTypeFilter || undefined,
+              status: statusFilter || undefined,
+              limit: 50,
+            }),
           });
           if (res.ok) {
             const data = await res.json();
@@ -136,11 +143,17 @@ function SearchPageInner() {
             setParsedFilter(null);
           }
         } else {
-          // POST /api/search/documents?q=...
-          const res = await mutFetch(
-            `${API}/api/search/documents?q=${encodeURIComponent(q)}&limit=50`,
-            { method: "POST" },
-          );
+          // POST /api/search/documents
+          const res = await mutFetch(`${API}/api/search/documents`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              q,
+              doc_type: docTypeFilter || undefined,
+              filters: statusFilter ? { status: statusFilter } : undefined,
+              limit: 50,
+            }),
+          });
           if (res.ok) {
             const data = await res.json();
             setResults(
@@ -159,7 +172,7 @@ function SearchPageInner() {
         setLoading(false);
       }
     },
-    [mode],
+    [mode, docTypeFilter, statusFilter],
   );
 
   // Search on mount if there's an initial query
@@ -276,9 +289,9 @@ function SearchPageInner() {
         </div>
       )}
 
-      {/* Mode tabs */}
-      <div className="flex gap-1 mb-5">
-        {(["text", "nl", "similar"] as const).map((m) => (
+      {/* Mode tabs + Facet filters + Ask Sveta */}
+      <div className="flex flex-wrap items-center gap-2 mb-5">
+        {(["similar", "text", "nl"] as const).map((m) => (
           <button
             key={m}
             onClick={() => setMode(m)}
@@ -292,16 +305,53 @@ function SearchPageInner() {
               ? "По тексту"
               : m === "nl"
                 ? "NL-запрос"
-                : "Семантический"}
+                : "Гибридный"}
           </button>
         ))}
-        <span className="ml-2 text-xs text-slate-400 self-center">
-          {mode === "nl"
-            ? "Фильтрует по структурированным полям из текста запроса"
-            : mode === "similar"
-              ? "Поиск по смысловой близости (Qdrant vector)"
-              : "Полнотекстовый + ILIKE поиск по PostgreSQL"}
-        </span>
+        <select
+          value={docTypeFilter}
+          onChange={(e) => setDocTypeFilter(e.target.value)}
+          className="px-2 py-1 text-xs rounded bg-slate-800 border border-slate-700 text-slate-200"
+          aria-label="Тип документа"
+        >
+          <option value="">Все типы</option>
+          {Object.entries(DOC_TYPE_LABELS).map(([k, v]) => (
+            <option key={k} value={k}>
+              {v}
+            </option>
+          ))}
+        </select>
+        <select
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          className="px-2 py-1 text-xs rounded bg-slate-800 border border-slate-700 text-slate-200"
+          aria-label="Статус документа"
+        >
+          <option value="">Все статусы</option>
+          <option value="approved">Утверждён</option>
+          <option value="needs_review">На проверке</option>
+          <option value="ingested">Загружен</option>
+          <option value="rejected">Отклонён</option>
+        </select>
+        {results.length > 0 && (
+          <button
+            onClick={() =>
+              window.dispatchEvent(
+                new CustomEvent("aidocs:ask", {
+                  detail: {
+                    text: `Проанализируй найденные документы по запросу «${query}» (${results.length} шт.): ${results
+                      .slice(0, 8)
+                      .map((r) => `@документ:${r.id}`)
+                      .join(", ")}`,
+                  },
+                }),
+              )
+            }
+            className="ml-auto px-3 py-1 text-xs bg-indigo-600 text-white rounded hover:bg-indigo-500 font-medium"
+          >
+            Спросить Свету ({results.length})
+          </button>
+        )}
       </div>
 
       {/* Parsed filter chips (NL mode) */}

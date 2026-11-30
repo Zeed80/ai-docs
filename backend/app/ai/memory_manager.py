@@ -89,7 +89,16 @@ class MemoryManager:
             title = str(hit.get("title") or hit.get("kind") or "memory")
             summary = str(hit.get("summary") or "")[:800]
             source = str(hit.get("source") or "memory")
-            line = f"- [{source}] {title}: {summary}".strip()
+            refs: list[str] = []
+            doc_id = hit.get("source_document_id") or hit.get("document_id")
+            if doc_id:
+                refs.append(f"doc_id={doc_id}")
+            if hit.get("evidence_page"):
+                refs.append(f"page={hit['evidence_page']}")
+            if source == "graph_node" and hit.get("id"):
+                refs.append(f"node_id={hit['id']}")
+            ref_str = f" ({', '.join(refs)})" if refs else ""
+            line = f"- [{source}] {title}{ref_str}: {summary}".strip()
             if not summary and not title:
                 continue
             if total_chars + len(line) > self._max_chars:
@@ -128,7 +137,29 @@ class MemoryManager:
         if resp.status_code != 200:
             return []
         data = resp.json()
-        return [h for h in (data.get("evidence_pack") or []) if isinstance(h, dict)]
+        pack = [h for h in (data.get("evidence_pack") or []) if isinstance(h, dict)]
+        # Preserve compact graph relations instead of discarding graph_nodes/edges
+        graph_nodes = {
+            str(n.get("id")): n.get("title") or n.get("node_type") or str(n.get("id"))[:8]
+            for n in (data.get("graph_nodes") or [])
+            if isinstance(n, dict) and n.get("id")
+        }
+        for edge in (data.get("graph_edges") or [])[:8]:
+            if not isinstance(edge, dict):
+                continue
+            src = graph_nodes.get(str(edge.get("source_node_id")), "")
+            dst = graph_nodes.get(str(edge.get("target_node_id")), "")
+            etype = edge.get("edge_type") or "related"
+            if src and dst:
+                pack.append(
+                    {
+                        "source": "graph_edge",
+                        "title": f"{src} —[{etype}]→ {dst}",
+                        "summary": str(edge.get("reason") or ""),
+                        "id": edge.get("source_node_id"),
+                    }
+                )
+        return pack
 
     async def sync_turn(
         self,

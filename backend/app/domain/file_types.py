@@ -46,6 +46,7 @@ DEFAULT_ALLOWED_EXTENSIONS: frozenset[str] = frozenset(
         ".xlsx",
         ".xlsm",
         ".xml",
+        ".zip",
     }
 )
 

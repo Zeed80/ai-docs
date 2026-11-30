@@ -106,3 +106,91 @@ def test_threshold_is_honoured():
     lenient = significant_fields_confidence(confs, threshold=0.90)
     assert len(strict.low_fields) >= len(lenient.low_fields)
     assert lenient.low_fields == []
+
+
+def test_missing_bik_does_not_fail_valid_20_digit_bank_account():
+    """Absent bank_bik must not cascade into 0.25 failure on bank_account/corr_account."""
+    data = _clean_invoice()
+    data["supplier"]["bank_bik"] = None
+    data["supplier"]["bank_account"] = "40702810938000012345"
+    data["supplier"]["corr_account"] = "30101810400000000225"
+    sig = significant_fields_confidence(_confs(data), threshold=0.95)
+    assert sig.low_fields == [], f"unexpected low fields when BIK missing: {sig.low_fields}"
+
+
+def test_optional_missing_fields_not_emitted_as_zero_confidence():
+    """Optional top fields (due_date, validity_date, payment_id, special_marks)
+    must not be emitted as 0% missing_field rows."""
+    confs = _confs(_clean_invoice())
+    names = {fc.field_name for fc in confs}
+    for opt in ("due_date", "validity_date", "payment_id", "special_marks"):
+        assert opt not in names
+
+
+def test_buyer_kpp_glitch_does_not_block_auto_approval():
+    """OCR noise in buyer.kpp or supplier.kpp must not hold up an invoice."""
+    data = _clean_invoice()
+    data["buyer"]["kpp"] = "12345"  # invalid KPP format
+    data["supplier"]["kpp"] = "999"  # invalid KPP format
+    sig = significant_fields_confidence(_confs(data), threshold=0.95)
+    assert sig.low_fields == []
+
+
+def test_ignored_fields_excluded_from_gate():
+    """Operator-ignored fields do not block auto-approval."""
+    data = _clean_invoice()
+    data["supplier"]["inn"] = "1234567890"  # invalid INN
+    sig_default = significant_fields_confidence(_confs(data), threshold=0.95)
+    assert any(f["field"] == "supplier.inn" for f in sig_default.low_fields)
+
+    sig_ignored = significant_fields_confidence(
+        _confs(data), threshold=0.95, ignored_fields={"supplier.inn"}
+    )
+    assert sig_ignored.low_fields == []
+
+
+def test_compare_extractions_ignores_omitted_optional_verify_fields():
+    """If verify model omits derived subtotal/tax_amount, do not penalise agreement."""
+    from app.tasks.extraction import _compare_extractions
+
+    main = {
+        "invoice_number": "УТ-1",
+        "invoice_date": "2025-01-10",
+        "total_amount": 1200.0,
+        "subtotal": 1000.0,
+        "tax_amount": 200.0,
+        "currency": "RUB",
+    }
+    verify = {
+        "invoice_number": "УТ-1",
+        "invoice_date": "2025-01-10",
+        "total_amount": 1200.0,
+        "subtotal": None,
+        "tax_amount": None,
+        "currency": "RUB",
+    }
+    agree, score = _compare_extractions(main, [verify], threshold=0.95)
+    assert agree is True
+    assert score == 1.0
+
+
+def test_apply_corrected_fields_overlays_top_party_and_lines():
+    """Human corrections on ExtractionField must be applied onto structured_data."""
+    from types import SimpleNamespace
+
+    from app.tasks.extraction import _apply_corrected_fields
+
+    extracted = _clean_invoice()
+    corrections = [
+        SimpleNamespace(field_name="invoice_number", corrected_value="УТ-9999"),
+        SimpleNamespace(field_name="total_amount", corrected_value="1 500,50"),
+        SimpleNamespace(field_name="supplier.inn", corrected_value="7707083893"),
+        SimpleNamespace(field_name="line_1.unit_price", corrected_value="150.05"),
+    ]
+    merged = _apply_corrected_fields(extracted, corrections)
+    assert merged["invoice_number"] == "УТ-9999"
+    assert merged["total_amount"] == 1500.50
+    assert merged["supplier"]["inn"] == "7707083893"
+    assert merged["lines"][0]["unit_price"] == 150.05
+    # Original dict must not be mutated
+    assert extracted["invoice_number"] == "УТ-2834"

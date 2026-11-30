@@ -1593,7 +1593,7 @@ async def _execute_vector_search(
         raise ValueError(
             "vector_search требует фильтр {field: query, op: contains, value: '<текст>'}"
         )
-    from app.ai.embeddings import embed_text
+    from app.ai.embeddings import embed_text, get_active_embedding_profile
     from app.vector.qdrant_store import search_similar
 
     doc_type = _filter_value(spec, "doc_type")
@@ -1601,15 +1601,25 @@ async def _execute_vector_search(
     try:
         from app.vector.acl import acl_filter
 
-        vector = await embed_text(query, task_type="query")  # confidential=local
+        profile = get_active_embedding_profile()
+        vector = await embed_text(query, profile, task_type="query")  # confidential=local
         acl = await acl_filter(db, _viewer_or_nobody(viewer))
-        hits = search_similar(vector, limit=cap, doc_type=doc_type, acl=acl)
+        hits = search_similar(
+            vector,
+            limit=cap,
+            doc_type=doc_type,
+            acl=acl,
+            collection_name=profile.collection_name,
+        )
     except Exception as exc:  # Qdrant/embedding unavailable — degrade, don't crash
         logger.warning("vector_search_failed", error=str(exc))
         raise ValueError(f"Семантический поиск недоступен: {exc}") from exc
     # Only documents the viewer may see — before a snippet reaches the table.
     from app.domain.graph_access import GraphAccess
 
+    for h in hits:
+        if not h.get("doc_id") and h.get("document_id"):
+            h["doc_id"] = h["document_id"]
     visible = await GraphAccess(db, _viewer_or_nobody(viewer)).visible_documents(
         _as_uuid(h.get("doc_id")) for h in hits
     )

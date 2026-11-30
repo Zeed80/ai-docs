@@ -35,6 +35,9 @@ const API = getApiBaseUrl();
 interface AiConfig {
   auto_approve_confidence_threshold: number;
   auto_verify_enabled: boolean;
+  auto_approve_doc_types?: Record<string, boolean>;
+  auto_approve_generic_confidence_threshold?: number;
+  auto_approve_ignored_fields?: string[];
 }
 
 interface EmbeddingProfile {
@@ -3377,14 +3380,122 @@ export default function SettingsPage() {
                           Number((e.target as HTMLInputElement).value) / 100,
                       })
                     }
+                    onPointerUp={(e) =>
+                      handleSaveAutoApprove({
+                        auto_approve_confidence_threshold:
+                          Number((e.target as HTMLInputElement).value) / 100,
+                      })
+                    }
+                    onKeyUp={(e) =>
+                      handleSaveAutoApprove({
+                        auto_approve_confidence_threshold:
+                          Number((e.target as HTMLInputElement).value) / 100,
+                      })
+                    }
                     className="w-full"
                   />
                   <p className="mt-1 text-xs text-slate-400">
                     Выше порог — больше счетов уходит на ручную проверку
                     (строже); ниже — больше утверждается автоматически.
-                    Незначительные поля (адрес, телефон, примечания) на порог не
-                    влияют.
+                    Незначительные поля (адрес, телефон, КПП, сроки, примечания)
+                    на порог не влияют.
                   </p>
+                </div>
+
+                {/* Per-doc-type auto-approval toggles */}
+                <div className="border-t border-slate-800 pt-4">
+                  <div className="mb-2 text-sm font-medium text-slate-200">
+                    Автоутверждение по типам документов
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    {(
+                      [
+                        ["invoice", "Счета"],
+                        ["contract", "Договоры"],
+                        ["act", "Акты"],
+                        ["waybill", "Накладные"],
+                        ["letter", "Письма"],
+                        ["commercial_offer", "КП"],
+                      ] as const
+                    ).map(([key, label]) => {
+                      const map = config.auto_approve_doc_types ?? {};
+                      const checked = map[key] ?? true;
+                      return (
+                        <label
+                          key={key}
+                          className="flex items-center gap-2 rounded border border-slate-800 bg-slate-900/60 px-2.5 py-1.5 text-xs text-slate-200"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={configSaving || !config.auto_verify_enabled}
+                            onChange={(e) => {
+                              const next = { ...map, [key]: e.target.checked };
+                              handleSaveAutoApprove({ auto_approve_doc_types: next });
+                            }}
+                          />
+                          <span>{label}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Ignored fields (never block auto-approval) */}
+                <div className="border-t border-slate-800 pt-4">
+                  <div className="mb-1 text-sm font-medium text-slate-200">
+                    Поля, которые НЕ должны блокировать автоутверждение
+                  </div>
+                  <p className="mb-2 text-xs text-slate-400">
+                    Отметьте поля, если хотите, чтобы низкая уверенность по ним
+                    не отправляла счёт на ручную проверку.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {(
+                      [
+                        ["supplier.bank_bik", "БИК поставщика"],
+                        ["supplier.bank_account", "Р/с поставщика"],
+                        ["supplier.corr_account", "Корр. счёт"],
+                        ["subtotal", "Сумма без НДС"],
+                        ["tax_amount", "НДС"],
+                        ["lines", "Позиции товаров"],
+                      ] as const
+                    ).map(([fieldKey, label]) => {
+                      const ignored = config.auto_approve_ignored_fields ?? [];
+                      const isIgnored = ignored.includes(fieldKey);
+                      return (
+                        <label
+                          key={fieldKey}
+                          className="flex items-center gap-1.5 rounded border border-slate-800 bg-slate-900/60 px-2.5 py-1 text-xs text-slate-300"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isIgnored}
+                            disabled={configSaving || !config.auto_verify_enabled}
+                            onChange={(e) => {
+                              const next = e.target.checked
+                                ? Array.from(new Set([...ignored, fieldKey]))
+                                : ignored.filter((f) => f !== fieldKey);
+                              handleSaveAutoApprove({ auto_approve_ignored_fields: next });
+                            }}
+                          />
+                          <span>{label}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="border-t border-slate-800 pt-3 flex items-center justify-between text-xs text-slate-400">
+                  <span>
+                    Гибкие правила по поставщикам, суммам и Trust Score:
+                  </span>
+                  <a
+                    href="/settings/auto-approval"
+                    className="text-blue-400 hover:underline font-medium"
+                  >
+                    Настроить правила →
+                  </a>
                 </div>
               </div>
             )}

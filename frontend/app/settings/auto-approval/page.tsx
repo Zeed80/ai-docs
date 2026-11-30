@@ -153,7 +153,7 @@ export default function AutoApprovalSettingsPage() {
 
       {/* Create form */}
       {showCreate && (
-        <div className="bg-white border border-slate-200 rounded-lg p-4 mb-5 space-y-3">
+        <div className="bg-slate-900 border border-slate-700 rounded-lg p-4 mb-5 space-y-3 text-slate-100">
           <h3 className="text-sm font-semibold">
             Новое правило авто-утверждения
           </h3>
@@ -291,16 +291,16 @@ export default function AutoApprovalSettingsPage() {
           {rules.map((rule) => (
             <div
               key={rule.id}
-              className={`bg-white border rounded-lg p-4 transition-opacity ${rule.is_active ? "border-slate-200" : "border-slate-100 opacity-60"}`}
+              className={`bg-slate-900 border rounded-lg p-4 transition-opacity ${rule.is_active ? "border-slate-700" : "border-slate-800 opacity-60"}`}
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2 mb-1">
-                    <span className="text-sm font-medium text-slate-800">
+                    <span className="text-sm font-medium text-slate-100">
                       {rule.name}
                     </span>
                     <span
-                      className={`text-[10px] px-2 py-0.5 rounded-full ${rule.is_active ? "bg-green-100 text-green-700" : "bg-slate-100 text-slate-400"}`}
+                      className={`text-[10px] px-2 py-0.5 rounded-full ${rule.is_active ? "bg-emerald-900/50 text-emerald-300 border border-emerald-700/50" : "bg-slate-800 text-slate-400"}`}
                     >
                       {rule.is_active ? "Активно" : "Отключено"}
                     </span>

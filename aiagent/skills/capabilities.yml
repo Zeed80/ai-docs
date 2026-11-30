@@ -256,8 +256,12 @@ capabilities:
       (low_confidence_significant), которые требуют проверки человеком;
       action=reprocess — перезапустить обработку документа заново.
       Прочитать содержимое (адрес, срок, сумму, номер из договора или письма):
-      action=read с document_id — возвращает сам текст страницами
-      (filters.offset, filters.limit; next_offset — следующая страница).
+      action=read с document_id — возвращает сам текст (filters.offset,
+      filters.limit, filters.page / page_from / page_to для страниц PDF, или
+      query для быстрого поиска фрагментов внутри длинного документа).
+      Связи и граф документа: action=dependencies с document_id — возвращает
+      все связанные узлы графа и ручные ссылки документа (счета, поставщики,
+      договоры, акты, письма, аномалии).
       Не запускай extract ради чтения: он заново обрабатывает документ, а для
       уже обработанного агенту отвечает отказом.
       Документ из системы (договор, акт, письмо) ищи здесь: action=search с
@@ -280,16 +284,16 @@ capabilities:
       properties:
         action:
           type: string
-          description: "list | get | read | search | ingest | classify | extract | summarize | update | delete | bulk_delete | link | queue | processing_status | reprocess"
+          description: "list | get | read | search | ingest | classify | extract | summarize | update | delete | bulk_delete | link | dependencies | queue | processing_status | reprocess"
         document_id:
           type: string
-          description: "ID документа (для get, read, classify, extract, summarize, update, delete, link)"
+          description: "ID документа (для get, read, classify, extract, summarize, update, delete, link, dependencies, processing_status, reprocess)"
         query:
           type: string
-          description: "Текст поиска или фильтрации. search находит сначала документы со всеми словами, затем с частью слов"
+          description: "Текст поиска или фильтрации. search находит сначала документы со всеми словами, затем с частью слов; read с query возвращает совпадающие фрагменты внутри документа"
         filters:
           type: object
-          description: "Фильтры: status, doc_type (invoice|letter|contract|act|…), supplier_id, date_from, date_to, limit, offset. search с doc_type и без query — все документы этого типа (например, все письма)"
+          description: "Фильтры: status, doc_type (invoice|letter|contract|act|…), date_from, date_to, limit, offset, page, page_from, page_to, depth, edge_type. search с doc_type и без query — все документы этого типа"
         body:
           type: object
           description: "Дополнительные данные (для update, ingest, link)"
@@ -1022,10 +1026,32 @@ capabilities:
       properties:
         action:
           type: string
-          description: "query | search | explain | promote | promotion_list | promotion_evaluate | promotion_decide | source_propose | source_list | source_discover | source_decide | reindex | embeddings_stats | embeddings_rebuild | embeddings_rebuild_active | embeddings_index_active | prune | neighborhood | path"
+          description: "query | search | explain | find_nodes | promote | promotion_list | promotion_evaluate | promotion_decide | source_propose | source_list | source_discover | source_decide | reindex | embeddings_stats | embeddings_rebuild | embeddings_rebuild_active | embeddings_index_active | prune | neighborhood | path"
         query:
           type: string
           description: "Запрос для RAG-памяти, поиска или объяснения"
+        q:
+          type: string
+          description: "Для action=find_nodes: строка поиска по названию или canonical_key узла графа"
+        document_id:
+          type: string
+          description: "Для action=query/search: ограничить поиск конкретным документом"
+        scope:
+          type: string
+          description: "Для action=query/search: область памяти (session | project | global)"
+        node_types:
+          type: array
+          items: { type: string }
+          description: "Для action=query/search: фильтр типов узлов (document, invoice, supplier, anomaly, material, standard, …)"
+        node_type:
+          type: string
+          description: "Для action=find_nodes: тип узла графа"
+        entity_type:
+          type: string
+          description: "Для action=find_nodes: тип сущности (document, invoice, supplier, anomaly, drawing)"
+        limit:
+          type: integer
+          description: "Максимальное число результатов"
         session_id:
           type: string
           description: "Для action=query/search: ID текущей сессии, чтобы видеть только свою session-память плюс project/global"

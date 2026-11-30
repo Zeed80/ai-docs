@@ -38,7 +38,22 @@ VAULT_PREVIEW_ITEMS = 3
 # trimmer (agent_loop._trim_tool_result): web research returns "sources", and
 # when only one of the two knew a key, the list was cut by characters and the
 # model saw about one source of five.
-LIST_KEYS = ("items", "results", "rows", "hits", "data", "sources")
+LIST_KEYS = (
+    "items",
+    "results",
+    "rows",
+    "hits",
+    "data",
+    "sources",
+    "evidence_pack",
+    "graph_nodes",
+    "graph_edges",
+    "nodes",
+    "edges",
+    "links",
+    "extractions",
+    "fields",
+)
 _LIST_KEYS = LIST_KEYS
 
 
@@ -150,6 +165,6 @@ def make_vault_envelope(result: dict, vault_ref: str) -> dict:
     count = f"{total} записей" if total is not None else "Полный результат сохранён"
     envelope["_vault_note"] = (
         f"[{count}. Для отображения используй workspace.* (рекомендуется). "
-        f"Для постраничного чтения: vault action=get_page vault_ref='{vault_ref}'.]"
+        f"Для постраничного чтения: vault vault_ref='{vault_ref}' offset=0 limit=20.]"
     )
     return envelope

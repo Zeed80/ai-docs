@@ -167,6 +167,23 @@ def _trim_tool_result(content: str) -> str:
         inner = _tool_envelope_data(data)
         target = inner if inner is not None else data
         if isinstance(target, dict):
+            # Preserve structured metadata (next_offset, warning, pages_total)
+            # when trimming long document text payloads like documents.read.
+            if isinstance(target.get("text"), str) and len(target["text"]) > 2000:
+                meta = {k: v for k, v in target.items() if k != "text"}
+                meta_len = len(json.dumps(meta, ensure_ascii=False))
+                budget = max(1000, _MAX_TOOL_RESULT_CHARS - meta_len - 250)
+                trimmed_text = (
+                    target["text"][:budget]
+                    + f"\n...[truncated text from {len(target['text'])} chars; use offset/page/query]"
+                )
+                candidate = {**meta, "text": trimmed_text}
+                if inner is not None:
+                    candidate = {**data, "data": candidate}
+                out = json.dumps(candidate, ensure_ascii=False)
+                if len(out) <= _MAX_TOOL_RESULT_CHARS + 300:
+                    return out
+
             list_key = next((k for k in LIST_KEYS if isinstance(target.get(k), list)), None)
             if list_key is not None:
                 items = target.get(list_key) or []

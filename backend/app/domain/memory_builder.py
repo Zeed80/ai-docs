@@ -189,22 +189,8 @@ async def build_document_memory_async(
             db.add(edge)
             await db.flush()
             edges_created += 1
-            if edge.confidence < REVIEW_THRESHOLD:
-                db.add(
-                    GraphReviewItem(
-                        item_type="edge",
-                        status="pending",
-                        document_id=document.id,
-                        node_id=target.id,
-                        edge_id=edge.id,
-                        mention_id=mention.id,
-                        confidence=edge.confidence,
-                        reason=edge.reason,
-                        suggested_by=actor,
-                        metadata_={"method": AUTO_METHOD, "review_threshold": REVIEW_THRESHOLD},
-                    )
-                )
-                review_items_created += 1
+            # Note: routine regex mention edges (confidence=0.72) are NOT queued
+            # as pending GraphReviewItems (only conflicts create review items).
 
     conflict_edges, conflict_reviews = await _create_conflict_edges_async(
         db,
@@ -319,22 +305,7 @@ def build_document_memory_sync(
             db.add(edge)
             db.flush()
             edges_created += 1
-            if edge.confidence < REVIEW_THRESHOLD:
-                db.add(
-                    GraphReviewItem(
-                        item_type="edge",
-                        status="pending",
-                        document_id=document.id,
-                        node_id=target.id,
-                        edge_id=edge.id,
-                        mention_id=mention.id,
-                        confidence=edge.confidence,
-                        reason=edge.reason,
-                        suggested_by=actor,
-                        metadata_={"method": AUTO_METHOD, "review_threshold": REVIEW_THRESHOLD},
-                    )
-                )
-                review_items_created += 1
+            # Routine regex mention edges do not spam GraphReviewItem; only conflicts do.
 
     conflict_edges, conflict_reviews = _create_conflict_edges_sync(
         db,
@@ -976,6 +947,25 @@ async def build_supplier_invoice_memory_async(
         source_document_id=invoice.document_id,
         reason="Invoice issued by this supplier",
     )
+    if invoice.document_id is not None:
+        doc_node = (
+            await db.execute(
+                select(KnowledgeNode).where(
+                    KnowledgeNode.entity_type == "document",
+                    KnowledgeNode.entity_id == invoice.document_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if doc_node is not None:
+            await _get_or_create_business_edge_async(
+                db,
+                source_node=doc_node,
+                target_node=invoice_node,
+                edge_type="represents",
+                actor=actor,
+                source_document_id=invoice.document_id,
+                reason="Source document represents this invoice",
+            )
     await db.flush()
     return supplier_node, invoice_node
 
@@ -1044,6 +1034,23 @@ def build_supplier_invoice_memory_sync(
         source_document_id=invoice.document_id,
         reason="Invoice issued by this supplier",
     )
+    if invoice.document_id is not None:
+        doc_node = db.execute(
+            select(KnowledgeNode).where(
+                KnowledgeNode.entity_type == "document",
+                KnowledgeNode.entity_id == invoice.document_id,
+            )
+        ).scalar_one_or_none()
+        if doc_node is not None:
+            _get_or_create_business_edge_sync(
+                db,
+                source_node=doc_node,
+                target_node=invoice_node,
+                edge_type="represents",
+                actor=actor,
+                source_document_id=invoice.document_id,
+                reason="Source document represents this invoice",
+            )
     db.flush()
     return supplier_node, invoice_node
 
@@ -1316,20 +1323,54 @@ def build_chunk_context(
 
 
 def _split_chunks(text: str) -> list[str]:
+    """Structure-aware chunker: prefers page/paragraph/line boundaries over mid-word cuts."""
     cleaned = (text or "").strip()
     if not cleaned:
         return []
     if len(cleaned) <= CHUNK_SIZE:
         return [cleaned]
-    chunks = []
-    start = 0
-    while start < len(cleaned):
-        end = min(start + CHUNK_SIZE, len(cleaned))
-        chunks.append(cleaned[start:end])
-        if end >= len(cleaned):
-            break
-        start = max(end - CHUNK_OVERLAP, start + 1)
-    return chunks
+
+    # Split into natural paragraphs / pages first
+    blocks = [b.strip() for b in re.split(r"\n{2,}|\f", cleaned) if b.strip()]
+    chunks: list[str] = []
+    current = ""
+
+    for block in blocks:
+        if len(block) > CHUNK_SIZE:
+            # Flush accumulated buffer first
+            if current:
+                chunks.append(current)
+                current = ""
+            # Slice oversized block on line/sentence boundary with overlap
+            start = 0
+            while start < len(block):
+                end = min(start + CHUNK_SIZE, len(block))
+                if end < len(block):
+                    nl = block.rfind("\n", start + CHUNK_SIZE // 2, end)
+                    sp = block.rfind(" ", start + CHUNK_SIZE // 2, end)
+                    cut = nl if nl != -1 else (sp if sp != -1 else end)
+                    end = cut
+                chunks.append(block[start:end].strip())
+                if end >= len(block):
+                    break
+                start = max(end - CHUNK_OVERLAP, start + 1)
+            continue
+
+        candidate = f"{current}\n\n{block}" if current else block
+        if len(candidate) <= CHUNK_SIZE:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            # Carry a short tail overlap from the previous chunk for continuity
+            tail = current[-CHUNK_OVERLAP:].strip() if current and CHUNK_OVERLAP else ""
+            current = (
+                f"{tail}\n\n{block}" if tail and len(tail) + len(block) + 2 <= CHUNK_SIZE else block
+            )
+
+    if current:
+        chunks.append(current)
+    return [c for c in chunks if c]
 
 
 def determine_graph_build_scope(

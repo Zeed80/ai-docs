@@ -280,6 +280,7 @@ class DocumentUpdate(BaseModel):
     status: DocumentStatus | None = None
     source_channel: str | None = None
     manual_doc_type_override: bool | None = None
+    reject_reason: str | None = None
     metadata_: dict | None = Field(
         None, validation_alias=AliasChoices("metadata_", "metadata"), serialization_alias="metadata"
     )

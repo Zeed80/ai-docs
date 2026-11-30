@@ -320,6 +320,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(detail || `HTTP ${response.status}`);
   }
+  if (response.status === 204) return undefined as T;
   return response.json();
 }
 
@@ -392,10 +393,39 @@ export default function DocumentsPage() {
     } | null;
     pipeline: PipelineStatus | null;
   } | null>(null);
-  const [registryOffset, setRegistryOffset] = useState(0);
-  const REGISTRY_PAGE_SIZE = 50;
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [debouncedSourceChannel, setDebouncedSourceChannel] = useState("");
+  const loadedCountRef = useRef(0);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const REGISTRY_PAGE_SIZE = 500;
+  const MAX_REFRESH_LIMIT = 2000;
   const isAdmin = useHasRole("admin");
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Debounce text filters so typing does not fire a request per keystroke
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedSearch(search), 250);
+    return () => window.clearTimeout(t);
+  }, [search]);
+
+  useEffect(() => {
+    const t = window.setTimeout(
+      () => setDebouncedSourceChannel(sourceChannel),
+      250,
+    );
+    return () => window.clearTimeout(t);
+  }, [sourceChannel]);
+
+  // Honor ?id=<uuid> deep link (e.g. from duplicate badge)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const idParam = params.get("id");
+    if (idParam) {
+      setSelectedId(idParam);
+      setTab("registry");
+    }
+  }, []);
 
   const selectedItem = useMemo(
     () =>
@@ -411,44 +441,68 @@ export default function DocumentsPage() {
 
   const loadWorkspace = useCallback(
     async (append = false) => {
-      const offset = append ? registryOffset : 0;
-      const params = new URLSearchParams({
-        limit: String(REGISTRY_PAGE_SIZE),
-        offset: String(offset),
-      });
-      if (status) params.set("status", status);
-      if (docType) params.set("doc_type", docType);
-      if (sourceChannel.trim())
-        params.set("source_channel", sourceChannel.trim());
-      if (search.trim()) params.set("search", search.trim());
-      const data = await requestJson<WorkspaceResponse>(
-        `/api/documents/workspace?${params}`,
-      ).catch(() => null);
-      if (!data) {
-        if (!append) setWorkspace(null);
-        return;
+      if (append) setLoadingMore(true);
+      try {
+        const offset = append ? loadedCountRef.current : 0;
+        const limit = append
+          ? REGISTRY_PAGE_SIZE
+          : Math.min(
+              Math.max(REGISTRY_PAGE_SIZE, loadedCountRef.current),
+              MAX_REFRESH_LIMIT,
+            );
+        const params = new URLSearchParams({
+          limit: String(limit),
+          offset: String(offset),
+        });
+        if (status) params.set("status", status);
+        if (docType) params.set("doc_type", docType);
+        if (debouncedSourceChannel.trim())
+          params.set("source_channel", debouncedSourceChannel.trim());
+        if (debouncedSearch.trim())
+          params.set("search", debouncedSearch.trim());
+        const data = await requestJson<WorkspaceResponse>(
+          `/api/documents/workspace?${params}`,
+        ).catch(() => null);
+        if (!data) {
+          if (!append) {
+            setWorkspace(null);
+            loadedCountRef.current = 0;
+          }
+          return;
+        }
+        if (append) {
+          setWorkspace((prev) => {
+            if (!prev) {
+              loadedCountRef.current = data.items.length;
+              return data;
+            }
+            const seen = new Set(prev.items.map((i) => i.document.id));
+            const uniqueNew = data.items.filter(
+              (i) => !seen.has(i.document.id),
+            );
+            const merged = [...prev.items, ...uniqueNew];
+            loadedCountRef.current = merged.length;
+            return { ...data, items: merged };
+          });
+        } else {
+          loadedCountRef.current = data.items.length;
+          setWorkspace(data);
+        }
+        setLastRefreshedAt(new Date());
+        setSelectedId((current) => current ?? data.items[0]?.document.id ?? null);
+      } finally {
+        if (append) setLoadingMore(false);
       }
-      if (append) {
-        setWorkspace((prev) =>
-          prev ? { ...data, items: [...prev.items, ...data.items] } : data,
-        );
-        setRegistryOffset(offset + data.items.length);
-      } else {
-        setWorkspace(data);
-        setRegistryOffset(data.items.length);
-      }
-      setLastRefreshedAt(new Date());
-      setSelectedId((current) => current ?? data.items[0]?.document.id ?? null);
     },
-    [
-      docType,
-      search,
-      sourceChannel,
-      status,
-      registryOffset,
-      REGISTRY_PAGE_SIZE,
-    ],
+    [docType, debouncedSearch, debouncedSourceChannel, status],
   );
+
+  // Reset pagination & selection when filters change
+  useEffect(() => {
+    loadedCountRef.current = 0;
+    setSelectAllMatching(false);
+    setSelectedIds(new Set());
+  }, [docType, debouncedSearch, debouncedSourceChannel, status]);
 
   const loadSummary = useCallback(async (id: string | null) => {
     if (!id) {
@@ -608,15 +662,24 @@ export default function DocumentsPage() {
       if (uploadZone && uploadZone.contains(e.target as Node)) return;
       if (e.dataTransfer?.files?.length) addFilesToQueue(e.dataTransfer.files);
     };
+    const onPaste = (e: ClipboardEvent) => {
+      const files = e.clipboardData?.files;
+      if (files && files.length > 0) {
+        setTab("upload");
+        addFilesToQueue(files);
+      }
+    };
     document.addEventListener("dragenter", onDragEnter);
     document.addEventListener("dragleave", onDragLeave);
     document.addEventListener("dragover", onDragOver);
     document.addEventListener("drop", onDrop);
+    document.addEventListener("paste", onPaste);
     return () => {
       document.removeEventListener("dragenter", onDragEnter);
       document.removeEventListener("dragleave", onDragLeave);
       document.removeEventListener("dragover", onDragOver);
       document.removeEventListener("drop", onDrop);
+      document.removeEventListener("paste", onPaste);
     };
     // addFilesToQueue and setDragging are stable — defined in render scope
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -681,7 +744,9 @@ export default function DocumentsPage() {
   }
 
   function removeFromQueue(id: string) {
-    setPendingFiles((prev) => prev.filter((f) => f.id !== id));
+    setPendingFiles((prev) =>
+      prev.filter((f) => !(f.id === id && f.status !== "uploading")),
+    );
   }
 
   function setQueueFileType(id: string, type: string) {
@@ -692,8 +757,17 @@ export default function DocumentsPage() {
 
   function clearDoneFromQueue() {
     setPendingFiles((prev) =>
-      prev.filter((f) => f.status === "pending" || f.status === "error"),
+      prev.filter(
+        (f) =>
+          f.status === "pending" ||
+          f.status === "uploading" ||
+          f.status === "error",
+      ),
     );
+  }
+
+  function clearAllQueue() {
+    setPendingFiles((prev) => prev.filter((f) => f.status === "uploading"));
   }
 
   /** Upload a single file entry using XHR (for upload progress tracking). */
@@ -762,8 +836,9 @@ export default function DocumentsPage() {
     });
   }
 
-  async function uploadPendingFiles() {
-    const toUpload = pendingFiles.filter((f) => f.status === "pending");
+  async function uploadPendingFiles(explicitEntries?: PendingFile[]) {
+    const toUpload =
+      explicitEntries ?? pendingFiles.filter((f) => f.status === "pending");
     if (!toUpload.length) return;
     setUploading(true);
     setMessage(null);
@@ -914,35 +989,50 @@ export default function DocumentsPage() {
 
   /** Retry uploading a single failed file — reset to pending, then trigger upload. */
   function retryFile(id: string) {
+    const target = pendingFiles.find((f) => f.id === id && f.status === "error");
+    if (!target) return;
+    const resetEntry: PendingFile = {
+      ...target,
+      status: "pending",
+      detail: undefined,
+      progress: undefined,
+    };
     setPendingFiles((prev) =>
-      prev.map((f) =>
-        f.id === id && f.status === "error"
-          ? { ...f, status: "pending", detail: undefined, progress: undefined }
-          : f,
-      ),
+      prev.map((f) => (f.id === id ? resetEntry : f)),
     );
-    // uploadPendingFiles reads pendingFiles state; defer so the state update above lands first
-    setTimeout(() => void uploadPendingFiles(), 0);
+    void uploadPendingFiles([resetEntry]);
   }
 
-  async function runAction(
+  async function runAction<T = unknown>(
     action: string,
-    fn: () => Promise<unknown>,
-    onSuccess?: () => void,
+    fn: () => Promise<T>,
+    options?: {
+      onSuccess?: (result: T) => void;
+      successMessage?: (result: T) => string;
+      skipSummaryRefresh?: boolean;
+    },
   ) {
     setBusyAction(action);
     setMessage(null);
+    let succeeded = false;
     try {
-      await fn();
+      const result = await fn();
+      succeeded = true;
       setMessageType("success");
-      setMessage("Команда выполнена");
-      onSuccess?.();
+      setMessage(
+        options?.successMessage?.(result) ?? "Команда выполнена",
+      );
+      options?.onSuccess?.(result);
     } catch (error) {
       setMessageType("error");
       setMessage(error instanceof Error ? error.message : "Ошибка выполнения");
     } finally {
       setBusyAction(null);
-      await refreshSelected();
+      if (succeeded && options?.skipSummaryRefresh) {
+        await loadWorkspace();
+      } else {
+        await refreshSelected();
+      }
     }
   }
 
@@ -962,25 +1052,33 @@ export default function DocumentsPage() {
     body: Record<string, unknown> = {},
   ) {
     if (!selectedIdsArray.length) return;
+    const isDelete = path === "bulk-delete";
     // Require explicit confirmation for destructive bulk operations
-    if (path === "bulk-delete") {
+    if (isDelete) {
       const ok = confirm(
         `Удалить ${selectedIdsArray.length} документ(ов) и все связанные записи? Это действие необратимо.`,
       );
       if (!ok) return;
     }
-    await runAction(
+    await runAction<{ deleted?: number; missing?: number }>(
       action,
       () =>
         requestJson(`/api/documents/${path}`, {
-          method: path === "bulk-delete" ? "DELETE" : "POST",
+          method: isDelete ? "DELETE" : "POST",
           body: JSON.stringify({ document_ids: selectedIdsArray, ...body }),
         }),
-      // On success: clear stale selection so deleted IDs don't linger in state
-      path === "bulk-delete"
-        ? () => {
-            setSelectedIds(new Set());
-            setSelectedId(null);
+      isDelete
+        ? {
+            skipSummaryRefresh: true,
+            successMessage: (res) =>
+              `Удалено документов: ${res?.deleted ?? selectedIdsArray.length}`,
+            onSuccess: () => {
+              setSelectAllMatching(false);
+              setSelectedIds(new Set());
+              setSelectedId(null);
+              setSummary(null);
+              setDependencies(null);
+            },
           }
         : undefined,
     );
@@ -991,15 +1089,26 @@ export default function DocumentsPage() {
     if (!confirm("Удалить документ и все связанные записи из баз данных?"))
       return;
     const deletingId = selected.id;
-    await runAction("delete", () =>
-      requestJson(`/api/documents/${deletingId}`, { method: "DELETE" }),
+    const deletingName = selected.file_name;
+    await runAction(
+      "delete",
+      () => requestJson(`/api/documents/${deletingId}`, { method: "DELETE" }),
+      {
+        skipSummaryRefresh: true,
+        successMessage: () => `Документ «${deletingName}» удалён`,
+        onSuccess: () => {
+          setSelectAllMatching(false);
+          setSelectedIds((prev) => {
+            const next = new Set(prev);
+            next.delete(deletingId);
+            return next;
+          });
+          setSelectedId(null);
+          setSummary(null);
+          setDependencies(null);
+        },
+      },
     );
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      next.delete(deletingId);
-      return next;
-    });
-    setSelectedId(null);
   }
 
   async function createLink() {
@@ -1024,7 +1133,7 @@ export default function DocumentsPage() {
   async function deleteLink(linkId: string) {
     if (!selected) return;
     await runAction("unlink", () =>
-      mutFetch(`${API}/api/documents/${selected.id}/links/${linkId}`, {
+      requestJson(`/api/documents/${selected.id}/links/${linkId}`, {
         method: "DELETE",
       }),
     );
@@ -1177,8 +1286,9 @@ export default function DocumentsPage() {
               onAddFiles={addFilesToQueue}
               onRemoveFile={removeFromQueue}
               onSetFileType={setQueueFileType}
-              onUpload={uploadPendingFiles}
+              onUpload={() => void uploadPendingFiles()}
               onClearDone={clearDoneFromQueue}
+              onClearAll={clearAllQueue}
               onRetryFile={retryFile}
             />
           )}
@@ -1191,6 +1301,7 @@ export default function DocumentsPage() {
               selectedIds={selectedIds}
               selectAllMatching={selectAllMatching}
               busyAction={busyAction}
+              loadingMore={loadingMore}
               onSelect={setSelectedId}
               onToggle={toggleSelection}
               onToggleAll={toggleAll}
@@ -1462,6 +1573,7 @@ function UploadPanel({
   onSetFileType,
   onUpload,
   onClearDone,
+  onClearAll,
   onRetryFile,
 }: {
   dragging: boolean;
@@ -1485,6 +1597,7 @@ function UploadPanel({
   onSetFileType: (id: string, type: string) => void;
   onUpload: () => void;
   onClearDone: () => void;
+  onClearAll: () => void;
   onRetryFile: (id: string) => void;
 }) {
   const pendingCount = pendingFiles.filter(
@@ -1506,7 +1619,7 @@ function UploadPanel({
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".pdf,.dwg,.dxf,.svg,.png,.jpg,.jpeg,.tiff,.tif,.bmp,.webp,.gif,.docx,.doc,.odt,.xlsx,.xls,.xlsm,.csv,.json,.xml,.txt,.md,.eml,.msg,.step,.stp,.iges,.igs"
+        accept=".pdf,.zip,.dwg,.dxf,.svg,.png,.jpg,.jpeg,.tiff,.tif,.bmp,.webp,.gif,.docx,.doc,.odt,.xlsx,.xls,.xlsm,.csv,.json,.xml,.txt,.md,.eml,.msg,.step,.stp,.iges,.igs"
         className="hidden"
         onChange={(event) => {
           if (event.target.files) onAddFiles(event.target.files);
@@ -1544,14 +1657,14 @@ function UploadPanel({
           }`}
         >
           <div className="text-sm font-semibold text-slate-300">
-            {uploading ? "Идёт загрузка…" : "Перетащите или выберите файлы"}
+            {uploading ? "Идёт загрузка…" : "Перетащите, выберите файлы или вставьте (Ctrl+V)"}
           </div>
           {pendingFiles.length === 0 && (
             <div className="mt-1.5 max-w-lg text-xs text-slate-400">
-              PDF, DWG, DXF, SVG, PNG/JPG, DOCX, XLSX, TXT, STEP, XML, CSV
+              PDF, ZIP-архивы, DWG, DXF, SVG, PNG/JPG, DOCX/DOC/ODT, XLSX/XLS, EML/MSG, TXT, STEP
               <br />
               <span className="text-blue-500">
-                DWG/DXF → автоматически запускается анализ чертежа
+                ZIP распаковывается автоматически · DWG/DXF → анализ чертежа
               </span>
             </div>
           )}
@@ -1574,14 +1687,24 @@ function UploadPanel({
                 )}
                 {duplicateCount > 0 && `, ${duplicateCount} дублей`}
               </span>
-              {doneCount > 0 && (
-                <button
-                  onClick={onClearDone}
-                  className="text-xs text-slate-400 hover:text-slate-300"
-                >
-                  Очистить завершённые
-                </button>
-              )}
+              <div className="flex items-center gap-3">
+                {doneCount > 0 && (
+                  <button
+                    onClick={onClearDone}
+                    className="text-xs text-slate-400 hover:text-slate-300"
+                  >
+                    Очистить завершённые
+                  </button>
+                )}
+                {pendingFiles.some((f) => f.status !== "uploading") && (
+                  <button
+                    onClick={onClearAll}
+                    className="text-xs text-red-400/80 hover:text-red-300"
+                  >
+                    Очистить очередь
+                  </button>
+                )}
+              </div>
             </div>
             <div className="max-h-[340px] divide-y divide-slate-800 overflow-y-auto">
               {pendingFiles.map((pf) => {
@@ -1722,7 +1845,7 @@ function UploadPanel({
                           ↺
                         </button>
                       )}
-                      {pf.status === "pending" && (
+                      {pf.status !== "uploading" && (
                         <button
                           onClick={() => onRemoveFile(pf.id)}
                           className="text-slate-400 hover:text-red-400"
@@ -1866,6 +1989,7 @@ function RegistryPanel({
   selectedIds,
   selectAllMatching,
   busyAction,
+  loadingMore,
   onSelect,
   onToggle,
   onToggleAll,
@@ -1880,6 +2004,7 @@ function RegistryPanel({
   selectedIds: Set<string>;
   selectAllMatching: boolean;
   busyAction: string | null;
+  loadingMore: boolean;
   onSelect: (id: string) => void;
   onToggle: (id: string, checked: boolean) => void;
   onToggleAll: (checked: boolean) => void;
@@ -1912,7 +2037,11 @@ function RegistryPanel({
             disabled={!selectedIds.size || Boolean(busyAction)}
             className="rounded-md bg-red-950 px-3 py-1.5 text-xs text-red-200 hover:bg-red-900 disabled:opacity-50"
           >
-            Удалить
+            {busyAction === "bulk-delete"
+              ? "Удаление…"
+              : selectedIds.size > 0
+                ? `Удалить (${selectedIds.size})`
+                : "Удалить"}
           </button>
         </div>
       </div>
@@ -1959,9 +2088,12 @@ function RegistryPanel({
         <div className="border-t border-slate-800 px-3 py-3 text-center">
           <button
             onClick={onLoadMore}
-            className="rounded-md bg-slate-800 px-4 py-1.5 text-xs text-slate-300 hover:bg-slate-700"
+            disabled={loadingMore}
+            className="rounded-md bg-slate-800 px-4 py-1.5 text-xs text-slate-300 hover:bg-slate-700 disabled:opacity-50"
           >
-            Загрузить ещё ({total - items.length} документов)
+            {loadingMore
+              ? "Загружаю…"
+              : `Загрузить ещё (${total - items.length} документов)`}
           </button>
         </div>
       )}
@@ -2155,8 +2287,11 @@ function DocumentTable({
   onToggle: (id: string, checked: boolean) => void;
   onToggleAll: (checked: boolean) => void;
 }) {
-  const allChecked = items.length > 0 && selectedIds.size === items.length;
-  const indeterminate = selectedIds.size > 0 && selectedIds.size < items.length;
+  const checkedOnPage = items.filter((i) =>
+    selectedIds.has(i.document.id),
+  ).length;
+  const allChecked = items.length > 0 && checkedOnPage === items.length;
+  const indeterminate = checkedOnPage > 0 && checkedOnPage < items.length;
 
   return (
     <div className="overflow-x-auto">

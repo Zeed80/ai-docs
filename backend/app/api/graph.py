@@ -86,6 +86,43 @@ async def create_node(
     return node
 
 
+@router.get("/nodes", response_model=list[KnowledgeNodeOut])
+async def find_nodes(
+    q: str | None = Query(None, description="Поиск по названию или canonical_key узла"),
+    node_type: str | None = Query(None),
+    entity_type: str | None = Query(None),
+    entity_id: uuid.UUID | None = Query(None),
+    limit: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+    user: UserInfo = Depends(get_effective_user),
+):
+    """Skill: graph.find_nodes — Resolve entity/name to KnowledgeNode IDs for neighborhood/path."""
+    stmt = select(KnowledgeNode)
+    if node_type:
+        stmt = stmt.where(KnowledgeNode.node_type == node_type)
+    if entity_type:
+        stmt = stmt.where(KnowledgeNode.entity_type == entity_type)
+    if entity_id:
+        stmt = stmt.where(KnowledgeNode.entity_id == entity_id)
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        stmt = stmt.where(
+            KnowledgeNode.title.ilike(pattern)
+            | KnowledgeNode.canonical_key.ilike(pattern)
+            | KnowledgeNode.summary.ilike(pattern)
+        )
+    stmt = stmt.order_by(KnowledgeNode.updated_at.desc()).limit(limit * 3)
+    rows = (await db.execute(stmt)).scalars().all()
+    access = GraphAccess(db, user)
+    visible: list[KnowledgeNode] = []
+    for node in rows:
+        if await access.node_visible(node):
+            visible.append(node)
+            if len(visible) >= limit:
+                break
+    return visible
+
+
 @router.get("/nodes/{node_id}", response_model=KnowledgeNodeOut)
 async def get_node(
     node_id: uuid.UUID,

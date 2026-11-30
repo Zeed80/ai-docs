@@ -67,6 +67,20 @@ _DEFAULT_CONFIG = {
     # so high-confidence documents are approved with no human action (minimal
     # intervention). A per-upload ``auto_verify`` flag overrides this default.
     "auto_verify_enabled": True,
+    # Per-doc-type auto-approval toggles (non-invoice docs auto-approve when
+    # classification confidence >= auto_approve_generic_confidence_threshold).
+    "auto_approve_doc_types": {
+        "invoice": True,
+        "letter": True,
+        "contract": True,
+        "act": True,
+        "waybill": True,
+        "commercial_offer": True,
+        "other": False,
+    },
+    "auto_approve_generic_confidence_threshold": 0.75,
+    # Operator-chosen field names that should never block auto-approval.
+    "auto_approve_ignored_fields": [],
     "turboquant_enabled": False,
     "turboquant_kv_cache_dtype": "turboquant_k8v4",
     "turboquant_max_model_len": 131072,
@@ -257,6 +271,7 @@ def _with_cad_upscale(cfg: dict) -> dict:
     в ответе — что реально применится (с умолчаниями окружения) и пределы.
     """
     from app.ai.cad_recognize.sheet_upscale import LIMITS, upscale_options
+    from app.ai.confidence import get_field_importance_schema
 
     options = upscale_options(
         {},
@@ -266,6 +281,7 @@ def _with_cad_upscale(cfg: dict) -> dict:
     )
     return {
         **cfg,
+        "field_importance": get_field_importance_schema(cfg.get("auto_approve_ignored_fields")),
         "cad_upscale": {
             **options.as_event(),
             "env_enabled": settings.cad_auto_upscale,
@@ -352,6 +368,9 @@ class ConfigUpdate(BaseModel):
     model_ocr_fallback: str | None = None
     auto_approve_confidence_threshold: float | None = None
     auto_verify_enabled: bool | None = None
+    auto_approve_doc_types: dict[str, bool] | None = None
+    auto_approve_generic_confidence_threshold: float | None = Field(default=None, ge=0.5, le=0.99)
+    auto_approve_ignored_fields: list[str] | None = None
     turboquant_enabled: bool | None = None
     turboquant_kv_cache_dtype: str | None = None
     turboquant_max_model_len: int | None = None

@@ -23,9 +23,13 @@ logger = structlog.get_logger()
 # Extension groups (lowercase, with leading dot).
 TEXT_EXTENSIONS = {".txt", ".md", ".csv", ".json", ".xml", ".log"}
 DOCX_EXTENSIONS = {".docx"}
+DOC_EXTENSIONS = {".doc"}
+ODT_EXTENSIONS = {".odt"}
 XLSX_EXTENSIONS = {".xlsx", ".xlsm"}
+XLS_EXTENSIONS = {".xls"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".gif"}
 EMAIL_EXTENSIONS = {".eml"}
+MSG_EXTENSIONS = {".msg"}
 STEP_EXTENSIONS = {".step", ".stp"}
 PDF_EXTENSIONS = {".pdf"}
 DXF_EXTENSIONS = {".dxf"}
@@ -85,12 +89,20 @@ def parse_document(
     # Office documents.
     if ext in DOCX_EXTENSIONS or "wordprocessingml" in mime:
         return _parse_docx(content)
+    if ext in DOC_EXTENSIONS or mime == "application/msword":
+        return _parse_doc(content)
+    if ext in ODT_EXTENSIONS or "opendocument.text" in mime:
+        return _parse_odt(content)
     if ext in XLSX_EXTENSIONS or "spreadsheetml" in mime:
         return _parse_xlsx(content)
+    if ext in XLS_EXTENSIONS or mime == "application/vnd.ms-excel":
+        return _parse_xls(content)
 
     # Email.
     if ext in EMAIL_EXTENSIONS or mime == "message/rfc822":
         return _parse_eml(content)
+    if ext in MSG_EXTENSIONS or "ms-outlook" in mime:
+        return _parse_msg(content)
 
     # CAD.
     if ext in DXF_EXTENSIONS:
@@ -433,3 +445,134 @@ def _step_entity_counts(content: str) -> dict[str, int]:
             continue
         counts[entity_name] = counts.get(entity_name, 0) + 1
     return counts
+
+
+def _parse_xls(content: bytes) -> ParsedDocument:
+    """Parse legacy .xls binary Excel workbooks via xlrd."""
+    try:
+        import xlrd
+
+        wb = xlrd.open_workbook(file_contents=content)
+        parts: list[str] = []
+        for sheet in wb.sheets():
+            rows_txt: list[str] = []
+            for r in range(sheet.nrows):
+                vals = [str(sheet.cell_value(r, c)).strip() for c in range(sheet.ncols)]
+                if any(vals):
+                    rows_txt.append(" | ".join(vals))
+            if rows_txt:
+                parts.append(f"=== Лист: {sheet.name} ===\n" + "\n".join(rows_txt))
+        return ParsedDocument(text="\n\n".join(parts), parser_name="xlrd")
+    except Exception as exc:
+        logger.warning("xls_parse_failed", error=str(exc))
+        return ParsedDocument(parser_name="xls_failed")
+
+
+def _parse_odt(content: bytes) -> ParsedDocument:
+    """Parse OpenDocument Text (.odt) natively via zipfile + ElementTree."""
+    try:
+        import xml.etree.ElementTree as ET
+        import zipfile
+
+        with zipfile.ZipFile(io.BytesIO(content)) as zf:
+            xml_bytes = zf.read("content.xml")
+        root = ET.fromstring(xml_bytes)
+        paragraphs: list[str] = []
+        for elem in root.iter():
+            tag = elem.tag.rsplit("}", 1)[-1]
+            if tag in ("p", "h"):
+                line = "".join(elem.itertext()).strip()
+                if line:
+                    paragraphs.append(line)
+        return ParsedDocument(text="\n".join(paragraphs), parser_name="odt_xml")
+    except Exception as exc:
+        logger.warning("odt_parse_failed", error=str(exc))
+        return ParsedDocument(parser_name="odt_failed")
+
+
+def _parse_doc(content: bytes) -> ParsedDocument:
+    """Parse legacy Word (.doc) via antiword / catdoc / LibreOffice headless."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="doc_parse_") as tmpdir:
+            src = Path(tmpdir) / "input.doc"
+            src.write_bytes(content)
+
+            for tool, args in (
+                ("antiword", ["antiword", "-m", "UTF-8.txt", str(src)]),
+                ("catdoc", ["catdoc", "-d", "utf-8", str(src)]),
+            ):
+                if shutil.which(tool):
+                    proc = subprocess.run(args, capture_output=True, timeout=30)
+                    if proc.returncode == 0 and proc.stdout.strip():
+                        return ParsedDocument(
+                            text=proc.stdout.decode("utf-8", errors="replace").strip(),
+                            parser_name=tool,
+                        )
+
+            soffice = shutil.which("soffice") or shutil.which("libreoffice")
+            if soffice:
+                proc = subprocess.run(
+                    [
+                        soffice,
+                        "--headless",
+                        "--convert-to",
+                        "txt:Text",
+                        "--outdir",
+                        tmpdir,
+                        str(src),
+                    ],
+                    capture_output=True,
+                    timeout=60,
+                )
+                txt_path = Path(tmpdir) / "input.txt"
+                if proc.returncode == 0 and txt_path.exists():
+                    return ParsedDocument(
+                        text=txt_path.read_text(encoding="utf-8", errors="replace").strip(),
+                        parser_name="libreoffice_doc",
+                    )
+    except Exception as exc:
+        logger.warning("doc_parse_failed", error=str(exc))
+    return ParsedDocument(parser_name="doc_failed")
+
+
+def _parse_msg(content: bytes) -> ParsedDocument:
+    """Parse Outlook .msg (OLE2) natively via olefile."""
+    try:
+        import olefile
+
+        with olefile.OleFileIO(io.BytesIO(content)) as ole:
+
+            def _read_stream(prefix: str) -> str:
+                # 001F = UTF-16LE Unicode, 001E = ANSI/CP1251
+                for suffix, enc in (("001F", "utf-16-le"), ("001E", "cp1251")):
+                    name = f"__substg1.0_{prefix}{suffix}"
+                    if ole.exists(name):
+                        raw = ole.openstream(name).read()
+                        return raw.decode(enc, errors="replace").replace("\x00", "").strip()
+                return ""
+
+            subject = _read_stream("0037")
+            sender = _read_stream("0C1A") or _read_stream("0C1F")
+            to = _read_stream("0E04")
+            body = _read_stream("1000")
+            parts: list[str] = []
+            if subject:
+                parts.append(f"Тема: {subject}")
+            if sender:
+                parts.append(f"От: {sender}")
+            if to:
+                parts.append(f"Кому: {to}")
+            if body:
+                parts.append(body)
+            return ParsedDocument(
+                text="\n\n".join(parts).strip(),
+                parser_name="olefile_msg",
+                meta={"subject": subject, "sender": sender, "to": to},
+            )
+    except Exception as exc:
+        logger.warning("msg_parse_failed", error=str(exc))
+        return ParsedDocument(parser_name="msg_failed")

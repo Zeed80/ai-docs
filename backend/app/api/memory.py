@@ -1675,6 +1675,7 @@ async def explain_memory(
         nodes_by_id=nodes_by_id,
         edges_by_id=edges_by_id,
         evidence_by_id=evidence_by_id,
+        current_user=user,
     )
 
     return MemoryExplainResponse(
@@ -2077,7 +2078,11 @@ async def _collect_graph_context(
     nodes_by_id: dict,
     edges_by_id: dict,
     evidence_by_id: dict,
+    current_user: UserInfo | None = None,
 ) -> None:
+    from app.domain.graph_access import GraphAccess
+
+    access = GraphAccess(db, current_user) if current_user is not None else None
     frontier = set(node_frontier)
     seen = set(node_frontier)
     for _ in range(depth):
@@ -2089,23 +2094,42 @@ async def _collect_graph_context(
                 | (KnowledgeEdge.target_node_id.in_(frontier))
             )
         )
+        candidate_edges = edge_result.scalars().all()
+        candidate_node_ids = {
+            nid
+            for edge in candidate_edges
+            for nid in (edge.source_node_id, edge.target_node_id)
+            if nid not in nodes_by_id
+        }
+        fetched_nodes: dict = {}
+        if candidate_node_ids:
+            nodes_result = await db.execute(
+                select(KnowledgeNode).where(KnowledgeNode.id.in_(candidate_node_ids))
+            )
+            for node in nodes_result.scalars().all():
+                if access is None or await access.node_visible(node):
+                    fetched_nodes[node.id] = node
+
         next_frontier = set()
-        for edge in edge_result.scalars().all():
+        for edge in candidate_edges:
+            if access is not None and not await access.edge_visible(edge):
+                continue
+            src_ok = edge.source_node_id in nodes_by_id or edge.source_node_id in fetched_nodes
+            dst_ok = edge.target_node_id in nodes_by_id or edge.target_node_id in fetched_nodes
+            if not (src_ok and dst_ok):
+                continue
             edges_by_id[edge.id] = edge
             for node_id in (edge.source_node_id, edge.target_node_id):
+                if node_id in fetched_nodes:
+                    nodes_by_id[node_id] = fetched_nodes[node_id]
                 if node_id not in seen:
                     next_frontier.add(node_id)
                     seen.add(node_id)
             if edge.evidence_span_id and edge.evidence_span_id not in evidence_by_id:
                 evidence = await db.get(EvidenceSpan, edge.evidence_span_id)
                 if evidence:
-                    evidence_by_id[evidence.id] = EvidenceSpanOut.model_validate(evidence)
-        if next_frontier:
-            nodes_result = await db.execute(
-                select(KnowledgeNode).where(KnowledgeNode.id.in_(next_frontier))
-            )
-            for node in nodes_result.scalars().all():
-                nodes_by_id[node.id] = node
+                    if access is None or await access.document_visible(evidence.document_id):
+                        evidence_by_id[evidence.id] = EvidenceSpanOut.model_validate(evidence)
         frontier = next_frontier
 
 

@@ -297,6 +297,7 @@ export default function ReviewPage() {
     try {
       await docsApi.update(documentId, {
         status: "rejected",
+        reject_reason: reason || undefined,
       } as Partial<Document>);
       showToast(`Отклонён. Серия: ${streak.streakCount + 1}`);
       goToNext();
@@ -348,8 +349,15 @@ export default function ReviewPage() {
     try {
       const task = await extractionApi.extract(documentId);
       showToast(
-        `Переизвлечение запущено (task: ${task.task_id.slice(0, 8)}...)`,
+        `Переизвлечение запущено (task: ${task.task_id.slice(0, 8)}...) — обновим автоматически`,
       );
+      // Poll briefly for updated extraction so user doesn't have to reload manually
+      let attempts = 0;
+      const poll = window.setInterval(async () => {
+        attempts += 1;
+        await fetchDoc();
+        if (attempts >= 12) window.clearInterval(poll);
+      }, 3000);
     } catch {
       showToast("Ошибка запуска переизвлечения");
     } finally {
@@ -656,30 +664,68 @@ export default function ReviewPage() {
         </div>
       )}
 
-      {/* Low-confidence significant fields — why this doc needs review */}
+      {/* Why this document needs review — transparent summary + Ask Sveta */}
       {(() => {
-        const low = (doc.metadata?.low_confidence_significant ?? []) as Array<{
+        const meta = (doc.metadata ?? {}) as Record<string, unknown>;
+        const low = (meta.low_confidence_significant ?? []) as Array<{
           field: string;
           confidence?: number;
         }>;
-        if (!Array.isArray(low) || low.length === 0) return null;
+        const reason = typeof meta.auto_verify_reason === "string" ? meta.auto_verify_reason : null;
+        const threshold =
+          typeof meta.auto_approve_threshold === "number"
+            ? Math.round(meta.auto_approve_threshold * 100)
+            : null;
+        const reasonLabels: Record<string, string> = {
+          mandatory_fields_missing: "Не найдены обязательные поля (номер или дата)",
+          checksum_validation_failed: "Ошибка контрольной суммы реквизитов (ИНН / БИК / счёт)",
+          significant_fields_low_confidence: "Уверенность по значимым полям ниже порога",
+          verify_model_disagreement: "Расхождение со сверяющей моделью",
+          verify_model_unavailable: "Сверяющая модель не ответила",
+          auto_approve_disabled_for_type: "Автоутверждение отключено для этого типа документа",
+          low_classification_confidence: "Низкая уверенность классификации типа документа",
+        };
+        if ((!Array.isArray(low) || low.length === 0) && (!reason || reason === "auto_approved")) {
+          return null;
+        }
         return (
-          <div className="px-4 py-2 bg-amber-950/40 border-b border-amber-800 text-sm text-amber-200">
-            <strong>Проверьте значимые поля (низкая уверенность):</strong>{" "}
-            {low.map((f, i) => (
-              <button
-                key={f.field}
-                onClick={() => setActiveField(f.field)}
-                className="underline decoration-dotted hover:text-amber-100"
-                title="Перейти к полю"
-              >
-                {f.field}
-                {f.confidence != null
-                  ? ` (${Math.round(f.confidence * 100)}%)`
-                  : ""}
-                {i < low.length - 1 ? ", " : ""}
-              </button>
-            ))}
+          <div className="px-4 py-2 bg-amber-950/40 border-b border-amber-800 text-sm text-amber-200 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <strong>Почему на проверке:</strong>{" "}
+              {reason && <span>{reasonLabels[reason] ?? reason}</span>}
+              {threshold != null && <span className="text-amber-300/80"> (порог {threshold}%)</span>}
+              {Array.isArray(low) && low.length > 0 && (
+                <span>
+                  {" · "}
+                  {low.map((f, i) => (
+                    <button
+                      key={f.field}
+                      onClick={() => setActiveField(f.field)}
+                      className="underline decoration-dotted hover:text-amber-100"
+                      title="Перейти к полю"
+                    >
+                      {f.field}
+                      {f.confidence != null ? ` (${Math.round(f.confidence * 100)}%)` : ""}
+                      {i < low.length - 1 ? ", " : ""}
+                    </button>
+                  ))}
+                </span>
+              )}
+            </div>
+            <button
+              onClick={() =>
+                window.dispatchEvent(
+                  new CustomEvent("aidocs:ask", {
+                    detail: {
+                      text: `Проверь документ @документ:${doc.id} (${doc.file_name}): почему он попал на проверку и есть ли расхождения?`,
+                    },
+                  }),
+                )
+              }
+              className="px-2.5 py-1 text-xs bg-indigo-600 text-white rounded hover:bg-indigo-500 shrink-0"
+            >
+              Спросить Свету
+            </button>
           </div>
         );
       })()}

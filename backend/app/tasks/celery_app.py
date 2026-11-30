@@ -45,6 +45,7 @@ celery_app.conf.update(
         # time and pipeline steps never overlap on the GPU. These specific
         # entries MUST precede the "app.tasks.extraction.*" glob below — Celery
         # returns the first matching route in insertion order.
+        "app.tasks.extraction.process_document": {"queue": "gpu"},
         "app.tasks.extraction.classify_document": {"queue": "gpu"},
         "app.tasks.extraction.extract_invoice": {"queue": "gpu"},
         "app.tasks.extraction.extract_generic_fields": {"queue": "gpu"},

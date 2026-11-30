@@ -21,6 +21,73 @@ _FAILED = 0.25  # checksum / arithmetic failed → almost certainly wrong
 _UNVERIFIABLE_DEFAULT = 0.95
 
 _AMOUNT_FIELDS = {"subtotal", "tax_amount", "total_amount"}
+_MANDATORY_TOP_FIELDS = {"invoice_number", "invoice_date", "total_amount"}
+
+
+FIELD_IMPORTANCE_DEFAULTS: dict[str, dict[str, list[str]]] = {
+    "invoice": {
+        "required": ["invoice_number", "invoice_date", "total_amount"],
+        "checked_if_present": [
+            "subtotal",
+            "tax_amount",
+            "supplier.inn",
+            "supplier.bank_bik",
+            "supplier.bank_account",
+            "supplier.corr_account",
+            "lines",
+        ],
+        "optional": [
+            "currency",
+            "due_date",
+            "validity_date",
+            "payment_id",
+            "special_marks",
+            "supplier.name",
+            "supplier.kpp",
+            "supplier.address",
+            "supplier.phone",
+            "supplier.email",
+            "supplier.bank_name",
+            "buyer.name",
+            "buyer.inn",
+            "buyer.kpp",
+            "buyer.address",
+        ],
+    },
+    "contract": {
+        "required": ["contract_number"],
+        "checked_if_present": ["contract_date", "counterparty", "total_amount"],
+        "optional": ["valid_until", "subject", "payment_terms", "notes"],
+    },
+    "act": {
+        "required": ["act_number"],
+        "checked_if_present": ["act_date", "counterparty", "total_amount"],
+        "optional": ["contract_ref", "period", "notes"],
+    },
+    "waybill": {
+        "required": ["waybill_number"],
+        "checked_if_present": ["waybill_date", "supplier", "total_amount"],
+        "optional": ["buyer", "carrier", "notes"],
+    },
+    "letter": {
+        "required": [],
+        "checked_if_present": ["subject", "sender"],
+        "optional": ["date", "number", "recipient", "deadline", "summary"],
+    },
+    "commercial_offer": {
+        "required": [],
+        "checked_if_present": ["supplier", "total_amount"],
+        "optional": ["offer_number", "offer_date", "valid_until", "currency", "delivery_terms"],
+    },
+}
+
+
+def get_field_importance_schema(ignored_fields: list[str] | set[str] | None = None) -> dict:
+    """Return per-doc-type field importance tiers plus currently ignored fields."""
+    return {
+        "doc_types": FIELD_IMPORTANCE_DEFAULTS,
+        "ignored_fields": sorted(set(ignored_fields or [])),
+    }
 
 
 @dataclass
@@ -66,14 +133,18 @@ def compute_field_confidences(
         value = extracted.get(field_name)
 
         if value is None:
-            results.append(
-                FieldConfidence(
-                    field_name=field_name,
-                    value=None,
-                    confidence=0.0,
-                    reason=ConfidenceReason.missing_field,
+            # Only mandatory fields emit a 0%-confidence missing_field marker.
+            # Optional fields (due_date, validity_date, payment_id, special_marks,
+            # subtotal/tax when absent) must not appear as failed 0% fields.
+            if field_name in _MANDATORY_TOP_FIELDS:
+                results.append(
+                    FieldConfidence(
+                        field_name=field_name,
+                        value=None,
+                        confidence=0.0,
+                        reason=ConfidenceReason.missing_field,
+                    )
                 )
-            )
             continue
 
         str_value = str(value)
@@ -99,7 +170,7 @@ def compute_field_confidences(
                 confidence = _VERIFIED
         elif field_name == "invoice_date":
             if _is_valid_date(str_value):
-                confidence = 0.96
+                confidence = _VERIFIED
             else:
                 confidence, reason = 0.4, ConfidenceReason.format_mismatch
         else:
@@ -145,6 +216,7 @@ def compute_field_confidences(
     supplier = extracted.get("supplier", {}) or {}
     if supplier:
         sbik = supplier.get("bank_bik")
+        sbik_ok = bool(sbik and rv.bik_valid(sbik))
         _add_party_field("supplier", supplier, "name")
         _add_party_field("supplier", supplier, "inn", rv.inn_valid)
         _add_party_field("supplier", supplier, "kpp", rv.kpp_valid)
@@ -153,10 +225,28 @@ def compute_field_confidences(
         _add_party_field("supplier", supplier, "email")
         _add_party_field("supplier", supplier, "bank_name")
         _add_party_field("supplier", supplier, "bank_bik", rv.bik_valid)
-        _add_party_field("supplier", supplier, "bank_account", lambda v: rv.account_valid(v, sbik))
-        _add_party_field(
-            "supplier", supplier, "corr_account", lambda v: rv.corr_account_valid(v, sbik)
-        )
+        # Only run BIK+account control-digit check when BIK is actually present
+        # and valid; a missing BIK must not cascade into 0.25 failure on accounts.
+        if sbik_ok:
+            _add_party_field(
+                "supplier", supplier, "bank_account", lambda v: rv.account_valid(v, sbik)
+            )
+            _add_party_field(
+                "supplier", supplier, "corr_account", lambda v: rv.corr_account_valid(v, sbik)
+            )
+        else:
+            _add_party_field(
+                "supplier",
+                supplier,
+                "bank_account",
+                lambda v: len(re.sub(r"\D", "", str(v))) == 20,
+            )
+            _add_party_field(
+                "supplier",
+                supplier,
+                "corr_account",
+                lambda v: len(re.sub(r"\D", "", str(v))) == 20,
+            )
 
     # Buyer fields
     buyer = extracted.get("buyer", {}) or {}
@@ -221,17 +311,30 @@ _SIGNIFICANT_TOP = {
     "tax_amount",
     "total_amount",
 }
-_SIGNIFICANT_PARTY_SUFFIXES = {"inn", "kpp", "bank_bik", "bank_account", "corr_account"}
+# Only supplier payment requisites gate auto-approval; buyer.inn/buyer.kpp and
+# supplier.kpp (absent for sole proprietors / minor OCR noise) do not block.
+_SIGNIFICANT_PARTY_FIELDS = {
+    "supplier.inn",
+    "supplier.bank_bik",
+    "supplier.bank_account",
+    "supplier.corr_account",
+}
 _SIGNIFICANT_LINE_SUFFIXES = {"description", "sku", "quantity", "unit_price", "amount"}
 
 
-def _is_significant(field_name: str) -> bool:
+def _is_significant(field_name: str, ignored_fields: set[str] | None = None) -> bool:
+    if ignored_fields and field_name in ignored_fields:
+        return False
     if field_name in _SIGNIFICANT_TOP:
         return True
-    if field_name.startswith(("supplier.", "buyer.")):
-        return field_name.split(".", 1)[1] in _SIGNIFICANT_PARTY_SUFFIXES
+    if field_name in _SIGNIFICANT_PARTY_FIELDS:
+        return True
     if field_name.startswith("line_"):
+        if ignored_fields and "lines" in ignored_fields:
+            return False
         suffix = field_name.split(".", 1)[1] if "." in field_name else ""
+        if ignored_fields and f"line.{suffix}" in ignored_fields:
+            return False
         return suffix in _SIGNIFICANT_LINE_SUFFIXES
     return False
 
@@ -246,6 +349,8 @@ class SignificantConfidence:
 def significant_fields_confidence(
     field_confidences: list[FieldConfidence],
     threshold: float,
+    *,
+    ignored_fields: list[str] | set[str] | None = None,
 ) -> SignificantConfidence:
     """Confidence over *significant* fields only, plus the list of significant
     fields that fall below ``threshold`` (the ones a human should verify).
@@ -253,10 +358,14 @@ def significant_fields_confidence(
     Critical fields (total/number/date/ИНН) are weighted 2× — consistent with
     :func:`compute_overall_confidence` — so they dominate the gate decision.
     Only present significant fields are counted; absent ones don't penalise.
+    Operator-configured ``ignored_fields`` are excluded from gating.
     """
+    ignored = set(ignored_fields or ())
     critical = {"total_amount", "invoice_number", "invoice_date", "supplier.inn"}
     significant = [
-        fc for fc in field_confidences if fc.value is not None and _is_significant(fc.field_name)
+        fc
+        for fc in field_confidences
+        if fc.value is not None and _is_significant(fc.field_name, ignored)
     ]
     if not significant:
         return SignificantConfidence(score=0.0, low_fields=[], significant_count=0)

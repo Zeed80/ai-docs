@@ -173,13 +173,13 @@ async def test_check_new_supplier(client: AsyncClient, new_supplier_invoice):
 
 
 @pytest.mark.asyncio
-async def test_check_unknown_items(client: AsyncClient, new_supplier_invoice):
-    """All lines without canonical_item_id — should detect unknown_item."""
+async def test_check_unknown_items_not_flagged(client: AsyncClient, new_supplier_invoice):
+    """Unmapped invoice lines must NOT generate spammy unknown_item anomalies."""
     inv_id = str(new_supplier_invoice["inv"].id)
     resp = await client.post("/api/anomalies/check", json={"invoice_id": inv_id})
     assert resp.status_code == 200
     types = [a["anomaly_type"] for a in resp.json()["anomalies"]]
-    assert "unknown_item" in types
+    assert "unknown_item" not in types
 
 
 @pytest.mark.asyncio

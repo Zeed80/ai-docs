@@ -695,7 +695,8 @@ def extract_generic_fields(self, document_id: str) -> dict:
                 conf = 0.6
             triples.append((name, value, max(0.0, min(1.0, conf))))
 
-        overall_confidence = sum(c for _, _, c in triples) / len(triples) if triples else 0.0
+        present_confs = [c for _, v, c in triples if v is not None and str(v).strip() != ""]
+        overall_confidence = sum(present_confs) / len(present_confs) if present_confs else 0.0
 
         # Bbox binding (only meaningful for PDFs with a text layer).
         bbox_map: dict[str, dict | None] = {}
@@ -740,7 +741,64 @@ def extract_generic_fields(self, document_id: str) -> dict:
                 )
             )
 
+        # Auto-approve non-invoice documents when enabled globally & for this doc_type
+        # and classification confidence meets the configured threshold.
+        from app.api.ai_settings import get_ai_config as _get_ai_cfg
+
+        _cfg = _get_ai_cfg()
+        _doc_meta = doc.metadata_ or {}
+        _auto_verify_flag = _doc_meta.get("auto_verify")
+        if _auto_verify_flag is None:
+            _auto_verify_flag = bool(_cfg.get("auto_verify_enabled", True))
+        _type_map = _cfg.get("auto_approve_doc_types") or {}
+        _type_allowed = bool(_type_map.get(doc_type, True))
+        _generic_threshold = float(
+            _cfg.get("auto_approve_generic_confidence_threshold", 0.75) or 0.75
+        )
+        _cls_conf = float(doc.doc_type_confidence or 0.0)
+        _manual_override = bool(_doc_meta.get("manual_doc_type_override"))
+
+        if (
+            _auto_verify_flag
+            and _type_allowed
+            and (_manual_override or _cls_conf >= _generic_threshold)
+        ):
+            doc.status = DocumentStatus.approved
+            doc.metadata_ = {
+                **_doc_meta,
+                "auto_verify_reason": "auto_approved",
+                "auto_approve_threshold": _generic_threshold,
+            }
+            _set_job_step(job, "sql_records", "skipped")
+            _finish_job(job, "done")
+            db.commit()
+            process_approved_document.delay(document_id)
+            logger.info(
+                "extract_generic_auto_approved",
+                document_id=document_id,
+                doc_type=doc_type,
+                classification_confidence=_cls_conf,
+                field_count=len(triples),
+            )
+            return {
+                "document_id": document_id,
+                "doc_type": doc_type,
+                "field_count": len(triples),
+                "overall_confidence": overall_confidence,
+                "auto_approved": True,
+            }
+
+        _hold_reason = (
+            "auto_approve_disabled_for_type"
+            if not (_auto_verify_flag and _type_allowed)
+            else "low_classification_confidence"
+        )
         doc.status = DocumentStatus.needs_review
+        doc.metadata_ = {
+            **_doc_meta,
+            "auto_verify_reason": _hold_reason,
+            "auto_approve_threshold": _generic_threshold,
+        }
         _skip_remaining_steps(job, {"sql_records", "memory_graph"})
         _finish_job(job, "done")
         db.commit()
@@ -806,6 +864,26 @@ def _get_document_text(doc: Document) -> str:
         # Nothing extractable and not an OCR candidate (e.g. unsupported binary).
         return parsed.text
 
+    # Check cached VLM OCR text in MinIO to avoid running full page-by-page VLM OCR
+    # 3 times (classify → extract → auto_verify) on the same scanned PDF/image.
+    cache_path = f"{doc.storage_path}.ocr.txt" if getattr(doc, "storage_path", None) else None
+    if cache_path:
+        try:
+            from app.storage import download_file
+
+            cached_bytes = download_file(cache_path)
+            if cached_bytes:
+                cached_text = cached_bytes.decode("utf-8", errors="replace")
+                if cached_text.strip():
+                    logger.info(
+                        "ocr_text_cache_hit",
+                        document_id=str(doc.id),
+                        chars=len(cached_text),
+                    )
+                    return cached_text
+        except Exception:
+            pass
+
     # OCR fallback — strictly local VLM (see _ocr_*_content).
     is_pdf = doc.mime_type == "application/pdf" or (doc.file_name or "").lower().endswith(".pdf")
     if is_pdf:
@@ -814,14 +892,26 @@ def _get_document_text(doc: Document) -> str:
             logger.warning("pdf_ocr_empty_retry", document_id=str(doc.id))
             time.sleep(10)
             text = _ocr_pdf_content(content, doc)
-        return text
-
-    # Otherwise it is an image flagged for OCR.
-    text = _ocr_image_content(content, doc.mime_type, doc)
-    if not text.strip():
-        logger.warning("image_ocr_empty_retry", document_id=str(doc.id))
-        time.sleep(10)
+    else:
+        # Otherwise it is an image flagged for OCR.
         text = _ocr_image_content(content, doc.mime_type, doc)
+        if not text.strip():
+            logger.warning("image_ocr_empty_retry", document_id=str(doc.id))
+            time.sleep(10)
+            text = _ocr_image_content(content, doc.mime_type, doc)
+
+    if text and text.strip() and cache_path:
+        try:
+            from app.storage import upload_file
+
+            upload_file(
+                text.encode("utf-8"),
+                cache_path,
+                content_type="text/plain; charset=utf-8",
+            )
+            logger.info("ocr_text_cache_saved", document_id=str(doc.id), chars=len(text))
+        except Exception as exc:
+            logger.warning("ocr_text_cache_save_failed", document_id=str(doc.id), error=str(exc))
     return text
 
 
@@ -1371,6 +1461,7 @@ def _compare_extractions(
       (the user-configured auto-approve confidence threshold).
     """
     MANDATORY = {"invoice_number", "invoice_date"}
+    STRICT_VERIFY_FIELDS = {"invoice_number", "invoice_date", "total_amount"}
     KEY_FIELDS = [
         "invoice_number",
         "invoice_date",
@@ -1399,12 +1490,21 @@ def _compare_extractions(
         main_val = main.get(field)
         if main_val is None:
             continue
+        # For non-mandatory/derived fields (subtotal, tax_amount, currency), if
+        # all verify models simply omitted the field (returned None), do not
+        # penalise the main extraction for having derived or found it.
+        if field not in STRICT_VERIFY_FIELDS and all(o.get(field) is None for o in others):
+            continue
         total += 1
-        # Every verify extraction must have this field and agree
         all_match = True
         for o in others:
             other_val = o.get(field)
-            if other_val is None or not _values_agree(field, main_val, other_val):
+            if other_val is None:
+                if field in STRICT_VERIFY_FIELDS:
+                    all_match = False
+                    break
+                continue
+            if not _values_agree(field, main_val, other_val):
                 all_match = False
                 break
         if all_match:
@@ -1634,11 +1734,10 @@ def _cr_fallback(
         cr_extraction = DocumentExtraction(
             document_id=main_extraction.document_id,
             model_name=f"cr_fallback/{cr_provider}/{cr_model}",
+            raw_output=cr_data,
             structured_data=cr_data,
-            raw_text=main_extraction.raw_text,
-            confidence_score=cr_sig.score,
-            field_confidences={fc.field_name: fc.confidence for fc in cr_field_confs},
-            validation_errors=cr_verrs,
+            overall_confidence=cr_sig.score,
+            processing_time_ms=0,
         )
         db.add(cr_extraction)
         db.flush()
@@ -1647,6 +1746,78 @@ def _cr_fallback(
         logger.warning("cr_fallback_save_failed", document_id=document_id, error=str(exc))
 
     return cr_data, cr_sig, cr_checksum
+
+
+def _match_auto_approval_rule_sync(
+    db: Session,
+    doc: Document,
+    extracted: dict,
+) -> dict | None:
+    """Evaluate active AutoApprovalRule rows against extracted document data.
+
+    Returns ``{"rule_id": ..., "rule_name": ...}`` if a rule matches (and
+    increments its ``apply_count`` / ``last_applied_at``), else ``None``.
+    """
+    from app.db.models import AutoApprovalRule, Party, SupplierProfile
+
+    rules = (
+        db.execute(
+            select(AutoApprovalRule)
+            .where(AutoApprovalRule.is_active == True)  # noqa: E712
+            .order_by(AutoApprovalRule.created_at.asc())
+        )
+        .scalars()
+        .all()
+    )
+    if not rules:
+        return None
+
+    doc_type = doc.doc_type.value if doc.doc_type else "other"
+    total_amount = extracted.get("total_amount")
+    try:
+        total_amount = float(total_amount) if total_amount is not None else None
+    except (TypeError, ValueError):
+        total_amount = None
+    currency = extracted.get("currency") or "RUB"
+
+    # Resolve supplier Party by INN or name if present.
+    supplier_data = extracted.get("supplier") or {}
+    supplier_party: Party | None = None
+    if supplier_data.get("inn"):
+        supplier_party = db.execute(
+            select(Party).where(Party.inn == str(supplier_data["inn"]).strip()).limit(1)
+        ).scalar_one_or_none()
+    if not supplier_party and supplier_data.get("name"):
+        supplier_party = db.execute(
+            select(Party).where(Party.name == str(supplier_data["name"]).strip()).limit(1)
+        ).scalar_one_or_none()
+
+    supplier_id_str = str(supplier_party.id) if supplier_party else None
+    supplier_profile: SupplierProfile | None = None
+    if supplier_party:
+        supplier_profile = db.execute(
+            select(SupplierProfile).where(SupplierProfile.party_id == supplier_party.id)
+        ).scalar_one_or_none()
+
+    for rule in rules:
+        if rule.doc_type and rule.doc_type != doc_type:
+            continue
+        if rule.supplier_id and supplier_id_str != str(rule.supplier_id):
+            continue
+        if rule.max_amount is not None:
+            if total_amount is None or total_amount > rule.max_amount:
+                continue
+        if rule.currency and currency.upper() != rule.currency.upper():
+            continue
+        if rule.min_trust_score is not None:
+            if not supplier_profile or (supplier_profile.trust_score or 0.0) < rule.min_trust_score:
+                continue
+
+        rule.apply_count = (rule.apply_count or 0) + 1
+        rule.last_applied_at = datetime.now(UTC)
+        return {"rule_id": str(rule.id), "rule_name": rule.name}
+
+    return None
 
 
 @celery_app.task(name="app.tasks.extraction.auto_verify_document", bind=True, max_retries=1)
@@ -1717,6 +1888,20 @@ def auto_verify_document(self, document_id: str) -> dict:
 
         threshold = float(cfg.get("auto_approve_confidence_threshold", 0.95) or 0.95)
         threshold = min(max(threshold, 0.5), 0.99)
+        ignored_fields = list(cfg.get("auto_approve_ignored_fields") or [])
+        type_map = cfg.get("auto_approve_doc_types") or {}
+        if type_map.get("invoice", True) is False:
+            doc.metadata_ = {
+                **(doc.metadata_ or {}),
+                "auto_verify_reason": "auto_approve_disabled_for_type",
+                "auto_approve_threshold": threshold,
+            }
+            db.commit()
+            return {
+                "document_id": document_id,
+                "auto_approved": False,
+                "reject_reason": "auto_approve_disabled_for_type",
+            }
 
         verrs = validate_arithmetic(main_data)
         # Pass the current threshold as the unverifiable prior so that when the
@@ -1728,7 +1913,7 @@ def auto_verify_document(self, document_id: str) -> dict:
             verrs,
             unverifiable_prior=threshold,
         )
-        sig = significant_fields_confidence(field_confs, threshold)
+        sig = significant_fields_confidence(field_confs, threshold, ignored_fields=ignored_fields)
 
         present = {fc.field_name for fc in field_confs if fc.value is not None}
         mandatory_missing = [f for f in ("invoice_number", "invoice_date") if f not in present]
@@ -1742,6 +1927,15 @@ def auto_verify_document(self, document_id: str) -> dict:
                 "auto_approve_threshold": threshold,
             }
             db.commit()
+            # Vectorize held documents too so they are immediately searchable in Qdrant
+            try:
+                from app.tasks.embedding import embed_document
+
+                embed_document.delay(document_id)
+            except Exception as _emb_exc:
+                logger.warning(
+                    "hold_for_review_embed_failed", document_id=document_id, error=str(_emb_exc)
+                )
             logger.info(
                 "auto_verify_hold_for_review",
                 document_id=document_id,
@@ -1786,6 +1980,7 @@ def auto_verify_document(self, document_id: str) -> dict:
                 )
 
         # ── Confidence gate ──────────────────────────────────────────────────
+        matched_rule: dict | None = None
         if sig.low_fields:
             # Try CR fallback before sending to review
             main_data, sig, checksum_problems = _cr_fallback(
@@ -1801,16 +1996,28 @@ def auto_verify_document(self, document_id: str) -> dict:
                 db,
             )
             if sig.low_fields:
-                return _hold_for_review("significant_fields_low_confidence")
+                # Check if an explicit AutoApprovalRule allows this supplier/amount
+                # (only when there are no checksum/arithmetic errors).
+                arith_errors = [
+                    e for e in validate_arithmetic(main_data) if e.get("severity") == "error"
+                ]
+                if not checksum_problems and not arith_errors:
+                    matched_rule = _match_auto_approval_rule_sync(db, doc, main_data)
+                if not matched_rule:
+                    return _hold_for_review("significant_fields_low_confidence")
+        else:
+            # Also record rule match when invoice already passes confidence gate
+            matched_rule = _match_auto_approval_rule_sync(db, doc, main_data)
 
         # ── Optional consensus layer ─────────────────────────────────────────
         # When a verify model is configured, re-extract and require key fields to
         # agree at >= threshold — an extra safety net on top of the confidence +
-        # checksum gates. Skipped (and not required) when no verify model is set.
+        # checksum gates. Skipped (and not required) when no verify model is set
+        # or when an explicit AutoApprovalRule already matched.
         consensus = 1.0
         models_used: list[str] = []
         verify_model_1_provider = _verify_cfg.provider if _verify_cfg else "ollama"
-        if verify_model_1 and verify_model_1.strip():
+        if verify_model_1 and verify_model_1.strip() and not matched_rule:
             logger.info("auto_verify_extracting", model=verify_model_1, document_id=document_id)
             from app.ai.router import ai_router
             from app.tasks.gpu_lock import gpu_single_flight
@@ -1826,15 +2033,19 @@ def auto_verify_document(self, document_id: str) -> dict:
                 logger.warning("auto_verify_model_failed", model=verify_model_1, error=str(_ve))
                 extracted = {}
             if extracted:
+                # Apply the same deterministic sanitization to the verify pass
+                # before comparing, so derived subtotal/sanitized INN don't cause
+                # false disagreements on VAT-included invoices.
+                _recover_mandatory_fields_from_text(extracted, text)
+                _sanitize_extracted_amounts(extracted)
+                _sanitize_bank_requisites(extracted)
+                _sanitize_party_inn(extracted.get("supplier"))
+                _sanitize_party_inn(extracted.get("buyer"))
                 models_used.append(verify_model_1)
                 agree, consensus = _compare_extractions(main_data, [extracted], threshold=threshold)
                 if not agree:
                     return _hold_for_review("verify_model_disagreement", consensus=consensus)
             else:
-                # Настроенная, но не отработавшая проверка — это НЕ пройденная
-                # проверка. Раньше здесь писался варнинг и документ уходил в
-                # approved: страховочная сетка исчезала молча, а именно так
-                # (модель удалили, провайдер не поднят) она и исчезает.
                 logger.warning("auto_verify_model_empty", model=verify_model_1)
                 return _hold_for_review("verify_model_unavailable", consensus=0.0)
 
@@ -1845,7 +2056,17 @@ def auto_verify_document(self, document_id: str) -> dict:
             "low_confidence_significant": [],
             "significant_confidence": sig.score,
             "auto_approve_threshold": threshold,
-            "auto_verify_reason": "auto_approved",
+            "auto_verify_reason": (
+                f"rule:{matched_rule['rule_name']}" if matched_rule else "auto_approved"
+            ),
+            **(
+                {
+                    "auto_verify_rule_id": matched_rule["rule_id"],
+                    "auto_verify_rule_name": matched_rule["rule_name"],
+                }
+                if matched_rule
+                else {}
+            ),
         }
         job = _latest_processing_job(db, doc)
         if job:
@@ -1896,6 +2117,66 @@ def _invoice_memory_text(extracted: dict) -> str:
     return ". ".join(parts)
 
 
+def _apply_corrected_fields(extracted: dict, corrected_fields: list[ExtractionField]) -> dict:
+    """Overlay human-corrected ExtractionField values onto extracted structured_data."""
+    import copy
+
+    if not corrected_fields:
+        return extracted
+    data = copy.deepcopy(extracted or {})
+    numeric_top = {"subtotal", "tax_amount", "total_amount"}
+    numeric_line = {
+        "quantity",
+        "unit_price",
+        "amount",
+        "pre_discount_amount",
+        "tax_amount",
+        "weight",
+    }
+
+    def _to_float(raw: str) -> float | str:
+        try:
+            return float(str(raw).replace(" ", "").replace("\u00a0", "").replace(",", "."))
+        except (TypeError, ValueError):
+            return raw
+
+    for ef in corrected_fields:
+        val = ef.corrected_value
+        if val is None:
+            continue
+        name = ef.field_name or ""
+        if name in numeric_top:
+            data[name] = _to_float(val)
+        elif name.startswith(("supplier.", "buyer.")):
+            prefix, key = name.split(".", 1)
+            party = data.get(prefix)
+            if not isinstance(party, dict):
+                party = {}
+                data[prefix] = party
+            party[key] = val
+        elif name.startswith("line_") and "." in name:
+            line_tag, key = name.split(".", 1)
+            try:
+                line_num = int(line_tag.removeprefix("line_"))
+            except ValueError:
+                continue
+            lines = data.get("lines")
+            if isinstance(lines, list):
+                target = next(
+                    (
+                        li
+                        for li in lines
+                        if isinstance(li, dict) and li.get("line_number") == line_num
+                    ),
+                    lines[line_num - 1] if 1 <= line_num <= len(lines) else None,
+                )
+                if isinstance(target, dict):
+                    target[key] = _to_float(val) if key in numeric_line else val
+        else:
+            data[name] = val
+    return data
+
+
 @celery_app.task(name="app.tasks.extraction.process_approved_document", bind=True, max_retries=1)
 def process_approved_document(self, document_id: str) -> dict:
     """Post-approval pipeline: create Invoice/Lines/Party, build memory graph, queue embeddings.
@@ -1924,10 +2205,26 @@ def process_approved_document(self, document_id: str) -> dict:
         ).scalar_one_or_none()
 
         extracted = extraction.structured_data if extraction else {}
+        if extraction:
+            corrected_rows = (
+                db.execute(
+                    select(ExtractionField).where(
+                        ExtractionField.extraction_id == extraction.id,
+                        ExtractionField.human_corrected == True,  # noqa: E712
+                        ExtractionField.corrected_value.isnot(None),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if corrected_rows:
+                extracted = _apply_corrected_fields(extracted, corrected_rows)
+
+        is_invoice_extraction = bool(extraction and doc.doc_type == DocumentType.invoice)
 
         # Reopen the existing processing job so steps stay on the same job
         job = _latest_processing_job(db, doc)
-        first_step = "sql_records" if extraction else "memory_graph"
+        first_step = "sql_records" if is_invoice_extraction else "memory_graph"
         if job:
             job.status = "running"
             job.current_step = first_step
@@ -1942,16 +2239,16 @@ def process_approved_document(self, document_id: str) -> dict:
             db.add(job)
             db.flush()
 
-        if not extraction:
+        if not is_invoice_extraction:
             logger.info(
-                "post_approve_no_extraction_skip_sql",
+                "post_approve_non_invoice_skip_sql",
                 document_id=document_id,
                 doc_type=str(doc.doc_type),
             )
-            _set_job_step(job, "sql_records", "done")
+            _set_job_step(job, "sql_records", "skipped")
 
         invoice: Invoice | None = None
-        if extraction:
+        if is_invoice_extraction:
             # ── Step: sql_records ────────────────────────────────────────────────
             _set_job_step(job, "sql_records", "running")
 
@@ -2004,6 +2301,15 @@ def process_approved_document(self, document_id: str) -> dict:
                 db.delete(existing)
                 db.flush()
 
+            invoice_meta = {
+                k: v
+                for k, v in {
+                    "supplier_inn": supplier_data.get("inn"),
+                    "supplier_bik": supplier_data.get("bank_bik"),
+                    "supplier_bank_account": supplier_data.get("bank_account"),
+                }.items()
+                if v
+            }
             invoice = Invoice(
                 document_id=doc.id,
                 invoice_number=extracted.get("invoice_number"),
@@ -2020,17 +2326,39 @@ def process_approved_document(self, document_id: str) -> dict:
                 buyer_id=buyer_party_id,
                 status=InvoiceStatus.approved,
                 overall_confidence=extraction.overall_confidence,
+                metadata_=invoice_meta or None,
             )
             db.add(invoice)
             db.flush()
 
+            # Optional best-effort linking to existing CanonicalItem catalog:
+            # invoices are never blocked or flagged when items are absent from
+            # the catalog, but existing catalog items get linked automatically.
+            canonical_candidates: list[tuple[str, str, list | None]] = []
+            try:
+                from app.db.models import CanonicalItem
+                from app.domain.canonical_matching import best_match as _match_canonical
+
+                rows = db.execute(
+                    select(CanonicalItem.id, CanonicalItem.name, CanonicalItem.aliases)
+                ).all()
+                canonical_candidates = [(str(r.id), r.name, r.aliases) for r in rows if r.name]
+            except Exception as _ce:
+                logger.warning("canonical_candidates_load_failed", error=str(_ce))
+
             for line_data in extracted.get("lines", []):
+                desc = line_data.get("description")
+                matched_canonical_id = None
+                if canonical_candidates and desc:
+                    m = _match_canonical(str(desc), canonical_candidates)
+                    if m.decision == "auto" and m.canonical_item_id:
+                        matched_canonical_id = uuid.UUID(m.canonical_item_id)
                 db.add(
                     InvoiceLine(
                         invoice_id=invoice.id,
                         line_number=line_data.get("line_number", 0),
                         sku=line_data.get("sku"),
-                        description=line_data.get("description"),
+                        description=desc,
                         quantity=line_data.get("quantity"),
                         unit=line_data.get("unit"),
                         unit_price=line_data.get("unit_price"),
@@ -2039,6 +2367,7 @@ def process_approved_document(self, document_id: str) -> dict:
                         tax_rate=line_data.get("tax_rate"),
                         tax_amount=line_data.get("tax_amount"),
                         weight=line_data.get("weight"),
+                        canonical_item_id=matched_canonical_id,
                     )
                 )
 
@@ -2115,10 +2444,48 @@ def process_approved_document(self, document_id: str) -> dict:
         # memory_graph and embedding run for all approved docs (even without extraction)
 
         # ── Step: memory_graph ───────────────────────────────────────────────
-        # Build the graph from the already-extracted data — do NOT re-OCR here
-        # (re-running the vision model under concurrent approvals starves the GPU
-        # and trips the Celery soft time limit).
-        text = _invoice_memory_text(extracted) or (doc.file_name or "")
+        # Build the graph from already-extracted data + parsed/cached text (never
+        # re-invoking VLM OCR here). For non-invoice documents (contracts, letters,
+        # acts, waybills, commercial_offers), include both extracted fields and
+        # the full document text so chunking & RAG cover their entire content.
+        text_parts: list[str] = []
+        inv_text = _invoice_memory_text(extracted)
+        if inv_text:
+            text_parts.append(inv_text)
+        elif isinstance(extracted, dict) and isinstance(extracted.get("fields"), list):
+            for f in extracted["fields"]:
+                if isinstance(f, dict) and f.get("name") and f.get("value"):
+                    text_parts.append(f"{f['name']}: {f['value']}")
+
+        if not inv_text:
+            # Load text layer or cached .ocr.txt without invoking VLM OCR
+            try:
+                cached_text = ""
+                if getattr(doc, "storage_path", None):
+                    try:
+                        from app.storage import download_file
+
+                        raw_cache = download_file(f"{doc.storage_path}.ocr.txt")
+                        if raw_cache:
+                            cached_text = raw_cache.decode("utf-8", errors="replace").strip()
+                    except Exception:
+                        pass
+                if not cached_text:
+                    raw_bytes = _download_document(doc)
+                    if raw_bytes:
+                        from app.ai.parsers import parse_document
+
+                        parsed = parse_document(raw_bytes, doc.file_name, doc.mime_type)
+                        if parsed.text and parsed.text.strip():
+                            cached_text = parsed.text.strip()
+                if cached_text:
+                    text_parts.append(cached_text)
+            except Exception as _txt_exc:
+                logger.warning(
+                    "post_approve_text_load_failed", document_id=document_id, error=str(_txt_exc)
+                )
+
+        text = "\n\n".join(text_parts).strip() or (doc.file_name or "")
         # Contextual Retrieval: pass extracted invoice fields so every chunk
         # (not just the header) is embedded with supplier/number/date context.
         context_meta: dict | None = None
@@ -2141,7 +2508,7 @@ def process_approved_document(self, document_id: str) -> dict:
 
             _set_job_step(job, "memory_graph", "running")
             memory_result = build_document_memory_sync(
-                db, doc, text=text, context_meta=context_meta
+                db, doc, text=text, context_meta=context_meta, rebuild=True
             )
             _set_job_step(job, "memory_graph", "done")
             logger.info(
@@ -2777,7 +3144,6 @@ async def _run_anomaly_check(invoice_id: str) -> dict:
             _detect_new_supplier,
             _detect_price_spike,
             _detect_requisite_change,
-            _detect_unknown_items,
         )
 
         anomalies: list[AnomalyCard] = []
@@ -2786,7 +3152,6 @@ async def _run_anomaly_check(invoice_id: str) -> dict:
             _detect_new_supplier,
             _detect_requisite_change,
             _detect_price_spike,
-            _detect_unknown_items,
         ):
             try:
                 card = await detector(db, invoice)
@@ -2831,9 +3196,11 @@ def watchdog_stuck_documents() -> dict:
                 DocumentProcessingJob.document_id == Document.id,
             )
             .where(
-                Document.status == DocumentStatus.extracting,
+                Document.status.in_([DocumentStatus.classifying, DocumentStatus.extracting]),
                 DocumentProcessingJob.status == "running",
-                DocumentProcessingJob.current_step == "extraction",
+                DocumentProcessingJob.current_step.in_(
+                    ["classification", "extraction", "auto_verify"]
+                ),
                 DocumentProcessingJob.updated_at < cutoff,
             )
         ).all()

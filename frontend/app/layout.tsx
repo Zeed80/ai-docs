@@ -12,7 +12,6 @@ import {
 } from "@/components/pwa/ServiceWorkerRegistration";
 import { OfflineQueueWidget } from "@/components/pwa/OfflineQueueWidget";
 import { MobileChrome } from "@/components/mobile/MobileChrome";
-import { CommandPalette } from "@/components/command-palette";
 
 export const metadata: Metadata = {
   title: "AI-DOCS",
@@ -52,9 +51,6 @@ export default async function RootLayout({
               <ClientLayout>{children}</ClientLayout>
             </KeyboardProvider>
           </ToastProvider>
-          {/* Ctrl/⌘+K из любого места: поиск и переходы были разбросаны по
-              разделам, хотя проект заявляет keyboard-first. */}
-          <CommandPalette />
           {/* Токен входа живёт час — продлеваем заранее, пока страница открыта. */}
           <SessionKeeper />
           <ServiceWorkerRegistration />
