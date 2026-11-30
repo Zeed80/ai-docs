@@ -202,25 +202,48 @@ def classify_document(self, document_id: str, force: bool = False, priority: boo
                 db.commit()
                 return {"error": error}
 
+            # High-precision structural fast-path for standard Russian payment
+            # invoices: header "Счёт/Счет на оплату" + valid 9-digit BIK + 20-digit
+            # settlement account. Skips the classification LLM round-trip cleanly.
+            _head = text[:3000]
+            _is_std_invoice = False
             try:
-                from app.ai.router import ai_router
-                from app.tasks.gpu_lock import gpu_single_flight
+                import re as _re
 
-                with gpu_single_flight(f"classify:{document_id}"):
-                    result = _run_async(ai_router.classify_document(text))
-                doc_type = result.get("type", "other")
-                confidence = result.get("confidence", 0.5)
-                valid_types = {t.value for t in DocumentType}
-                if doc_type not in valid_types:
-                    doc_type = "other"
-            except Exception as e:
-                logger.error("classify_error", document_id=document_id, error=str(e))
-                doc.status = DocumentStatus.needs_review
-                _set_job_step(job, "classification", "failed", error=str(e))
-                _finish_job(job, "failed", error=str(e))
-                db.commit()
-                self.retry(countdown=30, exc=e)
-                return {"error": str(e)}
+                from app.ai import ru_validators as _rv
+
+                if _re.search(r"сч[её]т\s+(на\s+оплату|№)", _head, flags=_re.IGNORECASE):
+                    _bik_m = _re.search(r"\bБИК\D{0,10}(\d{9})\b", _head, flags=_re.IGNORECASE)
+                    _acc_m = _re.search(r"\b(40[5-8]\d{17})\b", _head)
+                    if _bik_m and _acc_m and _rv.bik_valid(_bik_m.group(1)):
+                        _is_std_invoice = True
+            except Exception:
+                _is_std_invoice = False
+
+            if _is_std_invoice:
+                doc_type = "invoice"
+                confidence = 0.99
+                logger.info("classify_fast_path_invoice", document_id=document_id)
+            else:
+                try:
+                    from app.ai.router import ai_router
+                    from app.tasks.gpu_lock import gpu_single_flight
+
+                    with gpu_single_flight(f"classify:{document_id}"):
+                        result = _run_async(ai_router.classify_document(text))
+                    doc_type = result.get("type", "other")
+                    confidence = result.get("confidence", 0.5)
+                    valid_types = {t.value for t in DocumentType}
+                    if doc_type not in valid_types:
+                        doc_type = "other"
+                except Exception as e:
+                    logger.error("classify_error", document_id=document_id, error=str(e))
+                    doc.status = DocumentStatus.needs_review
+                    _set_job_step(job, "classification", "failed", error=str(e))
+                    _finish_job(job, "failed", error=str(e))
+                    db.commit()
+                    self.retry(countdown=30, exc=e)
+                    return {"error": str(e)}
 
         # Classify via Ollama
         try:
@@ -315,63 +338,126 @@ def extract_invoice(self, document_id: str) -> dict:
         doc.status = DocumentStatus.extracting
         db.commit()
 
-        text = _get_document_text(doc)
-        if not text:
-            needs_ocr = (
-                doc.mime_type.startswith("image/")
-                or doc.mime_type == "application/pdf"
-                or (doc.file_name or "").lower().endswith(".pdf")
-            )
-            if needs_ocr:
-                chain = _resolve_ocr_model_chain()
-                if chain:
-                    # Models are configured but none responded — likely Ollama is offline.
-                    error = (
-                        "OCR завершился без результата: все локальные vision-модели "
-                        f"({', '.join(m for m, _ in chain)}) не ответили или вернули пустой текст. "
-                        "Проверьте доступность Ollama/llamacpp и повторите позже."
-                    )
-                else:
-                    error = (
-                        "Документ требует OCR, но ни одна vision-модель не настроена. "
-                        "Настройте Ollama vision-модель или llamacpp-модель с vision=true "
-                        "в разделе Настройки → Модели."
-                    )
-            else:
-                error = "No text extracted from document"
-            doc.status = DocumentStatus.needs_review
-            _set_job_step(job, "extraction", "failed", error=error)
-            _finish_job(job, "failed", error=error)
-            db.commit()
-            return {"error": error}
-
         start_time = time.time()
 
+        # Fast-path for short scanned invoices (images or 1-4 page scanned PDFs):
+        # if there is no PDF text layer AND no cached OCR text yet, run direct
+        # Vision-Extract in 1 VLM call — faster AND higher table accuracy because
+        # the VLM sees the actual columns instead of flattened OCR text.
+        direct_vision_extracted: dict | None = None
+        text = ""
         try:
-            from app.ai.router import ai_router
-            from app.tasks.gpu_lock import gpu_single_flight
+            from app.ai.parsers import parse_document
 
-            with gpu_single_flight(f"extract:{document_id}"):
-                _touch_job(db, job)  # reset watchdog timer: GPU acquired, inference starts now
-                extracted = _run_async(ai_router.extract_invoice(text))
+            _raw_content = _download_document(doc)
+            if _raw_content:
+                _parsed = parse_document(_raw_content, doc.file_name, doc.mime_type)
+                if _parsed.text.strip():
+                    text = _parsed.text
+                elif _parsed.needs_ocr:
+                    # Check if OCR text is already cached (e.g. from classify_document)
+                    _cache_path = (
+                        f"{doc.storage_path}.ocr.txt"
+                        if getattr(doc, "storage_path", None)
+                        else None
+                    )
+                    _has_cache = False
+                    if _cache_path:
+                        try:
+                            from app.storage import download_file
 
+                            _cb = download_file(_cache_path)
+                            if _cb and _cb.decode("utf-8", errors="replace").strip():
+                                text = _cb.decode("utf-8", errors="replace")
+                                _has_cache = True
+                        except Exception:
+                            pass
+                    if not _has_cache:
+                        _page_ok = True
+                        if doc.mime_type == "application/pdf" or (
+                            doc.file_name or ""
+                        ).lower().endswith(".pdf"):
+                            try:
+                                import fitz
+
+                                with fitz.open(stream=_raw_content, filetype="pdf") as _pdf:
+                                    _page_ok = len(_pdf) <= 4
+                            except Exception:
+                                _page_ok = False
+                        if _page_ok:
+                            from app.tasks.gpu_lock import gpu_single_flight
+
+                            with gpu_single_flight(f"vision_extract:{document_id}"):
+                                _touch_job(db, job)
+                                _v_res = _vision_extract_invoice(_raw_content)
+                            if (
+                                _v_res
+                                and _v_res.get("invoice_number")
+                                and _v_res.get("total_amount") is not None
+                            ):
+                                direct_vision_extracted = _v_res
+                                logger.info(
+                                    "extract_invoice_direct_vision_hit",
+                                    document_id=document_id,
+                                )
+        except Exception as _dv_exc:
+            logger.debug("extract_invoice_direct_vision_skip", error=str(_dv_exc))
+
+        if direct_vision_extracted is not None:
+            extracted = direct_vision_extracted
             processing_time_ms = int((time.time() - start_time) * 1000)
+        else:
+            if not text:
+                text = _get_document_text(doc)
+            if not text:
+                needs_ocr = (
+                    doc.mime_type.startswith("image/")
+                    or doc.mime_type == "application/pdf"
+                    or (doc.file_name or "").lower().endswith(".pdf")
+                )
+                if needs_ocr:
+                    chain = _resolve_ocr_model_chain()
+                    if chain:
+                        # Models are configured but none responded — likely Ollama is offline.
+                        error = (
+                            "OCR завершился без результата: все локальные vision-модели "
+                            f"({', '.join(m for m, _ in chain)}) не ответили или вернули пустой текст. "
+                            "Проверьте доступность Ollama/llamacpp и повторите позже."
+                        )
+                    else:
+                        error = (
+                            "Документ требует OCR, но ни одна vision-модель не настроена. "
+                            "Настройте Ollama vision-модель или llamacpp-модель с vision=true "
+                            "в разделе Настройки → Модели."
+                        )
+                else:
+                    error = "No text extracted from document"
+                doc.status = DocumentStatus.needs_review
+                _set_job_step(job, "extraction", "failed", error=error)
+                _finish_job(job, "failed", error=error)
+                db.commit()
+                return {"error": error}
 
-            # Regex-based recovery for fields the LLM missed.  We read directly
-            # from the OCR/parsed document text — NOT from the filename — so this
-            # is document-data extraction, just rule-based rather than LLM-based.
-            # Applied only when the LLM returned null; never overrides a value the
-            # LLM already found.
-            _recover_mandatory_fields_from_text(text, extracted)
+            try:
+                from app.ai.router import ai_router
+                from app.tasks.gpu_lock import gpu_single_flight
 
-        except Exception as e:
-            logger.error("extract_error", document_id=document_id, error=str(e))
-            doc.status = DocumentStatus.needs_review
-            _set_job_step(job, "extraction", "failed", error=str(e))
-            _finish_job(job, "failed", error=str(e))
-            db.commit()
-            self.retry(countdown=30, exc=e)
-            return {"error": str(e)}
+                with gpu_single_flight(f"extract:{document_id}"):
+                    _touch_job(db, job)  # reset watchdog timer: GPU acquired, inference starts now
+                    extracted = _run_async(ai_router.extract_invoice(text))
+
+                processing_time_ms = int((time.time() - start_time) * 1000)
+
+                _recover_mandatory_fields_from_text(text, extracted)
+
+            except Exception as e:
+                logger.error("extract_error", document_id=document_id, error=str(e))
+                doc.status = DocumentStatus.needs_review
+                _set_job_step(job, "extraction", "failed", error=str(e))
+                _finish_job(job, "failed", error=str(e))
+                db.commit()
+                self.retry(countdown=30, exc=e)
+                return {"error": str(e)}
 
         # Validate arithmetic
         from app.ai.confidence import (
@@ -1169,20 +1255,11 @@ def _resolve_ocr_model_chain() -> list[tuple[str, str]]:
 
 
 def _preprocess_ocr_page(raw_image: bytes) -> bytes:
-    """Enhance a rendered page/image for OCR: CLAHE + deskew, contrast fallback.
+    """Fast lightweight image enhancement for document OCR (contrast + sharpness).
 
-    Reuses the drawing preprocessor (OpenCV CLAHE/deskew/scaling) used for
-    technical drawings; on any failure falls back to the lightweight PIL
-    contrast/sharpness enhancement.
+    Avoids running the heavy OpenCV CAD drawing_preprocessor on ordinary
+    invoices/contracts/letters, cutting CPU time and image token overhead.
     """
-    try:
-        from app.ai.drawing_preprocessor import preprocess_drawing_image
-
-        pre = preprocess_drawing_image(raw_image, fmt="pdf_raster", max_views=1)
-        if pre.full_image:
-            return pre.full_image
-    except Exception as exc:
-        logger.debug("ocr_preprocess_drawing_failed", error=str(exc))
     return _preprocess_image(raw_image)
 
 
@@ -1239,7 +1316,7 @@ def _ocr_pdf_content(content: bytes, doc: Document) -> str:
         import fitz
 
         max_pages = getattr(settings, "ocr_max_pages", 15)
-        scale = getattr(settings, "ocr_render_scale", 2.5)
+        scale = min(float(getattr(settings, "ocr_render_scale", 2.0) or 2.0), 2.0)
         page_images: list[bytes] = []
         with fitz.open(stream=content, filetype="pdf") as pdf:
             n_pages = min(len(pdf), max_pages)
@@ -2010,14 +2087,29 @@ def auto_verify_document(self, document_id: str) -> dict:
             matched_rule = _match_auto_approval_rule_sync(db, doc, main_data)
 
         # ── Optional consensus layer ─────────────────────────────────────────
-        # When a verify model is configured, re-extract and require key fields to
-        # agree at >= threshold — an extra safety net on top of the confidence +
-        # checksum gates. Skipped (and not required) when no verify model is set
-        # or when an explicit AutoApprovalRule already matched.
+        # When a *distinct* verify model is configured, re-extract and require
+        # key fields to agree at >= threshold. If verify_model_1 is identical to
+        # the primary extraction model, re-running the exact same model on the
+        # exact same text adds ~45% latency with no independent verification
+        # (deterministic arithmetic + checksum + confidence gates already passed).
         consensus = 1.0
         models_used: list[str] = []
         verify_model_1_provider = _verify_cfg.provider if _verify_cfg else "ollama"
-        if verify_model_1 and verify_model_1.strip() and not matched_rule:
+        _main_model_str = (main_extraction.model_name or "").lower()
+        _same_as_primary = bool(
+            verify_model_1
+            and (
+                _main_model_str.startswith(f"{verify_model_1_provider}/{verify_model_1}".lower())
+                or _main_model_str.split("@", 1)[0].endswith(f"/{verify_model_1}".lower())
+            )
+        )
+        if _same_as_primary:
+            logger.info(
+                "auto_verify_skip_same_model",
+                document_id=document_id,
+                model=verify_model_1,
+            )
+        if verify_model_1 and verify_model_1.strip() and not matched_rule and not _same_as_primary:
             logger.info("auto_verify_extracting", model=verify_model_1, document_id=document_id)
             from app.ai.router import ai_router
             from app.tasks.gpu_lock import gpu_single_flight

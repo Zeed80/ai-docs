@@ -1120,13 +1120,14 @@ class AIRouter:
     async def classify_document(self, text: str) -> dict:
         model, provider = self._ocr_model_and_provider()
         logger.info("classify_document_model", model=model, provider=provider)
-        prompt = CLASSIFY_PROMPT.format(text=text[:8000])
+        prompt = CLASSIFY_PROMPT.format(text=text[:3000])
         return await generate_json(
             prompt,
             model=model,
             provider=provider,
             system=CLASSIFY_SYSTEM,
             temperature=self._ocr_temperature(AITask.CLASSIFICATION),
+            max_tokens=160,
         )
 
     async def summarize_document(self, text: str) -> dict:

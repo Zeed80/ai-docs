@@ -53,6 +53,44 @@ class PDFData:
     metadata: dict = field(default_factory=dict)
 
 
+def _extract_page_tables_markdown(page) -> list[str]:
+    """Extract structured tables on a PyMuPDF page as Markdown tables.
+
+    Preserves column alignment (qty / unit_price / discount / VAT / amount) so
+    LLMs don't misread invoice/spec columns and trigger costly fallback retries.
+    Best-effort: returns [] on any PyMuPDF error or older version.
+    """
+    if not hasattr(page, "find_tables"):
+        return []
+    md_tables: list[str] = []
+    try:
+        finder = page.find_tables()
+        tables = getattr(finder, "tables", None) or []
+        for tbl in tables:
+            rows = tbl.extract() or []
+            cleaned_rows: list[list[str]] = []
+            for row in rows:
+                if not row:
+                    continue
+                cells = [" ".join(str(c or "").replace("|", "/").split()) for c in row]
+                if any(cells):
+                    cleaned_rows.append(cells)
+            if len(cleaned_rows) < 2:
+                continue
+            col_count = max(len(r) for r in cleaned_rows)
+            if col_count < 2:
+                continue
+            # Pad rows to uniform width
+            norm = [r + [""] * (col_count - len(r)) for r in cleaned_rows]
+            header = "| " + " | ".join(norm[0]) + " |"
+            sep = "| " + " | ".join("---" for _ in range(col_count)) + " |"
+            body = ["| " + " | ".join(r) + " |" for r in norm[1:]]
+            md_tables.append("\n".join([header, sep, *body]))
+    except Exception:
+        return []
+    return md_tables
+
+
 def extract_pdf(content: bytes, *, render_pages: bool = True, dpi: int = 150) -> PDFData:
     """Extract text, bounding boxes, and page renders from PDF.
 
@@ -114,6 +152,10 @@ def extract_pdf(content: bytes, *, render_pages: bool = True, dpi: int = 150) ->
                     page_text_parts.append(line_text.strip())
 
         page_text = "\n".join(page_text_parts)
+        if page_text.strip():
+            md_tables = _extract_page_tables_markdown(page)
+            if md_tables:
+                page_text = page_text + "\n\n[Таблицы на странице]\n" + "\n\n".join(md_tables)
         all_text_parts.append(page_text)
 
         # Render page as PNG

@@ -10,18 +10,44 @@ from app.tasks.celery_app import celery_app
 logger = structlog.get_logger()
 
 
+def _embedding_runs_on_cpu() -> bool:
+    """True when the active embedding model is served by a CPU-only node (no VRAM)."""
+    try:
+        from pathlib import Path
+
+        from app.ai.embeddings import get_active_embedding_profile
+        from app.ai.model_registry import ModelRegistry
+
+        profile = get_active_embedding_profile()
+        reg_path = Path(__file__).resolve().parent.parent / "ai" / "config" / "model_registry.yaml"
+        reg = ModelRegistry.from_yaml(str(reg_path))
+        cap = reg.models.get(profile.model_key)
+        if cap is not None:
+            notes = (getattr(cap, "notes", "") or "").lower()
+            node = (getattr(cap, "node", "") or "").lower()
+            if "ollama-cpu" in notes or "cpu" in node:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 @celery_app.task(name="app.tasks.embedding.embed_document", bind=True, max_retries=3)
 def embed_document(self, document_id: str) -> dict:
     """Embed a document and store vector in Qdrant.
 
-    Runs sequentially AFTER OCR/extraction — never in parallel with the vision model.
-    If an active extraction job is still running (race condition), retries in 15 s.
+    When the active embedding model runs on ``ollama-cpu``, executes without
+    acquiring ``gpu_single_flight`` so vectorization runs in parallel with OCR.
+    Otherwise serializes on ``gpu_single_flight`` so VRAM is never contended.
     """
     from app.tasks.gpu_lock import gpu_single_flight
 
     try:
-        with gpu_single_flight(f"embed:{document_id}"):
+        if _embedding_runs_on_cpu():
             result = asyncio.run(_embed_document(document_id))
+        else:
+            with gpu_single_flight(f"embed:{document_id}"):
+                result = asyncio.run(_embed_document(document_id))
         if result.get("status") == "ocr_running":
             raise self.retry(countdown=15, max_retries=8)
         return result

@@ -50,7 +50,9 @@ celery_app.conf.update(
         "app.tasks.extraction.extract_invoice": {"queue": "gpu"},
         "app.tasks.extraction.extract_generic_fields": {"queue": "gpu"},
         "app.tasks.extraction.auto_verify_document": {"queue": "gpu"},
-        "app.tasks.embedding.embed_document": {"queue": "gpu"},
+        # Embeddings run on ollama-cpu (Zen 5, 60-100ms) and do not touch VRAM;
+        # routing to the CPU lane lets vectorization run in parallel with OCR.
+        "app.tasks.embedding.embed_document": {"queue": "extraction"},
         # Supplier catalogs that live in drawing_analysis.py by name: the glob
         # below sent them to the gpu lane, behind document recognition, and a
         # world without a gpu worker never ran them ("queued, 0 done" — E52).
