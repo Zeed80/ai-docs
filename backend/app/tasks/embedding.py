@@ -62,7 +62,6 @@ async def _embed_document(document_id: str) -> dict:
 
     from app.ai.embeddings import build_document_text, embed_text, get_active_embedding_profile
     from app.db.models import Document, DocumentExtraction, DocumentProcessingJob
-    from app.db.session import _get_engine, _get_session_factory
     from app.vector.acl import document_acl_payload
     from app.vector.qdrant_store import ensure_collection, upsert_document
 
@@ -73,9 +72,16 @@ async def _embed_document(document_id: str) -> dict:
         distance_metric=profile.distance_metric,
     )
 
-    _get_engine.cache_clear()
-    _get_session_factory.cache_clear()
-    async with _get_session_factory()() as db:
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    from app.config import settings as _settings
+
+    # Use NullPool so every connection is closed immediately on session exit
+    # and multi-process Celery workers never leak Postgres connection pools.
+    engine = create_async_engine(_settings.database_url, poolclass=NullPool)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with session_factory() as db:
         # Guard: if OCR/extraction is still running for this document, defer embedding
         # so the vision model and embedding model don't compete for VRAM.
         active_job = (
@@ -237,6 +243,7 @@ async def _embed_document(document_id: str) -> dict:
                 job.current_step = "completed"
             await db.commit()
 
+    await engine.dispose()
     logger.info(
         "document_embedded",
         doc_id=document_id,

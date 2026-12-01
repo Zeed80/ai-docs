@@ -616,6 +616,57 @@ async def _generate_json_openai_compatible(
     return json.loads(cleaned or "{}")
 
 
+def _repair_json_strings(text: str) -> str:
+    """Repair common LLM JSON glitches: unescaped inner quotes, raw newlines, trailing commas."""
+    import re as _re
+
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if escaped:
+                out.append(ch)
+                escaped = False
+            elif ch == "\\":
+                out.append(ch)
+                escaped = True
+            elif ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                pass
+            elif ch == "\t":
+                out.append("\\t")
+            elif ord(ch) < 0x20:
+                out.append(" ")
+            elif ch == '"':
+                # A quote closes the string only if the next non-whitespace char
+                # is a valid JSON structural token (,:}] or EOF). Otherwise it's
+                # an unescaped inner quote like "ООО "ПТС"" — escape it.
+                j = i + 1
+                while j < n and text[j] in " \t\r\n":
+                    j += 1
+                if j >= n or text[j] in ",}]:":
+                    in_str = False
+                    out.append(ch)
+                else:
+                    out.append('\\"')
+            else:
+                out.append(ch)
+        else:
+            if ch == '"':
+                in_str = True
+            out.append(ch)
+        i += 1
+    repaired = "".join(out)
+    # Remove trailing commas before } or ]
+    repaired = _re.sub(r",\s*([}\]])", r"\1", repaired)
+    return repaired
+
+
 async def generate_json(
     prompt: str,
     *,
@@ -881,7 +932,17 @@ async def generate_json(
             if not cleaned:
                 raise ValueError(f"Model returned empty response (attempt {attempt + 1})")
 
-            return json.loads(cleaned)
+            try:
+                return json.loads(cleaned)
+            except json.JSONDecodeError:
+                repaired = _repair_json_strings(cleaned)
+                parsed = json.loads(repaired)
+                logger.warning(
+                    "generate_json_repaired",
+                    model=model,
+                    attempt=attempt + 1,
+                )
+                return parsed
 
         except json.JSONDecodeError as e:
             if salvage_truncated:
@@ -904,6 +965,13 @@ async def generate_json(
             )
             last_error = ValueError(f"Failed to parse JSON from model output: {e}")
             if attempt < 2:
+                # Nudge temperature slightly so deterministic models (temp=0)
+                # don't repeat the exact same broken JSON byte-for-byte.
+                bump = max(float(temperature or 0.0), 0.2)
+                if "temperature" in payload:
+                    payload["temperature"] = bump
+                elif isinstance(payload.get("options"), dict):
+                    payload["options"]["temperature"] = bump
                 import asyncio as _asyncio
 
                 await _asyncio.sleep(2**attempt)
