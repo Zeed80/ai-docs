@@ -30,6 +30,31 @@ from app.domain.work_budget_usage import OllamaUsageEvidence
 from app.domain.work_orders import attempt_owns_lease
 
 _AIROUTER_PROVEN_PROVIDERS = frozenset({"ollama", "strata"})
+_CLOUD_SINGLE_POST_PROVIDERS = frozenset(
+    {
+        "anthropic",
+        "openai",
+        "openrouter",
+        "deepseek",
+        "gemini",
+        "openai_compatible",
+        "dashscope",
+        "mistral",
+        "groq",
+        "together",
+        "moonshot",
+        "minimax",
+        "ollama_cloud",
+    }
+)
+
+
+def _airouter_provider_allowed(provider: str | None, *, cloud_override: bool = False) -> bool:
+    if provider in _AIROUTER_PROVEN_PROVIDERS:
+        return True
+    if provider in _CLOUD_SINGLE_POST_PROVIDERS:
+        return bool(cloud_override) or _recipient_provider_allowed(provider)
+    return False
 
 
 def _recipient_provider_allowed(provider: str | None) -> bool:
@@ -354,7 +379,12 @@ class WorkBudgetContext:
         )
 
     async def begin_airouter_call(
-        self, *, provider: str, task: str, has_images: bool = False
+        self,
+        *,
+        provider: str,
+        task: str,
+        has_images: bool = False,
+        cloud_override: bool = False,
     ) -> int:
         """Validate the narrow durable AIRouter slice before provider preparation."""
         self.raise_if_stopped()
@@ -380,9 +410,13 @@ class WorkBudgetContext:
         # Proven single-POST providers: Ollama's /api/chat and Strata's
         # OpenAI-compatible /v1/chat/completions (OpenAICompatibleProvider.chat
         # posts exactly once, no internal retry; format re-asks come back
-        # through prepare_provider_call). Strata has no usage receipt: its
-        # charge stays an explicit unknown, never zero.
-        if provider not in _AIROUTER_PROVEN_PROVIDERS or task not in supported_tasks or has_images:
+        # through prepare_provider_call), plus single-POST cloud providers
+        # when explicitly enabled via cloud_override or sql_full_access.
+        if (
+            not _airouter_provider_allowed(provider, cloud_override=cloud_override)
+            or task not in supported_tasks
+            or has_images
+        ):
             raise await self._stop(
                 BudgetExecutionStopped(
                     "airouter_provider_path_unsupported",

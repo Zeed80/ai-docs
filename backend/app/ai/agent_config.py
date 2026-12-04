@@ -77,8 +77,9 @@ class BuiltinAgentConfig(BaseModel):
     provider: str = "ollama"
     # Ordered fallback chain tried when primary provider fails
     fallback_providers: list[str] = Field(default_factory=list)
-    # Inject Anthropic prompt-cache headers (only effective with provider="anthropic")
-    prompt_cache_enabled: bool = False
+    # Inject Anthropic prompt-cache breakpoints (effective with provider="anthropic")
+    prompt_cache_enabled: bool = True
+    max_daily_cloud_cost_usd: float | None = Field(default=None, ge=0.0)
     disable_thinking: bool = True
     # Global reasoning-effort fallback when no per-role override/catalog
     # default applies. None → "medium" at resolution time.
@@ -90,7 +91,7 @@ class BuiltinAgentConfig(BaseModel):
     openai_compatible_url: str = "http://localhost:8001/v1"
     backend_url: str = "http://localhost:8000"
     temperature: float = Field(0.1, ge=0.0, le=2.0)
-    max_steps: int = Field(10, ge=1, le=60)
+    max_steps: int = Field(16, ge=1, le=60)
     llm_timeout_seconds: int = Field(600, ge=10, le=1800)
     backend_timeout_seconds: int = Field(30, ge=5, le=300)
     approval_timeout_seconds: int = Field(120, ge=10, le=1800)
@@ -103,7 +104,7 @@ class BuiltinAgentConfig(BaseModel):
     # planner. The 8s *default* is unchanged; only operators who pick a slow
     # planning model need to raise this.
     orchestrator_plan_timeout_seconds: float = Field(8.0, ge=2.0, le=180.0)
-    max_worker_steps: int = Field(12, ge=1, le=60)
+    max_worker_steps: int = Field(18, ge=1, le=60)
     # After a completed multi-step order a background model call may propose a
     # procedure for the owner to approve (hermes-agent's self-written skills).
     procedure_autopropose_enabled: bool = False
@@ -115,7 +116,6 @@ class BuiltinAgentConfig(BaseModel):
         default_factory=lambda: [
             "image_studio",
             "sheets",
-            "tech",
             "engineering",
             "normalization",
             "cad_review",
@@ -184,6 +184,7 @@ class BuiltinAgentConfigUpdate(BaseModel):
     provider: str | None = None
     fallback_providers: list[str] | None = None
     prompt_cache_enabled: bool | None = None
+    max_daily_cloud_cost_usd: float | None = Field(default=None, ge=0.0)
     disable_thinking: bool | None = None
     thinking_level: Literal["low", "medium", "high"] | None = None
     ollama_url: str | None = None

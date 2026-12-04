@@ -14,7 +14,6 @@
 services:
   traefik:
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./traefik/traefik.prod.yml:/etc/traefik/traefik.yml:ro
       - ./traefik/prod:/etc/traefik/dynamic:ro
       # Locally-trusted certificate for localhost / LAN access (see
@@ -30,6 +29,9 @@ services:
     restart: unless-stopped
 
   backend:
+    restart: unless-stopped
+
+  docker-socket-proxy:
     restart: unless-stopped
 
   technical-vectorizer:

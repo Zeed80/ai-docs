@@ -221,7 +221,9 @@ def _redis():
 
 
 async def _by_role(role: str) -> dict | None:
-    if not os.path.exists(strata_manager._DOCKER_SOCK):
+    from app.utils.docker_http import docker_socket_available
+
+    if not docker_socket_available(strata_manager._DOCKER_SOCK):
         return None
     filters = json.dumps({"label": [f"{LABEL_ROLE}={role}"]})
     r = await strata_lifecycle._get("/containers/json", all="true", filters=filters)
@@ -232,7 +234,9 @@ async def _by_role(role: str) -> dict | None:
 
 
 async def find_container() -> dict | None:
-    if not os.path.exists(strata_manager._DOCKER_SOCK):
+    from app.utils.docker_http import docker_socket_available
+
+    if not docker_socket_available(strata_manager._DOCKER_SOCK):
         return None
     filters = json.dumps({"label": [f"com.docker.compose.service={settings.maya_service_name}"]})
     async with strata_manager._docker() as client:
@@ -423,6 +427,7 @@ async def start_build(*, version: str, commit: str, then: str, archs: str | None
         project = "infra"
     tag = f"v{version.lstrip('v')}"
     cmd = ["sh", "-c", BUILD_FROM_RELEASE, tag, _cuda_major(), cuda_archs, image]
+    docker_host = os.environ.get("DOCKER_HOST", "").strip()
     body = {
         "Image": BUILDER_IMAGE,
         "Cmd": cmd,
@@ -434,7 +439,14 @@ async def start_build(*, version: str, commit: str, then: str, archs: str | None
             LABEL_THEN: then,
             LABEL_ARCHS: cuda_archs,
         },
-        "HostConfig": {"Binds": ["/var/run/docker.sock:/var/run/docker.sock"]},
+        **(
+            {
+                "Env": [f"DOCKER_HOST={docker_host}"],
+                "HostConfig": {"NetworkMode": f"{project}_docker_control"},
+            }
+            if docker_host.startswith(("tcp://", "http://"))
+            else {"HostConfig": {"Binds": ["/var/run/docker.sock:/var/run/docker.sock"]}}
+        ),
     }
     created = strata_lifecycle._ok(
         await strata_lifecycle._post(

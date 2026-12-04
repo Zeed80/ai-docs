@@ -157,7 +157,7 @@ class AnthropicProvider(AIProvider):
     kind = ProviderKind.ANTHROPIC
 
     @classmethod
-    def from_env(cls, prompt_cache: bool = False) -> AnthropicProvider:
+    def from_env(cls, prompt_cache: bool = True) -> AnthropicProvider:
         config = ProviderConfig(
             kind=ProviderKind.ANTHROPIC,
             base_url=_ANTHROPIC_API,
@@ -165,13 +165,17 @@ class AnthropicProvider(AIProvider):
             timeout_seconds=180.0,
             is_local=False,
         )
-        instance = cls(config)
-        instance._prompt_cache = prompt_cache
-        return instance
+        return cls(config, prompt_cache=prompt_cache)
 
-    def __init__(self, config: ProviderConfig, *, bearer_auth: bool = False) -> None:
+    def __init__(
+        self,
+        config: ProviderConfig,
+        *,
+        bearer_auth: bool = False,
+        prompt_cache: bool = True,
+    ) -> None:
         super().__init__(config)
-        self._prompt_cache: bool = False
+        self._prompt_cache: bool = prompt_cache
         # Anthropic-compatible endpoints signed in through the provider's site
         # (MiniMax OAuth) take the token as "Authorization: Bearer", not x-api-key.
         self._bearer_auth = bearer_auth
@@ -202,8 +206,6 @@ class AnthropicProvider(AIProvider):
             h["x-api-key"] = self._api_key()
         if stream:
             h["accept"] = "text/event-stream"
-        if self._prompt_cache:
-            h["anthropic-beta"] = "prompt-caching-2024-07-31"
         return h
 
     def _build_system(self, system_text: str) -> str | list[dict]:
@@ -348,6 +350,13 @@ class AnthropicProvider(AIProvider):
                     for t in request.tools
                 ]
             )
+            if payload["tools"] and self._prompt_cache:
+                payload["tools"][-1] = {
+                    **payload["tools"][-1],
+                    "cache_control": {"type": "ephemeral"},
+                }
+
+        from app.domain.work_budget_usage import record_anthropic_body, record_ollama_http_error
 
         async with httpx.AsyncClient(timeout=self.config.timeout_seconds) as client:
             resp = await client.post(
@@ -355,8 +364,13 @@ class AnthropicProvider(AIProvider):
                 headers=self._headers(),
                 json=payload,
             )
-            resp.raise_for_status()
+            try:
+                resp.raise_for_status()
+            except Exception:
+                record_ollama_http_error()
+                raise
             body = resp.json()
+        record_anthropic_body(body)
 
         text_out = ""
         tool_calls: list[ProposedToolCall] = []
@@ -381,7 +395,6 @@ class AnthropicProvider(AIProvider):
             answer_name = contract_of(request).schema_name
             tool_calls = [call for call in tool_calls if call.name != answer_name]
 
-        usage = body.get("usage", {})
         return AIResponse(
             task=request.task,
             provider=self.kind,
@@ -389,13 +402,29 @@ class AnthropicProvider(AIProvider):
             text=text_out or None,
             data=forced_data,
             proposed_tool_calls=tool_calls,
-            usage=AIUsage(
-                input_tokens=usage.get("input_tokens"),
-                output_tokens=usage.get("output_tokens"),
-                total_tokens=(usage.get("input_tokens", 0) + usage.get("output_tokens", 0)) or None,
-                latency_ms=int((time.perf_counter() - started) * 1000),
-            ),
+            usage=self._build_usage(body, started),
             raw=body,
+        )
+
+    @staticmethod
+    def _build_usage(body: dict[str, Any], started: float) -> AIUsage:
+        usage = body.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        raw_in = usage.get("input_tokens")
+        cache_read = usage.get("cache_read_input_tokens")
+        cache_write = usage.get("cache_creation_input_tokens")
+        out_tok = usage.get("output_tokens")
+        eff_in = (
+            (raw_in or 0) + (cache_read or 0) + (cache_write or 0) if raw_in is not None else None
+        )
+        total = (eff_in + out_tok) if (eff_in is not None and out_tok is not None) else None
+        return AIUsage(
+            input_tokens=eff_in,
+            output_tokens=out_tok,
+            cache_read_input_tokens=cache_read,
+            cache_creation_input_tokens=cache_write,
+            total_tokens=total,
+            latency_ms=int((time.perf_counter() - started) * 1000),
         )
 
     async def vision(self, request: AIRequest, model: str) -> AIResponse:
@@ -434,12 +463,19 @@ class AnthropicProvider(AIProvider):
             if budget:
                 payload["max_tokens"] = max(payload["max_tokens"], int(budget) + 1024)
 
+        from app.domain.work_budget_usage import record_anthropic_body, record_ollama_http_error
+
         async with httpx.AsyncClient(timeout=self.config.timeout_seconds) as client:
             resp = await client.post(
                 f"{self._base()}/messages", headers=self._headers(), json=payload
             )
-            resp.raise_for_status()
+            try:
+                resp.raise_for_status()
+            except Exception:
+                record_ollama_http_error()
+                raise
             body = resp.json()
+        record_anthropic_body(body)
 
         text_out = "".join(
             b.get("text", "") for b in body.get("content", []) if b.get("type") == "text"
@@ -453,7 +489,7 @@ class AnthropicProvider(AIProvider):
             model=model,
             text=text_out or None,
             data=tool_data,
-            usage=AIUsage(latency_ms=int((time.perf_counter() - started) * 1000)),
+            usage=self._build_usage(body, started),
             raw=body,
         )
 

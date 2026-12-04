@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from app.auth.jwt import require_role
 from app.auth.models import UserRole
+from app.utils.docker_http import docker_async_client
 
 router = APIRouter()
 logger = structlog.get_logger()
@@ -60,9 +61,7 @@ async def _probe(base_url: str, timeout: float = 2.0) -> dict | None:
 
 
 def _docker_transport() -> httpx.AsyncClient:
-    return httpx.AsyncClient(
-        transport=httpx.AsyncHTTPTransport(uds=_DOCKER_SOCK), base_url="http://docker"
-    )
+    return docker_async_client(default_sock=_DOCKER_SOCK)
 
 
 async def _find_container(name_hint: str) -> dict | None:

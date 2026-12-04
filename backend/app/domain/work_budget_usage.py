@@ -99,6 +99,8 @@ class OllamaUsageEvidence:
     output_tokens: TokenComponentEvidence
     provider: str = "ollama"
     model: str | None = None
+    cache_read_tokens: TokenComponentEvidence | None = None
+    cache_creation_tokens: TokenComponentEvidence | None = None
 
 
 def usage_event_id(reservation_id: uuid.UUID) -> uuid.UUID:
@@ -156,6 +158,13 @@ def openai_usage_from_body(body: Any, *, provider: str, model: str | None) -> Ol
     usage = usage if isinstance(usage, dict) else {}
     choices = body.get("choices") if isinstance(body.get("choices"), list) else []
     terminal = any(isinstance(c, dict) and c.get("finish_reason") for c in choices)
+    prompt_details = usage.get("prompt_tokens_details")
+    if isinstance(prompt_details, dict) and "cached_tokens" in prompt_details:
+        cached = _component(prompt_details, "cached_tokens")
+    elif "prompt_cache_hit_tokens" in usage:
+        cached = _component(usage, "prompt_cache_hit_tokens")
+    else:
+        cached = None
     return OllamaUsageEvidence(
         outcome="response_observed",
         terminal_observed=terminal,
@@ -163,6 +172,55 @@ def openai_usage_from_body(body: Any, *, provider: str, model: str | None) -> Ol
         output_tokens=_component(usage, "completion_tokens"),
         provider=provider,
         model=model,
+        cache_read_tokens=cached,
+    )
+
+
+def anthropic_usage_from_body(
+    body: Any, *, provider: str = "anthropic", model: str | None = None
+) -> OllamaUsageEvidence:
+    """Counters of an Anthropic Messages API body including prompt cache tokens."""
+    if not isinstance(body, dict):
+        return unknown_ollama_usage("response_body_invalid", provider=provider, model=model)
+    usage = body.get("usage")
+    usage = usage if isinstance(usage, dict) else {}
+    raw_in = _component(usage, "input_tokens")
+    out_comp = _component(usage, "output_tokens")
+    cache_read = (
+        _component(usage, "cache_read_input_tokens") if "cache_read_input_tokens" in usage else None
+    )
+    cache_write = (
+        _component(usage, "cache_creation_input_tokens")
+        if "cache_creation_input_tokens" in usage
+        else None
+    )
+    if raw_in.units is None:
+        in_comp = raw_in
+    elif cache_read is not None and cache_read.units is None:
+        in_comp = TokenComponentEvidence(units=None, unknown_reason=cache_read.unknown_reason)
+    elif cache_write is not None and cache_write.units is None:
+        in_comp = TokenComponentEvidence(units=None, unknown_reason=cache_write.unknown_reason)
+    else:
+        total_in = (
+            raw_in.units
+            + (cache_read.units if cache_read is not None and cache_read.units is not None else 0)
+            + (
+                cache_write.units
+                if cache_write is not None and cache_write.units is not None
+                else 0
+            )
+        )
+        in_comp = TokenComponentEvidence(units=total_in, unknown_reason=None)
+    terminal = bool(body.get("stop_reason")) or body.get("type") == "message_stop"
+    return OllamaUsageEvidence(
+        outcome="response_observed",
+        terminal_observed=terminal,
+        input_tokens=in_comp,
+        output_tokens=out_comp,
+        provider=provider,
+        model=model,
+        cache_read_tokens=cache_read,
+        cache_creation_tokens=cache_write,
     )
 
 
@@ -240,6 +298,16 @@ def record_openai_compatible_body(body: Any) -> None:
     )
 
 
+def record_anthropic_body(body: Any) -> None:
+    """Record counters of an Anthropic answer for the active capture."""
+    capture = _OLLAMA_USAGE_CAPTURE.get()
+    if capture is None:
+        return
+    _record_ollama_evidence(
+        anthropic_usage_from_body(body, provider=capture.provider, model=capture.model)
+    )
+
+
 def record_ollama_http_error() -> None:
     """Record that the provider answered with an HTTP error status."""
     _record_ollama_evidence(unknown_ollama_usage("http_error"))
@@ -310,7 +378,14 @@ def _decimal_text(value: Decimal) -> str:
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
-def _cost(tariff: TariffTerms | None, input_units: int | None, output_units: int | None) -> dict:
+def _cost(
+    tariff: TariffTerms | None,
+    input_units: int | None,
+    output_units: int | None,
+    *,
+    cache_read_units: int = 0,
+    cache_creation_units: int = 0,
+) -> dict:
     """Known only from an explicit tariff: free, or both counters observed."""
     if tariff is None:
         return dict(_UNKNOWN_COST)
@@ -326,8 +401,11 @@ def _cost(tariff: TariffTerms | None, input_units: int | None, output_units: int
             "tariff_version": tariff.version,
         }
     else:
+        uncached_units = max(0, input_units - cache_read_units - cache_creation_units)
         amount = (
-            Decimal(input_units) * tariff.input_per_1m
+            Decimal(uncached_units) * tariff.input_per_1m
+            + Decimal(cache_read_units) * tariff.input_per_1m * Decimal("0.1")
+            + Decimal(cache_creation_units) * tariff.input_per_1m * Decimal("1.25")
             + Decimal(output_units) * tariff.output_per_1m
         ) / Decimal(1_000_000)
     return {
@@ -387,12 +465,25 @@ def canonical_usage_payload(
         raise ValueError("Unsupported Ollama usage outcome")
     if evidence.provider not in RECEIPT_PROVIDERS:
         raise ValueError("Unsupported usage receipt provider")
+    v2 = _is_v2(evidence)
     input_component = _canonical_component(evidence.input_tokens)
     output_component = _canonical_component(evidence.output_tokens)
+    cache_read_component = (
+        _canonical_component(evidence.cache_read_tokens)
+        if (v2 and evidence.cache_read_tokens is not None)
+        else None
+    )
+    cache_creation_component = (
+        _canonical_component(evidence.cache_creation_tokens)
+        if (v2 and evidence.cache_creation_tokens is not None)
+        else None
+    )
     if evidence.outcome != "response_observed" and (
         evidence.terminal_observed
         or input_component["status"] == "known"
         or output_component["status"] == "known"
+        or (cache_read_component is not None and cache_read_component["status"] == "known")
+        or (cache_creation_component is not None and cache_creation_component["status"] == "known")
     ):
         raise ValueError("Unobserved Ollama responses cannot carry known usage")
     total_known = (
@@ -412,8 +503,21 @@ def canonical_usage_payload(
                 "terminal_not_observed" if not evidence.terminal_observed else "component_unknown"
             ),
         }
+    tokens_payload: dict[str, Any] = {
+        "input": input_component,
+        "output": output_component,
+        "total": total_component,
+    }
+    if cache_read_component is not None:
+        tokens_payload["cache_read"] = cache_read_component
+    if cache_creation_component is not None:
+        tokens_payload["cache_creation"] = cache_creation_component
+    cache_unknown = (
+        cache_read_component is not None and cache_read_component["status"] == "unknown"
+    ) or (cache_creation_component is not None and cache_creation_component["status"] == "unknown")
+    cost_known = total_known and not cache_unknown
     return {
-        "schema": LLM_USAGE_SCHEMA_V2 if _is_v2(evidence) else LLM_USAGE_SCHEMA,
+        "schema": LLM_USAGE_SCHEMA_V2 if v2 else LLM_USAGE_SCHEMA,
         "reservation_id": str(reservation.id),
         "ledger_id": str(reservation.ledger_id),
         "work_order_id": str(reservation.work_order_id),
@@ -422,18 +526,24 @@ def canonical_usage_payload(
         "request_digest": reservation.request_digest,
         "binding_digest": reservation.binding_digest,
         "provider": evidence.provider,
-        **({"model": evidence.model} if _is_v2(evidence) else {}),
+        **({"model": evidence.model} if v2 else {}),
         "outcome": evidence.outcome,
         "terminal_observed": evidence.terminal_observed,
-        "tokens": {
-            "input": input_component,
-            "output": output_component,
-            "total": total_component,
-        },
+        "tokens": tokens_payload,
         "cost": _cost(
-            tariff if _is_v2(evidence) else None,
-            input_component.get("units") if total_known else None,
-            output_component.get("units") if total_known else None,
+            tariff if v2 else None,
+            input_component.get("units") if cost_known else None,
+            output_component.get("units") if cost_known else None,
+            cache_read_units=(
+                cache_read_component["units"]
+                if (cost_known and cache_read_component is not None)
+                else 0
+            ),
+            cache_creation_units=(
+                cache_creation_component["units"]
+                if (cost_known and cache_creation_component is not None)
+                else 0
+            ),
         ),
     }
 
@@ -483,10 +593,22 @@ def valid_usage_receipt_payload(
     except (ArithmeticError, ValueError):
         return False
     tokens = payload.get("tokens")
-    if not isinstance(tokens, dict) or set(tokens) != {"input", "output", "total"}:
+    required_token_keys = {"input", "output", "total"}
+    allowed_token_keys = (
+        {"input", "output", "total", "cache_read", "cache_creation"} if v2 else required_token_keys
+    )
+    if (
+        not isinstance(tokens, dict)
+        or not required_token_keys.issubset(tokens)
+        or not set(tokens).issubset(allowed_token_keys)
+    ):
         return False
+    component_keys = ["input", "output"]
+    for opt_key in ("cache_read", "cache_creation"):
+        if opt_key in tokens:
+            component_keys.append(opt_key)
     parsed_components: dict[str, TokenComponentEvidence] = {}
-    for key in ("input", "output"):
+    for key in component_keys:
         component = tokens.get(key)
         if not isinstance(component, dict):
             return False
@@ -535,6 +657,8 @@ def valid_usage_receipt_payload(
             output_tokens=parsed_components["output"],
             provider=payload.get("provider"),
             model=payload.get("model"),
+            cache_read_tokens=parsed_components.get("cache_read"),
+            cache_creation_tokens=parsed_components.get("cache_creation"),
         )
         return (
             canonical_usage_payload(reservation, evidence, owner_key=owner_key, tariff=tariff)

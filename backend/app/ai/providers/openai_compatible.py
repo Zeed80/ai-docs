@@ -273,23 +273,29 @@ class OpenAICompatibleProvider(AIProvider):
                 for tool in request.tools
             ]
 
+        from app.domain.work_budget_usage import (
+            record_ollama_http_error,
+            record_openai_compatible_body,
+        )
+
         async with httpx.AsyncClient(timeout=self.config.timeout_seconds) as client:
             response = await client.post(
                 openai_endpoint(self.config.base_url, "chat/completions"),
                 headers=self._headers(),
                 json=payload,
             )
-            _raise_for_status(response)
+            try:
+                _raise_for_status(response)
+            except Exception:
+                record_ollama_http_error()
+                raise
             body = response.json()
         # T4: the raw counters go to the active usage capture (if a budgeted
         # dispatch opened one), never the coerced AIUsage below.
-        from app.domain.work_budget_usage import record_openai_compatible_body
-
         record_openai_compatible_body(body)
 
         choice = body.get("choices", [{}])[0]
         message = choice.get("message", {})
-        usage = body.get("usage", {})
         tool_calls = []
         for call in message.get("tool_calls", []) or []:
             function = call.get("function", {})
@@ -306,13 +312,32 @@ class OpenAICompatibleProvider(AIProvider):
             model=model,
             text=message.get("content"),
             proposed_tool_calls=tool_calls,
-            usage=AIUsage(
-                input_tokens=usage.get("prompt_tokens"),
-                output_tokens=usage.get("completion_tokens"),
-                total_tokens=usage.get("total_tokens"),
-                latency_ms=int((time.perf_counter() - started) * 1000),
-            ),
+            usage=self._build_usage(body, started),
             raw=body,
+        )
+
+    @staticmethod
+    def _build_usage(body: dict[str, Any], started: float) -> AIUsage:
+        usage = body.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        prompt_details = usage.get("prompt_tokens_details")
+        cached_val: int | None = None
+        if (
+            isinstance(prompt_details, dict)
+            and isinstance(prompt_details.get("cached_tokens"), int)
+            and not isinstance(prompt_details.get("cached_tokens"), bool)
+        ):
+            cached_val = prompt_details["cached_tokens"]
+        elif isinstance(usage.get("prompt_cache_hit_tokens"), int) and not isinstance(
+            usage.get("prompt_cache_hit_tokens"), bool
+        ):
+            cached_val = usage["prompt_cache_hit_tokens"]
+        return AIUsage(
+            input_tokens=usage.get("prompt_tokens"),
+            output_tokens=usage.get("completion_tokens"),
+            cache_read_input_tokens=cached_val,
+            total_tokens=usage.get("total_tokens"),
+            latency_ms=int((time.perf_counter() - started) * 1000),
         )
 
     async def vision(self, request: AIRequest, model: str) -> AIResponse:
@@ -358,21 +383,31 @@ class OpenAICompatibleProvider(AIProvider):
             **_thinking_params(request, self.config.kind.value),
             **_response_format(request),
         }
+        from app.domain.work_budget_usage import (
+            record_ollama_http_error,
+            record_openai_compatible_body,
+        )
+
         async with httpx.AsyncClient(timeout=self.config.timeout_seconds) as client:
             response = await client.post(
                 openai_endpoint(self.config.base_url, "chat/completions"),
                 headers=self._headers(),
                 json=payload,
             )
-            _raise_for_status(response)
+            try:
+                _raise_for_status(response)
+            except Exception:
+                record_ollama_http_error()
+                raise
             body = response.json()
+        record_openai_compatible_body(body)
         text = body.get("choices", [{}])[0].get("message", {}).get("content")
         return AIResponse(
             task=request.task,
             provider=self.kind,
             model=model,
             text=text,
-            usage=AIUsage(latency_ms=int((time.perf_counter() - started) * 1000)),
+            usage=self._build_usage(body, started),
             raw=body,
         )
 

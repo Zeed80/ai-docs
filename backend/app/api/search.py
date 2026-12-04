@@ -413,6 +413,7 @@ async def hybrid_search(
                 score_threshold=0.25,
                 collection_name=profile.collection_name,
                 acl=acl,
+                query_text=payload.query,
             )
             seen_v: set[UUID] = set()
             for h in hits:
@@ -736,6 +737,7 @@ async def find_similar(
             score_threshold=0.25,
             collection_name=profile.collection_name,
             acl=acl,
+            query_text=query_text,
         )
 
         # Deduplicate by document UUID, preserving highest score

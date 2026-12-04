@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Multimodal embedding service (Qwen3-VL-Embedding, Apache-2.0).
 
 Why a sidecar and not the existing embedding path: the project's embeddings go
@@ -82,7 +81,7 @@ class EmbedItem(BaseModel):
     image_base64: str | None = None
 
     @model_validator(mode="after")
-    def _needs_content(self) -> "EmbedItem":
+    def _needs_content(self) -> EmbedItem:
         if not self.text and not self.image_base64:
             raise ValueError("item must carry text, image_base64, or both")
         return self
@@ -135,6 +134,23 @@ def _build(device: str):
     return SentenceTransformer(_MODEL_NAME, **kwargs)
 
 
+def _is_cuda_fallback_error(exc: BaseException) -> bool:
+    accel_err = getattr(torch, "AcceleratorError", None)
+    if isinstance(exc, torch.OutOfMemoryError):
+        return True
+    if accel_err is not None and isinstance(exc, accel_err):
+        return True
+    return isinstance(exc, RuntimeError) and "cuda" in str(exc).lower()
+
+
+def _safe_empty_cuda_cache() -> None:
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception as exc:  # noqa: BLE001 — device may be held exclusively by Strata
+        logger.debug("cuda_empty_cache_skipped error=%s", exc)
+
+
 def _load_model():
     global _model, _fell_back_to_cpu, _last_used
     # Loading IS using: without this the idle watcher measured the gap since
@@ -149,11 +165,11 @@ def _load_model():
     try:
         _model = _build(_device)
         _fell_back_to_cpu = False
-    except torch.OutOfMemoryError:
-        if _device != "cuda":
+    except Exception as exc:
+        if _device != "cuda" or not _is_cuda_fallback_error(exc):
             raise
-        logger.warning("vl_embedding_cuda_oom_falling_back_to_cpu")
-        torch.cuda.empty_cache()
+        logger.warning("vl_embedding_cuda_unavailable_falling_back_to_cpu error=%s", exc)
+        _safe_empty_cuda_cache()
         _model = _build("cpu")
         _fell_back_to_cpu = True
     _last_used = time.time()
@@ -179,11 +195,11 @@ def _load_reranker():
         kwargs["model_kwargs"] = {"torch_dtype": torch.float16}
     try:
         _reranker = CrossEncoder(_RERANKER_NAME, **kwargs)
-    except torch.OutOfMemoryError:
-        if _device != "cuda":
+    except Exception as exc:
+        if _device != "cuda" or not _is_cuda_fallback_error(exc):
             raise
-        logger.warning("vl_reranker_cuda_oom_falling_back_to_cpu")
-        torch.cuda.empty_cache()
+        logger.warning("vl_reranker_cuda_unavailable_falling_back_to_cpu error=%s", exc)
+        _safe_empty_cuda_cache()
         _reranker = CrossEncoder(_RERANKER_NAME, device="cpu")
     _last_used = time.time()
     logger.info("vl_reranker_loaded seconds=%.1f", time.time() - started)
@@ -199,7 +215,7 @@ def _unload_model() -> None:
         _reranker = None
         _fell_back_to_cpu = False
         if _device == "cuda":
-            torch.cuda.empty_cache()
+            _safe_empty_cuda_cache()
         logger.info("vl_embedding_unloaded reason=idle")
 
 
@@ -277,12 +293,14 @@ def embed(request: EmbedRequest) -> EmbedResponse:
             kwargs["prompt"] = request.prompt
         try:
             vectors = model.encode(inputs, **kwargs)
-        except torch.OutOfMemoryError:
-            # Ran out mid-encode (another process grew): drop to CPU and answer
+        except Exception as exc:
+            if not _is_cuda_fallback_error(exc):
+                raise
+            # Ran out mid-encode or CUDA became busy: drop to CPU and answer
             # slowly rather than fail the person's search.
-            logger.warning("vl_embedding_oom_during_encode_retrying_on_cpu")
+            logger.warning("vl_embedding_cuda_error_during_encode_retrying_on_cpu error=%s", exc)
             _model = None
-            torch.cuda.empty_cache()
+            _safe_empty_cuda_cache()
             _model = _build("cpu")
             _fell_back_to_cpu = True
             vectors = _model.encode(inputs, **kwargs)
@@ -303,7 +321,7 @@ class RerankRequest(BaseModel):
     instruction: str | None = None
 
     @model_validator(mode="after")
-    def _needs_query(self) -> "RerankRequest":
+    def _needs_query(self) -> RerankRequest:
         if not self.query_text and not self.query_image_base64:
             raise ValueError("query_text or query_image_base64 is required")
         return self

@@ -163,6 +163,7 @@ async def _embed_document(document_id: str) -> dict:
                 collection_name=profile.collection_name,
                 embedding_model=profile.model_key,
                 extra_payload=document_acl_payload(doc),
+                lexical_text=text[:4000],
             )
         except Exception as exc:
             if job:

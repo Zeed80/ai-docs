@@ -25,6 +25,8 @@ import time
 import httpx
 import structlog
 
+from app.utils.docker_http import docker_async_client, docker_socket_available
+
 logger = structlog.get_logger()
 
 # Providers managed here (container-bound, single resident model).
@@ -135,14 +137,12 @@ def last_used(provider: str) -> float | None:
 
 
 def _docker_available() -> bool:
-    return os.path.exists(_DOCKER_SOCK)
+    return docker_socket_available(_DOCKER_SOCK)
 
 
 async def _find_container(service: str) -> dict | None:
     filters = json.dumps({"label": [f"com.docker.compose.service={service}"]})
-    async with httpx.AsyncClient(
-        transport=httpx.AsyncHTTPTransport(uds=_DOCKER_SOCK), base_url="http://docker"
-    ) as client:
+    async with docker_async_client(default_sock=_DOCKER_SOCK) as client:
         r = await client.get("/containers/json", params={"filters": filters, "all": "true"})
         r.raise_for_status()
         containers = r.json()
@@ -171,9 +171,7 @@ async def _docker_action(provider: str, action: str) -> bool:
         if not c:
             logger.warning("server_container_not_found", provider=provider, service=service)
             return False
-        async with httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(uds=_DOCKER_SOCK), base_url="http://docker"
-        ) as client:
+        async with docker_async_client(default_sock=_DOCKER_SOCK) as client:
             resp = await client.post(f"/containers/{c['Id']}/{action}", params={"t": "10"})
             # 204 = done, 304 = already in target state.
             return resp.status_code in (204, 304)

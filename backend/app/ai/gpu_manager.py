@@ -18,6 +18,7 @@ import httpx
 import structlog
 
 from app.config import settings
+from app.utils.docker_http import docker_async_client, docker_socket_available
 
 logger = structlog.get_logger()
 
@@ -150,13 +151,10 @@ def _query_nvidia_smi_local() -> GPUStats | None:
 
 async def _docker_exec_in_gpu_container(cmd: list[str]) -> str | None:
     """Run a command inside a GPU-enabled container via Docker Engine API exec."""
-    if not os.path.exists(_DOCKER_SOCK):
+    if not docker_socket_available(_DOCKER_SOCK):
         return None
     try:
-        transport = httpx.AsyncHTTPTransport(uds=_DOCKER_SOCK)
-        async with httpx.AsyncClient(
-            transport=transport, base_url="http://localhost", timeout=8.0
-        ) as client:
+        async with docker_async_client(timeout=8.0, default_sock=_DOCKER_SOCK) as client:
             # Find a GPU-enabled container
             container_id = None
             for label in _GPU_CONTAINER_LABELS:

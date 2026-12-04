@@ -5,22 +5,32 @@ import uuid
 import structlog
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
+    CreateAlias,
+    CreateAliasOperation,
     Distance,
     FieldCondition,
     Filter,
+    Fusion,
+    FusionQuery,
     HnswConfigDiff,
     MatchValue,
+    Modifier,
     PayloadSchemaType,
     PointStruct,
+    Prefetch,
     ScalarQuantization,
     ScalarQuantizationConfig,
     ScalarType,
+    SparseVectorParams,
     VectorParams,
 )
 
 from app.config import settings
+from app.vector.sparse_bm25 import encode_sparse_bm25
 
 logger = structlog.get_logger()
+
+SPARSE_BM25_VECTOR_NAME = "bm25"
 
 COLLECTION = "documents"
 COLLECTION_DRAWINGS = "drawings"
@@ -73,6 +83,108 @@ def _collection_vector_size(client: QdrantClient, name: str) -> int | None:
     return None
 
 
+def _collection_has_sparse_bm25(client: QdrantClient, name: str) -> bool:
+    """Return True if the collection is configured with the sparse BM25 vector."""
+    try:
+        sparse_cfg = client.get_collection(name).config.params.sparse_vectors
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(sparse_cfg, dict) and SPARSE_BM25_VECTOR_NAME in sparse_cfg
+
+
+def ensure_collection_alias(
+    alias_name: str,
+    target_collection: str,
+    *,
+    client: QdrantClient | None = None,
+) -> bool:
+    """Point a Qdrant alias to target_collection without touching concrete collections."""
+    if alias_name == target_collection:
+        return False
+    client = client or get_client()
+    try:
+        concrete = {c.name for c in client.get_collections().collections}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "qdrant_alias_collections_check_failed",
+            alias=alias_name,
+            target=target_collection,
+            error=str(exc),
+        )
+        return False
+    if alias_name in concrete:
+        return False
+    try:
+        client.update_collection_aliases(
+            change_aliases_operations=[
+                CreateAliasOperation(
+                    create_alias=CreateAlias(
+                        collection_name=target_collection,
+                        alias_name=alias_name,
+                    )
+                )
+            ]
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "qdrant_alias_update_failed",
+            alias=alias_name,
+            target=target_collection,
+            error=str(exc),
+        )
+        return False
+
+
+def resolve_scoped_collection(
+    scope: str,
+    vector_size: int | None = None,
+    *,
+    client: QdrantClient | None = None,
+) -> str:
+    """Resolve the active concrete collection for a logical scope and maintain aliases."""
+    size = vector_size or active_vector_size()
+    client = client or get_client()
+    existing = {c.name for c in client.get_collections().collections}
+    if scope in existing and _collection_vector_size(client, scope) == size:
+        ensure_collection_alias(f"{scope}_active", scope, client=client)
+        return scope
+
+    target = f"{scope}__dim_{size}_cosine"
+    try:
+        from app.ai.embeddings import embedding_collection_name, get_active_embedding_profile
+
+        prof = get_active_embedding_profile()
+        target = embedding_collection_name(
+            scope=scope,
+            model_key=prof.model_key,
+            dimension=size,
+            distance_metric=prof.distance_metric,
+        )
+    except Exception:  # noqa: BLE001 — fallback to dimension-scoped name
+        pass
+
+    ensure_collection(collection_name=target, vector_size=size)
+    ensure_collection_alias(f"{scope}_active", target, client=client)
+    if scope not in existing:
+        ensure_collection_alias(scope, target, client=client)
+    return target
+
+
+def _build_point_vector(
+    client: QdrantClient,
+    collection_name: str,
+    dense_vector: list[float],
+    lexical_text: str | None,
+) -> list[float] | dict:
+    """Attach sparse BM25 vector alongside dense vector when supported by collection."""
+    if lexical_text and _collection_has_sparse_bm25(client, collection_name):
+        sparse = encode_sparse_bm25(lexical_text)
+        if sparse is not None:
+            return {"": dense_vector, SPARSE_BM25_VECTOR_NAME: sparse}
+    return dense_vector
+
+
 def ensure_collection(
     collection_name: str = COLLECTION,
     vector_size: int | None = None,
@@ -110,20 +222,25 @@ def ensure_collection(
             client.delete_collection(collection_name)
             existing.discard(collection_name)
     if collection_name not in existing:
-        client.create_collection(
-            collection_name=collection_name,
-            vectors_config=VectorParams(
+        create_kwargs: dict = {
+            "collection_name": collection_name,
+            "vectors_config": VectorParams(
                 size=vector_size,
                 distance=_distance(distance_metric),
                 hnsw_config=HnswConfigDiff(m=16, ef_construct=100),
             ),
-            quantization_config=ScalarQuantization(
+            "quantization_config": ScalarQuantization(
                 scalar=ScalarQuantizationConfig(
                     type=ScalarType.INT8,
                     always_ram=True,
                 )
             ),
-        )
+        }
+        if collection_name != COLLECTION_TOOL_CATALOG_VISUAL:
+            create_kwargs["sparse_vectors_config"] = {
+                SPARSE_BM25_VECTOR_NAME: SparseVectorParams(modifier=Modifier.IDF)
+            }
+        client.create_collection(**create_kwargs)
         for field, schema_type in [
             ("doc_type", PayloadSchemaType.KEYWORD),
             ("status", PayloadSchemaType.KEYWORD),
@@ -140,7 +257,26 @@ def ensure_collection(
             )
         logger.info("qdrant_collection_created", collection=collection_name)
     else:
+        if collection_name != COLLECTION_TOOL_CATALOG_VISUAL and not _collection_has_sparse_bm25(
+            client, collection_name
+        ):
+            try:
+                client.update_collection(
+                    collection_name=collection_name,
+                    sparse_vectors_config={
+                        SPARSE_BM25_VECTOR_NAME: SparseVectorParams(modifier=Modifier.IDF)
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "qdrant_sparse_upgrade_skipped",
+                    collection=collection_name,
+                    error=str(exc),
+                )
         logger.debug("qdrant_collection_exists", collection=collection_name)
+
+    if collection_name == COLLECTION or collection_name.startswith(f"{COLLECTION}__"):
+        ensure_collection_alias("documents_active", collection_name, client=client)
 
 
 def ensure_drawing_collections(
@@ -154,7 +290,7 @@ def ensure_drawing_collections(
     it; normal write paths log the mismatch instead of silently deleting.
     """
     vector_size = vector_size or active_vector_size()
-    for collection_name, payload_indexes in [
+    for base_name, payload_indexes in [
         (
             COLLECTION_DRAWINGS,
             [("status", PayloadSchemaType.KEYWORD), ("drawing_number", PayloadSchemaType.KEYWORD)],
@@ -178,19 +314,29 @@ def ensure_drawing_collections(
             ],
         ),
     ]:
-        ensure_collection(
-            collection_name=collection_name,
-            vector_size=vector_size,
-            recreate_on_mismatch=recreate_on_mismatch,
-        )
+        if not recreate_on_mismatch:
+            target = resolve_scoped_collection(base_name, vector_size=vector_size)
+            if target == base_name:
+                ensure_collection(
+                    collection_name=target,
+                    vector_size=vector_size,
+                    recreate_on_mismatch=False,
+                )
+        else:
+            target = base_name
+            ensure_collection(
+                collection_name=target,
+                vector_size=vector_size,
+                recreate_on_mismatch=recreate_on_mismatch,
+            )
         client = get_client()
         # Коллекцию только что обеспечил ensure_collection выше; вызов
         # оставлен как явная проверка, что она действительно есть.
-        client.get_collection(collection_name)
+        client.get_collection(target)
         for field, schema_type in payload_indexes:
             try:
                 client.create_payload_index(
-                    collection_name=collection_name,
+                    collection_name=target,
                     field_name=field,
                     field_schema=schema_type,
                 )
@@ -402,12 +548,30 @@ def upsert_tool_catalog_entry(
     quietly return positions from another one.
     """
     client = get_client()
+    target_collection = resolve_scoped_collection(
+        COLLECTION_TOOL_CATALOG,
+        vector_size=len(vector) if vector else None,
+        client=client,
+    )
+    lexical_text = " ".join(
+        filter(
+            None,
+            [
+                part_number,
+                name,
+                tool_type,
+                material,
+                f"Ø{diameter_mm}" if diameter_mm else None,
+            ],
+        )
+    )
+    point_vector = _build_point_vector(client, target_collection, vector, lexical_text)
     client.upsert(
-        collection_name=COLLECTION_TOOL_CATALOG,
+        collection_name=target_collection,
         points=[
             PointStruct(
                 id=_stable_point_uuid(f"tool_catalog:{entry_id}"),
-                vector=vector,
+                vector=point_vector,
                 payload={
                     "entry_id": entry_id,
                     "tool_type": tool_type,
@@ -465,6 +629,52 @@ def search_drawing_features(
     ]
 
 
+def _query_points_hybrid(
+    client: QdrantClient,
+    *,
+    collection_name: str,
+    query_vector: list[float],
+    query_text: str | None,
+    query_filter: Filter | None,
+    limit: int,
+    score_threshold: float,
+):
+    """Run dense+sparse RRF query when collection supports BM25, otherwise dense only."""
+    if (
+        query_text
+        and _collection_has_sparse_bm25(client, collection_name)
+        and (sparse_q := encode_sparse_bm25(query_text)) is not None
+    ):
+        return client.query_points(
+            collection_name=collection_name,
+            prefetch=[
+                Prefetch(
+                    query=query_vector,
+                    using="",
+                    filter=query_filter,
+                    limit=max(limit * 2, 20),
+                    score_threshold=score_threshold if score_threshold > 0 else None,
+                ),
+                Prefetch(
+                    query=sparse_q,
+                    using=SPARSE_BM25_VECTOR_NAME,
+                    filter=query_filter,
+                    limit=max(limit * 2, 20),
+                ),
+            ],
+            query=FusionQuery(fusion=Fusion.RRF),
+            query_filter=query_filter,
+            limit=limit,
+        )
+    return client.query_points(
+        collection_name=collection_name,
+        query=query_vector,
+        query_filter=query_filter,
+        limit=limit,
+        score_threshold=score_threshold,
+    )
+
+
 def search_tool_catalog(
     query_vector: list[float],
     *,
@@ -474,9 +684,15 @@ def search_tool_catalog(
     has_image: bool | None = None,
     limit: int = 20,
     score_threshold: float = 0.0,
+    query_text: str | None = None,
 ) -> list[dict]:
     """Search tool catalog entries by embedding similarity."""
     client = get_client()
+    target_collection = resolve_scoped_collection(
+        COLLECTION_TOOL_CATALOG,
+        vector_size=len(query_vector) if query_vector else None,
+        client=client,
+    )
     must: list = [FieldCondition(key="is_active", match=MatchValue(value="true"))]
     if tool_type:
         must.append(FieldCondition(key="tool_type", match=MatchValue(value=tool_type)))
@@ -489,9 +705,11 @@ def search_tool_catalog(
     if has_image is not None:
         must.append(FieldCondition(key="has_image", match=MatchValue(value=str(has_image).lower())))
     query_filter = Filter(must=must)
-    response = client.query_points(
-        collection_name=COLLECTION_TOOL_CATALOG,
-        query=query_vector,
+    response = _query_points_hybrid(
+        client,
+        collection_name=target_collection,
+        query_vector=query_vector,
+        query_text=query_text,
         query_filter=query_filter,
         limit=limit,
         score_threshold=score_threshold,
@@ -555,15 +773,37 @@ def upsert_document(
     collection_name: str = COLLECTION,
     embedding_model: str | None = None,
     extra_payload: dict | None = None,
+    lexical_text: str | None = None,
 ) -> None:
     """Upsert document embedding into Qdrant."""
     client = get_client()
+    target_collection = (
+        resolve_scoped_collection(
+            collection_name,
+            vector_size=len(vector) if vector else None,
+            client=client,
+        )
+        if collection_name == COLLECTION
+        else collection_name
+    )
+    combined_lexical = " ".join(
+        filter(
+            None,
+            [
+                file_name,
+                doc_type,
+                lexical_text,
+                (extra_payload or {}).get("text_preview"),
+            ],
+        )
+    )
+    point_vector = _build_point_vector(client, target_collection, vector, combined_lexical)
     client.upsert(
-        collection_name=collection_name,
+        collection_name=target_collection,
         points=[
             PointStruct(
                 id=_uuid_to_uint64(doc_id),
-                vector=vector,
+                vector=point_vector,
                 payload={
                     "doc_id": doc_id,
                     "file_name": file_name,
@@ -586,12 +826,25 @@ def upsert_memory_embedding(
     payload: dict,
 ) -> None:
     client = get_client()
+    target_collection = (
+        resolve_scoped_collection(
+            collection_name,
+            vector_size=len(vector) if vector else None,
+            client=client,
+        )
+        if collection_name == COLLECTION
+        else collection_name
+    )
+    lexical_text = str(
+        payload.get("text_preview") or payload.get("trigger") or payload.get("text") or ""
+    )
+    point_vector = _build_point_vector(client, target_collection, vector, lexical_text)
     client.upsert(
-        collection_name=collection_name,
+        collection_name=target_collection,
         points=[
             PointStruct(
                 id=_stable_point_uuid(point_id),
-                vector=vector,
+                vector=point_vector,
                 payload={**payload, "point_id": point_id},
             )
         ],
@@ -608,6 +861,7 @@ def search_similar(
     score_threshold: float = 0.0,
     collection_name: str = COLLECTION,
     acl: Filter | None = None,
+    query_text: str | None = None,
 ) -> list[dict]:
     """Search Qdrant for similar points. Returns list of {doc_id, score, payload}.
 
@@ -633,9 +887,11 @@ def search_similar(
         must.append(acl)
     query_filter = Filter(must=must) if must else None
 
-    response = client.query_points(
+    response = _query_points_hybrid(
+        client,
         collection_name=collection_name,
-        query=query_vector,
+        query_vector=query_vector,
+        query_text=query_text,
         query_filter=query_filter,
         limit=limit,
         score_threshold=score_threshold,

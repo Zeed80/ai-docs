@@ -17,6 +17,8 @@ from pathlib import Path
 import httpx
 import structlog
 
+from app.utils.docker_http import docker_async_client, docker_socket_available
+
 logger = structlog.get_logger()
 
 _VLLM_MODELS_DIR = Path(os.environ.get("VLLM_MODELS_DIR", "/vllm-models"))
@@ -193,14 +195,11 @@ async def get_vllm_status() -> dict:
 
 
 async def _docker_find_container(service_name: str) -> str | None:
-    if not Path(_DOCKER_SOCK).exists():
+    if not docker_socket_available(_DOCKER_SOCK):
         return None
     try:
-        transport = httpx.AsyncHTTPTransport(uds=_DOCKER_SOCK)
         filters = json.dumps({"label": [f"com.docker.compose.service={service_name}"]})
-        async with httpx.AsyncClient(
-            transport=transport, base_url="http://localhost", timeout=5.0
-        ) as client:
+        async with docker_async_client(timeout=5.0, default_sock=_DOCKER_SOCK) as client:
             # all=true is required: a profile-gated ML server is usually STOPPED
             # between activations, and Docker's default /containers/json lists
             # only running containers. Without it activate could not restart a
@@ -216,10 +215,7 @@ async def _docker_find_container(service_name: str) -> str | None:
 
 
 async def _docker_restart_container(container_id: str) -> None:
-    transport = httpx.AsyncHTTPTransport(uds=_DOCKER_SOCK)
-    async with httpx.AsyncClient(
-        transport=transport, base_url="http://localhost", timeout=30.0
-    ) as client:
+    async with docker_async_client(timeout=30.0, default_sock=_DOCKER_SOCK) as client:
         r = await client.post(f"/containers/{container_id}/restart", params={"t": "5"})
         r.raise_for_status()
 
@@ -368,10 +364,7 @@ def _normalize_image_ref(ref: str) -> str:
 
 
 async def _docker_get_json(path: str) -> dict:
-    transport = httpx.AsyncHTTPTransport(uds=_DOCKER_SOCK)
-    async with httpx.AsyncClient(
-        transport=transport, base_url="http://localhost", timeout=30.0
-    ) as client:
+    async with docker_async_client(timeout=30.0, default_sock=_DOCKER_SOCK) as client:
         r = await client.get(path)
         r.raise_for_status()
         return r.json()
@@ -382,7 +375,8 @@ async def get_vllm_image_status() -> dict:
     service_name = os.environ.get("VLLM_SERVICE_NAME", "vllm-server")
     current_image = None
     running = False
-    if Path(_DOCKER_SOCK).exists():
+    docker_ok = docker_socket_available(_DOCKER_SOCK)
+    if docker_ok:
         cid = await _docker_find_container(service_name)
         if cid:
             try:
@@ -397,17 +391,14 @@ async def get_vllm_image_status() -> dict:
         "default_image": os.environ.get("VLLM_IMAGE", f"{_VLLM_IMAGE_REPO}:v0.25.1"),
         "repo": _VLLM_IMAGE_REPO,
         "running": running,
-        "docker_available": Path(_DOCKER_SOCK).exists(),
+        "docker_available": docker_ok,
     }
 
 
 async def pull_image(image_ref: str) -> None:
     """Pull an image via the Docker Engine API, draining the progress stream."""
     repo, _, tag = image_ref.rpartition(":")
-    transport = httpx.AsyncHTTPTransport(uds=_DOCKER_SOCK)
-    async with httpx.AsyncClient(
-        transport=transport, base_url="http://localhost", timeout=None
-    ) as client:
+    async with docker_async_client(timeout=None, default_sock=_DOCKER_SOCK) as client:
         async with client.stream(
             "POST", "/images/create", params={"fromImage": repo, "tag": tag}
         ) as resp:
@@ -470,10 +461,7 @@ async def recreate_with_image(image_ref: str, *, start: bool = True) -> dict:
     info = await _docker_get_json(f"/containers/{cid}/json")
     name, create_body = _build_recreate_body(info, image_ref, cid)
 
-    transport = httpx.AsyncHTTPTransport(uds=_DOCKER_SOCK)
-    async with httpx.AsyncClient(
-        transport=transport, base_url="http://localhost", timeout=120.0
-    ) as client:
+    async with docker_async_client(timeout=120.0, default_sock=_DOCKER_SOCK) as client:
         await client.post(f"/containers/{cid}/stop", params={"t": "10"})
         rm = await client.delete(f"/containers/{cid}", params={"force": "true"})
         if rm.status_code >= 400:
@@ -492,7 +480,7 @@ async def recreate_with_image(image_ref: str, *, start: bool = True) -> dict:
 async def update_vllm_image(image_ref: str, *, start: bool = True) -> dict:
     """Pull `image_ref`, recreate vllm-server on it, and persist the tag so the
     autostart/activate flow keeps using it. Returns a status dict."""
-    if not Path(_DOCKER_SOCK).exists():
+    if not docker_socket_available(_DOCKER_SOCK):
         return {"status": "no_docker", "message": "Docker socket not available"}
     image_ref = _normalize_image_ref(image_ref)
     await pull_image(image_ref)

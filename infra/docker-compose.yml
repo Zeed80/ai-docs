@@ -1,3 +1,9 @@
+x-backend-image: &backend-image
+  image: ai-workspace-backend:${IMAGE_TAG:-local}
+  build:
+    context: ../backend
+    dockerfile: Dockerfile
+
 x-backend-env: &backend-env
   POSTGRES_HOST: postgres
   POSTGRES_PORT: "5432"
@@ -130,6 +136,7 @@ x-backend-env: &backend-env
   STRATA_BIND: ${STRATA_BIND:-0.0.0.0}
   STRATA_HOST_PORT: ${STRATA_HOST_PORT:-8090}
   STRATA_IMAGE_FLAVOR: ${STRATA_IMAGE_FLAVOR:-cuda13}
+  DOCKER_HOST: ${DOCKER_HOST:-tcp://docker-socket-proxy:2375}
 
 x-authentik-env: &authentik-env
   AUTHENTIK_REDIS__HOST: redis
@@ -174,7 +181,7 @@ services:
       timeout: 3s
       retries: 5
     networks:
-      - app
+      - data_internal
 
   # === Cache & Broker ===
   redis:
@@ -191,11 +198,11 @@ services:
       timeout: 3s
       retries: 5
     networks:
-      - app
+      - data_internal
 
   # === Object Storage ===
   minio:
-    image: minio/minio:latest
+    image: minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
@@ -208,11 +215,11 @@ services:
       timeout: 5s
       retries: 5
     networks:
-      - app
+      - data_internal
 
   # === MinIO Init (create bucket) ===
   minio-init:
-    image: minio/mc:latest
+    image: minio/mc@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727
     depends_on:
       minio:
         condition: service_healthy
@@ -227,11 +234,11 @@ services:
       MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-changeme}
       MINIO_BUCKET: ${MINIO_BUCKET:-documents}
     networks:
-      - app
+      - data_internal
 
   # === Vector Store ===
   qdrant:
-    image: qdrant/qdrant:latest
+    image: qdrant/qdrant@sha256:75eab8c4ba42096724fdcfde8b4de0b5713d529dde32f285a1f86fdcb2c9e50c
     environment:
       QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
     volumes:
@@ -242,11 +249,11 @@ services:
       timeout: 5s
       retries: 5
     networks:
-      - app
+      - data_internal
 
   # === AI (Local) ===
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama@sha256:57d60e686821ea81a7748a3ec8141308c8b8f95b27105713954abf7a6529e700
     profiles:
       - embedded-ollama
     volumes:
@@ -280,7 +287,7 @@ services:
   # Model blobs are shared with the host's Ollama (same directory) so nothing
   # is downloaded twice; only pulls write there, and pulls go through one node.
   ollama-cpu:
-    image: ollama/ollama:latest
+    image: ollama/ollama@sha256:57d60e686821ea81a7748a3ec8141308c8b8f95b27105713954abf7a6529e700
     environment:
       # Hard CPU-only: no device reservation AND no visible CUDA devices.
       CUDA_VISIBLE_DEVICES: ""
@@ -309,7 +316,7 @@ services:
   # Override the image via COMFYUI_IMAGE; mount your installed models/output into
   # the named volumes (paths depend on the chosen image — adjust if needed).
   comfyui:
-    image: ${COMFYUI_IMAGE:-yanwk/comfyui-boot:latest}
+    image: ${COMFYUI_IMAGE:-yanwk/comfyui-boot:cu124-slim}
     profiles:
       - comfyui
     environment:
@@ -431,7 +438,7 @@ services:
   # returns JSON with no API keys and no third-party SaaS. Internal-only; the
   # backend calls http://searxng:8080/search?format=json.
   searxng:
-    image: searxng/searxng:latest
+    image: searxng/searxng@sha256:854f239d5c181db9c4282cd0ffc1737a61232dd6ad0ea964028b96df17d7758a
     environment:
       SEARXNG_SECRET: ${SEARXNG_SECRET:-${APP_SECRET_KEY:-dev-secret-key}}
       SEARXNG_BASE_URL: "http://searxng:8080/"
@@ -456,7 +463,7 @@ services:
       retries: 5
     restart: unless-stopped
     networks:
-      - app
+      - untrusted_egress
 
   # === Web Browser (human-like page fetcher) ===
   # Google Chrome in a window on a virtual display (patchright): renders
@@ -489,7 +496,7 @@ services:
       retries: 5
     restart: unless-stopped
     networks:
-      - app
+      - untrusted_egress
 
   # === GPU Telemetry Helper ===
   # Privileged sidecar: NVML telemetry + GDDR6/GDDR6X memory junction temp
@@ -916,10 +923,27 @@ services:
     networks:
       - app
 
-  backend:
+  # === Docker Socket Proxy (least-privilege ACL) ===
+  docker-socket-proxy:
     build:
-      context: ../backend
+      context: ./docker-socket-proxy
       dockerfile: Dockerfile
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:2375/_ping', timeout=3).status==200 else 1)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - docker_control
+
+  backend:
+    <<: *backend-image
     environment:
       <<: *backend-env
       LLAMACPP_MODELS_DIR: /llamacpp-models
@@ -946,9 +970,6 @@ services:
       - backend_data:/app/data
       # Signed mobile APK + version.json, served publicly at /download (CI/deploy writes here).
       - releases_data:/releases
-      # Docker socket — lets backend restart llama-server / vllm-server when activating a new model
-      # and run GUI backups (pg_dump exec, volume tars).
-      - /var/run/docker.sock:/var/run/docker.sock
     extra_hosts:
       - "host-gateway:host-gateway"
     depends_on:
@@ -958,12 +979,18 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      docker-socket-proxy:
+        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8000/health || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5
     networks:
+      - frontend_edge
+      - data_internal
+      - untrusted_egress
+      - docker_control
       - app
       # Reaches cad-code-runner ONLY — see that network's own comment below.
       - cad_sandbox
@@ -1042,9 +1069,7 @@ services:
   # queue is deliberately NOT listed here so GPU steps only ever run on the
   # dedicated single-flight worker below.
   celery-worker:
-    build:
-      context: ../backend
-      dockerfile: Dockerfile
+    <<: *backend-image
     restart: unless-stopped
     # Страховка от разрастания одного процесса: на машине 59 ГБ, а
     # пик потребления этого контейнера — сотни мегабайт. Лимит
@@ -1063,9 +1088,6 @@ services:
       SKIP_DB_MIGRATE: "1"
     volumes:
       - ../aiagent:/aiagent:ro
-      # On-demand start of vLLM/llama.cpp servers when a document task routes to
-      # them (see app/ai/server_lifecycle.py). Takes effect after a worker rebuild.
-      - /var/run/docker.sock:/var/run/docker.sock:ro
       # LoRA training (studio tab): datasets/runs shared with the trainer
       # container; the ComfyUI node's loras dir for checkpoint deploys.
       - lora_data:/lora-data
@@ -1089,6 +1111,9 @@ services:
       backend:
         condition: service_healthy
     networks:
+      - data_internal
+      - untrusted_egress
+      - docker_control
       - app
 
   # === Celery Worker — agent lane ===
@@ -1098,9 +1123,7 @@ services:
   # waited in the queue past its 120 s lease and failed "lease_expired" before
   # the turn even began (2026-10-15).
   celery-worker-agent:
-    build:
-      context: ../backend
-      dockerfile: Dockerfile
+    <<: *backend-image
     restart: unless-stopped
     mem_limit: 6g
     command: celery -A app.tasks.celery_app worker -l info -c 4 -Q scheduler -n agent@%h
@@ -1126,6 +1149,8 @@ services:
       backend:
         condition: service_healthy
     networks:
+      - data_internal
+      - untrusted_egress
       - app
 
   # === Celery Worker — GPU lane (STRICTLY sequential) ===
@@ -1136,9 +1161,7 @@ services:
   # contention. (A Redis single-flight lock in app/tasks/gpu_lock.py guards the
   # invariant even if this is misconfigured.)
   celery-worker-gpu:
-    build:
-      context: ../backend
-      dockerfile: Dockerfile
+    <<: *backend-image
     restart: unless-stopped
     # Страховка от разрастания одного процесса: на машине 59 ГБ, а
     # пик потребления этого контейнера — сотни мегабайт. Лимит
@@ -1157,7 +1180,6 @@ services:
       SKIP_DB_MIGRATE: "1"
     volumes:
       - ../aiagent:/aiagent:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
       - backend_data:/app/data
     extra_hosts:
       - "host-gateway:host-gateway"
@@ -1169,6 +1191,8 @@ services:
       backend:
         condition: service_healthy
     networks:
+      - data_internal
+      - docker_control
       - app
 
   # === Celery Worker — LoRA lane (single-flight, long-running) ===
@@ -1177,9 +1201,7 @@ services:
   # container via docker SDK). -c 1 keeps GPU-hungry jobs naturally
   # serialized and off the general-purpose workers. Do NOT raise -c.
   celery-worker-lora:
-    build:
-      context: ../backend
-      dockerfile: Dockerfile
+    <<: *backend-image
     restart: unless-stopped
     # Страховка от разрастания одного процесса: на машине 59 ГБ, а
     # пик потребления этого контейнера — сотни мегабайт. Лимит
@@ -1198,8 +1220,6 @@ services:
       SKIP_DB_MIGRATE: "1"
     volumes:
       - ../aiagent:/aiagent:ro
-      # Trainer containers are started through the docker SDK.
-      - /var/run/docker.sock:/var/run/docker.sock:ro
       # Datasets/uploads/run outputs shared with the trainer container.
       - lora_data:/lora-data
       - backend_data:/app/data
@@ -1213,13 +1233,13 @@ services:
       backend:
         condition: service_healthy
     networks:
+      - data_internal
+      - docker_control
       - app
 
   # === Celery Beat ===
   celery-beat:
-    build:
-      context: ../backend
-      dockerfile: Dockerfile
+    <<: *backend-image
     restart: unless-stopped
     # Страховка от разрастания одного процесса: на машине 59 ГБ, а
     # пик потребления этого контейнера — сотни мегабайт. Лимит
@@ -1239,6 +1259,7 @@ services:
       backend:
         condition: service_healthy
     networks:
+      - data_internal
       - app
 
   # === ntfy — self-hosted push (no Google services) ===
@@ -1270,7 +1291,7 @@ services:
       timeout: 5s
       retries: 3
     networks:
-      - app
+      - frontend_edge
 
   # === APK builder (on-demand) ===
   # Not a long-running service: built as an image (toolchain + shell source) and
@@ -1313,7 +1334,7 @@ services:
       backend:
         condition: service_healthy
     networks:
-      - app
+      - frontend_edge
 
   # === Authentik SSO ===
   authentik-db:
@@ -1330,7 +1351,7 @@ services:
       timeout: 3s
       retries: 5
     networks:
-      - app
+      - data_internal
 
   authentik-server:
     image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2024.12.3}
@@ -1349,7 +1370,8 @@ services:
       redis:
         condition: service_healthy
     networks:
-      - app
+      - frontend_edge
+      - data_internal
 
   authentik-worker:
     image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2024.12.3}
@@ -1357,7 +1379,6 @@ services:
     environment:
       <<: *authentik-env
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
       - authentik_media:/media
       - authentik_templates:/templates
       - ./authentik/blueprints:/blueprints/custom
@@ -1367,7 +1388,7 @@ services:
       redis:
         condition: service_healthy
     networks:
-      - app
+      - data_internal
 
   # === Reverse Proxy ===
   # SECURE-BY-DEFAULT: only 80/443 are published. The insecure dashboard port (8080)
@@ -1380,7 +1401,6 @@ services:
       - "80:80"
       - "443:443"
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
       - ./traefik/dynamic:/etc/traefik/dynamic:ro
       - traefik_acme:/etc/traefik/acme
@@ -1388,7 +1408,7 @@ services:
       TRAEFIK_DOMAIN: ${TRAEFIK_DOMAIN:-localhost}
       TRAEFIK_ACME_EMAIL: ${TRAEFIK_ACME_EMAIL:-admin@company.com}
     networks:
-      - app
+      - frontend_edge
 
 volumes:
   # W2: kept browser profiles (cookies, logins, cache), one directory per person.
@@ -1439,6 +1459,16 @@ volumes:
   backend_data:
 
 networks:
+  frontend_edge:
+    driver: bridge
+  data_internal:
+    driver: bridge
+    internal: true
+  untrusted_egress:
+    driver: bridge
+  docker_control:
+    driver: bridge
+    internal: true
   app:
     driver: bridge
   # internal: true — no default gateway, no DNS resolution to the outside,

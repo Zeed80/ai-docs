@@ -36,6 +36,7 @@ EMBED_BATCH = 8
 BATCH_PER_RUN = 64
 INDEXED_KEY = "visual_indexed_at"
 MODEL_KEY = "visual_model"
+SKIP_MODEL_KEY = "visual_skip_model"
 
 
 def _run_async(coro):
@@ -81,26 +82,33 @@ async def _visual_index_async(document_id: str | None, model: str | None) -> dic
         return {"status": "bad_info", "indexed": 0}
     await asyncio.to_thread(ensure_visual_catalog_collection, dim)
 
+    pending_clauses = (
+        ToolCatalogEntry.is_active.is_(True),
+        ToolCatalogEntry.image_path.isnot(None),
+        # Not yet indexed, or indexed by a different model — changing
+        # the model must re-index rather than leave a mixed collection.
+        #
+        # NOT has_key(): metadata_ is a json column, not jsonb, and
+        # has_key/astext are jsonb-only operators that raise here (the
+        # same trap the catalog anomaly rule hit). Reading the key and
+        # comparing to NULL works on both.
+        or_(
+            ToolCatalogEntry.metadata_.is_(None),
+            ToolCatalogEntry.metadata_[INDEXED_KEY].as_string().is_(None),
+            ToolCatalogEntry.metadata_[MODEL_KEY].as_string() != model_name,
+        ),
+        or_(
+            ToolCatalogEntry.metadata_.is_(None),
+            ToolCatalogEntry.metadata_[SKIP_MODEL_KEY].as_string().is_(None),
+            ToolCatalogEntry.metadata_[SKIP_MODEL_KEY].as_string() != model_name,
+        ),
+    )
+
     factory = await _session()
     async with factory() as db:
         query = (
             select(ToolCatalogEntry)
-            .where(
-                ToolCatalogEntry.is_active.is_(True),
-                ToolCatalogEntry.image_path.isnot(None),
-                # Not yet indexed, or indexed by a different model — changing
-                # the model must re-index rather than leave a mixed collection.
-                #
-                # NOT has_key(): metadata_ is a json column, not jsonb, and
-                # has_key/astext are jsonb-only operators that raise here (the
-                # same trap the catalog anomaly rule hit). Reading the key and
-                # comparing to NULL works on both.
-                or_(
-                    ToolCatalogEntry.metadata_.is_(None),
-                    ToolCatalogEntry.metadata_[INDEXED_KEY].as_string().is_(None),
-                    ToolCatalogEntry.metadata_[MODEL_KEY].as_string() != model_name,
-                ),
-            )
+            .where(*pending_clauses)
             .order_by(ToolCatalogEntry.created_at)
             .limit(BATCH_PER_RUN)
         )
@@ -125,6 +133,10 @@ async def _visual_index_async(document_id: str | None, model: str | None) -> dic
                         entry=str(entry.id),
                         error=str(exc)[:120],
                     )
+                    meta = dict(entry.metadata_) if isinstance(entry.metadata_, dict) else {}
+                    meta[SKIP_MODEL_KEY] = model_name
+                    entry.metadata_ = meta
+                    flag_modified(entry, "metadata_")
                     skipped += 1
                     continue
                 # Picture AND words together: the shared space lets one vector
@@ -178,17 +190,7 @@ async def _visual_index_async(document_id: str | None, model: str | None) -> dic
         await db.commit()
 
         remaining = await db.scalar(
-            select(func.count())
-            .select_from(ToolCatalogEntry)
-            .where(
-                ToolCatalogEntry.is_active.is_(True),
-                ToolCatalogEntry.image_path.isnot(None),
-                or_(
-                    ToolCatalogEntry.metadata_.is_(None),
-                    ToolCatalogEntry.metadata_[INDEXED_KEY].as_string().is_(None),
-                    ToolCatalogEntry.metadata_[MODEL_KEY].as_string() != model_name,
-                ),
-            )
+            select(func.count()).select_from(ToolCatalogEntry).where(*pending_clauses)
         )
 
     logger.info("catalog_visual_indexed", indexed=indexed, skipped=skipped, remaining=remaining)

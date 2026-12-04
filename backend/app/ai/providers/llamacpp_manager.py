@@ -22,6 +22,7 @@ from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 
 from app.config import settings
+from app.utils.docker_http import docker_async_client, docker_socket_available
 
 logger = structlog.get_logger()
 
@@ -245,14 +246,11 @@ def _backend_to_server_path(backend_path: str) -> str:
 
 async def _docker_find_container(service_name: str) -> str | None:
     """Return container ID for the given compose service name, or None."""
-    if not Path(_DOCKER_SOCK).exists():
+    if not docker_socket_available(_DOCKER_SOCK):
         return None
     try:
-        transport = httpx.AsyncHTTPTransport(uds=_DOCKER_SOCK)
         filters = json.dumps({"label": [f"com.docker.compose.service={service_name}"]})
-        async with httpx.AsyncClient(
-            transport=transport, base_url="http://localhost", timeout=5.0
-        ) as client:
+        async with docker_async_client(timeout=5.0, default_sock=_DOCKER_SOCK) as client:
             # all=true is required: a profile-gated ML server is usually STOPPED
             # between activations, and Docker's default /containers/json lists
             # only running containers. Without it activate could not restart a
@@ -269,10 +267,7 @@ async def _docker_find_container(service_name: str) -> str | None:
 
 async def _docker_restart_container(container_id: str, stop_timeout: int = 5) -> None:
     """Gracefully stop then start a container via Docker Engine API."""
-    transport = httpx.AsyncHTTPTransport(uds=_DOCKER_SOCK)
-    async with httpx.AsyncClient(
-        transport=transport, base_url="http://localhost", timeout=30.0
-    ) as client:
+    async with docker_async_client(timeout=30.0, default_sock=_DOCKER_SOCK) as client:
         r = await client.post(
             f"/containers/{container_id}/restart",
             params={"t": str(stop_timeout)},
@@ -310,7 +305,7 @@ async def ensure_server_running() -> dict:
                 return {"status": "already_running"}
     except Exception:
         pass
-    if not Path(_DOCKER_SOCK).exists():
+    if not docker_socket_available(_DOCKER_SOCK):
         return {"status": "no_docker"}
     service_name = os.environ.get("LLAMACPP_SERVICE_NAME", "llama-server")
     container_id = await _docker_find_container(service_name)
@@ -784,7 +779,7 @@ async def activate_model(body: dict) -> ActivateModelResponse:
         logger.warning("active_model_file_write_failed", error=str(exc))
 
     # 3. Find the llama-server container via Docker socket
-    if not Path(_DOCKER_SOCK).exists():
+    if not docker_socket_available(_DOCKER_SOCK):
         return ActivateModelResponse(
             status="no_docker",
             model=path,
@@ -852,7 +847,7 @@ async def restart_llamacpp_server() -> ActivateModelResponse:
     path = cfg.get("model", "")
     server_path = _backend_to_server_path(path) if path else ""
 
-    if not Path(_DOCKER_SOCK).exists():
+    if not docker_socket_available(_DOCKER_SOCK):
         raise HTTPException(status_code=503, detail="Docker socket недоступен.")
 
     service_name = os.environ.get("LLAMACPP_SERVICE_NAME", "llama-server")

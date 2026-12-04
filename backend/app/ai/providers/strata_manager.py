@@ -33,6 +33,7 @@ import structlog
 
 from app.ai import gpu_runtime
 from app.config import settings
+from app.utils.docker_http import docker_async_client, docker_socket_available
 
 logger = structlog.get_logger()
 
@@ -1062,13 +1063,11 @@ def ram_total_gb() -> float | None:
 
 
 def _docker() -> httpx.AsyncClient:
-    return httpx.AsyncClient(
-        transport=httpx.AsyncHTTPTransport(uds=_DOCKER_SOCK), base_url="http://docker", timeout=30.0
-    )
+    return docker_async_client(timeout=30.0, default_sock=_DOCKER_SOCK)
 
 
 async def _find_container() -> dict | None:
-    if not os.path.exists(_DOCKER_SOCK):
+    if not docker_socket_available(_DOCKER_SOCK):
         return None
     filters = json.dumps({"label": [f"com.docker.compose.service={settings.strata_service_name}"]})
     async with _docker() as client:

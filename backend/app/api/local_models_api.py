@@ -47,6 +47,7 @@ from app.ai.schemas import AITask
 from app.auth.jwt import require_role
 from app.auth.models import UserRole
 from app.db.session import get_db
+from app.utils.docker_http import docker_async_client
 
 router = APIRouter()
 logger = structlog.get_logger()
@@ -1077,17 +1078,13 @@ async def control_provider_server(
     action: Literal["start", "stop", "restart"],
 ) -> dict:
     """Start / stop / restart a local model server container via the Docker socket."""
-    import httpx
-
     service = _SERVICE_NAMES.get(provider)
     if not service:
         raise HTTPException(status_code=400, detail=f"No server to control for: {provider}")
 
     filters = json.dumps({"label": [f"com.docker.compose.service={service}"]})
     try:
-        async with httpx.AsyncClient(
-            transport=httpx.HTTPTransport(uds="/var/run/docker.sock"), base_url="http://docker"
-        ) as client:
+        async with docker_async_client() as client:
             r = await client.get("/containers/json", params={"filters": filters, "all": "true"})
             r.raise_for_status()
             containers = r.json()
