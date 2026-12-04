@@ -63,9 +63,10 @@ Thumbs.db
 docker-compose.override.yml
 
 # Data
-datasets/*.pdf
-datasets/*.json
+datasets/*
 !datasets/.gitkeep
+*.apk
+eval_results_*.json
 data/
 !backend/data/canvas_skill_map.json
 *.db

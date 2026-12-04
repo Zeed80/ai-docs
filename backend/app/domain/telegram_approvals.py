@@ -170,11 +170,11 @@ async def settle_telegram_approval_callback(
         preferred_username=user.preferred_username,
         roles=[UserRole(user.role)],
     )
-    from app.api.approvals import decide_approval
+    from app.core.service_ports import decide_approval_port
     from app.domain.approvals import ApprovalDecision
 
     try:
-        await decide_approval(
+        await decide_approval_port(
             approval.id,
             ApprovalDecision(
                 status=ApprovalStatus.approved if approved else ApprovalStatus.rejected

@@ -274,11 +274,9 @@ async def revalidate_due_connectors(db: AsyncSession, *, batch_size: int) -> dic
         results["checked"] += 1
         success = False
         try:
-            from app.api.web_search import WebFetchRequest, fetch_page
+            from app.core.service_ports import fetch_web_page_port
 
-            page = await fetch_page(
-                WebFetchRequest(url=sample_url, screenshot=False, max_chars=20000)
-            )
+            page = await fetch_web_page_port(sample_url, screenshot=False, max_chars=20000)
             success = page.status == 200 and len(page.text.strip()) >= _MIN_USEFUL_TEXT_LENGTH
         except Exception as exc:
             logger.info(

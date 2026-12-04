@@ -265,7 +265,7 @@ async def prepare_warehouse_update_receipt(db, key, user, item_id, payload):
         raise HTTPException(404, "Logical action not found")
     await db.refresh(action)
     try:
-        from app.api.warehouse import InventoryItemUpdate
+        from app.domain.warehouse_schemas import InventoryItemUpdate
 
         args = action.request["arguments"]
         args = dict(args) if isinstance(args, dict) else json.loads(args)

@@ -64,13 +64,7 @@ class InventoryItemCreate(BaseModel):
     current_qty: float = 0.0
 
 
-class InventoryItemUpdate(BaseModel):
-    name: str | None = None
-    unit: str | None = None
-    sku: str | None = None
-    min_qty: float | None = None
-    location: str | None = None
-    notes: str | None = None
+from app.domain.warehouse_schemas import InventoryItemUpdate  # noqa: E402, F401
 
 
 class StockIssueRequest(BaseModel):

@@ -9,13 +9,8 @@ import pathlib
 BACKEND = pathlib.Path(__file__).resolve().parents[1]
 APP = BACKEND / "app"
 
-# Known debt — this list may only shrink (mirrors backend/.importlinter).
-KNOWN_DOMAIN_UPWARD_IMPORTS = {
-    ("app.domain.action_receipts", "app.api.warehouse"),
-    ("app.domain.telegram_approvals", "app.api.approvals"),
-    ("app.domain.idle_reflection", "app.api.web_search"),
-    ("app.domain.delegations", "app.main"),
-}
+# Zero-debt ratchet (ARCH-04): domain layer has no direct upward imports.
+KNOWN_DOMAIN_UPWARD_IMPORTS: set[tuple[str, str]] = set()
 
 
 def _imports(path: pathlib.Path) -> set[str]:
@@ -58,7 +53,8 @@ def test_db_and_observability_are_leaf_layers():
 def test_importlinter_config_matches_known_debt():
     cfg = configparser.ConfigParser()
     cfg.read(BACKEND / ".importlinter")
-    ignored = cfg["importlinter:contract:domain-not-api"]["ignore_imports"]
+    section = cfg["importlinter:contract:domain-not-api"]
+    ignored = section.get("ignore_imports", "")
     pairs = {
         tuple(part.strip() for part in line.split("->"))
         for line in ignored.splitlines()
@@ -90,3 +86,13 @@ def test_streaming_config_helpers_resolve_through_agent_loop(monkeypatch):
 
     monkeypatch.setattr(agent_loop, "_get_agent_model", lambda *_a, **_k: "patched-model")
     assert streaming_providers._get_agent_model(None) == "patched-model"
+
+
+def test_orm_leaf_models_extracted_and_reexported():
+    from app.db import models, models_ai_providers, models_cad_studio
+
+    for name in ("ProviderInstance", "ModelCatalogRuntimeEntry", "TaskRoutingOverride"):
+        assert getattr(models, name) is getattr(models_ai_providers, name)
+    for name in ("ComfyWorkflow", "ImageGeneration", "CadIrRevision", "LoraTrainingRun"):
+        assert getattr(models, name) is getattr(models_cad_studio, name)
+    assert len((APP / "db" / "models.py").read_text(encoding="utf-8").splitlines()) < 4700

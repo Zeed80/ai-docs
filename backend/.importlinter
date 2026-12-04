@@ -13,12 +13,6 @@ source_modules =
 forbidden_modules =
     app.api
     app.main
-ignore_imports =
-    # Known debt (ARCH-04): move these DTOs/services out of app.api.
-    app.domain.action_receipts -> app.api.warehouse
-    app.domain.telegram_approvals -> app.api.approvals
-    app.domain.idle_reflection -> app.api.web_search
-    app.domain.delegations -> app.main
 
 [importlinter:contract:db-is-leaf]
 name = DB layer must not import API, AI, tasks or domain

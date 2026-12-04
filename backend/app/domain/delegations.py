@@ -88,9 +88,9 @@ def _resolve(schema: dict, components: dict) -> dict:
 
 
 def _openapi() -> dict:
-    from app.main import app
+    from app.core.service_ports import get_openapi_spec
 
-    return app.openapi()
+    return get_openapi_spec()
 
 
 def delegation_fields(action: str, spec: dict | None = None) -> list[dict]:
