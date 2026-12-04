@@ -7,45 +7,59 @@ import { useTranslations } from "next-intl";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import clsx from "clsx";
 import { logout } from "@/lib/auth";
 import { useCurrentUser } from "@/lib/auth-context";
 import { useAgentName } from "@/lib/agent-name";
 import { useHasRole } from "@/lib/rbac";
-import { NAV_GROUPS, canUseSection } from "@/lib/nav-catalog";
+import {
+  NAV_GROUPS,
+  WORKSPACE_PRESETS,
+  type WorkspacePresetId,
+  canUseSection,
+  matchesWorkspacePreset,
+} from "@/lib/nav-catalog";
 
 const API = getApiBaseUrl();
+const PRESET_STORAGE_KEY = "workspace_nav_preset";
+
+function isWorkspacePresetId(value: string | null): value is WorkspacePresetId {
+  return WORKSPACE_PRESETS.some((p) => p.id === value);
+}
 
 function useFeedCount() {
-  const [count, setCount] = useState(0);
-  useEffect(() => {
-    function load() {
-      fetch(`${API}/api/dashboard/feed`, { credentials: "include" })
-        .then((r) => r.json())
-        .then((d) => setCount(d.total ?? 0))
-        .catch(() => {});
-    }
-    load();
-    const t = setInterval(load, 30_000);
-    return () => clearInterval(t);
-  }, []);
-  return count;
+  const { data = 0 } = useQuery({
+    queryKey: ["dashboard", "feed-count"],
+    queryFn: async () => {
+      const r = await fetch(`${API}/api/dashboard/feed`, {
+        credentials: "include",
+      });
+      if (!r.ok) return 0;
+      const d = (await r.json()) as { total?: unknown };
+      return typeof d?.total === "number" ? d.total : 0;
+    },
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+  });
+  return data;
 }
 
 function useQuarantineCount() {
-  const [count, setCount] = useState(0);
-  useEffect(() => {
-    function load() {
-      fetch(`${API}/api/quarantine/count`, { credentials: "include" })
-        .then((r) => r.json())
-        .then((d) => setCount(d.count ?? 0))
-        .catch(() => {});
-    }
-    load();
-    const t = setInterval(load, 60_000);
-    return () => clearInterval(t);
-  }, []);
-  return count;
+  const { data = 0 } = useQuery({
+    queryKey: ["quarantine", "count"],
+    queryFn: async () => {
+      const r = await fetch(`${API}/api/quarantine/count`, {
+        credentials: "include",
+      });
+      if (!r.ok) return 0;
+      const d = (await r.json()) as { count?: unknown };
+      return typeof d?.count === "number" ? d.count : 0;
+    },
+    refetchInterval: 60_000,
+    refetchIntervalInBackground: false,
+  });
+  return data;
 }
 
 // ── Icons ─────────────────────────────────────────────────────────────────────
@@ -448,6 +462,21 @@ function Icon({ name }: { name: string }) {
         />
       </svg>
     ),
+    cpu: (
+      <svg
+        className="w-4 h-4"
+        fill="none"
+        stroke="currentColor"
+        viewBox="0 0 24 24"
+      >
+        <path
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          strokeWidth={2}
+          d="M9 3v2m6-2v2M9 19v2m6-2v2M3 9h2m-2 6h2m14-6h2m-2 6h2M7 7h10v10H7V7zm3 3h4v4h-4v-4z"
+        />
+      </svg>
+    ),
   };
   return <>{map[name] ?? null}</>;
 }
@@ -500,6 +529,27 @@ export function Sidebar() {
   const user = useCurrentUser();
   const agentName = useAgentName();
   const isAdmin = useHasRole("admin");
+  const [preset, setPreset] = useState<WorkspacePresetId>("all");
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(PRESET_STORAGE_KEY);
+      if (isWorkspacePresetId(saved)) {
+        setPreset(saved);
+      }
+    } catch {
+      // Storage unavailable (e.g. restricted WebView); keep default "all".
+    }
+  }, []);
+
+  function handlePresetChange(next: WorkspacePresetId) {
+    setPreset(next);
+    try {
+      localStorage.setItem(PRESET_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage write errors in restricted browsing modes.
+    }
+  }
 
   async function handleLogout() {
     const logoutUrl = await logout();
@@ -520,13 +570,32 @@ export function Sidebar() {
         </p>
       </div>
 
+      {/* Workspace role preset selector */}
+      <div className="px-3 py-2 border-b border-slate-700/80">
+        <select
+          aria-label="Режим рабочего места"
+          value={preset}
+          onChange={(e) => handlePresetChange(e.target.value as WorkspacePresetId)}
+          className="w-full rounded bg-slate-900/70 border border-slate-700 px-2 py-1 text-xs text-slate-200 outline-none focus:border-blue-400"
+        >
+          {WORKSPACE_PRESETS.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.label}
+            </option>
+          ))}
+        </select>
+      </div>
+
       {/* Navigation — groups/items filtered by the user's granted sections.
           Admins see everything; base sections (feed) are always visible. */}
-      <nav className="flex-1 p-2 space-y-4 overflow-y-auto">
+      <nav aria-label="Основное меню" className="flex-1 p-2 space-y-4 overflow-y-auto">
         {NAV_GROUPS.map((group) => {
           const visible = group.items.filter((item) => {
             if (item.adminOnly && !isAdmin) return false;
-            return canUseSection(user?.sections, user?.roles, item.key);
+            return (
+              canUseSection(user?.sections, user?.roles, item.key) &&
+              matchesWorkspacePreset(preset, item.key)
+            );
           });
           if (visible.length === 0) return null;
           return (

@@ -45,7 +45,7 @@ it("основная панель отправляет HTTP-задачу без 
     return response(run);
   });
   const view = render(<AssistantPanel />);
-  const input = await screen.findByRole("textbox", {name: "Сообщение Света"});
+  const input = await screen.findByRole("textbox", {name: "Сообщение (Света)"});
   await waitFor(() => expect(fetcher).toHaveBeenCalledWith(expect.stringContaining("?session_id=session"), expect.anything()));
   fireEvent.change(input, {target: {value: "Проверь состояние"}});
   fireEvent.keyDown(input, {key: "Enter"});
@@ -82,7 +82,7 @@ it("показывает legacy approval request только для чтени�
 it("в архивном чате ввод отключён с объяснением, история не мигрирует молча", async () => {
   fetcher.mockImplementation(async (path) => response(path.includes("?session_id=") ? {run: null, legacy: true} : {}));
   render(<AssistantPanel />);
-  await waitFor(() => expect(screen.getByRole("textbox", {name: "Сообщение Света"})).toBeDisabled());
+  await waitFor(() => expect(screen.getByRole("textbox", {name: "Сообщение (Света)"})).toBeDisabled());
   expect(screen.getByText(/Архивный чат: выберите сообщения/)).toBeInTheDocument();
   expect(screen.getByRole("button", {name: "Продолжить с выбранным контекстом"})).toBeDisabled();
 });
@@ -108,7 +108,7 @@ it("переносит только явно выбранные архивные
     attachment_ids: ["att-1"],
   }));
   expect(JSON.stringify(importArchive.mock.calls[0])).not.toContain("must-not-send");
-  await waitFor(() => expect(screen.getByRole("textbox", {name: "Сообщение Света"})).toBeEnabled());
+  await waitFor(() => expect(screen.getByRole("textbox", {name: "Сообщение (Света)"})).toBeEnabled());
 });
 
 it("после неоднозначной ошибки и перезагрузки повторяет тот же archive request_id", async () => {

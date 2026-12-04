@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import clsx from "clsx";
 import type { DrawingFeature, FeatureContour } from "@/lib/drawings-api";
+import { sanitizeSvgFragment } from "@/lib/sanitize-html";
 
 interface DrawingViewerProps {
   drawingId: string;
@@ -361,9 +362,6 @@ function _buildContourOverlay(
 }
 
 function _cleanSvg(svgContent: string): string {
-  // Remove XML declaration and doctype if present
-  return svgContent
-    .replace(/<\?xml[^>]*\?>/g, "")
-    .replace(/<!DOCTYPE[^>]*>/g, "")
-    .trim();
+  // Remove XML declaration, doctype, and unsafe SVG elements/attributes.
+  return sanitizeSvgFragment(svgContent);
 }

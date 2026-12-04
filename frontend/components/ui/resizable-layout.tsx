@@ -49,7 +49,9 @@ function usePersistentWidth(key: string, defaultValue: number) {
 }
 
 function useViewportWidth() {
-  const [width, setWidth] = useState(1440);
+  const [width, setWidth] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth || 1440 : 1440,
+  );
 
   useEffect(() => {
     function update() {
@@ -102,7 +104,7 @@ function DragHandle({
   return (
     <div
       onMouseDown={onMouseDown}
-      className="w-1 shrink-0 bg-slate-700 hover:bg-blue-500 active:bg-blue-400 transition-colors"
+      className="hidden xl:block w-1 shrink-0 bg-slate-700 hover:bg-blue-500 active:bg-blue-400 transition-colors"
       style={{ cursor: "col-resize" }}
     />
   );
@@ -242,12 +244,22 @@ export function ResizableLayout({
   }
 
   return (
-    <div className="flex h-screen overflow-hidden">
-      <div style={{ width: safeSidebarWidth, flexShrink: 0 }}>{sidebar}</div>
+    <div className="flex h-screen w-full max-w-full overflow-hidden">
+      <div
+        className="hidden xl:block"
+        style={{ width: safeSidebarWidth, flexShrink: 0 }}
+      >
+        {sidebar}
+      </div>
       <DragHandle onDragRef={sidebarDragRef} />
       <main className="flex-1 overflow-auto min-w-0">{children}</main>
       <DragHandle onDragRef={chatDragRef} />
-      <div style={{ width: safeChatWidth, flexShrink: 0 }}>{chat}</div>
+      <div
+        className="hidden xl:block"
+        style={{ width: safeChatWidth, flexShrink: 0 }}
+      >
+        {chat}
+      </div>
     </div>
   );
 }

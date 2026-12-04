@@ -34,6 +34,15 @@ export const DIGITIZATION_TYPE_OPTIONS: {
   { value: "pid_scheme", labelKey: "type_pid_scheme" },
 ];
 
+export function supports3dDigitization(type: DigitizationType): boolean {
+  return (
+    type !== "electrical_scheme" &&
+    type !== "hydraulic_scheme" &&
+    type !== "pid_scheme" &&
+    type !== "mechanical_assembly"
+  );
+}
+
 export function profileForDigitizationType(type: DigitizationType): string {
   if (
     type === "rotation_body" ||

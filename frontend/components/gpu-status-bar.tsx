@@ -508,8 +508,20 @@ function FanPopover({
     void load();
     // While a curve is running the speed keeps changing with temperature, so
     // the open panel refreshes instead of showing the value it opened with.
-    const id = setInterval(() => void load(), 2500);
-    return () => clearInterval(id);
+    const id = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      void load();
+    }, 2500);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void load();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [load]);
 
   useEffect(() => {
@@ -1103,7 +1115,12 @@ export function GpuStatusBar({ variant }: { variant: "dark" | "light" }) {
   useEffect(() => {
     if (!enabled) return;
     void fetchTelemetry();
-    const interval = setInterval(() => void fetchTelemetry(), POLL_INTERVAL_MS);
+    const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      void fetchTelemetry();
+    }, POLL_INTERVAL_MS);
     const onVisible = () => {
       if (document.visibilityState === "visible") void fetchTelemetry();
     };

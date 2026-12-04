@@ -6,6 +6,7 @@ import { useParams } from "next/navigation";
 import { useTranslations } from "next-intl";
 
 import CadWorkspace from "@/components/cad/CadWorkspace";
+import FlatCadEditor from "@/components/cad/FlatCadEditor";
 import {
   ViewsResultView,
   type ViewsReading,
@@ -211,6 +212,11 @@ export default function CadEditorPage() {
   const [activeView, setActiveView] = useState<"model_graph" | "drawing">(
     "drawing",
   );
+  const [forceFullCad, setForceFullCad] = useState(false);
+
+  const isFlatMode =
+    (gen?.params as Record<string, unknown> | undefined)?.vectorize_method ===
+    "flat_svg";
 
   const load = useCallback(async () => {
     if (!id) return;
@@ -269,14 +275,7 @@ export default function CadEditorPage() {
           </span>
         )}
         <span className="flex-1" />
-        {gen && (
-          // Live user feedback: a thin outline button here got lost among
-          // the rest of the header and the page's own long review content
-          // below it — a person landed on this page and never found the
-          // actual 3D editor, only the read-only preview further down.
-          // Filled/primary styling + the SAME button repeated next to that
-          // preview (see CadWorkspace.tsx) fixes both the "didn't notice
-          // it's here" and "found the wrong 3D thing first" cases.
+        {gen && !isFlatMode && (
           <Link
             href={`/cad/${gen.id}/editor`}
             target="_blank"
@@ -285,6 +284,15 @@ export default function CadEditorPage() {
           >
             ⛶ Открыть в 3D-редакторе
           </Link>
+        )}
+        {gen && isFlatMode && forceFullCad && (
+          <button
+            type="button"
+            onClick={() => setForceFullCad(false)}
+            className="rounded border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
+          >
+            ← В лёгкий 2D-редактор
+          </button>
         )}
         {gen && (
           <Link
@@ -391,7 +399,13 @@ export default function CadEditorPage() {
             </div>
           ) : (
             <div className="min-h-0 flex-1">
-              {gen.params?.views_reading && !gen.params?.rebuilt_from_spec ? (
+              {isFlatMode && !forceFullCad ? (
+                <FlatCadEditor
+                  gen={gen}
+                  onChanged={load}
+                  onSwitchToFull={() => setForceFullCad(true)}
+                />
+              ) : gen.params?.views_reading && !gen.params?.rebuilt_from_spec ? (
                 <ViewsResultView
                   generationId={gen.id}
                   reading={gen.params.views_reading as ViewsReading}

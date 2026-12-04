@@ -2,8 +2,10 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getApiBaseUrl, getWebSocketBaseUrl } from "@/lib/api-base";
 import { csrfHeaders } from "@/lib/auth";
+import { unwrapList } from "@/lib/typed-api";
 import { tz } from "@/lib/user-time";
 
 const API = getApiBaseUrl();
@@ -31,7 +33,7 @@ type FeedbackAction = "accepted" | "dismissed" | "snoozed";
 
 export function NotificationBell() {
   const router = useRouter();
-  const [count, setCount] = useState(0);
+  const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<Notification[]>([]);
   const [loading, setLoading] = useState(false);
@@ -41,28 +43,36 @@ export function NotificationBell() {
   const drawerRef = useRef<HTMLDivElement>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
-  function loadCount() {
-    fetch(`${API}/api/notifications/unread-count`, { credentials: "include" })
-      .then((r) => r.json())
-      .then((d) => setCount(d.count ?? 0))
-      .catch(() => {});
-  }
+  const { data: count = 0 } = useQuery<number>({
+    queryKey: ["notifications", "unread-count"],
+    queryFn: async () => {
+      const r = await fetch(`${API}/api/notifications/unread-count`, {
+        credentials: "include",
+      });
+      if (!r.ok) return 0;
+      const d = (await r.json()) as { count?: unknown };
+      return typeof d?.count === "number" ? d.count : 0;
+    },
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+  });
 
-  function loadItems() {
+  async function loadItems() {
     setLoading(true);
-    fetch(`${API}/api/notifications?limit=50`, { credentials: "include" })
-      .then((r) => r.json())
-      .then((d) => setItems(d.items ?? []))
-      .catch(() => {})
-      .finally(() => setLoading(false));
+    try {
+      const r = await fetch(`${API}/api/notifications?limit=50`, {
+        credentials: "include",
+      });
+      if (r.ok) {
+        const d = (await r.json()) as unknown;
+        setItems(unwrapList<Notification>(d));
+      }
+    } catch (err) {
+      console.warn("Failed to load notifications", err);
+    } finally {
+      setLoading(false);
+    }
   }
-
-  // Poll every 30s as fallback
-  useEffect(() => {
-    loadCount();
-    const t = setInterval(loadCount, 30_000);
-    return () => clearInterval(t);
-  }, []);
 
   // WebSocket for instant updates
   useEffect(() => {
@@ -79,7 +89,10 @@ export function NotificationBell() {
           try {
             const event = JSON.parse(e.data);
             if (event.type === "notification") {
-              setCount((c) => c + 1);
+              queryClient.setQueryData<number>(
+                ["notifications", "unread-count"],
+                (c = 0) => c + 1,
+              );
               if (open) {
                 setItems((prev) => [event.data as Notification, ...prev]);
               }
@@ -103,7 +116,7 @@ export function NotificationBell() {
       ws?.close();
       wsRef.current = null;
     };
-  }, [open]);
+  }, [open, queryClient]);
 
   // Close drawer on outside click
   useEffect(() => {
@@ -125,7 +138,10 @@ export function NotificationBell() {
     setItems((prev) =>
       prev.map((n) => (n.id === id ? { ...n, is_read: true } : n)),
     );
-    setCount((c) => Math.max(0, c - 1));
+    queryClient.setQueryData<number>(
+      ["notifications", "unread-count"],
+      (c = 0) => Math.max(0, c - 1),
+    );
     await fetch(`${API}/api/notifications/${id}/read`, {
       method: "POST",
       credentials: "include",
@@ -143,7 +159,10 @@ export function NotificationBell() {
     setItems((prev) =>
       prev.map((n) => (n.id === id ? { ...n, is_read: true } : n)),
     );
-    setCount((c) => Math.max(0, c - 1));
+    queryClient.setQueryData<number>(
+      ["notifications", "unread-count"],
+      (c = 0) => Math.max(0, c - 1),
+    );
     try {
       await fetch(`${API}/api/notifications/${id}/feedback`, {
         method: "POST",
@@ -158,7 +177,7 @@ export function NotificationBell() {
 
   async function markAllRead() {
     setItems((prev) => prev.map((n) => ({ ...n, is_read: true })));
-    setCount(0);
+    queryClient.setQueryData<number>(["notifications", "unread-count"], 0);
     await fetch(`${API}/api/notifications/read-all`, {
       method: "POST",
       credentials: "include",

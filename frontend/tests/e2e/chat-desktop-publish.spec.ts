@@ -42,7 +42,7 @@ test("живая публикация открывает Рабочий стол
   });
 
   await page.goto("/invoices");
-  const input = page.getByRole("textbox", { name: "Сообщение Света" }).first();
+  const input = page.getByRole("textbox", { name: "Сообщение (Света)" }).first();
   await expect(input).toBeEnabled();
   await input.fill("Покажи таблицу");
   await input.press("Enter");

@@ -57,7 +57,7 @@ type StudioComposerPrefs = {
   mode?: "image" | "tech" | "vector";
   vectorScale?: string;
   vectorSheetFormat?: "" | "A4" | "A3" | "A2" | "A1" | "A0";
-  vectorMethod?: "trace" | "spec";
+  vectorMethod?: "flat_svg" | "views" | "spec" | "trace";
   readPasses?: number;
   digitizationType?: DigitizationType;
   vectorDescription?: string;
@@ -165,8 +165,15 @@ export default function StudioComposer({
   // still said "graph", and the run spent 8 minutes in the coordinate reader
   // before failing closed. Anything not currently on offer falls back to the
   // production default.
-  const [vectorMethod, setVectorMethod] = useState<"trace" | "spec">(
-    prefs.vectorMethod === "trace" ? "trace" : "spec",
+  const [vectorMethod, setVectorMethod] = useState<
+    "flat_svg" | "views" | "spec" | "trace"
+  >(
+    prefs.vectorMethod === "trace" ||
+      prefs.vectorMethod === "spec" ||
+      prefs.vectorMethod === "views" ||
+      prefs.vectorMethod === "flat_svg"
+      ? prefs.vectorMethod
+      : "flat_svg",
   );
   // How many times the reader looks at the sheet before the answers are
   // intersected: it is inconsistent rather than merely inaccurate, so one read
@@ -1326,10 +1333,14 @@ export default function StudioComposer({
               <select
                 value={vectorMethod}
                 onChange={(e) =>
-                  setVectorMethod(e.target.value as "trace" | "spec")
+                  setVectorMethod(
+                    e.target.value as "flat_svg" | "views" | "spec" | "trace",
+                  )
                 }
                 className="mt-1 w-full rounded bg-zinc-900 border border-white/10 p-2 text-sm text-zinc-200"
               >
+                <option value="flat_svg">{t("method_flat_svg")}</option>
+                <option value="views">{t("method_views")}</option>
                 <option value="spec">{t("method_spec")}</option>
                 <option value="trace">{t("method_trace")}</option>
               </select>

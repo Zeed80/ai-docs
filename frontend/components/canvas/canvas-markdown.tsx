@@ -1,21 +1,110 @@
 "use client";
 
+import React from "react";
+
 interface CanvasMarkdownProps {
   content: string;
 }
 
-function parseInline(text: string): string {
-  return text
-    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-    .replace(/\*(.+?)\*/g, "<em>$1</em>")
-    .replace(
-      /`(.+?)`/g,
-      '<code class="bg-slate-700 px-1 rounded text-sm font-mono">$1</code>',
-    )
-    .replace(
-      /\[(.+?)\]\((.+?)\)/g,
-      '<a href="$2" class="text-blue-400 underline" target="_blank" rel="noopener">$1</a>',
-    );
+const INLINE_TOKEN_RE =
+  /(`[^`]+`|\*\*.+?\*\*|\*[^*\n]+?\*|\[[^\]]+\]\((?:[^()]|\([^)]*\))+\))/g;
+
+export function isSafeHref(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return true;
+
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("https://") || lower.startsWith("http://")) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "https:" || parsed.protocol === "http:";
+    } catch {
+      return false;
+    }
+  }
+  if (lower.startsWith("mailto:")) {
+    return trimmed.length > "mailto:".length;
+  }
+  return false;
+}
+
+function isExternalHref(rawUrl: string): boolean {
+  const lower = rawUrl.trim().toLowerCase();
+  return (
+    lower.startsWith("https://") ||
+    lower.startsWith("http://") ||
+    lower.startsWith("mailto:")
+  );
+}
+
+export function renderInlineNodes(text: string): React.ReactNode[] {
+  const nodes: React.ReactNode[] = [];
+  const tokenRe = new RegExp(INLINE_TOKEN_RE.source, "g");
+  let lastIndex = 0;
+  let keyIndex = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index));
+    }
+
+    const token = match[0];
+    const key = `inl-${keyIndex++}`;
+
+    if (token.startsWith("`") && token.endsWith("`")) {
+      nodes.push(
+        <code
+          key={key}
+          className="bg-slate-700 px-1 rounded text-sm font-mono"
+        >
+          {token.slice(1, -1)}
+        </code>,
+      );
+    } else if (token.startsWith("**") && token.endsWith("**")) {
+      nodes.push(
+        <strong key={key}>{renderInlineNodes(token.slice(2, -2))}</strong>,
+      );
+    } else if (token.startsWith("*") && token.endsWith("*")) {
+      nodes.push(<em key={key}>{renderInlineNodes(token.slice(1, -1))}</em>);
+    } else if (token.startsWith("[")) {
+      const linkMatch = /^\[([^\]]+)\]\(((?:[^()]|\([^)]*\))+)\)$/.exec(token);
+      if (linkMatch) {
+        const label = linkMatch[1];
+        const rawUrl = linkMatch[2].trim();
+        if (isSafeHref(rawUrl)) {
+          const external = isExternalHref(rawUrl);
+          nodes.push(
+            <a
+              key={key}
+              href={rawUrl}
+              className="text-blue-400 underline"
+              {...(external
+                ? { target: "_blank", rel: "noopener noreferrer" }
+                : {})}
+            >
+              {label}
+            </a>,
+          );
+        } else {
+          nodes.push(label);
+        }
+      } else {
+        nodes.push(token);
+      }
+    } else {
+      nodes.push(token);
+    }
+
+    lastIndex = match.index + token.length;
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+
+  return nodes;
 }
 
 export function CanvasMarkdown({ content }: CanvasMarkdownProps) {
@@ -30,19 +119,17 @@ export function CanvasMarkdown({ content }: CanvasMarkdownProps) {
     const h = line.match(/^(#{1,6})\s+(.+)/);
     if (h) {
       const level = h[1].length;
-      const text = parseInline(h[2]);
       const cls =
         level === 1
           ? "text-xl font-bold mt-4 mb-2"
           : level === 2
             ? "text-lg font-semibold mt-3 mb-1"
             : "text-base font-semibold mt-2 mb-1";
+      const Tag = `h${level}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
       elements.push(
-        <div
-          key={i}
-          className={cls}
-          dangerouslySetInnerHTML={{ __html: text }}
-        />,
+        <Tag key={i} className={cls}>
+          {renderInlineNodes(h[2])}
+        </Tag>,
       );
       i++;
       continue;
@@ -65,10 +152,7 @@ export function CanvasMarkdown({ content }: CanvasMarkdownProps) {
       elements.push(
         <ul key={`ul-${i}`} className="list-disc list-inside space-y-0.5 my-1">
           {items.map((item, j) => (
-            <li
-              key={j}
-              dangerouslySetInnerHTML={{ __html: parseInline(item) }}
-            />
+            <li key={j}>{renderInlineNodes(item)}</li>
           ))}
         </ul>,
       );
@@ -88,10 +172,7 @@ export function CanvasMarkdown({ content }: CanvasMarkdownProps) {
           className="list-decimal list-inside space-y-0.5 my-1"
         >
           {items.map((item, j) => (
-            <li
-              key={j}
-              dangerouslySetInnerHTML={{ __html: parseInline(item) }}
-            />
+            <li key={j}>{renderInlineNodes(item)}</li>
           ))}
         </ol>,
       );
@@ -126,11 +207,9 @@ export function CanvasMarkdown({ content }: CanvasMarkdownProps) {
 
     // Paragraph
     elements.push(
-      <p
-        key={i}
-        className="my-1 leading-relaxed"
-        dangerouslySetInnerHTML={{ __html: parseInline(line) }}
-      />,
+      <p key={i} className="my-1 leading-relaxed">
+        {renderInlineNodes(line)}
+      </p>,
     );
     i++;
   }

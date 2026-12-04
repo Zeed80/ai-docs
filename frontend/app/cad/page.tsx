@@ -21,6 +21,7 @@ import {
   DIGITIZATION_TYPE_OPTIONS,
   DigitizationType,
   profileForDigitizationType,
+  supports3dDigitization,
 } from "@/lib/cad-digitization";
 import { fetchUpscaleSettings } from "@/lib/cad-upscale";
 
@@ -64,11 +65,15 @@ export default function CadListPage() {
   const [digitizeSheetFormat, setDigitizeSheetFormat] = useState<
     "" | SheetFormat
   >("");
-  // Default = redraw-from-understanding; tracing stays as the auxiliary
-  // fallback (see StudioComposer for the same two-method contract).
-  const [vectorizeMethod, setVectorizeMethod] = useState<
-    "trace" | "spec" | "views"
-  >("spec");
+  // Default = flat 2D mode (Unlimited-SVG -> CadIR) for schemes and flat drawings;
+  // 3D model generation is an explicit opt-in checkbox when applicable.
+  const [build3d, setBuild3d] = useState(false);
+  const [vectorizeMethod3d, setVectorizeMethod3d] = useState<
+    "views" | "spec" | "trace"
+  >("views");
+  const canBuild3d = supports3dDigitization(digitizationType);
+  const effectiveMethod: "flat_svg" | "views" | "spec" | "trace" =
+    build3d && canBuild3d ? vectorizeMethod3d : "flat_svg";
   // How many times the sheet is read before the answers are intersected. The
   // reader is not merely inaccurate, it is INCONSISTENT, so a single read is a
   // bet; five reads turn that inconsistency into a stated disagreement. It
@@ -181,19 +186,19 @@ export default function CadListPage() {
             quality_mode: "exact_or_refuse",
             digitization_type: digitizationType,
             digitization_profile: profileForDigitizationType(digitizationType),
-            vectorize_method: vectorizeMethod,
+            vectorize_method: effectiveMethod,
             source_filename: file.name,
             pdf_page: pdfPage,
             pdf_dpi: pdfDpi,
-            ...(vectorizeMethod === "spec" ? { read_passes: readPasses } : {}),
-            ...((vectorizeMethod === "spec" || vectorizeMethod === "views") &&
+            ...(effectiveMethod === "spec" ? { read_passes: readPasses } : {}),
+            ...((effectiveMethod === "spec" || effectiveMethod === "views") &&
             upscaleRun !== null
               ? { auto_upscale: upscaleRun }
               : {}),
             ...(digitizeSheetFormat
               ? { sheet_format: digitizeSheetFormat }
               : {}),
-            ...(vectorizeMethod === "spec" &&
+            ...(effectiveMethod === "spec" &&
             buildingPlan &&
             Number(storeyHeight) > 0
               ? { storey_height_mm: Number(storeyHeight) }
@@ -210,7 +215,7 @@ export default function CadListPage() {
       digitizationType,
       digitizeSheetFormat,
       pdfDpi,
-      vectorizeMethod,
+      effectiveMethod,
       readPasses,
       upscaleRun,
       buildingPlan,
@@ -251,19 +256,36 @@ export default function CadListPage() {
           >
             {t("open_studio")}
           </Link>
-          <select
-            value={vectorizeMethod}
-            onChange={(e) =>
-              setVectorizeMethod(e.target.value as "trace" | "spec" | "views")
-            }
-            className="rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
-            title={t("vectorize_method")}
-          >
-            <option value="spec">{t("method_spec")}</option>
-            <option value="views">{t("method_views")}</option>
-            <option value="trace">{t("method_trace")}</option>
-          </select>
-          {vectorizeMethod === "spec" && (
+          {canBuild3d && (
+            <label
+              className="flex items-center gap-2 rounded border border-white/15 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-200 cursor-pointer select-none"
+              title={t("build_3d_hint")}
+            >
+              <input
+                type="checkbox"
+                checked={build3d}
+                onChange={(e) => setBuild3d(e.target.checked)}
+              />
+              {t("build_3d_checkbox")}
+            </label>
+          )}
+          {build3d && canBuild3d && (
+            <select
+              value={vectorizeMethod3d}
+              onChange={(e) =>
+                setVectorizeMethod3d(
+                  e.target.value as "views" | "spec" | "trace",
+                )
+              }
+              className="rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
+              title={t("vectorize_method")}
+            >
+              <option value="views">{t("method_views")}</option>
+              <option value="spec">{t("method_spec")}</option>
+              <option value="trace">{t("method_trace")}</option>
+            </select>
+          )}
+          {effectiveMethod === "spec" && (
             <select
               value={readPasses}
               onChange={(e) => setReadPasses(Number(e.target.value))}
@@ -276,7 +298,7 @@ export default function CadListPage() {
               <option value={5}>{t("read_passes_five")}</option>
             </select>
           )}
-          {(vectorizeMethod === "spec" || vectorizeMethod === "views") &&
+          {(effectiveMethod === "spec" || effectiveMethod === "views") &&
             upscaleRun !== null && (
               <label
                 className="flex items-center gap-2 rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
@@ -290,7 +312,7 @@ export default function CadListPage() {
                 {t("upscale_run")}
               </label>
             )}
-          {vectorizeMethod === "spec" && buildingPlan && (
+          {effectiveMethod === "spec" && buildingPlan && (
             <label
               className="flex items-center gap-2 rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
               title={t("storey_height_hint")}
@@ -399,7 +421,14 @@ export default function CadListPage() {
         </div>
       </header>
 
-      {vectorizerStatus && (
+      {vectorizerStatus?.corpus &&
+        vectorizerStatus?.candidate?.sheet_layout &&
+        vectorizerStatus?.candidate?.directional_fields &&
+        vectorizerStatus?.candidate?.graph_iterations &&
+        vectorizerStatus?.candidate?.native_dxf_benchmark &&
+        vectorizerStatus?.latest_real_stack_regression &&
+        vectorizerStatus?.description_drafting &&
+        vectorizerStatus?.runtime_pipeline?.components?.geometry && (
         <section
           className="rounded-lg border border-amber-400/30 bg-amber-500/10 px-4 py-3"
           aria-label={t("vectorizer_progress_title")}
@@ -414,9 +443,9 @@ export default function CadListPage() {
           </div>
           <p className="mt-1 text-sm text-zinc-300">
             {t("vectorizer_progress_summary", {
-              models: vectorizerStatus.corpus.projected_models,
-              sheets: vectorizerStatus.corpus.exact_sheets,
-              tiles: vectorizerStatus.corpus.training_tiles.toLocaleString(),
+              models: vectorizerStatus.corpus?.projected_models ?? 0,
+              sheets: vectorizerStatus.corpus?.exact_sheets ?? 0,
+              tiles: (vectorizerStatus.corpus?.training_tiles ?? 0).toLocaleString(),
             })}
           </p>
           <p className="mt-1 text-xs text-zinc-400">

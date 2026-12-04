@@ -39,8 +39,7 @@
     "react-dom": "^19.1",
     "react-konva": "^18.2",
     "three": "^0.185.1",
-    "use-image": "^1.1",
-    "xlsx": "^0.18.5"
+    "use-image": "^1.1"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.11.3",
@@ -53,6 +52,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@vitejs/plugin-react": "^6.1.1",
+    "babel-plugin-react-compiler": "^1.0.0",
     "eslint": "^9",
     "eslint-config-next": "^15.3",
     "jsdom": "^30.0.1",

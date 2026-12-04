@@ -369,14 +369,14 @@ function CreateCaseForm() {
   return (
     <div className="mb-5 bg-slate-800/80 border border-slate-700/60 rounded-lg p-4 space-y-2 max-w-2xl">
       <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-wide">
-        Новый кейс
+        Новое дело
       </h3>
       <input
         type="text"
         value={title}
         onChange={(e) => setTitle(e.target.value)}
         onKeyDown={(e) => e.key === "Enter" && create()}
-        placeholder="Название кейса: Вал Ø25 / счет Hoffmann"
+        placeholder="Название дела: Вал Ø25 / счёт Hoffmann"
         className="w-full px-3 py-1.5 text-sm bg-slate-700 border border-slate-600 text-slate-200 placeholder-slate-500 rounded outline-none focus:border-blue-400"
       />
       <input
@@ -398,7 +398,7 @@ function CreateCaseForm() {
         disabled={creating || !title.trim()}
         className="px-4 py-1.5 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
       >
-        {creating ? "Создаю..." : "Создать кейс"}
+        {creating ? "Создаю..." : "Создать дело"}
       </button>
     </div>
   );
@@ -482,7 +482,7 @@ export default function FeedPage() {
               Нет элементов, требующих вашего решения
             </p>
             <p className="text-xs text-slate-400 mt-3">
-              Спросите {agentName} о чём-нибудь →
+              Задайте вопрос ({agentName}) →
             </p>
           </div>
         ) : (

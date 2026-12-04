@@ -85,6 +85,10 @@ export function DataAccessCard() {
       cols.map((c) => `${t}.${c}`),
     ),
   ];
+  const hiddenList =
+    hidden.length > 0
+      ? hidden.join(", ")
+      : "пароли, API-ключи, ключи провайдеров, почтовые ящики, OAuth-токены";
   return (
     <SectionCard title="Доступ моделей к данным">
       <label className="flex min-w-0 cursor-pointer items-start gap-3">
@@ -107,7 +111,7 @@ export function DataAccessCard() {
               : "Выключено: SQL видит 7 таблиц (документы, счета, контрагенты, " +
                 "аномалии, согласования, пользователи), облачные модели к нему не допускаются. "}
             Схема всех таблиц — около 10 тыс. токенов в каждом запросе: нужна
-            модель с большим контекстом. Всегда закрыто: {hidden.join(", ")}.
+            модель с большим контекстом. Всегда закрыто: {hiddenList}.
           </span>
         </span>
       </label>

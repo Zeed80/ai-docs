@@ -22,7 +22,10 @@ import { useMentions } from "@/components/chat/use-mentions";
 import { LinkifiedText } from "@/components/chat/linkified-text";
 import {
   asWebSources,
+  BrowserHandoffCard,
+  extractHandoffUrl,
   hasWebDetails,
+  WebSourcesFooter,
   WebToolDetails,
   type WebSource,
 } from "@/components/chat/web-sources";
@@ -396,7 +399,7 @@ export function AssistantPanel() {
   const transportRef = useRef<DurableChatTransport | null>(null);
   const streamingIdRef = useRef<string | null>(null);
   const tgStreamingIdRef = useRef<string | null>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const mentions = useMentions(input, setInput, inputRef);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [native, setNative] = useState(false);
@@ -414,6 +417,7 @@ export function AssistantPanel() {
   const [reasoningMode, setReasoningMode] = useState<"normal" | "strict">(
     "normal",
   );
+  const [webSearchMode, setWebSearchMode] = useState<"auto" | "deep">("auto");
 
   const restoreSessionFromStorage = useCallback(() => {
     if (typeof window === "undefined") return null;
@@ -451,10 +455,17 @@ export function AssistantPanel() {
           ) {
             return null;
           }
+          const meta = (msg.metadata ?? {}) as Record<string, unknown>;
           return {
             id: msg.id,
             role,
             content: msg.content ?? undefined,
+            tool: typeof meta.tool === "string" ? meta.tool : undefined,
+            args:
+              meta.args && typeof meta.args === "object"
+                ? (meta.args as Record<string, unknown>)
+                : undefined,
+            result: meta.result !== undefined ? meta.result : undefined,
             clarify: asClarify(msg.metadata?.clarify),
             webSources: asWebSources(msg.metadata?.web_sources),
             attachments:
@@ -566,6 +577,13 @@ export function AssistantPanel() {
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
+
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [input]);
 
   useEffect(() => {
     if (!isStreaming && !effectivelyOffline) {
@@ -1089,6 +1107,9 @@ export function AssistantPanel() {
     if (isUploading) return;
 
     let content = input.trim();
+    if (webSearchMode === "deep" && content) {
+      content = `[Глубокий веб-поиск: обязательно проверь в интернете через search.plan и search.research(mode=deep) со ссылками]\n${content}`;
+    }
 
     if (uploadedFiles.length > 0) {
       const refs = uploadedFiles
@@ -1408,10 +1429,11 @@ export function AssistantPanel() {
     >
       {/* Header */}
       <div className="border-b border-slate-700">
-        <p className="px-4 py-2 text-xs text-amber-200" role="status">
-          {isLegacyChat ? "Архивный чат: выберите сообщения для безопасного переноса в новый долговечный разговор." :
-            "Долговечный чат: задача работает независимо от вкладки. Подтверждение разрешает одно действие; автоматического повтора после сбоя нет."}
-        </p>
+        {isLegacyChat && (
+          <p className="px-4 py-2 text-xs text-amber-200" role="status">
+            Архивный чат: выберите сообщения для безопасного переноса в новый долговечный разговор.
+          </p>
+        )}
         {isLegacyChat && (
           <div className="flex items-center gap-2 px-4 pb-2 text-xs text-slate-300">
             <span>Выбрано: {selectedArchiveMessageIds.size}</span>
@@ -1490,6 +1512,16 @@ export function AssistantPanel() {
               {isConnected ? "онлайн" : "офлайн"}
             </span>
           )}
+          {!isLegacyChat && (
+            <span
+              role="status"
+              aria-label="Долговечный чат: задача работает независимо от вкладки"
+              title="Долговечный чат: задача работает независимо от вкладки. Подтверждение разрешает одно действие; автоматического повтора после сбоя нет."
+              className="inline-flex h-4 w-4 shrink-0 cursor-help items-center justify-center rounded-full border border-slate-600 text-[10px] font-semibold text-slate-400 hover:border-slate-500 hover:text-slate-200"
+            >
+              i
+            </span>
+          )}
           {isUploading && (
             <span className="shrink-0 text-[10px] text-amber-400 animate-pulse">
               загружаю...
@@ -1553,7 +1585,7 @@ export function AssistantPanel() {
             </option>
           ))}
         </select>
-        <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-2">
+        <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-2">
           <button
             onClick={() => void handleCreateNewChat()}
             className="w-full min-w-0 overflow-hidden truncate whitespace-nowrap px-2 py-1 text-xs rounded bg-slate-700 border border-slate-600 text-slate-200 hover:bg-slate-600 disabled:opacity-50"
@@ -1571,12 +1603,14 @@ export function AssistantPanel() {
             Поделиться
           </button>
           <button
+            type="button"
             onClick={() => void handleDeleteCurrentChat()}
-            className="w-full min-w-0 overflow-hidden truncate whitespace-nowrap px-2 py-1 text-xs rounded bg-red-900/50 border border-red-700/50 text-red-200 hover:bg-red-800/60 disabled:opacity-50"
+            className="px-2 py-1 text-xs rounded bg-slate-700 border border-slate-600 text-slate-400 hover:bg-red-900/50 hover:border-red-700/50 hover:text-red-200 disabled:opacity-50"
             disabled={!currentSessionId || isStreaming}
             title="Удалить текущий чат"
+            aria-label="Удалить текущий чат"
           >
-            Удалить
+            ✕
           </button>
         </div>
       </div>
@@ -1716,6 +1750,9 @@ export function AssistantPanel() {
                     <LinkifiedText text={msg.content ?? ""} sources={msg.webSources} />
                   </div>
                 </div>
+                {msg.webSources && msg.webSources.length > 0 && (
+                  <WebSourcesFooter sources={msg.webSources} />
+                )}
                 {msg.clarify && isLastAssistant && messages[messages.length - 1]?.id === msg.id && (
                   <div
                     className="flex flex-wrap gap-1.5 pl-1 pt-1"
@@ -1830,21 +1867,27 @@ export function AssistantPanel() {
                 </span>
               </>
             );
+            const hasHandoff =
+              msg.status !== "calling" && extractHandoffUrl(msg.result) !== null;
             if (msg.status !== "calling" && hasWebDetails(msg.tool, msg.result)) {
-              // W6: what was searched and read, one click away.
+              // W6/W12: what was searched and read, one click away (+ handoff CTA).
               return (
-                <details key={msg.id} className="px-1 min-w-0">
-                  <summary className="flex cursor-pointer list-none items-center gap-2">
-                    {line}
-                    <span className="text-[10px] text-sky-400">источники ▾</span>
-                  </summary>
-                  <WebToolDetails result={msg.result} />
-                </details>
+                <div key={msg.id} className="px-1 min-w-0">
+                  <details className="min-w-0">
+                    <summary className="flex cursor-pointer list-none items-center gap-2">
+                      {line}
+                      <span className="text-[10px] text-sky-400">источники ▾</span>
+                    </summary>
+                    <WebToolDetails result={msg.result} />
+                  </details>
+                  {hasHandoff && <BrowserHandoffCard result={msg.result} />}
+                </div>
               );
             }
             return (
-              <div key={msg.id} className="flex items-center gap-2 px-1">
-                {line}
+              <div key={msg.id} className="px-1 min-w-0">
+                <div className="flex items-center gap-2">{line}</div>
+                {hasHandoff && <BrowserHandoffCard result={msg.result} />}
               </div>
             );
           }
@@ -2016,7 +2059,7 @@ export function AssistantPanel() {
           </div>
         )}
 
-        <div className="flex gap-2">
+        <div className="flex flex-col gap-2">
           {/* Hidden file input */}
           <input
             ref={fileInputRef}
@@ -2031,183 +2074,218 @@ export function AssistantPanel() {
             }}
           />
 
-          {/* Paperclip button */}
-          <button
-            onClick={() => fileInputRef.current?.click()}
-            disabled={effectivelyOffline || isStreaming}
-            aria-label="Прикрепить файл"
-            title="Прикрепить файл"
-            className="px-2 py-2 text-slate-400 hover:text-slate-200 hover:bg-slate-700 rounded-lg transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
-          >
-            <svg
-              className="w-4 h-4"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={2}
-                d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"
-              />
-            </svg>
-          </button>
-
-          {/* Camera / scan (native shell only) */}
-          {native && (
-            <button
-              type="button"
-              onClick={captureToChat}
-              disabled={effectivelyOffline || isStreaming}
-              aria-label="Снять документ"
-              title="Снять документ"
-              className="px-2 py-2 text-slate-400 hover:text-slate-200 hover:bg-slate-700 rounded-lg transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
-            >
-              <svg
-                className="w-4 h-4"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M4 7h3l2-2h6l2 2h3v12H4z"
-                />
-                <circle cx="12" cy="13" r="3" strokeWidth={2} />
-              </svg>
-            </button>
-          )}
-
-          {/* Voice input (speech-to-text) */}
-          {voiceOk && (
-            <button
-              type="button"
-              onClick={startDictation}
-              disabled={effectivelyOffline || isStreaming}
-              aria-label="Голосовой ввод"
-              title="Голосовой ввод"
-              className={`px-2 py-2 rounded-lg transition-colors disabled:opacity-30 disabled:cursor-not-allowed ${
-                listening
-                  ? "text-red-400 bg-slate-700 animate-pulse"
-                  : "text-slate-400 hover:text-slate-200 hover:bg-slate-700"
-              }`}
-            >
-              <svg
-                className="w-4 h-4"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M12 3a3 3 0 00-3 3v6a3 3 0 006 0V6a3 3 0 00-3-3z"
-                />
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M5 11a7 7 0 0014 0M12 18v3"
-                />
-              </svg>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() =>
-              setReasoningMode((m) => (m === "normal" ? "strict" : "normal"))
-            }
-            aria-label={
-              reasoningMode === "strict"
-                ? "Режим: строгий (развёрнутые рассуждения)"
-                : "Режим: обычный"
-            }
-            title={
-              reasoningMode === "strict"
-                ? "Режим: строгий (развёрнутые рассуждения)"
-                : "Режим: обычный"
-            }
-            className={`shrink-0 px-2 py-2 rounded-lg border text-xs font-medium transition-colors ${
-              reasoningMode === "strict"
-                ? "bg-violet-700 border-violet-500 text-violet-100 hover:bg-violet-600"
-                : "bg-slate-700 border-slate-600 text-slate-400 hover:text-slate-200 hover:border-slate-500"
-            }`}
-          >
-            {reasoningMode === "strict" ? "🧠" : "💬"}
-          </button>
-
-          <div className="relative flex min-w-0 flex-1">
-          {mentions.popup}
-          <input
-            ref={inputRef}
-            type="text"
-            value={input}
-            onChange={(e) => mentions.onInputChange(e.target.value, e.target.selectionStart)}
-            onKeyDown={(e) => {
-              if (mentions.onKeyDown(e)) return;
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                sendMessage();
+          {/* Top floor: full-width auto-growing message textarea */}
+          <div className="relative flex min-w-0 w-full">
+            {mentions.popup}
+            <textarea
+              ref={inputRef}
+              rows={1}
+              value={input}
+              onChange={(e) =>
+                mentions.onInputChange(e.target.value, e.target.selectionStart)
               }
-            }}
-            placeholder={
-              effectivelyOffline
-                ? `${agentName} офлайн`
-                : isUploading
-                  ? "Загружаю файлы…"
-                  : reasoningMode === "strict"
-                    ? `Спросите ${agentName} (строгий режим)…`
-                    : `Спросите ${agentName}…`
-            }
-            aria-label={`Сообщение ${agentName}`}
-            disabled={effectivelyOffline || isStreaming}
-            className="min-w-0 flex-1 px-3 py-2 text-sm bg-slate-700 border border-slate-600 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:border-blue-500 disabled:opacity-50"
-          />
+              onKeyDown={(e) => {
+                if (mentions.onKeyDown(e)) return;
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  sendMessage();
+                }
+              }}
+              placeholder={
+                effectivelyOffline
+                  ? `${agentName} офлайн`
+                  : isUploading
+                    ? "Загружаю файлы…"
+                    : reasoningMode === "strict"
+                      ? `Задайте вопрос (${agentName}, строгий режим)…`
+                      : `Задайте вопрос (${agentName})…`
+              }
+              aria-label={`Сообщение (${agentName})`}
+              disabled={effectivelyOffline || isStreaming}
+              className="w-full resize-none min-h-[40px] max-h-40 overflow-y-auto px-3 py-2 text-base md:text-sm bg-slate-700 border border-slate-600 rounded-lg text-slate-100 placeholder-slate-400 focus:outline-none focus:border-blue-500 disabled:opacity-50"
+            />
           </div>
-          {isStreaming && (
-            <button
-              type="button"
-              onClick={stopGeneration}
-              aria-label="Остановить генерацию"
-              title="Остановить генерацию"
-              className="px-3 py-2 bg-slate-600 text-white rounded-lg hover:bg-slate-500 border border-slate-500 transition-colors shrink-0"
-            >
-              <svg
-                className="w-4 h-4"
-                fill="currentColor"
-                viewBox="0 0 24 24"
-                aria-hidden
+
+          {/* Bottom floor: action toolbar + stop/send */}
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1">
+              {/* Paperclip button */}
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                disabled={effectivelyOffline || isStreaming}
+                aria-label="Прикрепить файл"
+                title="Прикрепить файл"
+                className="px-2 py-2 text-slate-400 hover:text-slate-200 hover:bg-slate-700 rounded-lg transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
               >
-                <rect x="6" y="6" width="12" height="12" rx="1" />
-              </svg>
-            </button>
-          )}
-          <button
-            onClick={sendMessage}
-            disabled={!canSend}
-            aria-label="Отправить"
-            className="px-3 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-500 disabled:opacity-30 disabled:cursor-not-allowed transition-colors shrink-0"
-          >
-            <svg
-              className="w-4 h-4"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={2}
-                d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"
-              />
-            </svg>
-          </button>
+                <svg
+                  className="w-4 h-4"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"
+                  />
+                </svg>
+              </button>
+
+              {/* Camera / scan (native shell only) */}
+              {native && (
+                <button
+                  type="button"
+                  onClick={captureToChat}
+                  disabled={effectivelyOffline || isStreaming}
+                  aria-label="Снять документ"
+                  title="Снять документ"
+                  className="px-2 py-2 text-slate-400 hover:text-slate-200 hover:bg-slate-700 rounded-lg transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
+                >
+                  <svg
+                    className="w-4 h-4"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={2}
+                      d="M4 7h3l2-2h6l2 2h3v12H4z"
+                    />
+                    <circle cx="12" cy="13" r="3" strokeWidth={2} />
+                  </svg>
+                </button>
+              )}
+
+              {/* Voice input (speech-to-text) */}
+              {voiceOk && (
+                <button
+                  type="button"
+                  onClick={startDictation}
+                  disabled={effectivelyOffline || isStreaming}
+                  aria-label="Голосовой ввод"
+                  title="Голосовой ввод"
+                  className={`px-2 py-2 rounded-lg transition-colors disabled:opacity-30 disabled:cursor-not-allowed ${
+                    listening
+                      ? "text-red-400 bg-slate-700 animate-pulse"
+                      : "text-slate-400 hover:text-slate-200 hover:bg-slate-700"
+                  }`}
+                >
+                  <svg
+                    className="w-4 h-4"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={2}
+                      d="M12 3a3 3 0 00-3 3v6a3 3 0 006 0V6a3 3 0 00-3-3z"
+                    />
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={2}
+                      d="M5 11a7 7 0 0014 0M12 18v3"
+                    />
+                  </svg>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() =>
+                  setWebSearchMode((m) => (m === "auto" ? "deep" : "auto"))
+                }
+                aria-label={
+                  webSearchMode === "deep"
+                    ? "Веб-поиск: глубокое исследование"
+                    : "Веб-поиск: авто"
+                }
+                title={
+                  webSearchMode === "deep"
+                    ? "Веб-поиск: принудительно глубокое исследование в интернете"
+                    : "Веб-поиск: авто (Света решает сама)"
+                }
+                className={`shrink-0 px-2 py-2 rounded-lg border text-xs font-medium transition-colors ${
+                  webSearchMode === "deep"
+                    ? "bg-sky-700 border-sky-500 text-sky-100 hover:bg-sky-600"
+                    : "bg-slate-700 border-slate-600 text-slate-400 hover:text-slate-200 hover:border-slate-500"
+                }`}
+              >
+                🌐
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  setReasoningMode((m) => (m === "normal" ? "strict" : "normal"))
+                }
+                aria-label={
+                  reasoningMode === "strict"
+                    ? "Режим: строгий (развёрнутые рассуждения)"
+                    : "Режим: обычный"
+                }
+                title={
+                  reasoningMode === "strict"
+                    ? "Режим: строгий (развёрнутые рассуждения)"
+                    : "Режим: обычный"
+                }
+                className={`shrink-0 px-2 py-2 rounded-lg border text-xs font-medium transition-colors ${
+                  reasoningMode === "strict"
+                    ? "bg-violet-700 border-violet-500 text-violet-100 hover:bg-violet-600"
+                    : "bg-slate-700 border-slate-600 text-slate-400 hover:text-slate-200 hover:border-slate-500"
+                }`}
+              >
+                {reasoningMode === "strict" ? "🧠" : "💬"}
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {isStreaming && (
+                <button
+                  type="button"
+                  onClick={stopGeneration}
+                  aria-label="Остановить генерацию"
+                  title="Остановить генерацию"
+                  className="px-3 py-2 bg-slate-600 text-white rounded-lg hover:bg-slate-500 border border-slate-500 transition-colors shrink-0"
+                >
+                  <svg
+                    className="w-4 h-4"
+                    fill="currentColor"
+                    viewBox="0 0 24 24"
+                    aria-hidden
+                  >
+                    <rect x="6" y="6" width="12" height="12" rx="1" />
+                  </svg>
+                </button>
+              )}
+              <button
+                onClick={sendMessage}
+                disabled={!canSend}
+                aria-label="Отправить"
+                className="px-3 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-500 disabled:opacity-30 disabled:cursor-not-allowed transition-colors shrink-0"
+              >
+                <svg
+                  className="w-4 h-4"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"
+                  />
+                </svg>
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </aside>

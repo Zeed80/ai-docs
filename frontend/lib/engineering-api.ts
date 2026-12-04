@@ -1,5 +1,6 @@
 import { csrfHeaders } from "@/lib/auth";
 import { getApiBaseUrl } from "@/lib/api-base";
+import { unwrapList } from "@/lib/typed-api";
 import type { SketchProfileSegment } from "@/lib/cad-sketch-api";
 
 export type EngineeringProject = {
@@ -276,8 +277,10 @@ function apiUrl(path: string): string {
 }
 
 export const engineeringApi = {
-  listProjects: () =>
-    request<EngineeringProject[]>("/api/engineering/projects"),
+  listProjects: async () =>
+    unwrapList<EngineeringProject>(
+      await request<unknown>("/api/engineering/projects"),
+    ),
   createProject: (body: {
     name: string;
     code?: string;
@@ -302,8 +305,10 @@ export const engineeringApi = {
       `/api/engineering/revisions/${revisionId}/validate`,
       { method: "POST" },
     ),
-  listMaterials: () =>
-    request<EngineeringMaterial[]>("/api/engineering/materials"),
+  listMaterials: async () =>
+    unwrapList<EngineeringMaterial>(
+      await request<unknown>("/api/engineering/materials"),
+    ),
   listAnalysisCases: (revisionId: string) =>
     request<EngineeringAnalysisCase[]>(
       `/api/engineering/revisions/${revisionId}/analysis-cases`,

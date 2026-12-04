@@ -11,7 +11,8 @@
  *   of facts with their agreement.
  */
 
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+import { mutFetch } from "@/lib/auth";
 
 export interface WebSource {
   n: number;
@@ -125,6 +126,179 @@ function domainOf(url: string): string {
   } catch {
     return url;
   }
+}
+
+/** Extract owner handoff URL from a computer_use.desktop_handoff tool result. */
+export function extractHandoffUrl(result: unknown): {
+  url: string;
+  reason?: string;
+} | null {
+  const data = payload(result);
+  if (!data) return null;
+  const inner =
+    data.result && typeof data.result === "object"
+      ? (data.result as Obj)
+      : data;
+  const ownerUrl =
+    typeof inner.owner_url === "string"
+      ? inner.owner_url
+      : typeof data.owner_url === "string"
+        ? data.owner_url
+        : null;
+  if (!ownerUrl) return null;
+  const reason =
+    typeof inner.reason === "string"
+      ? inner.reason
+      : typeof data.reason === "string"
+        ? data.reason
+        : undefined;
+  return { url: ownerUrl, reason };
+}
+
+/** Prominent CTA card when the agent hands off a browser session for CAPTCHA/MFA. */
+export function BrowserHandoffCard({ result }: { result: unknown }) {
+  const handoff = extractHandoffUrl(result);
+  if (!handoff) return null;
+  return (
+    <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/50 bg-amber-950/40 px-3 py-2 text-xs text-amber-100">
+      <div className="min-w-0">
+        <div className="font-medium text-amber-200">
+          Требуется участие в браузере
+        </div>
+        {handoff.reason && (
+          <div className="text-[11px] text-amber-300/90 truncate">
+            {handoff.reason}
+          </div>
+        )}
+      </div>
+      <a
+        href={handoff.url}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="shrink-0 rounded-md bg-amber-500 px-2.5 py-1 text-xs font-medium text-slate-950 hover:bg-amber-400 transition-colors"
+      >
+        Открыть браузер →
+      </a>
+    </div>
+  );
+}
+
+/** Compact source strip rendered beneath assistant messages with web citations. */
+export function WebSourcesFooter({ sources }: { sources: WebSource[] }) {
+  const [savedUrls, setSavedUrls] = useState<Record<string, string>>({});
+  const [trustedUrls, setTrustedUrls] = useState<Record<string, boolean>>({});
+  if (!sources.length) return null;
+
+  async function saveToDocuments(src: WebSource) {
+    setSavedUrls((prev) => ({ ...prev, [src.url]: "saving" }));
+    try {
+      const res = await mutFetch("/api/documents/import-url", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: src.url, title: src.title || undefined }),
+      });
+      setSavedUrls((prev) => ({
+        ...prev,
+        [src.url]: res.ok ? "saved" : "error",
+      }));
+    } catch {
+      setSavedUrls((prev) => ({ ...prev, [src.url]: "error" }));
+    }
+  }
+
+  async function trustDomain(src: WebSource) {
+    const dom = src.domain || domainOf(src.url);
+    try {
+      const res = await mutFetch("/api/memory/sources", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: src.url,
+          domain: dom,
+          title: src.title || dom,
+          rationale: "Отмечено пользователем как надёжный источник из чата",
+        }),
+      });
+      if (res.ok) {
+        setTrustedUrls((prev) => ({ ...prev, [src.url]: true }));
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return (
+    <details className="mt-1.5 rounded-lg border border-slate-700/80 bg-slate-900/50 px-2.5 py-1.5 text-[11px] text-slate-300">
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-slate-400 hover:text-slate-200">
+        <span>Источники ({sources.length})</span>
+        <span className="truncate text-[10px] text-slate-500">
+          {sources
+            .slice(0, 3)
+            .map((s) => s.domain || domainOf(s.url))
+            .join(" · ")}
+          {sources.length > 3 ? ` +${sources.length - 3}` : ""}
+        </span>
+      </summary>
+      <ul className="mt-2 space-y-1.5 border-t border-slate-800 pt-2">
+        {sources.map((s) => {
+          const dom = s.domain || domainOf(s.url);
+          const saveState = savedUrls[s.url];
+          const isTrusted = trustedUrls[s.url];
+          return (
+            <li
+              key={`${s.n}-${s.url}`}
+              className="flex flex-wrap items-center justify-between gap-1.5"
+            >
+              <div className="flex min-w-0 items-baseline gap-1.5">
+                <span className="font-mono text-sky-400">[{s.n}]</span>
+                <a
+                  href={s.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={s.url}
+                  className="truncate text-sky-300 hover:underline max-w-[220px]"
+                >
+                  {s.title || dom}
+                </a>
+                <span className="text-slate-500">{dom}</span>
+                {s.kind && (
+                  <span className="rounded bg-slate-800 px-1 text-[10px] text-slate-300">
+                    {KIND_LABEL[s.kind] ?? s.kind}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  disabled={saveState === "saving" || saveState === "saved"}
+                  onClick={() => void saveToDocuments(s)}
+                  className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-sky-500 hover:text-sky-200 disabled:opacity-60"
+                  title="Сохранить страницу в библиотеку документов"
+                >
+                  {saveState === "saving"
+                    ? "…"
+                    : saveState === "saved"
+                      ? "В документах ✓"
+                      : saveState === "error"
+                        ? "Ошибка"
+                        : "В документы"}
+                </button>
+                <button
+                  type="button"
+                  disabled={isTrusted}
+                  onClick={() => void trustDomain(s)}
+                  className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-emerald-500 hover:text-emerald-200 disabled:opacity-60"
+                  title="Предложить домен в реестр доверенных источников"
+                >
+                  {isTrusted ? "В реестре ✓" : "+ В реестр"}
+                </button>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </details>
+  );
 }
 
 /** Whether a tool card has web details to open. */

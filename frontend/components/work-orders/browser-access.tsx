@@ -216,13 +216,21 @@ export function BrowserAccess({ workOrderId }: { workOrderId: string }) {
     <div className="bg-slate-900 border border-slate-700 rounded-xl p-4 space-y-3 min-w-0">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="font-medium">Доступ браузера</h3>
-        <button
-          type="button"
-          onClick={() => setOpen((v) => !v)}
-          className="rounded-md border border-slate-600 px-3 py-1 text-xs hover:border-slate-400"
-        >
-          {open ? "Отмена" : "Выдать доступ"}
-        </button>
+        <div className="flex items-center gap-2">
+          <a
+            href={`/work-orders/browser?work_order_id=${encodeURIComponent(workOrderId)}`}
+            className="rounded-md border border-sky-600/60 bg-sky-950/40 px-3 py-1 text-xs text-sky-300 hover:border-sky-400"
+          >
+            Открыть браузер →
+          </a>
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            className="rounded-md border border-slate-600 px-3 py-1 text-xs hover:border-slate-400"
+          >
+            {open ? "Отмена" : "Выдать доступ"}
+          </button>
+        </div>
       </div>
       <p className="text-xs text-slate-500">
         Читать сайты сотрудник может сам. Отправлять формы, входить и загружать

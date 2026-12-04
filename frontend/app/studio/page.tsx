@@ -12,6 +12,7 @@ import StudioQueuePanel from "@/components/studio/StudioQueuePanel";
 import WorkflowPanel from "@/components/studio/WorkflowPanel";
 import { getApiBaseUrl } from "@/lib/api-base";
 import { gpuStatus } from "@/lib/lora-api";
+import { unwrapList } from "@/lib/typed-api";
 import {
   clearFailedGenerations,
   deleteGeneration,
@@ -60,13 +61,15 @@ export default function StudioPage() {
 
   const load = useCallback(async () => {
     try {
-      const data = await listGenerations();
-      const queue = await listStudioQueue({
-        status: queueStatusFilter,
-        kind: queueKindFilter,
-        mine: queueMineOnly,
-        limit: 120,
-      });
+      const data = unwrapList<Generation>(await listGenerations());
+      const queue = unwrapList<StudioJob>(
+        await listStudioQueue({
+          status: queueStatusFilter,
+          kind: queueKindFilter,
+          mine: queueMineOnly,
+          limit: 120,
+        }),
+      );
       setItems(data);
       setJobs(queue);
       getStudioQueueStats()

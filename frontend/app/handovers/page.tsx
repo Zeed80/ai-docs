@@ -4,6 +4,7 @@ import { getApiBaseUrl } from "@/lib/api-base";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { mutFetch } from "@/lib/auth";
+import { unwrapList } from "@/lib/typed-api";
 import { tz } from "@/lib/user-time";
 
 const API = getApiBaseUrl();
@@ -55,7 +56,7 @@ export default function HandoversPage() {
       const res = await mutFetch(`${API}/api/handovers/${tab}`, {
         credentials: "include",
       });
-      if (res.ok) setItems(await res.json());
+      if (res.ok) setItems(unwrapList<Handover>(await res.json()));
     } finally {
       setLoading(false);
     }

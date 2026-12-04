@@ -5,6 +5,7 @@ import { getApiBaseUrl } from "@/lib/api-base";
 import { apiFetch, mutFetch } from "@/lib/auth";
 import { useHasRole } from "@/lib/rbac";
 import { httpDetail, notifyError } from "@/components/ui/primitives/Toast";
+import { sanitizeHtmlFragment } from "@/lib/sanitize-html";
 
 const API = getApiBaseUrl();
 
@@ -163,7 +164,7 @@ export function SignaturesSection() {
             </label>
             <div className="rounded border border-slate-700 bg-slate-900 p-2 text-xs text-slate-300">
               <p className="mb-1 text-[10px] text-slate-400">Предпросмотр:</p>
-              <div dangerouslySetInnerHTML={{ __html: edit.body_html ?? "" }} />
+              <div dangerouslySetInnerHTML={{ __html: sanitizeHtmlFragment(edit.body_html ?? "") }} />
             </div>
             <div className="flex gap-2 pt-1">
               <button

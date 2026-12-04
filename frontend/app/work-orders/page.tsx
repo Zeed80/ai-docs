@@ -7,6 +7,7 @@ import { BrowserAccess } from "@/components/work-orders/browser-access";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { genId } from "@/lib/ws-url";
 import { tz } from "@/lib/user-time";
+import { unwrapList } from "@/lib/typed-api";
 import { httpDetail, notifyError } from "@/components/ui/primitives/Toast";
 
 const API = getApiBaseUrl();
@@ -259,7 +260,7 @@ export default function WorkOrdersPage() {
 
   const loadOrders = useCallback(async () => {
     const response = await api("/api/work-orders?limit=100");
-    if (response.ok) setOrders(await response.json());
+    if (response.ok) setOrders(unwrapList<WorkOrder>(await response.json()));
   }, []);
   const loadMetrics = useCallback(async () => {
     const response = await api("/api/work-orders/metrics");
@@ -314,8 +315,8 @@ export default function WorkOrdersPage() {
     const callBody = toolCallResponse.ok ? await toolCallResponse.json() : [];
     setToolCalls(Array.isArray(callBody) ? callBody : []);
     if (approvalResponse.ok) {
-      const body = await approvalResponse.json();
-      const items: PendingApproval[] = body.items ?? [];
+      const body = (await approvalResponse.json()) as unknown;
+      const items = unwrapList<PendingApproval>(body);
       setPendingApprovals(items.filter((a) => a.context?.work_order_id === id));
     } else {
       setPendingApprovals([]);

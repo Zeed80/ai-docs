@@ -102,7 +102,7 @@ test("сноски ведут на прочитанные страницы, ка
   });
 
   await page.goto("/invoices");
-  const input = page.getByRole("textbox", { name: "Сообщение Света" }).first();
+  const input = page.getByRole("textbox", { name: "Сообщение (Света)" }).first();
   await expect(input).toBeEnabled();
   await input.fill("Найди характеристики КМ 100-80-160");
   await input.press("Enter");

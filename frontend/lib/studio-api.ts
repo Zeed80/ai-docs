@@ -2,6 +2,7 @@
 
 import { getApiBaseUrl } from "@/lib/api-base";
 import { apiFetch, mutFetch } from "@/lib/auth";
+import { unwrapList } from "@/lib/typed-api";
 
 const API = getApiBaseUrl();
 const BASE = `${API}/api/image-gen`;
@@ -520,8 +521,8 @@ export async function generate(input: GenerateInput): Promise<Generation> {
 
 export async function listGenerations(): Promise<Generation[]> {
   const res = await apiFetch(`${BASE}`);
-  const body = await jsonOrThrow<{ items: Generation[] }>(res);
-  return body.items;
+  const body = await jsonOrThrow<unknown>(res);
+  return unwrapList<Generation>(body);
 }
 
 export async function getVectorizerDevelopmentStatus(): Promise<VectorizerDevelopmentStatus> {
@@ -602,8 +603,8 @@ export async function listStudioQueue(params?: {
   if (params?.limit) qs.set("limit", String(params.limit));
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   const res = await apiFetch(`${API}/api/studio/queue${suffix}`);
-  const body = await jsonOrThrow<{ items: StudioJob[] }>(res);
-  return body.items;
+  const body = await jsonOrThrow<unknown>(res);
+  return unwrapList<StudioJob>(body);
 }
 
 export async function getStudioQueueStats(): Promise<StudioQueueStats> {

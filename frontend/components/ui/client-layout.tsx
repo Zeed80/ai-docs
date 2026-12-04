@@ -4,6 +4,7 @@ import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
 import { AuthProvider } from "@/lib/auth-context";
 import { AgentNameProvider } from "@/lib/agent-name";
+import { AppQueryProvider } from "@/lib/query-provider";
 import { Sidebar } from "@/components/ui/sidebar";
 import { ResizableLayout } from "@/components/ui/resizable-layout";
 import { CommandPalette } from "@/components/ui/command-palette";
@@ -81,10 +82,12 @@ function LayoutInner({ children }: { children: React.ReactNode }) {
 
 export function ClientLayout({ children }: { children: React.ReactNode }) {
   return (
-    <AuthProvider>
-      <AgentNameProvider>
-        <LayoutInner>{children}</LayoutInner>
-      </AgentNameProvider>
-    </AuthProvider>
+    <AppQueryProvider>
+      <AuthProvider>
+        <AgentNameProvider>
+          <LayoutInner>{children}</LayoutInner>
+        </AgentNameProvider>
+      </AuthProvider>
+    </AppQueryProvider>
   );
 }

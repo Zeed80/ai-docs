@@ -50,6 +50,9 @@ const emailHeaders = studioHeaders;
 
 const nextConfig: NextConfig = {
   output: "standalone",
+  experimental: {
+    reactCompiler: true,
+  },
   // Allow HMR from local network so changes are visible when accessed via 192.168.x.x
   allowedDevOrigins: [
     "192.168.1.246",

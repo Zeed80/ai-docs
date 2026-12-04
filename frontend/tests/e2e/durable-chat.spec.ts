@@ -100,16 +100,16 @@ test("HTTP-чат восстанавливает работу после reload 
     return route.fulfill({json: {}});
   });
   await page.goto("/assistant");
-  const input = page.getByRole("textbox", {name: "Сообщение Света"}).first();
+  const input = page.getByRole("textbox", {name: "Сообщение (Света)"}).first();
   await expect(input).toBeEnabled();
   await input.fill("Проверь задачу");
   await input.press("Enter");
   await expect.poll(() => posts).toBe(1);
   await page.reload();
-  await expect(page.getByRole("textbox", {name: "Сообщение Света"}).first()).toBeDisabled();
+  await expect(page.getByRole("textbox", {name: "Сообщение (Света)"}).first()).toBeDisabled();
   completed = true;
   await expect(page.getByText("Проверка завершена", {exact: true}).first()).toBeVisible();
-  await expect(page.getByRole("textbox", {name: "Сообщение Света"}).first()).toBeEnabled();
+  await expect(page.getByRole("textbox", {name: "Сообщение (Света)"}).first()).toBeEnabled();
   expect(posts).toBe(1);
   expect(sockets.some((url) => url.includes("/ws/chat"))).toBe(false);
 });
@@ -188,7 +188,7 @@ test("ссылка @ на счёт: подсказка с клавиатуры �
     return route.fulfill({json: {}});
   });
   await page.goto("/assistant");
-  const input = page.getByRole("textbox", {name: "Сообщение Света"}).first();
+  const input = page.getByRole("textbox", {name: "Сообщение (Света)"}).first();
   await expect(input).toBeEnabled();
   await input.pressSequentially("Что со счётом @EV");
   const list = page.getByRole("listbox", {name: "Ссылка на запись"}).first();

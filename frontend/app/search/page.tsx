@@ -333,6 +333,22 @@ function SearchPageInner() {
           <option value="ingested">Загружен</option>
           <option value="rejected">Отклонён</option>
         </select>
+        {query.trim().length > 0 && (
+          <button
+            onClick={() =>
+              window.dispatchEvent(
+                new CustomEvent("aidocs:ask", {
+                  detail: {
+                    text: `Проведи глубокий веб-поиск по запросу: «${query.trim()}». Найди официальные характеристики, документы и поставщиков со ссылками.`,
+                  },
+                }),
+              )
+            }
+            className="px-3 py-1 text-xs bg-sky-700 text-white rounded hover:bg-sky-600 font-medium"
+          >
+            🌐 Искать в интернете
+          </button>
+        )}
         {results.length > 0 && (
           <button
             onClick={() =>
@@ -383,8 +399,23 @@ function SearchPageInner() {
 
       {/* Results */}
       {results.length === 0 && !loading && query && (
-        <div className="py-12 text-center text-slate-400 text-sm">
-          Ничего не найдено по запросу «{query}»
+        <div className="py-12 text-center text-slate-400 text-sm space-y-3">
+          <div>Во внутренних документах ничего не найдено по запросу «{query}»</div>
+          <button
+            type="button"
+            onClick={() =>
+              window.dispatchEvent(
+                new CustomEvent("aidocs:ask", {
+                  detail: {
+                    text: `Проведи глубокий веб-поиск по запросу: «${query}». Найди официальные характеристики, документы и поставщиков со ссылками.`,
+                  },
+                }),
+              )
+            }
+            className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500 transition-colors"
+          >
+            🌐 Искать в интернете через Свету
+          </button>
         </div>
       )}
 

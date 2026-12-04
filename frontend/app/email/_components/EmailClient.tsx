@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
+import { unwrapList } from "@/lib/typed-api";
 import { emailApi } from "./api";
 import { useEmailStream } from "./useEmailStream";
 import { MailSidebar } from "./MailSidebar";
@@ -14,6 +15,7 @@ import type {
   ComposeMode,
   EmailDraft,
   EmailLabel,
+  EmailMessage,
   EmailThread,
   MailboxChip,
 } from "./types";
@@ -43,7 +45,10 @@ export function EmailClient({ initialThreadId }: { initialThreadId?: string }) {
     } catch {
       /* ignore */
     }
-    emailApi.setupStatus().then(setSetup).catch(() => setSetup([]));
+    emailApi
+      .setupStatus()
+      .then((d) => setSetup(unwrapList(d)))
+      .catch(() => setSetup([]));
   }, []);
   const setupPending = setup.filter((st) => !st.done);
   // Плотность списка и порядок сортировки — выбор человека, а не константа
@@ -121,8 +126,14 @@ export function EmailClient({ initialThreadId }: { initialThreadId?: string }) {
   const searchRef = useRef<HTMLInputElement>(null);
 
   const loadMeta = useCallback(() => {
-    emailApi.mailboxes().then(setMailboxes).catch(() => {});
-    emailApi.labels().then(setLabels).catch(() => {});
+    emailApi
+      .mailboxes()
+      .then((d) => setMailboxes(unwrapList(d)))
+      .catch(() => setMailboxes([]));
+    emailApi
+      .labels()
+      .then((d) => setLabels(unwrapList(d)))
+      .catch(() => setLabels([]));
   }, []);
 
   const searchFilters = useCallback(
@@ -144,7 +155,9 @@ export function EmailClient({ initialThreadId }: { initialThreadId?: string }) {
       // nowhere, so "Сохранить черновик" put the letter somewhere the user
       // could never reach again.
       if (!searchQuery.trim() && !advActive && (activeFolder === "drafts" || activeFolder === "outbox")) {
-        const all = await emailApi.drafts(activeMailbox || undefined);
+        const all = unwrapList<EmailDraft>(
+          await emailApi.drafts(activeMailbox || undefined),
+        );
         const wanted = all.filter((d) =>
           activeFolder === "outbox"
             ? d.status === "queued"
@@ -188,7 +201,7 @@ export function EmailClient({ initialThreadId }: { initialThreadId?: string }) {
         });
         // Group search hits into pseudo-threads by thread_id for the list.
         const byThread = new Map<string, EmailThread>();
-        for (const m of res.results) {
+        for (const m of unwrapList<EmailMessage>(res)) {
           const id = m.thread_id ?? m.id;
           if (!byThread.has(id))
             byThread.set(id, {
@@ -219,8 +232,8 @@ export function EmailClient({ initialThreadId }: { initialThreadId?: string }) {
           is_starred: starredOnly || undefined,
           is_unread: unreadOnly || undefined,
         });
-        setThreads(page.items);
-        setNextCursor(page.next_cursor);
+        setThreads(unwrapList<EmailThread>(page));
+        setNextCursor(page.next_cursor ?? null);
       }
     } finally {
       setLoading(false);
@@ -245,7 +258,7 @@ export function EmailClient({ initialThreadId }: { initialThreadId?: string }) {
           ...searchFilters(),
           cursor: nextCursor,
         });
-        const extra: EmailThread[] = res.results.map((m) => ({
+        const extra: EmailThread[] = unwrapList<EmailMessage>(res).map((m) => ({
           id: m.thread_id ?? m.id,
           subject: m.subject ?? "",
           mailbox: m.mailbox,
@@ -276,11 +289,12 @@ export function EmailClient({ initialThreadId }: { initialThreadId?: string }) {
           is_unread: unreadOnly || undefined,
           cursor: nextCursor,
         });
+        const pageItems = unwrapList<EmailThread>(page);
         setThreads((prev) => {
           const seen = new Set(prev.map((t) => t.id));
-          return [...prev, ...page.items.filter((t) => !seen.has(t.id))];
+          return [...prev, ...pageItems.filter((t) => !seen.has(t.id))];
         });
-        setNextCursor(page.next_cursor);
+        setNextCursor(page.next_cursor ?? null);
       }
     } finally {
       setLoadingMore(false);

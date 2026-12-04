@@ -20,7 +20,7 @@ const QUERY_AT_CARET = /(?:^|\s)@([^\s@]{0,40})$/;
 export function useMentions(
   input: string,
   setInput: (value: string) => void,
-  inputRef: RefObject<HTMLInputElement | null>,
+  inputRef: RefObject<HTMLInputElement | HTMLTextAreaElement | null>,
 ) {
   const [query, setQuery] = useState<string | null>(null);
   const [items, setItems] = useState<Mention[]>([]);
@@ -77,7 +77,7 @@ export function useMentions(
 
   /** true — клавишу обработал список подсказок. */
   const onKeyDown = useCallback(
-    (e: KeyboardEvent<HTMLInputElement>) => {
+    (e: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
       if (query === null || items.length === 0) return false;
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();

@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { getApiBaseUrl } from "@/lib/api-base";
 import { mutFetch } from "@/lib/auth";
 import { httpDetail, notifyError } from "@/components/ui/primitives/Toast";
+import { sanitizeHtmlFragment } from "@/lib/sanitize-html";
 
 type TemplateCategory =
   | "payment"
@@ -504,7 +505,7 @@ export function EmailTemplatesSection() {
                 <span className="text-xs text-slate-400">Содержимое:</span>
                 <div
                   className="mt-1 text-slate-300 bg-slate-800 rounded p-3 text-xs leading-relaxed"
-                  dangerouslySetInnerHTML={{ __html: preview.body_html }}
+                  dangerouslySetInnerHTML={{ __html: sanitizeHtmlFragment(preview.body_html ?? "") }}
                 />
               </div>
             </div>

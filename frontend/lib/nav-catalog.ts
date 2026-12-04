@@ -133,3 +133,83 @@ export function canUseSection(
   if (BASE_SECTION_KEYS.includes(key)) return true;
   return (sections ?? []).includes(key);
 }
+
+export type WorkspacePresetId = "all" | "procurement" | "engineer" | "operator";
+
+export const WORKSPACE_PRESETS: ReadonlyArray<{
+  id: WorkspacePresetId;
+  label: string;
+  keys: readonly string[] | null;
+}> = [
+  { id: "all", label: "Все разделы", keys: null },
+  {
+    id: "procurement",
+    label: "Закупки и счета",
+    keys: [
+      "feed",
+      "inbox",
+      "documents",
+      "invoices",
+      "handovers",
+      "email",
+      "warehouse",
+      "procurement",
+      "suppliers",
+      "compare",
+      "cases",
+      "payments",
+      "calendar",
+      "approvals",
+      "anomalies",
+      "canonical",
+      "search",
+      "chat",
+    ],
+  },
+  {
+    id: "engineer",
+    label: "Конструктор / Технолог",
+    keys: [
+      "feed",
+      "documents",
+      "cad",
+      "engineering",
+      "drawings",
+      "studio",
+      "technology",
+      "catalogs",
+      "boms",
+      "ntd",
+      "normalization",
+      "search",
+      "work_orders",
+      "chat",
+    ],
+  },
+  {
+    id: "operator",
+    label: "Оператор ИИ / Админ",
+    keys: [
+      "feed",
+      "inbox",
+      "approvals",
+      "anomalies",
+      "quarantine",
+      "handovers",
+      "work_orders",
+      "settings",
+      "admin",
+      "search",
+      "chat",
+    ],
+  },
+];
+
+export function matchesWorkspacePreset(
+  preset: WorkspacePresetId,
+  sectionKey: string,
+): boolean {
+  const entry = WORKSPACE_PRESETS.find((p) => p.id === preset);
+  if (!entry || entry.keys === null) return true;
+  return entry.keys.includes(sectionKey);
+}

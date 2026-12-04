@@ -26,6 +26,12 @@ const VIEWPORTS = [
 
 const PAGES = [
   "/",
+  "/inbox",
+  "/approvals",
+  "/anomalies",
+  "/technology",
+  "/cases",
+  "/calendar",
   "/documents",
   "/invoices",
   "/suppliers",

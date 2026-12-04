@@ -9,6 +9,7 @@ import { RichTextEditor } from "./RichTextEditor";
 import { dictate, isNative, scanDocument, speechAvailable } from "@/lib/native-bridge";
 import { RecipientInput } from "./RecipientInput";
 import { useUserTimeZone } from "@/lib/user-time";
+import { sanitizeHtmlFragment } from "@/lib/sanitize-html";
 import type { ComposeMode, EmailMessage, MailboxChip } from "./types";
 
 // Seconds a sent message can still be recalled. Long enough to notice the
@@ -703,9 +704,8 @@ export function Composer({
             {quoteOpen && (
               <div
                 className="max-h-64 overflow-auto border-t border-slate-200 dark:border-slate-700 px-3 py-2 text-xs text-slate-400 dark:text-slate-400 [&_table]:w-auto [&_td]:border [&_td]:border-slate-200 dark:border-slate-700 [&_td]:px-1 [&_img]:max-w-full"
-                // Санитизированная копия с сервера — та же, что рендерится в
-                // просмотре письма; сюда попадает только она.
-                dangerouslySetInnerHTML={{ __html: quoted }}
+                // Sanitized copy; additionally stripped client-side before DOM insertion.
+                dangerouslySetInnerHTML={{ __html: sanitizeHtmlFragment(quoted) }}
               />
             )}
           </div>

@@ -174,8 +174,30 @@ function errorText(data: unknown, status: number): string {
   return `HTTP ${status}`;
 }
 
+interface WebHealth {
+  searxng: { ok: boolean; status?: number; detail?: string; endpoint?: string };
+  browser: { ok: boolean; enabled: boolean; status?: number; detail?: string; url?: string };
+  agent_web_model: string | null;
+  providers_enabled: number;
+  proxies_enabled: number;
+  browser_read_autogrant: boolean;
+}
+
+interface RegistrySource {
+  id: string;
+  domain: string;
+  url: string;
+  title?: string | null;
+  status: string;
+  rationale?: string | null;
+}
+
 export default function WebSearchSettingsPage() {
   const [s, setS] = useState<Settings | null>(null);
+  const [health, setHealth] = useState<WebHealth | null>(null);
+  const [registry, setRegistry] = useState<RegistrySource[]>([]);
+  const [newDomain, setNewDomain] = useState("");
+  const [testQuery, setTestQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState<string | null>(null);
@@ -203,19 +225,43 @@ export default function WebSearchSettingsPage() {
     setBrowsingEnabled(data.browsing_enabled);
   }, []);
 
+  const loadRegistry = useCallback(async () => {
+    try {
+      const res = await apiFetch("/api/memory/sources?limit=100");
+      if (res.ok) {
+        const data = await res.json();
+        setRegistry(Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : []);
+      }
+    } catch {
+      // best-effort
+    }
+  }, []);
+
+  const loadHealth = useCallback(async () => {
+    try {
+      const res = await apiFetch(`${BASE}/health`);
+      if (res.ok) setHealth(await res.json());
+    } catch {
+      // best-effort
+    }
+  }, []);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const res = await apiFetch(`${BASE}/settings`);
       const data: Settings = await res.json();
+      if (!res.ok) throw new Error(errorText(data, res.status));
       setS(data);
       applyToForm(data);
+      void loadHealth();
+      void loadRegistry();
     } catch (e) {
       setErr(String((e as Error).message || e));
     } finally {
       setLoading(false);
     }
-  }, [applyToForm]);
+  }, [applyToForm, loadHealth, loadRegistry]);
 
   useEffect(() => {
     void load();
@@ -263,10 +309,12 @@ export default function WebSearchSettingsPage() {
     setTest(null);
     setErr(null);
     try {
+      const payload: Record<string, unknown> = { provider_id: providerId };
+      if (testQuery.trim()) payload.query = testQuery.trim();
       const res = await mutFetch(`${BASE}/settings/test`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider_id: providerId }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(errorText(data, res.status));
@@ -293,6 +341,44 @@ export default function WebSearchSettingsPage() {
     }
   }
 
+  async function decideSource(id: string, decision: "approved" | "rejected") {
+    try {
+      const res = await mutFetch(`/api/memory/sources/${id}/decide`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision }),
+      });
+      if (res.ok) void loadRegistry();
+    } catch {
+      // ignore
+    }
+  }
+
+  async function addDomain() {
+    const raw = newDomain.trim();
+    if (!raw) return;
+    const url = raw.startsWith("http") ? raw : `https://${raw}`;
+    const domain = raw.replace(/^https?:\/\//, "").split("/")[0].replace(/^www\./, "");
+    try {
+      const res = await mutFetch("/api/memory/sources", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url,
+          domain,
+          title: domain,
+          rationale: "Добавлено вручную в настройках веб-поиска",
+        }),
+      });
+      if (res.ok) {
+        setNewDomain("");
+        void loadRegistry();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   if (loading)
     return <div className="text-sm text-muted-foreground">Загрузка…</div>;
 
@@ -307,11 +393,35 @@ export default function WebSearchSettingsPage() {
         <p className="text-sm text-muted-foreground mt-1">
           Света ищет сразу во всех основных поисковиках и объединяет выдачу:
           страница, которую нашли несколько поисковиков, поднимается выше.
-          Резервные поисковики спрашиваются, только если основные ничего не
-          нашли. Сбой поисковика виден в ответе — молча другим он не
-          подменяется.
+          Резервные поисковики подключаются, если основные ничего не нашли или
+          частично недоступны.
         </p>
       </div>
+
+      {health && (
+        <section className="rounded-lg border border-border p-3 bg-muted/30 flex flex-wrap items-center gap-3 text-xs">
+          <span>
+            SearXNG: {health.searxng.ok ? "✅ работает" : `⚠️ ${health.searxng.detail || "недоступен"}`}
+          </span>
+          <span className="text-muted-foreground">·</span>
+          <span>
+            Chrome-браузер:{" "}
+            {!health.browser.enabled
+              ? "выкл"
+              : health.browser.ok
+                ? "✅ работает"
+                : `⚠️ ${health.browser.detail || "недоступен"}`}
+          </span>
+          <span className="text-muted-foreground">·</span>
+          <a href="/settings/models?tab=assignment" className="text-primary hover:underline">
+            Модель agent_web: {health.agent_web_model || "по умолчанию"}
+          </a>
+          <span className="text-muted-foreground">·</span>
+          <a href="/settings/browser" className="text-primary hover:underline">
+            Прокси: {health.proxies_enabled} · Профили и секреты →
+          </a>
+        </section>
+      )}
 
       {err && (
         <div className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-600">
@@ -644,6 +754,65 @@ export default function WebSearchSettingsPage() {
         </label>
       </section>
 
+      <section className="rounded-lg border border-border p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="font-medium">Реестр доменов ({registry.length})</h3>
+          <span className="text-xs text-muted-foreground">
+            Одобренные сайты читаются первыми, отклонённые исключаются из выдачи.
+          </span>
+        </div>
+        <div className="flex gap-2">
+          <input
+            value={newDomain}
+            onChange={(e) => setNewDomain(e.target.value)}
+            placeholder="Например: grundfos.ru или https://docs.cntd.ru"
+            className={`${field} flex-1`}
+          />
+          <button
+            type="button"
+            onClick={() => void addDomain()}
+            className="rounded-md border border-border px-3 py-1.5 text-sm hover:bg-muted"
+          >
+            Добавить
+          </button>
+        </div>
+        {registry.length > 0 && (
+          <ul className="divide-y divide-border text-xs max-h-64 overflow-y-auto">
+            {registry.map((item) => (
+              <li
+                key={item.id}
+                className="flex flex-wrap items-center justify-between gap-2 py-1.5"
+              >
+                <div className="min-w-0 truncate">
+                  <span className="font-mono font-medium">{item.domain}</span>{" "}
+                  <span className="text-muted-foreground">({item.status})</span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {item.status !== "approved" && (
+                    <button
+                      type="button"
+                      onClick={() => void decideSource(item.id, "approved")}
+                      className="rounded border border-emerald-600/50 px-2 py-0.5 text-emerald-400 hover:bg-emerald-950/40"
+                    >
+                      Одобрить
+                    </button>
+                  )}
+                  {item.status !== "rejected" && (
+                    <button
+                      type="button"
+                      onClick={() => void decideSource(item.id, "rejected")}
+                      className="rounded border border-red-600/50 px-2 py-0.5 text-red-400 hover:bg-red-950/40"
+                    >
+                      В чёрный список
+                    </button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
       <div className="flex flex-wrap items-center gap-3">
         <button
           onClick={() => void save()}
@@ -652,6 +821,12 @@ export default function WebSearchSettingsPage() {
         >
           {saving ? "Сохранение…" : "Сохранить"}
         </button>
+        <input
+          value={testQuery}
+          onChange={(e) => setTestQuery(e.target.value)}
+          placeholder="Тестовый запрос (по умолчанию: промышленный насос)"
+          className={`${field} max-w-xs`}
+        />
         <button
           onClick={() => void runTest(null)}
           disabled={testing !== null}

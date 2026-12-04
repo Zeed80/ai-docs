@@ -136,7 +136,9 @@ export default function StudioQueuePanel({
         <div className="rounded border border-white/10 bg-black/20 p-2">
           <div className="text-zinc-400">{t("queue.metrics.active")}</div>
           <div className="mt-1 text-base font-medium text-zinc-100">
-            {stats ? `${stats.active}/${stats.limits.global_active}` : active.length}
+            {stats?.limits
+              ? `${stats.active ?? 0}/${stats.limits.global_active ?? 0}`
+              : active.length}
           </div>
         </div>
         <div className="rounded border border-white/10 bg-black/20 p-2">
