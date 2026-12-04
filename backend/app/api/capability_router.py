@@ -260,6 +260,8 @@ async def _proxy(
     # is not retry-safe: a 30s timeout here left half-created draft entries.
     _LONG_RUNNING = (
         "/api/web-search/",
+        "/api/computer-use/",
+        "/analyze-drawing-document",
         "/attach-web-catalog",
         "/ingest-web-source",
         "/discover-catalogs",

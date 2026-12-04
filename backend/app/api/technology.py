@@ -1490,6 +1490,165 @@ async def _link_operation_graph(
 # ── Epic 7: Agent-driven TP endpoints ────────────────────────────────────────
 
 
+@router.post("/process-plans/analyze-drawing-document")
+async def analyze_drawing_document(
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Skill: tech.analyze_drawing_document — Visually read an attached drawing image/PDF
+    with local VLM and produce ГОСТ ЕСТД MK (Route Card), OK (Operation Card),
+    equipment, workholding fixtures, measuring tools, and cutting tool selection
+    (local catalogs + warehouse stock + optional web fallback)."""
+    import asyncio as _asyncio
+
+    from app.api.tool_catalog import select_tools_for_surface
+    from app.db.models import Document
+    from app.domain.drawing_process_planner import (
+        _estimate_rpm,
+        _recommend_equipment_and_fixtures,
+        build_drawing_process_reports,
+        read_drawing_with_vlm,
+    )
+    from app.domain.tool_selection import classify_iso_material
+    from app.storage import download_file
+
+    body = payload.get("body") if isinstance(payload.get("body"), dict) else payload
+    raw_doc_id = body.get("document_id") or payload.get("document_id") or payload.get("entity_id")
+    if not raw_doc_id:
+        raise HTTPException(status_code=422, detail="document_id is required")
+    try:
+        doc_uuid = uuid.UUID(str(raw_doc_id))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid document_id UUID") from exc
+
+    doc = await db.get(Document, doc_uuid)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Документ не найден")
+    if not doc.storage_path:
+        raise HTTPException(status_code=422, detail="У документа отсутствует файл в хранилище")
+
+    file_bytes = await _asyncio.to_thread(download_file, doc.storage_path)
+    if not file_bytes:
+        raise HTTPException(status_code=422, detail="Не удалось загрузить файл чертежа")
+
+    user_hint = body.get("user_hint") or payload.get("user_hint")
+    web_fallback = bool(body.get("web_fallback", payload.get("web_fallback", True)))
+
+    analysis, vlm_model = await read_drawing_with_vlm(
+        file_bytes,
+        mime_type=doc.mime_type,
+        file_name=doc.file_name,
+        user_hint=str(user_hint) if user_hint else None,
+    )
+    iso = classify_iso_material(analysis.material, analysis.hardness_hrc)
+
+    # Load existing shop-floor equipment from DB if any
+    res_rows = (await db.execute(select(ManufacturingResource).limit(50))).scalars().all()
+    db_resources = [
+        {"id": str(r.id), "name": r.name, "resource_type": r.resource_type} for r in res_rows
+    ]
+    route_card, fixtures_summary, advisories = _recommend_equipment_and_fixtures(
+        analysis, iso, db_resources
+    )
+
+    # Select cutting tools for each recognized surface (cap at 8 surfaces for latency)
+    surfaces_to_plan = analysis.surfaces[:8]
+    if not surfaces_to_plan:
+        # Even if VLM saw no explicit callouts, provide baseline operations by part_class
+        from app.domain.drawing_process_planner import ExtractedSurface
+
+        surfaces_to_plan = [
+            ExtractedSurface(
+                name="Наружная обработка (базовая)"
+                if analysis.part_class == "rotational"
+                else "Плоскость / контур (базовая)",
+                surface_type="external_cylinder"
+                if analysis.part_class == "rotational"
+                else "plane",
+                diameter_mm=analysis.overall_diameter_mm,
+                roughness_ra=analysis.general_roughness_ra or 3.2,
+            )
+        ]
+
+    operation_card: list[dict] = []
+    tool_warnings: list[str] = []
+    tr_no = 1
+    for surf in surfaces_to_plan:
+        sel = await select_tools_for_surface(
+            {
+                "surface_type": surf.surface_type,
+                "workpiece_material": analysis.material or "Сталь 45",
+                "hardness_hrc": analysis.hardness_hrc,
+                "diameter_mm": surf.diameter_mm,
+                "depth_mm": surf.depth_mm,
+                "width_mm": surf.width_mm,
+                "length_mm": surf.length_mm,
+                "roughness_ra": surf.roughness_ra or analysis.general_roughness_ra,
+                "tolerance": surf.tolerance,
+                "thread_spec": surf.thread_spec,
+                "web_fallback": web_fallback,
+                "limit_per_stage": 3,
+            },
+            db=db,
+        )
+        for w in sel.get("warnings") or []:
+            if w not in tool_warnings:
+                tool_warnings.append(w)
+        for st in sel.get("stages") or []:
+            local = st.get("catalog_matches") or []
+            web = st.get("web_matches") or []
+            if local:
+                top = local[0]
+                cat_text = top["name"] + (
+                    f" ({top['part_number']})" if top.get("part_number") else ""
+                )
+                if top.get("warehouse_qty"):
+                    cat_text += f" [склад: {top['warehouse_qty']:g}]"
+                if top.get("price"):
+                    cat_text += f" · {top['price']:g} {top.get('currency') or 'RUB'}"
+                link = top.get("source_url") or ""
+            elif web:
+                cat_text = f"[Веб] {web[0]['title']}"
+                link = web[0]["url"]
+            else:
+                cat_text = "Требуется подбор у поставщика"
+                link = ""
+            rpm = _estimate_rpm(st.get("recommended_vc") or "", surf.diameter_mm)
+            operation_card.append(
+                {
+                    "transition": f"{tr_no:02d}. {st['stage_label']}",
+                    "surface": f"{surf.name}"
+                    + (f" ({surf.tolerance})" if surf.tolerance else "")
+                    + (f", Ra {surf.roughness_ra}" if surf.roughness_ra else ""),
+                    "tool": st["tool_label"],
+                    "catalog_or_web": cat_text,
+                    "regimes": f"Vc {st['recommended_vc']}; {rpm}",
+                    "link": link,
+                }
+            )
+            tr_no += 1
+
+    reports = build_drawing_process_reports(analysis, iso, route_card, operation_card)
+    return {
+        "document_id": str(doc.id),
+        "file_name": doc.file_name,
+        "vlm_model": vlm_model,
+        "drawing": analysis.model_dump(),
+        "iso_material": {
+            "group": iso.group,
+            "label": iso.label,
+            "substrate": iso.substrate,
+            "coatings": list(iso.coatings),
+            "notes": iso.notes,
+        },
+        "route_card": route_card,
+        "operation_card": operation_card,
+        "fixtures_summary": fixtures_summary,
+        "warnings": [*advisories, *tool_warnings],
+        **reports,
+    }
+
+
 @router.post("/process-plans/generate-from-drawing")
 async def generate_tp_from_drawing(
     payload: dict,

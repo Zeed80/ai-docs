@@ -141,6 +141,16 @@ capabilities:
         для нескольких — catalog_document_ids, supplier_ids, party_ids (списки).
         В ответе есть готовый блок report — публикуй его через workspace.general
         как есть, ссылки на страницы каталога кликабельные (type=link).
+      - select_for_surface — подбор технологической цепочки инструмента
+        (черновой → получистовой → чистовой) по обрабатываемой поверхности
+        детали: surface_type (hole/blind_hole/through_hole/thread_internal/
+        thread_external/plane/pocket/slot/groove/external_cylinder/
+        internal_cylinder/chamfer), workpiece_material (авто-маппинг на ISO
+        P/M/K/N/S/H), hardness_hrc, diameter_mm, depth_mm, width_mm,
+        roughness_ra, tolerance (H7/IT7/±0.02), max_price, in_stock_only,
+        web_fallback=true. Сразу ищет в каталогах, проверяет склад и при
+        нехватке добирает аналоги из интернета; отдаёт готовый report для
+        workspace.general.
       - similar_positions — аналоги позиции («чем заменить»): по entry_id или
         по описанию, exclude_same_supplier=true — искать у ДРУГИХ поставщиков.
         Подбор по смыслу: в ответе прямо сказано, что размеры и исполнение надо
@@ -192,7 +202,40 @@ capabilities:
       properties:
         action:
           type: string
-          description: "discover_catalogs | attach_web_catalog | crawl_site | search_positions | similar_positions | search_visual | list_catalogs | catalog_pages | pause_parsing | ingest_status | resolve_supplier | list_entries | list_uploads | reingest_upload | refresh | create_supplier | ingest_web_source | approve"
+          description: "discover_catalogs | attach_web_catalog | crawl_site | search_positions | select_for_surface | similar_positions | search_visual | list_catalogs | catalog_pages | pause_parsing | ingest_status | resolve_supplier | list_entries | list_uploads | reingest_upload | refresh | create_supplier | ingest_web_source | approve"
+        surface_type:
+          type: string
+          description: "Для select_for_surface: тип поверхности (hole, blind_hole, through_hole, thread_internal, thread_external, plane, pocket, slot, groove, external_cylinder, internal_cylinder, chamfer)"
+        workpiece_material:
+          type: string
+          description: "Для select_for_surface: материал заготовки (например, Сталь 45, 12Х18Н10Т, Д16Т, ВТ6, СЧ20)"
+        hardness_hrc:
+          type: number
+          description: "Для select_for_surface: твёрдость материала в HRC (опционально)"
+        diameter_mm:
+          type: number
+          description: "Для select_for_surface: диаметр поверхности/отверстия в мм"
+        depth_mm:
+          type: number
+          description: "Для select_for_surface: глубина отверстия/кармана/расточки в мм"
+        width_mm:
+          type: number
+          description: "Для select_for_surface: ширина паза или канавки в мм"
+        roughness_ra:
+          type: number
+          description: "Для select_for_surface: требуемая шероховатость Ra (например, 0.8, 1.6, 3.2)"
+        tolerance:
+          type: string
+          description: "Для select_for_surface: допуск/квалитет (например, H7, h6, IT7, ±0.02)"
+        thread_spec:
+          type: string
+          description: "Для select_for_surface: обозначение резьбы (например, M10x1.5)"
+        in_stock_only:
+          type: boolean
+          description: "Для select_for_surface: искать только позиции в наличии на складе"
+        web_fallback:
+          type: boolean
+          description: "Для select_for_surface: добирать варианты из интернета при нехватке в локальных каталогах (по умолчанию true)"
         supplier_name:
           type: string
           description: "Название поставщика как в счетах («ООО Мир Станочника») — для attach_web_catalog/resolve_supplier"
@@ -1140,7 +1183,8 @@ capabilities:
             ntd_list | ntd_get | ntd_run_check | ntd_findings |
             learning_suggest | learning_rule_list | learning_rule_create |
             learning_rule_activate | learning_rule_reject | correction_record |
-            process_plan_draft_from_document | generate_tp_from_drawing |
+            process_plan_draft_from_document | analyze_drawing_document |
+            generate_tp_from_drawing |
             analyze_surfaces | select_equipment_for_op | calculate_cutting_params |
             normcontrol_check | normcontrol_resolve | blank_spec_set |
             surface_specs_list | export_gost_forms | operation_template_create
@@ -1157,6 +1201,7 @@ capabilities:
           type: object
           description: >
             Данные для create/update/approve/correction.
+            analyze_drawing_document: document_id (обязателен — PNG/JPG/PDF чертежа), user_hint (опционально), web_fallback (по умолчанию true). Визуально читает чертёж через VLM и возвращает МК (ГОСТ 3.1118), ОК (ГОСТ 3.1702), оборудование, оснастку, КИП, инструмент + готовые route_card_report и operation_card_report для workspace.general.
             generate_tp_from_drawing: drawing_id (обязателен), tp_type, batch_size.
             analyze_surfaces: drawing_id (обязателен).
             normcontrol_resolve: resolution (fixed | waived), resolved_by.

@@ -15,7 +15,8 @@ description: "Поиск по базе знаний: память, граф св
 5. **Граф связей (документ ↔ счёт ↔ поставщик ↔ договор ↔ аномалия ↔ чертёж)**:
    - По конкретному документу: `documents` `action=dependencies` (`document_id`, `filters: {depth, edge_type}`).
    - По произвольной сущности: сначала `memory` `action=find_nodes` (`q` или `entity_type`+`entity_id`) → получить `node_id`, затем `memory` `action=neighborhood` (`node_id`, `depth`, `edge_type`) или `memory` `action=path` (`source_node_id`, `target_node_id`).
-6. **`memory` `action=source_list`/`source_discover`/`source_propose`** — веб-источники.
+6. **`memory` `action=source_list`/`source_discover`/`source_propose`** — реестр веб-источников.
+7. **Если во внутренней базе знаний и документах сведений нет**, а вопрос касается характеристик оборудования, ГОСТов, производителей, аналогов или рыночных цен — переходи к поиску в интернете (`procedures.read("web-research")`).
 
 Связи ищи сами, не спрашивая разрешения. Больше 2–3 узлов или связей — таблицей
 на Рабочий стол (`workspace` `action=general`), в чате — итог.

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -9,7 +10,7 @@ from urllib.parse import quote
 
 import structlog
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -632,6 +633,105 @@ async def get_document_presigned_url(
 
 
 # ── doc.ingest ───────────────────────────────────────────────────────────────
+
+
+class ImportArtifactRequest(BaseModel):
+    artifact_id: uuid.UUID
+    requested_doc_type: DocumentType | None = None
+    auto_process: bool = True
+
+
+class ImportUrlRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=2048)
+    title: str | None = Field(default=None, max_length=240)
+    requested_doc_type: DocumentType | None = None
+    auto_process: bool = True
+
+
+@router.post("/import-artifact", response_model=DocumentIngestResponse)
+async def import_browser_artifact(
+    body: ImportArtifactRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    """Bridge browser_download / script WorkArtifact directly into Workspace Documents."""
+    import io
+
+    from starlette.datastructures import UploadFile as StarletteUploadFile
+
+    from app.domain.script_broker import BrokerRefused, ScriptInputRef, materialize_inputs
+    from app.models.work_order import WorkArtifact
+
+    artifact = await db.get(WorkArtifact, body.artifact_id)
+    if artifact is None:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    try:
+        files = await materialize_inputs(
+            db,
+            owner_key=current_user.sub,
+            refs=[
+                ScriptInputRef(
+                    artifact_id=artifact.id,
+                    sha256=artifact.content_hash,
+                    name=artifact.name,
+                )
+            ],
+        )
+    except BrokerRefused as refused:
+        raise HTTPException(status_code=403, detail=refused.reason) from refused
+    raw = files.get(artifact.name) or next(iter(files.values()), b"")
+    upload = StarletteUploadFile(filename=artifact.name, file=io.BytesIO(raw))
+    return await ingest_document(
+        file=upload,
+        source_channel="browser_download",
+        requested_doc_type=body.requested_doc_type,
+        auto_process=body.auto_process,
+        db=db,
+        current_user=current_user,
+    )
+
+
+@router.post("/import-url", response_model=DocumentIngestResponse)
+async def import_web_url(
+    body: ImportUrlRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    """Fetch a web page/document via the safe browser sidecar and save it into Documents."""
+    import io
+    from urllib.parse import urlparse
+
+    from starlette.datastructures import UploadFile as StarletteUploadFile
+
+    from app.api.web_search import WebFetchRequest, fetch_page
+
+    page = await fetch_page(
+        WebFetchRequest(url=body.url, max_chars=200000, include_links=False, ocr=True)
+    )
+    if not (page.text or "").strip():
+        raise HTTPException(
+            status_code=422,
+            detail=f"Не удалось извлечь текст со страницы ({page.read_status})",
+        )
+    host = (urlparse(page.final_url or body.url).hostname or "web").removeprefix("www.")
+    base_title = (body.title or page.title or host).strip()
+    safe_name = re.sub(r"[^\wА-Яа-яЁё.-]+", "_", base_title)[:80].strip("_") or host
+    filename = f"{safe_name}.md"
+    md_content = (
+        f"# {body.title or page.title or host}\n\n"
+        f"- Источник: {page.final_url or body.url}\n"
+        f"- Статус чтения: {page.read_status}\n\n"
+        f"{page.text}\n"
+    ).encode()
+    upload = StarletteUploadFile(filename=filename, file=io.BytesIO(md_content))
+    return await ingest_document(
+        file=upload,
+        source_channel="web_import",
+        requested_doc_type=body.requested_doc_type,
+        auto_process=body.auto_process,
+        db=db,
+        current_user=current_user,
+    )
 
 
 @router.post("/ingest", response_model=DocumentIngestResponse)

@@ -45,6 +45,9 @@ LIST_KEYS = (
     "hits",
     "data",
     "sources",
+    "facts",
+    "elements",
+    "fetched",
     "evidence_pack",
     "graph_nodes",
     "graph_edges",
@@ -120,8 +123,21 @@ async def vault_get(ref: str, offset: int = 0, limit: int = 20) -> dict | None:
     return _page(data, offset, limit)
 
 
+def _computer_use_result(data: object) -> dict | None:
+    """Inner ``result`` of a computer_use /execute response, else None."""
+    if isinstance(data, dict) and "action_id" in data and isinstance(data.get("result"), dict):
+        return data["result"]
+    return None
+
+
 def _page(data, offset: int, limit: int):
     offset, limit = max(0, offset), max(1, min(limit, 100))
+    cu = _computer_use_result(data)
+    if cu is not None:
+        return {
+            **{k: v for k, v in data.items() if k != "result"},
+            "result": _page(cu, offset, limit),
+        }
     lk = _list_key(data) if isinstance(data, dict) else None
     if lk:
         items: list = data[lk]
@@ -148,6 +164,10 @@ def make_vault_envelope(result: dict, vault_ref: str) -> dict:
     if inner is not None:
         wrapper = {k: v for k, v in result.items() if k != "data"}
         return {**wrapper, "data": make_vault_envelope(inner, vault_ref)}
+    cu = _computer_use_result(result)
+    if cu is not None:
+        wrapper = {k: v for k, v in result.items() if k != "result"}
+        return {**wrapper, "result": make_vault_envelope(cu, vault_ref)}
     lk = _list_key(result)
     declared = result.get("total")
     total: int | None = (
@@ -155,13 +175,22 @@ def make_vault_envelope(result: dict, vault_ref: str) -> dict:
         if isinstance(declared, int) and not isinstance(declared, bool)
         else (len(result[lk]) if lk else None)
     )
-    # Copy all scalar/meta fields, drop the list payload
-    envelope: dict = {k: v for k, v in result.items() if k not in _LIST_KEYS}
+    # Copy all scalar/meta fields, drop the list payload; cap bulky text so
+    # structured metadata (challenge, url, frames, status) is never cut off.
+    envelope: dict = {}
+    for k, v in result.items():
+        if k in _LIST_KEYS:
+            continue
+        if k == "text" and isinstance(v, str) and len(v) > 1800:
+            envelope[k] = v[:1800] + f"\n...[truncated from {len(v)} chars; full in vault]"
+        else:
+            envelope[k] = v
     envelope["vault_ref"] = vault_ref
     if total is not None:
         envelope["total"] = total
     if lk and result.get(lk):
-        envelope[lk] = result[lk][:VAULT_PREVIEW_ITEMS]
+        preview_n = 15 if lk == "elements" else VAULT_PREVIEW_ITEMS
+        envelope[lk] = result[lk][:preview_n]
     count = f"{total} записей" if total is not None else "Полный результат сохранён"
     envelope["_vault_note"] = (
         f"[{count}. Для отображения используй workspace.* (рекомендуется). "

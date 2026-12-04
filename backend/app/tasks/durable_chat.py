@@ -41,6 +41,61 @@ class ChatRunStopped(BaseException):
     """Must cross model/tool recovery handlers without being converted into prose."""
 
 
+_BLOAT_EVENT_KEYS = frozenset(
+    {"screenshot_b64", "image_base64", "page_images_b64", "html", "raw_html", "content_b64"}
+)
+
+
+def _compact_value(obj: Any, *, max_str: int, max_list: int, depth: int = 0) -> Any:
+    if depth > 8:
+        return str(obj)[:max_str]
+    if isinstance(obj, str):
+        if len(obj) > max_str:
+            return obj[:max_str] + f"…[truncated from {len(obj)} chars]"
+        return obj
+    if isinstance(obj, list):
+        trimmed = [
+            _compact_value(x, max_str=max_str, max_list=max_list, depth=depth + 1)
+            for x in obj[:max_list]
+        ]
+        if len(obj) > max_list:
+            trimmed.append({"_truncated_items": len(obj) - max_list})
+        return trimmed
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in _BLOAT_EVENT_KEYS:
+                out[k] = f"[omitted:{len(str(v))} chars]"
+                continue
+            out[k] = _compact_value(v, max_str=max_str, max_list=max_list, depth=depth + 1)
+        return out
+    return obj
+
+
+_COMPACTABLE_EVENT_TYPES = frozenset({"tool_result", "web.sources", "workspace.updated"})
+
+
+def _serialize_durable_event(event: dict[str, Any], limit_bytes: int = 950_000) -> str:
+    """Serialize an event for durable storage.
+
+    Oversized ``tool_result`` / web output blobs are compacted instead of aborting
+    the turn, while outgoing command events (like ``tool_call``) stay fail-closed.
+    """
+    serialized = json.dumps(event, ensure_ascii=False, default=str)
+    if len(serialized.encode()) <= 1_000_000:
+        return serialized
+    kind = str(event.get("type") or "")
+    if kind in _COMPACTABLE_EVENT_TYPES:
+        for max_str, max_list in ((8_000, 60), (2_000, 25), (400, 10)):
+            compacted = _compact_value(event, max_str=max_str, max_list=max_list)
+            if isinstance(compacted, dict):
+                compacted["_event_compacted"] = True
+            serialized = json.dumps(compacted, ensure_ascii=False, default=str)
+            if len(serialized.encode()) <= limit_bytes:
+                return serialized
+    raise ChatRunStopped("Event exceeds durable storage limit")
+
+
 async def _archive_prompt(db, *, import_id, owner_key, session_id, prompt):
     """Quote inert archive records after rechecking their server-side binding."""
     if not import_id:
@@ -540,9 +595,7 @@ async def _run_durable_chat(
         kind = str(event.get("type") or "unknown")
         if kind == "token":
             return  # Persist complete text frames, not one transaction per token.
-        serialized = json.dumps(event, ensure_ascii=False, default=str)
-        if len(serialized.encode()) > 1_000_000:
-            raise ChatRunStopped("Event exceeds durable storage limit")
+        serialized = _serialize_durable_event(event)
         async with factory() as db:
             order = await active(db)
             await append_event(

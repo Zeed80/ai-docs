@@ -154,7 +154,7 @@ async def _ask(schema: type[BaseModel], system: str, user: str, *, max_tokens: i
                 ],
                 response_schema=schema,
                 preferred_model=_preferred_model(),
-                thinking=False,
+                thinking=None,
                 max_output_tokens=max_tokens,
             )
         )
@@ -175,18 +175,21 @@ _BRIEF_SYSTEM = (
     "конкретные факты (с единицами) ответят на вопрос, каким источникам верить "
     "первыми (сайт и паспорт производителя важнее магазина и форума). Составь "
     "запросы с разных сторон: точное название модели, артикул, «паспорт», "
-    "«технические характеристики», «datasheet», на русском и, если изделие "
-    "иностранное, на языке производителя. Если домен производителя известен, "
-    "дай отдельный запрос с site. В запросы НЕ включай внутренние данные "
-    "предприятия: цены и суммы, ИНН, номера счетов и договоров, имена и почту "
-    "сотрудников. Отвечай только JSON по схеме."
+    "«технические характеристики», «datasheet». Если спрашивают цену/наличие в РФ, "
+    "основные запросы составляй на русском языке; иностранный язык добавляй только "
+    "для даташита известного зарубежного бренда. Поле site заполняй ТОЛЬКО если "
+    "домен производителя точно известен из вопроса или контекста — не выдумывай домены. "
+    "В запросы НЕ включай внутренние данные предприятия: суммы счетов, ИНН, номера "
+    "договоров, имена и почту сотрудников. Отвечай только JSON по схеме."
 )
 
 # What must not leave in a query: e-mail, phone, INN, card-like numbers, sums.
+# Note: bare 10/12-digit numbers are often industrial SKUs/part numbers (Grundfos,
+# SKF, Siemens), so INN requires an explicit Russian/English tax-ID keyword.
 _LEAKS = (
     ("email", re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")),
     ("phone", re.compile(r"(?:\+7|\b8)[\s(-]*\d{3}[\s)-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}\b")),
-    ("inn", re.compile(r"\b\d{10}(?:\d{2})?\b")),
+    ("inn", re.compile(r"(?:инн|inn|огрн|кпп)\s*[:№#-]?\s*\d{9,15}\b", re.I)),
     ("card", re.compile(r"\b(?:\d[ -]?){16}\b")),
     ("amount", re.compile(r"\d[\d\s.,]*\s?(?:руб|₽|rub\b|usd|\$|eur|€)", re.I)),
 )
@@ -246,14 +249,18 @@ _READ_SYSTEM = (
     "Ты читаешь одну веб-страницу для сотрудника предприятия. Выпиши только те "
     "нужные факты, которые на странице ЕСТЬ, со значением как на странице и "
     "ДОСЛОВНОЙ цитатой (кусок текста страницы, где стоит значение, 5–40 слов). "
-    "Не вычисляй, не подставляй из памяти, не бери значение другой модели или "
-    "размера: если страница про другое исполнение — about_entity=false. "
+    "Не вычисляй и не подставляй из памяти. "
+    "Если в вопросе названа конкретная модель (например, КМ 80-50-200), а страница "
+    "про другую модель (КМ 100-80-160) — ставь about_entity=false. "
+    "Если же задача — подбор/поиск подходящего инструмента, аналога или поставщика "
+    "по критериям и на странице есть подходящая позиция или каталог с нужными "
+    "параметрами — ставь about_entity=true и выписывай факты по этой позиции. "
     "Определи тип источника по самой странице (кто её публикует). Из ссылок "
     "страницы выбери до 3, где вероятно есть недостающее. Отвечай только JSON."
 )
 
 # Characters of the page the model reads per call (passages around the facts).
-_READ_BUDGET = 6000
+_READ_BUDGET = 12000
 
 
 def _facts_list(brief: ResearchBrief, only: list[str] | None = None) -> str:
@@ -266,15 +273,70 @@ def _facts_list(brief: ResearchBrief, only: list[str] | None = None) -> str:
 
 
 def _norm(text: str) -> str:
-    text = (text or "").lower().replace("ё", "е").replace(" ", " ").replace(" ", " ")
+    text = (text or "").lower().replace("ё", "е").replace("\u00a0", " ").replace("\u202f", " ")
     return re.sub(r"\s+", " ", text).strip()
 
 
-_NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
+# Match numbers with optional thousands grouping (never glue two separate numbers like "10 20").
+_NUMBER = re.compile(r"\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?")
 
 
 def _numbers(text: str) -> list[float]:
-    return [float(n.replace(",", ".")) for n in _NUMBER.findall((text or "").replace(" ", ""))]
+    out: list[float] = []
+    for m in _NUMBER.finditer(text or ""):
+        clean = re.sub(r"[ \u00a0\u202f]", "", m.group(0)).replace(",", ".")
+        try:
+            out.append(float(clean))
+        except ValueError:
+            continue
+    return out
+
+
+# Unit normalization to canonical (dimension, scale_factor).
+_UNIT_CANON: dict[str, tuple[str, float]] = {
+    "вт": ("power", 1.0),
+    "w": ("power", 1.0),
+    "квт": ("power", 1000.0),
+    "kw": ("power", 1000.0),
+    "мвт": ("power", 1_000_000.0),
+    "па": ("pressure", 1.0),
+    "pa": ("pressure", 1.0),
+    "кпа": ("pressure", 1000.0),
+    "kpa": ("pressure", 1000.0),
+    "мпа": ("pressure", 1_000_000.0),
+    "mpa": ("pressure", 1_000_000.0),
+    "бар": ("pressure", 100_000.0),
+    "bar": ("pressure", 100_000.0),
+    "атм": ("pressure", 101_325.0),
+    "atm": ("pressure", 101_325.0),
+    "мм": ("length", 0.001),
+    "mm": ("length", 0.001),
+    "см": ("length", 0.01),
+    "cm": ("length", 0.01),
+    "м": ("length", 1.0),
+    "m": ("length", 1.0),
+    "км": ("length", 1000.0),
+    "km": ("length", 1000.0),
+    "г": ("mass", 0.001),
+    "g": ("mass", 0.001),
+    "кг": ("mass", 1.0),
+    "kg": ("mass", 1.0),
+    "т": ("mass", 1000.0),
+    "м3/ч": ("flow", 1.0),
+    "м³/ч": ("flow", 1.0),
+    "m3/h": ("flow", 1.0),
+    "л/мин": ("flow", 0.06),
+    "l/min": ("flow", 0.06),
+    "л/с": ("flow", 3.6),
+    "l/s": ("flow", 3.6),
+}
+
+
+def _unit_dim(unit: str | None) -> tuple[str, float] | None:
+    if not unit:
+        return None
+    key = _norm(unit).replace(" ", "")
+    return _UNIT_CANON.get(key)
 
 
 def verify_fact(fact: PageFact, page_text: str) -> str | None:
@@ -307,10 +369,10 @@ async def read_page(
     from app.api.web_search import extract_passages
 
     terms = " ".join([*brief.entities, *(f.name for f in brief.facts_needed)])
-    passages = extract_passages(page_text, terms, _READ_BUDGET, max_n=6)
+    passages = extract_passages(page_text, terms, _READ_BUDGET, max_n=8)
     excerpt = "\n…\n".join(p.text for p in passages) or page_text[:_READ_BUDGET]
     link_rows = "\n".join(
-        f"- {item.get('text', '')[:80]} → {item['url']}" for item in links[:40] if item.get("url")
+        f"- {item.get('text', '')[:80]} → {item['url']}" for item in links[:60] if item.get("url")
     )
     user = (
         f"Ищем: {brief.goal}\nИзделие: {', '.join(brief.entities) or '—'}\n"
@@ -318,19 +380,32 @@ async def read_page(
         f"Страница: {title or ''} {page_url}\nТекст страницы (фрагменты):\n{excerpt}\n\n"
         f"Ссылки страницы:\n{link_rows or '—'}"
     )
-    return await _ask(PageReading, _READ_SYSTEM, user, max_tokens=1800)
+    return await _ask(PageReading, _READ_SYSTEM, user, max_tokens=2000)
 
 
 # ── agreement between sources ────────────────────────────────────────────────
 
 
-def _same_value(a: str, b: str) -> bool:
+def _same_value(a: str, b: str, unit_a: str | None = None, unit_b: str | None = None) -> bool:
     na, nb = _numbers(a), _numbers(b)
     if na and nb:
-        return len(na) == len(nb) and all(
+        if len(na) != len(nb):
+            return False
+        da, db = _unit_dim(unit_a), _unit_dim(unit_b)
+        if da and db:
+            if da[0] != db[0]:
+                return False  # incompatible physical dimensions (e.g. bar vs m)
+            na = [x * da[1] for x in na]
+            nb = [y * db[1] for y in nb]
+        return all(
             abs(x - y) <= 0.01 * max(abs(x), abs(y), 1e-9) for x, y in zip(na, nb, strict=True)
         )
     return _norm(a) == _norm(b)
+
+
+def _fact_name_matches(expected: str, actual: str) -> bool:
+    ne, na = _norm(expected), _norm(actual)
+    return ne == na or (len(ne) >= 4 and (ne in na or na in ne))
 
 
 def _domain(url: str) -> str:
@@ -345,8 +420,20 @@ def aggregate_facts(brief: ResearchBrief, found: list[dict]) -> list[dict]:
     rows = []
     for name in names:
         groups: list[dict] = []
-        for item in (f for f in found if f["name"] == name):
-            group = next((g for g in groups if _same_value(g["value"], item["value"])), None)
+        for item in (f for f in found if _fact_name_matches(name, f["name"])):
+            group = next(
+                (
+                    g
+                    for g in groups
+                    if _same_value(
+                        g["value"],
+                        item["value"],
+                        g.get("unit") or units.get(name),
+                        item.get("unit") or units.get(name),
+                    )
+                ),
+                None,
+            )
             if group is None:
                 group = {
                     "value": item["value"],
@@ -419,25 +506,49 @@ class DeepLimits(BaseModel):
     deadline_s: float = Field(480, ge=30, le=600)
 
 
+async def _emit_progress(stage: str, detail: str, **extra: Any) -> None:
+    """Publish best-effort live progress events to chat_bus for the UI."""
+    try:
+        from app.core.chat_bus import chat_bus
+
+        await chat_bus.publish(
+            {"type": "web_research.progress", "stage": stage, "detail": detail, **extra}
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _gap_queries(brief: ResearchBrief, missing: list[str], manufacturer: str | None) -> list[dict]:
     entity = " ".join(brief.entities[:2]) or brief.goal
+    langs = list(dict.fromkeys(q.language for q in brief.queries if q.language)) or ["ru"]
+    primary_lang = langs[0]
     queries = []
     for name in missing[:3]:
         text = f"{entity} {name}"[:200]
         if query_leaks(text):
             continue
         if manufacturer:
-            queries.append({"text": text, "language": "ru", "site": manufacturer})
-        queries.append({"text": text, "language": "ru", "site": None})
+            queries.append({"text": text, "language": primary_lang, "site": manufacturer})
+        queries.append({"text": text, "language": primary_lang, "site": None})
     if missing and not query_leaks(entity):
-        queries.append(
-            {
-                "text": f"{entity} паспорт технические характеристики pdf",
-                "language": "ru",
-                "site": None,
-            }
-        )
-    return queries[:5]
+        if "ru" in langs or primary_lang == "ru":
+            queries.append(
+                {
+                    "text": f"{entity} паспорт технические характеристики pdf",
+                    "language": "ru",
+                    "site": None,
+                }
+            )
+        foreign = next((lg for lg in langs if lg != "ru"), None)
+        if foreign:
+            queries.append(
+                {
+                    "text": f"{entity} datasheet specifications pdf",
+                    "language": foreign,
+                    "site": manufacturer,
+                }
+            )
+    return queries[:6]
 
 
 async def deep_research(
@@ -505,6 +616,13 @@ async def deep_research(
                 diagnostics.append(f"search_error:{str(exc)[:80]}")
                 return []
 
+        await _emit_progress(
+            "searching",
+            f"Круг {round_no}/{limits.max_rounds}: поиск по {len(queries)} запросам",
+            round=round_no,
+            max_rounds=limits.max_rounds,
+            queries=[q["text"] for q in queries[:4]],
+        )
         lists = await asyncio.gather(*(_search(q) for q in queries))
         candidates = list(follow)
         for rank in range(max((len(x) for x in lists), default=0)):
@@ -525,6 +643,14 @@ async def deep_research(
             diagnostics.append("no_new_sources")
             break
 
+        await _emit_progress(
+            "fetching",
+            f"Круг {round_no}/{limits.max_rounds}: загружаю {len(picked)} страниц",
+            round=round_no,
+            max_rounds=limits.max_rounds,
+            domains=[_domain(u) for u in picked],
+        )
+
         async def _fetch(url: str):
             async with gate:
                 try:
@@ -537,7 +663,7 @@ async def deep_research(
                     return url, exc
 
         pages = await asyncio.gather(*(_fetch(u) for u in picked))
-        facts_this_round = 0
+        to_read: list[tuple[int, dict, str, Any]] = []
         for url, page in pages:
             seen_urls.add(web_urls.url_key(url))
             n = len(sources) + 1
@@ -567,18 +693,45 @@ async def deep_research(
             if time.monotonic() > deadline:
                 entry["skipped"] = "deadline"
                 continue
-            try:
-                llm_calls += 1
-                reading = await read_page(
-                    brief,
-                    page.text,
-                    page.final_url or url,
-                    page.title,
-                    [link.model_dump() for link in page.links],
-                    missing,
-                )
-            except ResearchModelError as exc:
-                entry["reading_error"] = str(exc)[:160]
+            to_read.append((n, entry, url, page))
+
+        if to_read:
+            await _emit_progress(
+                "reading",
+                f"Круг {round_no}/{limits.max_rounds}: извлекаю факты из {len(to_read)} страниц",
+                round=round_no,
+                max_rounds=limits.max_rounds,
+                pages_count=len(to_read),
+            )
+
+        read_sem = asyncio.Semaphore(min(3, max(1, wsc.get_config().research_concurrency)))
+
+        async def _read_one(n: int, entry: dict, url: str, page: Any):
+            if time.monotonic() > deadline:
+                return n, entry, page, "deadline"
+            async with read_sem:
+                try:
+                    reading = await read_page(
+                        brief,
+                        page.text,
+                        page.final_url or url,
+                        page.title,
+                        [link.model_dump() for link in page.links],
+                        missing,
+                    )
+                    return n, entry, page, reading
+                except ResearchModelError as exc:
+                    return n, entry, page, exc
+
+        readings = await asyncio.gather(*(_read_one(*item) for item in to_read))
+        facts_this_round = 0
+        for n, entry, page, reading in readings:
+            if reading == "deadline":
+                entry["skipped"] = "deadline"
+                continue
+            llm_calls += 1
+            if isinstance(reading, ResearchModelError):
+                entry["reading_error"] = str(reading)[:160]
                 diagnostics.append("model_error")
                 continue
             kind = reading.kind if reading.kind in SOURCE_KINDS else "unknown"
@@ -607,7 +760,14 @@ async def deep_research(
                 kept += 1
             entry.update(facts_found=kept, facts_dropped=dropped)
             facts_this_round += kept
-            if kind in {"manufacturer", "official_distributor", "distributor", "reference"}:
+            if kind in {
+                "manufacturer",
+                "official_distributor",
+                "distributor",
+                "reference",
+                "catalog",
+                "directory",
+            }:
                 page_links = {link.url for link in page.links}
                 follow.extend(p.url for p in reading.links[:3] if p.url in page_links)
         rounds.append(

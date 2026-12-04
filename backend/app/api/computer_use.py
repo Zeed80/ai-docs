@@ -145,8 +145,14 @@ async def acquire_grant(
         ).scalars()
     )
     url = _target_url(action, target, body)
-    # Grants that name hosts before the wildcard read grant.
-    ordered = sorted(grants, key=lambda g: g.granted_by == AUTO_READ_GRANTOR)
+    # When a specific target URL is known, prefer explicit host-named grants
+    # before the wildcard read grant. When no single URL is given (e.g.
+    # web_discover across many search hosts), prefer wildcard "*" grants so a
+    # narrow single-host grant does not block all other search results.
+    if url is None:
+        ordered = sorted(grants, key=lambda g: "*" not in list(g.allowed_hosts or []))
+    else:
+        ordered = sorted(grants, key=lambda g: g.granted_by == AUTO_READ_GRANTOR)
     for grant in ordered:
         if not _grant_allows(grant, action):
             continue

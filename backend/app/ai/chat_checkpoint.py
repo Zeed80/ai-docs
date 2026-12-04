@@ -44,6 +44,38 @@ class ChatOutcomeUnknown(ChatNonterminalToolResult):
     """Backward-compatible signal for a persisted uncertain tool outcome."""
 
 
+_CHECKPOINT_BLOAT_KEYS = frozenset(
+    {"screenshot_b64", "image_base64", "page_images_b64", "html", "raw_html", "content_b64"}
+)
+
+
+def _compact_checkpoint_value(obj, *, max_str: int, max_list: int, depth: int = 0):
+    if depth > 8:
+        return str(obj)[:max_str]
+    if isinstance(obj, str):
+        return obj[:max_str] + f"…[truncated from {len(obj)} chars]" if len(obj) > max_str else obj
+    if isinstance(obj, list):
+        out = [
+            _compact_checkpoint_value(x, max_str=max_str, max_list=max_list, depth=depth + 1)
+            for x in obj[:max_list]
+        ]
+        if len(obj) > max_list:
+            out.append({"_truncated_items": len(obj) - max_list})
+        return out
+    if isinstance(obj, dict):
+        return {
+            k: (
+                f"[omitted:{len(str(v))} chars]"
+                if k in _CHECKPOINT_BLOAT_KEYS
+                else _compact_checkpoint_value(
+                    v, max_str=max_str, max_list=max_list, depth=depth + 1
+                )
+            )
+            for k, v in obj.items()
+        }
+    return obj
+
+
 def pack_checkpoint(state: dict) -> dict:
     if state.get("phase") not in PHASES:
         raise ValueError("Unknown checkpoint phase")

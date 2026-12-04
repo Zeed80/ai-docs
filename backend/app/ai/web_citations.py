@@ -37,8 +37,10 @@ _URL = re.compile(r"https?://[^\s<>()\[\]«»\"']+")
 _NUMBER = re.compile(r"(?<![\w.])\d+(?:[   ]\d{3})*(?:[.,]\d+)?(?![\w])")
 # A number with something that makes it a measured claim: unit, %, currency.
 _UNIT = re.compile(
-    r"\d\s?(?:%|°|мм|см|м\b|м3|м³|м/с|км|кг|т\b|мл|бар|атм|мпа|кпа|квт|вт\b|ква|"
-    r"об/мин|гц|руб|₽|\$|€|usd|eur|kg|mm|kw|rpm|bar|psi|hz)",
+    r"\d\s?(?:%|°|мм|см|мкм|м\b|м3|м³|м/с|м³/ч|м3/ч|л/мин|л/с|л\b|км|кг|г\b|т\b|мл|"
+    r"бар|атм|мпа|кпа|па\b|квт|вт\b|ква|н·м|нм\b|в\b|а\b|дб|db|"
+    r"об/мин|об/м|гц|шт|тыс|млн|ч\b|дн|"
+    r"руб|₽|\$|€|usd|eur|kg|mm|kw|rpm|bar|psi|hz)",
     re.I,
 )
 
@@ -85,14 +87,15 @@ class SourceRegister:
 
 
 def _inner(result: Any) -> dict | None:
-    """The payload of a ToolResult v1 envelope, or the plain dict."""
+    """The payload of a ToolResult v1 envelope, computer_use result, or plain dict."""
     if not isinstance(result, dict):
         return None
-    if result.get("version") == 1 and isinstance(result.get("data"), dict):
-        return result["data"]
-    if isinstance(result.get("result"), dict) and "action_id" in result:
-        return result["result"]  # computer_use /execute answer
-    return result
+    payload = result
+    if payload.get("version") == 1 and isinstance(payload.get("data"), dict):
+        payload = payload["data"]
+    if isinstance(payload.get("result"), dict) and "action_id" in payload:
+        payload = payload["result"]  # computer_use /execute answer
+    return payload
 
 
 def _cite(entry: dict) -> str:
@@ -161,7 +164,11 @@ def number_sources(register: SourceRegister, capability: str, args: dict, result
             )
             data["n"], data["cite_as"] = entry["n"], _cite(entry)
         return
-    if capability == "computer_use" and action == "desktop_read" and data.get("url"):
+    if (
+        capability == "computer_use"
+        and action in {"desktop_read", "desktop_observe"}
+        and data.get("url")
+    ):
         entry = register.add(
             str(data["url"]),
             title=data.get("title"),
@@ -169,6 +176,18 @@ def number_sources(register: SourceRegister, capability: str, args: dict, result
             text=(data.get("text") or "")[:200000],
         )
         data["n"], data["cite_as"] = entry["n"], _cite(entry)
+        return
+    if capability == "computer_use" and action == "web_discover":
+        for item in data.get("fetched") or []:
+            if not isinstance(item, dict) or not item.get("url"):
+                continue
+            entry = register.add(
+                str(item.get("final_url") or item["url"]),
+                title=item.get("title"),
+                read_status=item.get("read_status") or ("ok" if item.get("text") else "empty"),
+                text=(item.get("text") or "")[:200000],
+            )
+            item["n"], item["cite_as"] = entry["n"], _cite(entry)
 
 
 # ── checking the answer ──────────────────────────────────────────────────────

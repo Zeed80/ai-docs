@@ -28,6 +28,7 @@ import time
 import uuid
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, HTTPException
@@ -54,6 +55,10 @@ class WebSearchRequest(BaseModel):
     language: str | None = Field(default=None, max_length=10)
     # Provider ids to query instead of the configured primaries.
     providers: list[str] | None = Field(default=None, max_length=10)
+    # Optional vertical category (general, files, news, images, science, it) & filetype (pdf, xlsx, docx).
+    category: str | None = Field(default=None, max_length=32)
+    filetype: str | None = Field(default=None, max_length=16)
+    page: int = Field(1, ge=1, le=5)
     # Skip the result cache (fresh news, a page just changed).
     fresh: bool = False
 
@@ -197,13 +202,21 @@ async def _run_group(
             diagnostics.append(refused)
             return None
         try:
+            # Prefer run_with_diagnostics when _query_provider has not been monkeypatched
+            # in unit tests so SearXNG unresponsive_engines are surfaced.
+            if _query_provider is web_providers.run:
+                found, extra_diag = await web_providers.run_with_diagnostics(spec, q)
+                for d in extra_diag:
+                    if d not in diagnostics:
+                        diagnostics.append(d)
+                return found
             return await _query_provider(spec, q)
         except web_providers.ProviderRejected as exc:
             diagnostics.append(f"{spec.id}_rejected:{str(exc)[:120]}")
         except HTTPException:
             diagnostics.append(f"{spec.id}_rejected")
         except (httpx.HTTPError, ValueError) as exc:
-            diagnostics.append(f"{spec.id}_error:{str(exc)[:120]}")
+            diagnostics.append(f"{spec.id}_error:{type(exc).__name__}:{str(exc)[:100]}")
         return None
 
     answers = await asyncio.gather(*(_one(spec) for spec in specs))
@@ -271,10 +284,44 @@ async def execute_web_search(payload: WebSearchRequest) -> WebSearchResponse:
 
     results, used = await _run_group(usable, payload, diagnostics)
     usable_fallbacks = [s for s in fallbacks if not _usable(s)]
-    if not results and usable_fallbacks:
-        results, used = await _run_group(usable_fallbacks, payload, diagnostics)
-        if results:
+    # Trigger fallbacks when primaries returned nothing OR returned very few
+    # results while experiencing errors/unresponsive engines.
+    primary_degraded = any(
+        ("_error:" in d or "_rejected" in d or "unresponsive" in d) for d in diagnostics
+    )
+    if usable_fallbacks and (
+        not results or (len(results) < min(3, payload.limit) and primary_degraded)
+    ):
+        fb_results, fb_used = await _run_group(usable_fallbacks, payload, diagnostics)
+        if fb_results:
+            if results:
+                results = web_providers.fuse(
+                    [("primary", 1.0, results), ("fallback", 0.9, fb_results)],
+                    payload.limit,
+                )
+                used = list(dict.fromkeys([*used, *fb_used]))
+            else:
+                results, used = fb_results, fb_used
             diagnostics.append("used_fallback")
+
+    # Auto-query relaxation: if strict constraints yielded 0 results, retry once
+    # without recency_days / filetype / quotes.
+    if not results and (
+        payload.recency_days is not None
+        or payload.filetype
+        or '"' in payload.query
+        or "«" in payload.query
+    ):
+        relaxed_q = payload.query.replace('"', "").replace("«", "").replace("»", "").strip()
+        relaxed = payload.model_copy(
+            update={"query": relaxed_q or payload.query, "recency_days": None, "filetype": None}
+        )
+        r_results, r_used = await _run_group(usable, relaxed, diagnostics)
+        if not r_results and usable_fallbacks:
+            r_results, r_used = await _run_group(usable_fallbacks, relaxed, diagnostics)
+        if r_results:
+            results, used = r_results, r_used
+            diagnostics.append("query_relaxed")
 
     if not results:
         diagnostics.append("provider_returned_no_results")
@@ -361,28 +408,37 @@ _OCR_PROMPT = (
 
 
 async def _ocr_pdf_pages(images_b64: list[str], max_chars: int) -> str:
-    """OCR scanned-PDF page images with the local VLM (gemma4:e4b by default)."""
+    """OCR scanned-PDF / image pages with the local VLM in bounded parallel."""
     import base64
 
     from app.ai.ollama_client import chat_with_images
 
     model = getattr(_settings, "ollama_model_ocr", None)
-    parts: list[str] = []
-    for b64 in images_b64:
+    sem = asyncio.Semaphore(3)
+
+    async def _ocr_one(b64: str) -> str:
         try:
             img = base64.b64decode(b64)
         except Exception:  # noqa: BLE001
+            return ""
+        async with sem:
+            try:
+                resp = await chat_with_images(
+                    _OCR_PROMPT, [img], model=model, temperature=0.0, max_tokens=4096
+                )
+                return (getattr(resp, "text", "") or "").strip()
+            except Exception:  # noqa: BLE001
+                return ""
+
+    rendered = await asyncio.gather(*(_ocr_one(b64) for b64 in images_b64))
+    parts: list[str] = []
+    total = 0
+    for page_text in rendered:
+        if not page_text:
             continue
-        try:
-            resp = await chat_with_images(
-                _OCR_PROMPT, [img], model=model, temperature=0.0, max_tokens=4096
-            )
-            page_text = (getattr(resp, "text", "") or "").strip()
-        except Exception:  # noqa: BLE001
-            page_text = ""
-        if page_text:
-            parts.append(page_text)
-        if sum(len(p) for p in parts) >= max_chars:
+        parts.append(page_text)
+        total += len(page_text)
+        if total >= max_chars:
             break
     return "\n\n".join(parts).strip()[:max_chars]
 
@@ -390,6 +446,10 @@ async def _ocr_pdf_pages(images_b64: list[str], max_chars: int) -> str:
 _TERM = re.compile(r"[0-9A-Za-zА-Яа-яЁё]+(?:[.,][0-9]+)?")
 # Prefix length that folds Russian endings ("насоса", "насосы" → "насос").
 _STEM = 5
+# Short 2-char industrial/technical tokens that must never be dropped.
+_SHORT_TECH_TOKENS = frozenset(
+    {"dn", "pn", "ip", "tu", "ту", "ст", "мм", "см", "кв", "вт", "кп", "тз", "рф", "ес", "ac", "dc"}
+)
 
 
 def _query_terms(query: str | None) -> set[str]:
@@ -400,6 +460,8 @@ def _query_terms(query: str | None) -> set[str]:
             terms.add(word.replace(",", "."))
         elif len(word) >= 3:
             terms.add(word[:_STEM])
+        elif word in _SHORT_TECH_TOKENS:
+            terms.add(word)
     return terms
 
 
@@ -546,13 +608,17 @@ def profile_owner() -> str:
 
 
 def browser_profile_fields(
-    owner: str, profile: str = "reader", cfg: wsc.WebSearchConfig | None = None
+    owner: str,
+    profile: str = "reader",
+    cfg: wsc.WebSearchConfig | None = None,
+    proxy_offset: int = 0,
 ) -> dict:
     """Profile, exit and persona the browser service is asked to use.
 
     A profile keeps one proxy for good — chosen by a hash of the profile, so
     it survives restarts without a table — and takes that proxy's language
     and timezone: a returning visitor does not jump countries between visits.
+    ``proxy_offset`` allows rotating to the next pool proxy on IP block.
     """
     cfg = cfg or wsc.get_config()
     persona = {"locale": cfg.browser_locale, "timezone": cfg.browser_timezone}
@@ -560,7 +626,7 @@ def browser_profile_fields(
     pool = sorted((p for p in cfg.proxies if p.enabled), key=lambda p: p.id)
     if pool:
         digest = hashlib.sha256(f"{owner}|{profile}".encode()).digest()
-        chosen = pool[int.from_bytes(digest[:8], "big") % len(pool)]
+        chosen = pool[(int.from_bytes(digest[:8], "big") + proxy_offset) % len(pool)]
         fields["proxy"] = {
             "id": chosen.id,
             "server": chosen.server,
@@ -574,31 +640,30 @@ def browser_profile_fields(
 
 
 def _page_cache_key(payload: WebFetchRequest, owner: str) -> str:
+    # Unified key without max_chars so browse (20k) and deep_research (40k)
+    # share cached pages; callers slice [:payload.max_chars] on read.
     material = "|".join(
         str(part)
         for part in (
-            # A page read in someone's profile may show what only they see.
             owner,
             web_urls.url_key(payload.url),
-            payload.max_chars,
             payload.include_links,
             payload.ocr,
-            payload.ocr_max_pages,
-            payload.wait_ms,
         )
     )
-    return f"webpage:v1:{hashlib.sha1(material.encode()).hexdigest()}"
+    return f"webpage:v2:{hashlib.sha1(material.encode()).hexdigest()}"
 
 
-async def _fetch_live(
-    payload: WebFetchRequest, cfg: wsc.WebSearchConfig, owner: str
+async def _fetch_live_once(
+    payload: WebFetchRequest, cfg: wsc.WebSearchConfig, owner: str, proxy_offset: int = 0
 ) -> WebFetchResponse:
     base = cfg.browser_url.rstrip("/")
+    fetch_chars = max(payload.max_chars, 60000) if not payload.screenshot else payload.max_chars
     body = {
-        **browser_profile_fields(owner, cfg=cfg),
+        **browser_profile_fields(owner, cfg=cfg, proxy_offset=proxy_offset),
         "url": payload.url,
         "screenshot": payload.screenshot,
-        "max_chars": payload.max_chars,
+        "max_chars": fetch_chars,
         "wait_ms": payload.wait_ms,
         "pdf_ocr_pages": payload.ocr_max_pages if payload.ocr else 0,
         "include_links": payload.include_links,
@@ -607,10 +672,19 @@ async def _fetch_live(
     try:
         async with httpx.AsyncClient(timeout=90.0) as client:
             response = await client.post(f"{base}/fetch", json=body)
+    except httpx.TimeoutException as exc:
+        return WebFetchResponse(
+            url=payload.url,
+            read_status="error",
+            diagnostics=[f"fetch_timeout:{type(exc).__name__}"],
+        )
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=502,
-            detail={"error_code": "web_browser_unreachable", "message": str(exc)},
+            detail={
+                "error_code": "web_browser_unreachable",
+                "message": f"{type(exc).__name__}: {exc}".strip(": "),
+            },
         ) from exc
 
     if response.status_code >= 400:
@@ -625,12 +699,14 @@ async def _fetch_live(
     text = str(data.get("text") or "")
     diagnostics = list(data.get("diagnostics") or [])
 
-    # Scanned PDF with no text layer → OCR the rasterized pages locally.
+    # Scanned PDF, hybrid PDF (sparse text + scanned tables), or direct image → OCR locally.
     page_images = data.get("page_images_b64") or []
-    if payload.ocr and not text and page_images:
-        ocr_text = await _ocr_pdf_pages(page_images, payload.max_chars)
+    is_hybrid = any(d.startswith("pdf_hybrid_ocr_needed") for d in diagnostics)
+    is_image = "image_document" in diagnostics
+    if payload.ocr and page_images and (not text or is_hybrid or is_image):
+        ocr_text = await _ocr_pdf_pages(page_images, fetch_chars)
         if ocr_text:
-            text = ocr_text
+            text = f"{text}\n\n{ocr_text}".strip() if text else ocr_text
             diagnostics.append(f"ocr_applied:{len(page_images)}")
         else:
             diagnostics.append("ocr_empty")
@@ -650,12 +726,25 @@ async def _fetch_live(
             (d.split(":", 1)[1] for d in diagnostics if d.startswith("challenge:")), None
         ),
         text_chars=len(text),
-        text=text[: payload.max_chars],
+        text=text[:fetch_chars],
         links=links,
         screenshot_b64=data.get("screenshot_b64"),
         truncated=bool(data.get("truncated")),
         diagnostics=diagnostics,
     )
+
+
+async def _fetch_live(
+    payload: WebFetchRequest, cfg: wsc.WebSearchConfig, owner: str
+) -> WebFetchResponse:
+    page = await _fetch_live_once(payload, cfg, owner, proxy_offset=0)
+    enabled_proxies = [p for p in cfg.proxies if p.enabled]
+    if page.read_status in ("blocked", "error") and len(enabled_proxies) > 1:
+        retry = await _fetch_live_once(payload, cfg, owner, proxy_offset=1)
+        if retry.read_status == "ok":
+            retry.diagnostics.append("proxy_rotated")
+            return retry
+    return page
 
 
 async def fetch_page(payload: WebFetchRequest) -> WebFetchResponse:
@@ -689,7 +778,9 @@ async def fetch_page(payload: WebFetchRequest) -> WebFetchResponse:
                 cfg.page_cache_ttl_s,
             )
     if page.text:
-        page.source_ref = await store_source(payload.url, page.title, page.text)
+        page.source_ref = await store_source(page.final_url or payload.url, page.title, page.text)
+    if len(page.text) > payload.max_chars:
+        page = page.model_copy(update={"text": page.text[: payload.max_chars], "truncated": True})
     page.passages = extract_passages(page.text, payload.query, 1800) if payload.query else []
     return page
 
@@ -704,7 +795,7 @@ class ReadSourceRequest(BaseModel):
     # With a query: the passages about it; otherwise text from ``offset``.
     query: str | None = Field(default=None, max_length=500)
     offset: int = Field(0, ge=0)
-    max_chars: int = Field(4000, ge=200, le=4000)
+    max_chars: int = Field(4000, ge=200, le=16000)
 
 
 class ReadSourceResponse(BaseModel):
@@ -1038,7 +1129,8 @@ async def execute_web_research(payload: WebResearchRequest) -> WebResearchRespon
     candidate_urls: list[str] = list(payload.urls or [])
     snippet_by_url: dict[str, str] = {}
 
-    # 1) Search every angle at once and pool the result URLs in angle order.
+    # 1) Search every angle at once and interleave URLs across angles (round-robin
+    # by rank) so angles[1..N] are not crowded out by angles[0].
     async def _search(angle: str) -> WebSearchResponse | None:
         try:
             return await execute_web_search(
@@ -1057,18 +1149,46 @@ async def execute_web_research(payload: WebResearchRequest) -> WebResearchRespon
             diagnostics.append(f"search_error:{angle[:40]}")
             return None
 
+    angle_lists: list[list[str]] = []
     for found in await asyncio.gather(*(_search(angle) for angle in angles)):
         if found is None:
             continue
         provider = provider or found.provider
         diagnostics.extend(d for d in found.diagnostics if d not in diagnostics)
+        per_angle: list[str] = []
         for r in found.results:
-            candidate_urls.append(r.url)
+            per_angle.append(r.url)
             if r.snippet and r.url not in snippet_by_url:
                 snippet_by_url[r.url] = r.snippet
+        if per_angle:
+            angle_lists.append(per_angle)
 
-    urls = _dedupe_urls(candidate_urls, payload.max_sources)
-    if not urls:
+    if angle_lists:
+        max_len = max(len(lst) for lst in angle_lists)
+        for rank in range(max_len):
+            for lst in angle_lists:
+                if rank < len(lst):
+                    candidate_urls.append(lst[rank])
+
+    # Apply trusted/rejected domain registry if available (best-effort).
+    approved_domains: set[str] = set()
+    rejected_domains: set[str] = set()
+    try:
+        from app.ai.web_research import registry_domains
+
+        approved_domains, rejected_domains = await registry_domains()
+    except Exception:  # noqa: BLE001
+        pass
+
+    def _host_of(u: str) -> str:
+        return (urlparse(u).hostname or "").lower().removeprefix("www.")
+
+    filtered_urls = [u for u in candidate_urls if _host_of(u) not in rejected_domains]
+    if approved_domains:
+        filtered_urls.sort(key=lambda u: 0 if _host_of(u) in approved_domains else 1)
+
+    pool = _dedupe_urls(filtered_urls, max(payload.max_sources * 2, payload.max_sources + 4))
+    if not pool:
         return WebResearchResponse(
             query=angles[0] if angles else "",
             queries=angles,
@@ -1078,6 +1198,7 @@ async def execute_web_research(payload: WebResearchRequest) -> WebResearchRespon
         )
 
     # 2) Read the chosen sources, a few at a time (HTML + PDF by the sidecar).
+    # Backfill from remaining candidates if initial URLs return blocked/empty/error.
     gate = asyncio.Semaphore(max(1, wsc.get_config().research_concurrency))
 
     async def _read(u: str) -> WebResearchSource:
@@ -1117,7 +1238,14 @@ async def execute_web_research(payload: WebResearchRequest) -> WebResearchRespon
                 url=u, read_status="error", diagnostics=[f"read_error:{str(exc)[:80]}"]
             )
 
-    sources = list(await asyncio.gather(*(_read(u) for u in urls)))
+    initial_batch = pool[: payload.max_sources]
+    reserve_batch = pool[payload.max_sources :]
+    sources = list(await asyncio.gather(*(_read(u) for u in initial_batch)))
+    ok_count = sum(1 for s in sources if s.read_status == "ok")
+    if ok_count < payload.max_sources and reserve_batch:
+        needed = min(payload.max_sources - ok_count, len(reserve_batch))
+        extra = list(await asyncio.gather(*(_read(u) for u in reserve_batch[:needed])))
+        sources.extend(extra)
     primary_query = angles[0] if angles else "web research"
     fingerprints: list[tuple[int, int]] = []
     for n, s in enumerate(sources, 1):
@@ -1313,3 +1441,62 @@ async def browser_selftest(body: SelftestRequest | None = None) -> dict:
     return await _browser_call(
         "/selftest", {"url": body.url, **browser_profile_fields(profile_owner())}, timeout=90.0
     )
+
+
+@router.get("/health")
+async def web_search_health() -> dict:
+    """Live health summary for SearXNG, web-browser sidecar, proxies, and agent_web slot."""
+    cfg = wsc.get_config()
+    searxng_status: dict[str, Any] = {"ok": False, "detail": "not_configured"}
+    browser_status: dict[str, Any] = {
+        "ok": False,
+        "enabled": cfg.browsing_enabled,
+        "detail": "disabled",
+    }
+
+    sx = next((p for p in cfg.effective_providers() if p.enabled and p.kind == "searxng"), None)
+    if sx is not None:
+        ep = (sx.resolved_endpoint() or "").rstrip("/")
+        health_url = ep.rsplit("/search", 1)[0] + "/healthz" if "/search" in ep else ep
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                r = await client.get(health_url)
+            searxng_status = {"ok": r.status_code < 400, "status": r.status_code, "endpoint": ep}
+        except Exception as exc:  # noqa: BLE001
+            searxng_status = {"ok": False, "detail": str(exc)[:120], "endpoint": ep}
+
+    if cfg.browsing_enabled and cfg.browser_url:
+        b_url = cfg.browser_url.rstrip("/") + "/health"
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                r = await client.get(b_url)
+            browser_status = {
+                "ok": r.status_code < 400,
+                "enabled": True,
+                "status": r.status_code,
+                "url": cfg.browser_url,
+            }
+        except Exception as exc:  # noqa: BLE001
+            browser_status = {
+                "ok": False,
+                "enabled": True,
+                "detail": str(exc)[:120],
+                "url": cfg.browser_url,
+            }
+
+    agent_web_model = None
+    try:
+        from app.ai.web_research import _preferred_model
+
+        agent_web_model = _preferred_model()
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {
+        "searxng": searxng_status,
+        "browser": browser_status,
+        "agent_web_model": agent_web_model,
+        "providers_enabled": sum(1 for p in cfg.effective_providers() if p.enabled),
+        "proxies_enabled": sum(1 for p in cfg.proxies if p.enabled),
+        "browser_read_autogrant": cfg.browser_read_autogrant,
+    }

@@ -19,8 +19,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import os
 import random
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -732,13 +734,18 @@ _OBSERVE_JS = """
   const root = document.documentElement;
   root.setAttribute('data-aiw-rev', String(rev));
   const obs = new MutationObserver(muts => {
-    const onlyStyle = m => m.type === 'childList' &&
-      [...m.addedNodes, ...m.removedNodes].every(n => n.nodeName === 'STYLE');
+    const _IGN_TAGS = new Set(['STYLE', 'SCRIPT', 'LINK', 'NOSCRIPT', 'META']);
+    const _IGN_ATTRS = new Set(['loading', 'srcset', 'sizes', 'complete', 'decoding']);
+    const onlyNoise = m => m.type === 'childList' &&
+      [...m.addedNodes, ...m.removedNodes].every(n => _IGN_TAGS.has(n.nodeName));
     for (const m of muts) {
-      if (m.type === 'attributes' && (m.attributeName || '').startsWith('data-aiw-')) continue;
-      // The screenshot's caret/animation style is injected by the browser
-      // driver, not a change of the page the agent saw.
-      if (onlyStyle(m)) continue;
+      if (m.type === 'attributes') {
+        const an = m.attributeName || '';
+        if (an.startsWith('data-aiw-') || an.startsWith('data-') || _IGN_ATTRS.has(an)) continue;
+      }
+      // The screenshot's caret/animation style and analytics scripts are
+      // non-interactive noise, not a change of the page the agent saw.
+      if (onlyNoise(m)) continue;
       root.removeAttribute('data-aiw-rev'); return;
     }
   });
@@ -848,21 +855,285 @@ def _render_pdf_images(data: bytes, max_pages: int) -> list[str]:
     return out
 
 
+def _pdf_has_hybrid_scans(data: bytes, extracted_text: str) -> bool:
+    """True if a PDF has very sparse text per page alongside embedded raster images."""
+    if fitz is None:
+        return False
+    try:
+        doc = fitz.open(stream=data, filetype="pdf")
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        page_count = max(1, len(doc))
+        avg_chars = len((extracted_text or "").strip()) / page_count
+        if avg_chars >= 200:
+            return False
+        for i, page in enumerate(doc):
+            if i >= 5:
+                break
+            if page.get_images(full=False):
+                return True
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        doc.close()
+
+
+def _extract_xlsx_text(data: bytes, max_chars: int) -> str:
+    """Extract sheets and rows from .xlsx into compact Markdown tables."""
+    try:
+        import openpyxl  # type: ignore[import-untyped]
+    except ImportError:
+        return ""
+    import io
+
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    except Exception:  # noqa: BLE001
+        return ""
+    parts: list[str] = []
+    total = 0
+    try:
+        for name in wb.sheetnames[:10]:
+            ws = wb[name]
+            parts.append(f"## Лист: {name}")
+            for row in ws.iter_rows(values_only=True):
+                cells = [str(c).strip() if c is not None else "" for c in row]
+                if not any(cells):
+                    continue
+                line = " | ".join(cells)
+                parts.append(line)
+                total += len(line) + 1
+                if total >= max_chars:
+                    break
+            if total >= max_chars:
+                break
+    finally:
+        wb.close()
+    return "\n".join(parts).strip()[:max_chars]
+
+
+def _extract_xls_text(data: bytes, max_chars: int) -> str:
+    """Extract sheets and rows from legacy .xls into compact Markdown tables."""
+    try:
+        import xlrd  # type: ignore[import-untyped]
+    except ImportError:
+        return ""
+    try:
+        wb = xlrd.open_workbook(file_contents=data)
+    except Exception:  # noqa: BLE001
+        return ""
+    parts: list[str] = []
+    total = 0
+    for sheet in wb.sheets()[:10]:
+        parts.append(f"## Лист: {sheet.name}")
+        for r in range(sheet.nrows):
+            cells = [str(sheet.cell_value(r, c)).strip() for c in range(sheet.ncols)]
+            if not any(cells):
+                continue
+            line = " | ".join(cells)
+            parts.append(line)
+            total += len(line) + 1
+            if total >= max_chars:
+                break
+        if total >= max_chars:
+            break
+    return "\n".join(parts).strip()[:max_chars]
+
+
+def _extract_csv_text(data: bytes, max_chars: int) -> str:
+    """Extract .csv/.tsv with UTF-8 / CP1251 auto-detection."""
+    import csv
+    import io
+
+    raw = ""
+    for enc in ("utf-8-sig", "cp1251", "latin-1"):
+        try:
+            raw = data.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not raw:
+        return ""
+    sample = raw[:4096]
+    delim = ";" if sample.count(";") > sample.count(",") else ","
+    parts: list[str] = []
+    total = 0
+    for row in csv.reader(io.StringIO(raw), delimiter=delim):
+        cells = [c.strip() for c in row]
+        if not any(cells):
+            continue
+        line = " | ".join(cells)
+        parts.append(line)
+        total += len(line) + 1
+        if total >= max_chars:
+            break
+    return "\n".join(parts).strip()[:max_chars]
+
+
+def _extract_docx_text(data: bytes, max_chars: int) -> str:
+    """Extract paragraphs and tables from .docx."""
+    try:
+        import docx  # type: ignore[import-untyped]
+    except ImportError:
+        return ""
+    import io
+
+    try:
+        doc = docx.Document(io.BytesIO(data))
+    except Exception:  # noqa: BLE001
+        return ""
+    parts: list[str] = []
+    total = 0
+    for p in doc.paragraphs:
+        t = (p.text or "").strip()
+        if t:
+            parts.append(t)
+            total += len(t) + 1
+            if total >= max_chars:
+                break
+    if total < max_chars:
+        for table in doc.tables:
+            for row in table.rows:
+                cells = [" ".join((c.text or "").split()) for c in row.cells]
+                if any(cells):
+                    line = " | ".join(cells)
+                    parts.append(line)
+                    total += len(line) + 1
+                    if total >= max_chars:
+                        break
+            if total >= max_chars:
+                break
+    return "\n".join(parts).strip()[:max_chars]
+
+
+def _extract_zip_text(data: bytes, max_chars: int) -> str:
+    """Safely extract text from industrial files inside a .zip archive."""
+    import io
+    import zipfile
+
+    parts: list[str] = []
+    total = 0
+    max_uncompressed = 50 * 1024 * 1024
+    read_bytes = 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            for info in zf.infolist()[:12]:
+                if info.is_dir() or info.file_size <= 0:
+                    continue
+                if read_bytes + info.file_size > max_uncompressed:
+                    continue
+                low = info.filename.lower()
+                if not low.endswith((".pdf", ".xlsx", ".xls", ".csv", ".docx", ".txt")):
+                    continue
+                read_bytes += info.file_size
+                blob = zf.read(info)
+                rem = max(500, max_chars - total)
+                chunk = ""
+                if low.endswith(".pdf"):
+                    chunk, _ = _extract_pdf_text(blob, rem)
+                elif low.endswith(".xlsx"):
+                    chunk = _extract_xlsx_text(blob, rem)
+                elif low.endswith(".xls"):
+                    chunk = _extract_xls_text(blob, rem)
+                elif low.endswith(".csv"):
+                    chunk = _extract_csv_text(blob, rem)
+                elif low.endswith(".docx"):
+                    chunk = _extract_docx_text(blob, rem)
+                elif low.endswith(".txt"):
+                    chunk = blob.decode("utf-8", errors="replace")[:rem]
+                if chunk:
+                    parts.append(f"### Файл в архиве: {info.filename}\n{chunk}")
+                    total += len(chunk)
+                    if total >= max_chars:
+                        break
+    except Exception:  # noqa: BLE001
+        return ""
+    return "\n\n".join(parts).strip()[:max_chars]
+
+
+_LD_JSON_RE = re.compile(
+    r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+    re.I | re.S,
+)
+
+
+def _extract_json_ld_summary(html: str) -> str:
+    """Extract structured Product/Offer/Organization facts from JSON-LD blocks."""
+    lines: list[str] = []
+    for raw in _LD_JSON_RE.findall(html or "")[:6]:
+        try:
+            blob = json.loads(raw.strip())
+        except Exception:  # noqa: BLE001
+            continue
+        nodes = blob if isinstance(blob, list) else [blob]
+        expanded: list[dict] = []
+        for n in nodes:
+            if isinstance(n, dict):
+                if isinstance(n.get("@graph"), list):
+                    expanded.extend(g for g in n["@graph"] if isinstance(g, dict))
+                else:
+                    expanded.append(n)
+        for node in expanded:
+            kind = str(node.get("@type") or "").lower()
+            if "product" in kind:
+                bits = []
+                if node.get("name"):
+                    bits.append(f"Товар: {node['name']}")
+                if node.get("sku") or node.get("mpn"):
+                    bits.append(f"Артикул: {node.get('sku') or node.get('mpn')}")
+                brand = node.get("brand")
+                if isinstance(brand, dict):
+                    brand = brand.get("name")
+                if brand:
+                    bits.append(f"Бренд: {brand}")
+                offers = node.get("offers")
+                if isinstance(offers, list) and offers:
+                    offers = offers[0]
+                if isinstance(offers, dict):
+                    price = offers.get("price") or offers.get("lowPrice")
+                    curr = offers.get("priceCurrency") or ""
+                    if price is not None:
+                        bits.append(f"Цена: {price} {curr}".strip())
+                    avail = str(offers.get("availability") or "").rsplit("/", 1)[-1]
+                    if avail:
+                        bits.append(f"Наличие: {avail}")
+                if bits:
+                    lines.append(" | ".join(bits))
+            elif "organization" in kind or "localbusiness" in kind:
+                bits = []
+                if node.get("name"):
+                    bits.append(f"Организация: {node['name']}")
+                if node.get("telephone"):
+                    bits.append(f"Тел: {node['telephone']}")
+                if node.get("email"):
+                    bits.append(f"Email: {node['email']}")
+                if bits:
+                    lines.append(" | ".join(bits))
+    return "\n".join(dict.fromkeys(lines))[:2000]
+
+
 def _extract_text(html: str, url: str) -> str:
+    structured = _extract_json_ld_summary(html)
+    extracted = ""
     if trafilatura is not None:
         try:
-            extracted = trafilatura.extract(
-                html,
-                url=url,
-                include_comments=False,
-                include_tables=True,
-                favor_recall=True,
+            extracted = (
+                trafilatura.extract(
+                    html,
+                    url=url,
+                    include_comments=False,
+                    include_tables=True,
+                    favor_recall=True,
+                )
+                or ""
             )
-            if extracted:
-                return extracted
         except Exception:  # noqa: BLE001
-            pass
-    return ""
+            extracted = ""
+    if structured and extracted:
+        return f"{structured}\n\n{extracted}"
+    return extracted or structured
 
 
 @app.get("/health")
@@ -1435,6 +1706,10 @@ async def _fetch_pdf(context, req, headers, diagnostics, nav_response=None):
             )
         else:
             diagnostics.append("pdf_extracted")
+            if req.pdf_ocr_pages > 0 and _pdf_has_hybrid_scans(body, pdf_text):
+                page_images = _render_pdf_images(body, req.pdf_ocr_pages)
+                if page_images:
+                    diagnostics.append(f"pdf_hybrid_ocr_needed:{len(page_images)}")
         title = pdf_title or req.url.rsplit("/", 1)[-1]
     except Exception as exc:  # noqa: BLE001
         diagnostics.append(f"pdf_error:{str(exc)[:120]}")
@@ -1456,6 +1731,102 @@ async def _fetch_pdf(context, req, headers, diagnostics, nav_response=None):
 _PDF_HEADERS = {"Accept": "application/pdf,*/*;q=0.8"}
 
 
+_BINARY_DOC_EXTS = (".xlsx", ".xls", ".csv", ".docx", ".zip")
+_IMAGE_DOC_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff")
+_PRIORITY_LINK_RE = re.compile(
+    r"(?:\.pdf|\.xlsx?|\.docx?|\.zip|паспорт|каталог|прайс|характерист|документ|скачать|"
+    r"datasheet|manual|catalog|spec|download|price|brochure|certificate|сертификат)",
+    re.I,
+)
+_NOISE_LINK_RE = re.compile(
+    r"(?:policy|privacy|cookie|oferta|оферт|политик|персональн|согласи|terms|consent|agreement)",
+    re.I,
+)
+
+
+async def _fetch_binary_document(context, req, diagnostics, kind: str, nav_response=None):
+    """Download non-HTML industrial files (Excel/Word/CSV/ZIP/image) and extract text."""
+    status = None
+    body = b""
+    try:
+        if nav_response is not None:
+            try:
+                body = await nav_response.body()
+                status = nav_response.status
+            except Exception:  # noqa: BLE001
+                body = b""
+        if not body:
+            api_resp = await context.request.get(req.url, headers={"Accept": "*/*"}, timeout=45000)
+            status = api_resp.status
+            body = await api_resp.body()
+        if body.startswith(b"%PDF-"):
+            return await _fetch_pdf(context, req, _PDF_HEADERS, diagnostics, nav_response=nav_response)
+        text = ""
+        page_images: list[str] = []
+        if kind == "xlsx":
+            text = _extract_xlsx_text(body, req.max_chars)
+        elif kind == "xls":
+            text = _extract_xls_text(body, req.max_chars)
+        elif kind == "csv":
+            text = _extract_csv_text(body, req.max_chars)
+        elif kind == "docx":
+            text = _extract_docx_text(body, req.max_chars)
+        elif kind == "zip":
+            text = _extract_zip_text(body, req.max_chars)
+        elif kind == "image":
+            if body and len(body) <= 15 * 1024 * 1024:
+                page_images = [base64.b64encode(body).decode("ascii")]
+                diagnostics.append("image_document")
+        if text:
+            diagnostics.append(f"doc_extracted:{kind}")
+        elif not page_images:
+            diagnostics.append(f"doc_empty:{kind}")
+        title = req.url.split("?")[0].rsplit("/", 1)[-1]
+    except Exception as exc:  # noqa: BLE001
+        diagnostics.append(f"doc_error:{kind}:{str(exc)[:120]}")
+        text, title, page_images = "", req.url.rsplit("/", 1)[-1], []
+    return FetchResponse(
+        final_url=req.url,
+        status=status,
+        title=title,
+        text=text[: req.max_chars],
+        screenshot_b64=None,
+        truncated=len(text) > req.max_chars,
+        page_images_b64=page_images,
+        diagnostics=diagnostics,
+    )
+
+
+def _detect_doc_kind(url: str, ctype: str = "", cdisp: str = "") -> str | None:
+    clean_url = url.split("?")[0].lower()
+    low_disp = (cdisp or "").lower()
+    low_ct = (ctype or "").lower()
+    if clean_url.endswith(".pdf") or "application/pdf" in low_ct or ".pdf" in low_disp:
+        return "pdf"
+    for ext, kind in (
+        (".xlsx", "xlsx"),
+        (".xls", "xls"),
+        (".csv", "csv"),
+        (".docx", "docx"),
+        (".zip", "zip"),
+    ):
+        if clean_url.endswith(ext) or ext in low_disp:
+            return kind
+    if "spreadsheetml" in low_ct:
+        return "xlsx"
+    if "ms-excel" in low_ct:
+        return "xls"
+    if "text/csv" in low_ct:
+        return "csv"
+    if "wordprocessingml" in low_ct:
+        return "docx"
+    if "application/zip" in low_ct:
+        return "zip"
+    if clean_url.endswith(_IMAGE_DOC_EXTS) or low_ct.startswith("image/"):
+        return "image"
+    return None
+
+
 @app.post("/fetch", response_model=FetchResponse)
 async def fetch(req: FetchRequest) -> FetchResponse:
     diagnostics: list[str] = []
@@ -1475,38 +1846,45 @@ async def fetch(req: FetchRequest) -> FetchResponse:
     screenshot_b64: str | None = None
     response = None
     try:
-        # PDF catalogs/datasheets: Chromium aborts navigation to a direct PDF
-        # link (treats it as a download), so fetch the bytes via the context's
-        # request API (inherits cookies) with the full browser header set, and
-        # extract text — no page render needed.
-        url_is_pdf = req.url.split("?")[0].lower().endswith(".pdf")
-        if url_is_pdf:
+        # Direct industrial document links (PDF, Excel, CSV, Word, ZIP, image):
+        # Chromium aborts navigation to downloads, so fetch bytes via context API.
+        url_kind = _detect_doc_kind(req.url)
+        if url_kind == "pdf":
             return await _fetch_pdf(context, req, _PDF_HEADERS, diagnostics)
+        if url_kind is not None:
+            return await _fetch_binary_document(context, req, diagnostics, url_kind)
 
         # "commit" resolves as soon as the server responds — so bot-wall
         # interstitials (Cloudflare "Just a moment…") that keep reloading do
         # not hang goto; we still capture status and whatever renders.
         ctype = ""
+        cdisp = ""
         try:
             response = await page.goto(req.url, wait_until="commit", timeout=30000)
             if response is not None:
                 status = response.status
-                ctype = (response.headers or {}).get("content-type", "").lower()
+                hdrs = response.headers or {}
+                ctype = hdrs.get("content-type", "").lower()
+                cdisp = hdrs.get("content-disposition", "").lower()
         except Exception as exc:  # noqa: BLE001
             diagnostics.append(f"navigation_error:{str(exc)[:160]}")
 
-        # Server returned a PDF for a non-.pdf URL — use the navigation body.
-        if "application/pdf" in ctype:
+        resp_kind = _detect_doc_kind("", ctype, cdisp)
+        if resp_kind == "pdf":
             return await _fetch_pdf(context, req, _PDF_HEADERS, diagnostics, nav_response=response)
+        if resp_kind is not None:
+            return await _fetch_binary_document(
+                context, req, diagnostics, resp_kind, nav_response=response
+            )
 
         # Best-effort: let the DOM and client-side rendering settle. A JS
         # challenge may auto-solve during these waits; if not, we still return
         # the interstitial page rather than nothing (honest degraded result).
-        for state, budget in (("domcontentloaded", 15000), ("networkidle", 8000)):
+        for load_state, budget in (("domcontentloaded", 15000), ("networkidle", 8000)):
             try:
-                await page.wait_for_load_state(state, timeout=budget)
+                await page.wait_for_load_state(load_state, timeout=budget)
             except Exception:  # noqa: BLE001
-                diagnostics.append(f"{state}_timeout")
+                diagnostics.append(f"{load_state}_timeout")
 
         # W2: a JS check gets time to clear in this real browser; a wall
         # that stays is reported with its kind, not read as the page.
@@ -1529,16 +1907,30 @@ async def fetch(req: FetchRequest) -> FetchResponse:
 
         try:
             final_url = page.url
-            title = await page.title()
-            html = await page.content()
+            title = await asyncio.wait_for(page.title(), timeout=10.0)
+            html = await asyncio.wait_for(page.content(), timeout=12.0)
             text = _extract_text(html, final_url or req.url)
+            inner_text = ""
+            try:
+                inner_text = (
+                    await asyncio.wait_for(
+                        page.evaluate("document.body ? document.body.innerText : ''"), timeout=10.0
+                    )
+                    or ""
+                )
+            except Exception:  # noqa: BLE001
+                inner_text = ""
+            # Trafilatura is an article extractor: on e-commerce/catalog pages
+            # it often drops price/stock cards, spec tabs, and footer contacts.
+            # When trafilatura captures <35% of visible text, use visible innerText
+            # (preserving any JSON-LD header we extracted).
             if not text:
-                # Fallback: visible body text when extraction yields nothing.
-                try:
-                    text = await page.evaluate("document.body ? document.body.innerText : ''")
-                except Exception:  # noqa: BLE001
-                    text = ""
+                text = inner_text
                 diagnostics.append("used_inner_text")
+            elif len(inner_text.strip()) > 600 and len(text.strip()) < len(inner_text.strip()) * 0.35:
+                structured = _extract_json_ld_summary(html)
+                text = f"{structured}\n\n{inner_text}".strip() if structured else inner_text
+                diagnostics.append("used_inner_text_rich")
         except Exception as exc:  # noqa: BLE001
             diagnostics.append(f"read_error:{str(exc)[:120]}")
 
@@ -1558,14 +1950,23 @@ async def fetch(req: FetchRequest) -> FetchResponse:
                     ".map(a => ({url: a.href, text: (a.textContent || '').trim().slice(0, 200)}))"
                 )
                 seen_links: set[str] = set()
+                priority_links: list[PageLink] = []
+                other_links: list[PageLink] = []
                 for item in raw_links or []:
                     href = str((item or {}).get("url") or "")
                     if not href.startswith(("http://", "https://")) or href in seen_links:
                         continue
                     seen_links.add(href)
-                    links.append(PageLink(url=href, text=str(item.get("text") or "")))
-                    if len(links) >= req.max_links:
-                        break
+                    ltext = str(item.get("text") or "")
+                    pl = PageLink(url=href, text=ltext)
+                    is_noise = bool(_NOISE_LINK_RE.search(href) or _NOISE_LINK_RE.search(ltext))
+                    if not is_noise and (
+                        _PRIORITY_LINK_RE.search(href) or _PRIORITY_LINK_RE.search(ltext)
+                    ):
+                        priority_links.append(pl)
+                    else:
+                        other_links.append(pl)
+                links = (priority_links + other_links)[: req.max_links]
             except Exception as exc:  # noqa: BLE001
                 diagnostics.append(f"links_error:{str(exc)[:120]}")
 

@@ -33,8 +33,16 @@ search:
 ui:
   static_use_hash: true
 
-# Trim the default engine set to fast, reliable, keyless general-web sources.
-# (Engines not listed here inherit SearXNG defaults via use_default_settings.)
+# Generous outgoing timeouts so Yandex/Google/Bing do not drop silently at 3s.
+outgoing:
+  request_timeout: 8.0
+  max_request_timeout: 15.0
+  pool_connections: 100
+  pool_maxsize: 20
+  enable_http2: true
+
+# Keyless general-web and technical sources (avoid engines that immediately
+# suspend datacenter IPs with CAPTCHA/403 and add dead latency).
 engines:
   - name: google
     disabled: false
@@ -46,3 +54,9 @@ engines:
     disabled: false
   - name: wikipedia
     disabled: false
+  - name: mojeek
+    disabled: false
+  - name: qwant
+    disabled: true
+  - name: startpage
+    disabled: true

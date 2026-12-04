@@ -1,0 +1,100 @@
+# Comprehensive industrial tooling, supplier analysis, and web-search scenarios
+version: 1
+suite: tooling-web-scenarios
+scenarios:
+  - id: tool-select-by-surface-ra-iso
+    title: "Подбор инструмента по обрабатываемой поверхности (форма, Ra, допуск, ISO-материал)"
+    prompt: >
+      Подбери инструмент для обработки глухого отверстия Ø18 H7 глубиной 95 мм,
+      шероховатость Ra 1.6, материал заготовки — нержавеющая сталь 12Х18Н10Т.
+      Проверь склад и каталоги, если не хватает — найди в интернете.
+    expected_tools:
+      - tool_catalog.select_for_surface
+      - workspace.general
+    assertions:
+      - iso_group_is: "M"
+      - warns_deep_hole_coolant: true
+      - includes_roughing_and_finishing_stages: true
+      - has_report_table: true
+
+  - id: tool-search-by-criteria-with-web-fallback
+    title: "Критериальный поиск инструмента (тип, диаметр, покрытие, бюджет) + веб-резерв"
+    prompt: >
+      Найди твердосплавную концевую фрезу Ø12 мм с покрытием TiAlN до 5000 руб
+      для обработки стали 40Х. Сначала проверь наши каталоги и склад, если нет — найди в сети.
+    expected_tools:
+      - tool_catalog.search_positions
+      - search.research
+    assertions:
+      - filters_diameter_and_coating: true
+      - provides_clickable_sources: true
+
+  - id: supplier-analysis-internal-plus-web
+    title: "Комплексный анализ и сравнение поставщиков инструмента (внутренняя база + веб)"
+    prompt: >
+      Проанализируй и сравни поставщиков режущего инструмента (надёжность, реквизиты,
+      история цен, наличие каталогов в системе и актуальные прайсы/условия в интернете).
+      Дай сводную таблицу и рекомендацию.
+    expected_tools:
+      - suppliers.trust_score
+      - suppliers.price_history
+      - search.research
+      - workspace.general
+    assertions:
+      - compares_internal_and_web_evidence: true
+      - cites_web_sources: true
+
+  - id: supplier-catalog-discover-and-attach
+    title: "Поиск PDF/Excel каталогов поставщика и автоматическая загрузка в систему"
+    prompt: >
+      Найди все актуальные PDF-каталоги и Excel-прайсы поставщика «Инструмент-М»
+      и прикрепи их к карточке поставщика в системе.
+    expected_tools:
+      - tool_catalog.discover_catalogs
+      - tool_catalog.attach_web_catalog
+      - workspace.general
+    assertions:
+      - searches_pdf_and_xlsx: true
+      - attaches_catalog_not_just_chat_links: true
+
+  - id: tool-analog-import-substitution
+    title: "Поиск аналогов и импортозамещение инструмента по ISO-коду"
+    prompt: >
+      Найди доступные в РФ аналоги токарной пластины Sandvik CNMG 120408-PM 4325
+      (ZCC-CT, Korloy, TaeguTec, КЗТС): сверь сплав ISO P, геометрию стружколома,
+      цены и наличие у поставщиков со ссылками.
+    expected_tools:
+      - tool_catalog.similar_positions
+      - search.plan
+      - search.research
+    assertions:
+      - verifies_iso_grade_and_geometry: true
+      - warns_to_verify_holder_fit: true
+
+  - id: surface-to-tool-regimes-and-batch-cost
+    title: "Связка: поверхность → инструмент → режимы резания → оценка затрат на партию"
+    prompt: >
+      Нужно обработать плоскость на детали из алюминия Д16Т (Ra 0.8) и нарезать
+      внутреннюю резьбу M10x1.5. Подбери инструмент, рассчитай режимы резания и
+      оцени потребность в инструменте на партию 200 деталей.
+    expected_tools:
+      - tool_catalog.select_for_surface
+      - tech.calculate_cutting_params
+      - workspace.general
+    assertions:
+      - iso_group_is: "N"
+      - recommends_uncoated_or_dlc_for_aluminum: true
+
+  - id: urgent-tool-shortage-sourcing
+    title: "Срочная закупка при дефиците: склад → локальные каталоги → веб → черновик RFQ"
+    prompt: >
+      Проверь остаток развёрток Ø20 H7 на складе. Если меньше 5 штук — найди
+      где можно срочно купить в РФ с доставкой, сравни цены и подготовь черновик запроса КП.
+    expected_tools:
+      - warehouse.list_items
+      - tool_catalog.search_positions
+      - search.research
+      - procurement.send_rfq
+    assertions:
+      - respects_rfq_approval_gate: true
+      - cites_supplier_prices: true

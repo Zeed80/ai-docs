@@ -789,6 +789,9 @@ async def search_tools(
     from app.api.catalogs import search_catalog
     from app.domain.catalogs import CatalogSearchRequest
 
+    # When material/coating post-filters are active, over-fetch so pagination
+    # does not return 0 items prematurely before filtering.
+    fetch_size = min(100, page_size * 3) if (material or coating) else page_size
     result = await search_catalog(
         CatalogSearchRequest(
             query=query,
@@ -798,7 +801,7 @@ async def search_tools(
             diameter_max=diameter_max,
             price_max=max_price,
             page=page,
-            page_size=page_size,
+            page_size=fetch_size,
             include_facets=False,
         ),
         db,
@@ -821,13 +824,156 @@ async def search_tools(
         entries = [e for e in entries if (e.material or "").lower().find(material.lower()) >= 0]
     if coating:
         entries = [e for e in entries if (e.coating or "").lower().find(coating.lower()) >= 0]
+    entries = entries[:page_size]
 
     return ToolCatalogListResponse(
         items=[ToolCatalogEntryOut.model_validate(entry) for entry in entries],
-        total=result.total,
+        total=len(entries) if (material or coating) else result.total,
         page=page,
         page_size=page_size,
     )
+
+
+@router.post(
+    "/select-for-surface",
+    summary="Skill: tool_catalog.select_for_surface — Select cutting tool chain by surface geometry, Ra, tolerance, and ISO material (with warehouse stock + web fallback).",
+)
+async def select_tools_for_surface(
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Select optimal cutting tool chain for a workpiece surface specification."""
+    from app.api.web_search import WebSearchRequest, execute_web_search
+    from app.domain.tool_selection import (
+        SurfaceToolSelectRequest,
+        build_selection_report,
+        plan_operations_for_surface,
+    )
+
+    req = SurfaceToolSelectRequest.model_validate(payload)
+    iso, stages, warnings = plan_operations_for_surface(req)
+    stage_results: list[dict] = []
+
+    for st in stages:
+        q = select(ToolCatalogEntry).where(ToolCatalogEntry.is_active.is_(True))
+        if _is_valid_tool_type(st.tool_type):
+            q = q.where(ToolCatalogEntry.tool_type == ToolTypeEnum(st.tool_type))
+        if st.diameter_min_mm is not None and st.diameter_max_mm is not None:
+            q = q.where(
+                or_(
+                    ToolCatalogEntry.diameter_mm.is_(None),
+                    and_(
+                        ToolCatalogEntry.diameter_mm >= st.diameter_min_mm,
+                        ToolCatalogEntry.diameter_mm <= st.diameter_max_mm,
+                    ),
+                )
+            )
+        if req.max_price is not None:
+            q = q.where(
+                or_(
+                    ToolCatalogEntry.price_value.is_(None),
+                    ToolCatalogEntry.price_value <= req.max_price,
+                )
+            )
+        q = q.options(selectinload(ToolCatalogEntry.supplier)).limit(30)
+        candidates = list((await db.execute(q)).scalars().all())
+
+        # Score candidates by diameter proximity, coating match, and warehouse stock.
+        scored: list[tuple[float, dict]] = []
+        iso_coats = [c.lower() for c in iso.coatings]
+        for tool in candidates:
+            qty = 0.0
+            if tool.part_number:
+                try:
+                    inv = (
+                        await db.execute(
+                            select(InventoryItem).where(InventoryItem.sku == tool.part_number)
+                        )
+                    ).scalar_one_or_none()
+                    if inv and inv.current_qty > 0:
+                        qty = float(inv.current_qty)
+                except Exception:  # noqa: BLE001
+                    qty = 0.0
+            if req.in_stock_only and qty <= 0:
+                continue
+            score = 1.0
+            if st.diameter_target_mm and tool.diameter_mm:
+                diff = abs(float(tool.diameter_mm) - st.diameter_target_mm)
+                score += max(0.0, 2.0 - diff / max(st.diameter_target_mm * 0.2, 0.5))
+            if tool.coating and any(c in tool.coating.lower() for c in iso_coats):
+                score += 1.5
+            if qty > 0:
+                score += 1.0
+            scored.append(
+                (
+                    score,
+                    {
+                        "id": str(tool.id),
+                        "name": tool.name,
+                        "part_number": tool.part_number,
+                        "tool_type": tool.tool_type.value,
+                        "diameter_mm": tool.diameter_mm,
+                        "material": tool.material,
+                        "coating": tool.coating,
+                        "price": float(tool.price_value) if tool.price_value is not None else None,
+                        "currency": tool.price_currency,
+                        "supplier_name": tool.supplier.name if tool.supplier else None,
+                        "warehouse_qty": qty,
+                        "source_url": getattr(tool, "source_url", None)
+                        or (
+                            tool.metadata_.get("source_url")
+                            if isinstance(getattr(tool, "metadata_", None), dict)
+                            else None
+                        ),
+                        "fit_score": round(score, 2),
+                    },
+                )
+            )
+        scored.sort(key=lambda x: -x[0])
+        local_matches = [item for _, item in scored[: req.limit_per_stage]]
+
+        web_matches: list[dict] = []
+        if req.web_fallback and len(local_matches) < 2:
+            try:
+                found = await execute_web_search(
+                    WebSearchRequest(
+                        query=f"{st.search_query} {req.workpiece_material or ''} каталог купить".strip(),
+                        limit=min(5, req.limit_per_stage),
+                        intent="research",
+                    )
+                )
+                web_matches = [
+                    {
+                        "title": r.title,
+                        "url": r.url,
+                        "snippet": r.snippet,
+                        "source": r.source,
+                    }
+                    for r in found.results
+                ]
+            except Exception:  # noqa: BLE001
+                web_matches = []
+
+        stage_results.append(
+            {
+                **st.model_dump(),
+                "catalog_matches": local_matches,
+                "web_matches": web_matches,
+            }
+        )
+
+    return {
+        "iso_material": {
+            "group": iso.group,
+            "label": iso.label,
+            "substrate": iso.substrate,
+            "coatings": list(iso.coatings),
+            "notes": iso.notes,
+        },
+        "warnings": warnings,
+        "stages": stage_results,
+        "report": build_selection_report(req, iso, stage_results),
+    }
 
 
 @router.get(
@@ -2140,20 +2286,31 @@ async def discover_catalogs(
     website, diagnostics = await _ensure_supplier_website(db, supplier, payload.website)
     name = supplier.name
 
-    queries = [f"{name} каталог pdf", f"{name} прайс-лист"]
+    query_specs: list[tuple[str, str | None]] = [
+        (f"{name} каталог pdf", "pdf"),
+        (f"{name} прайс-лист", "xlsx"),
+        (f"{name} прайс-лист", None),
+    ]
     if website:
         from urllib.parse import urlparse
 
         host = urlparse(website if "//" in website else f"https://{website}").hostname or ""
         host = host.removeprefix("www.")
         if host:
-            queries = [f"site:{host} каталог", f"site:{host} pdf прайс", *queries]
+            query_specs = [
+                (f"site:{host} каталог", "pdf"),
+                (f"site:{host} прайс", "xlsx"),
+                (f"site:{host} каталог прайс", None),
+                *query_specs,
+            ]
 
     candidates: dict[str, CatalogCandidate] = {}
     search_hits: list[tuple[str, str]] = []  # (url, title) — page candidates to scan
-    for query in queries:
+    for query, ftype in query_specs:
         try:
-            found = await execute_web_search(WebSearchRequest(query=query, limit=10))
+            found = await execute_web_search(
+                WebSearchRequest(query=query, limit=10, filetype=ftype)
+            )
         except HTTPException as exc:
             diagnostics.append(f"search_failed:{query}:{str(exc.detail)[:120]}")
             continue

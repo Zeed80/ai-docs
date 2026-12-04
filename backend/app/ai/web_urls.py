@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import hashlib
 import re
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 # Query parameters that carry attribution, not content.
 _TRACKING = re.compile(
     r"^(utm_\w+|gclid|gclsrc|dclid|fbclid|yclid|ysclid|msclkid|mc_cid|mc_eid|_openstat|"
-    r"ref_src|igshid|spm|srsltid|_ga|_gl|cmpid|roistat\w*)$",
+    r"ref_src|igshid|spm|srsltid|_ga|_gl|cmpid|roistat\w*|erid|etext|phpsessid|sid)$",
     re.I,
 )
 _HOST_PREFIX = re.compile(r"^(www\d*|m|mobile|amp)\.")
@@ -32,7 +32,7 @@ def url_key(url: str) -> str:
         host = _HOST_PREFIX.sub("", host, count=1)
     if parts.port and parts.port not in (80, 443):
         host = f"{host}:{parts.port}"
-    path = re.sub(r"/+", "/", parts.path or "/")
+    path = re.sub(r"/+", "/", unquote(parts.path or "/"))
     path = re.sub(r"/amp/?$|\.amp$", "", path) or "/"
     if path != "/" and path.endswith("/"):
         path = path.rstrip("/")
@@ -64,8 +64,8 @@ _WORD = re.compile(r"\w+", re.U)
 
 
 def simhash(text: str) -> int:
-    """64-bit simhash over word 3-shingles."""
-    words = [w.lower() for w in _WORD.findall(text or "")]
+    """64-bit simhash over word 3-shingles (capped to 1500 words for event-loop speed)."""
+    words = [w.lower() for w in _WORD.findall(text or "")][:1500]
     if len(words) < 3:
         shingles = [" ".join(words)] if words else []
     else:

@@ -130,10 +130,22 @@ class ProfileStore:
             if opened is None:
                 await self._make_room()
                 directory = owner_dir(owner) / name
-                directory.mkdir(parents=True, exist_ok=True)
+                chrome_dir = directory / "chrome"
+                chrome_dir.mkdir(parents=True, exist_ok=True)
+                # After a container recreate (new Docker hostname), Chrome leaves
+                # SingletonLock/Socket/Cookie pointing at the old hostname and refuses
+                # to start for 180s. Since this single-worker process owns /profiles
+                # and `opened is None`, any lock file here is guaranteed stale.
+                for stale_name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+                    stale = chrome_dir / stale_name
+                    try:
+                        if stale.exists() or stale.is_symlink():
+                            stale.unlink()
+                    except OSError:
+                        pass
                 (owner_dir(owner) / "owner.json").write_text(json.dumps({"owner": owner}))
                 proxy = await self._proxy_server(exit_, direct_port)
-                context = await self._launch(str(directory / "chrome"), proxy, persona)
+                context = await self._launch(str(chrome_dir), proxy, persona)
                 opened = self._open[key] = _Open(context, exit_.key, persona)
                 self._touch_meta(owner, name, exit_)
             opened.in_use += 1

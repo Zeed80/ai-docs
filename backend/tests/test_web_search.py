@@ -82,7 +82,7 @@ def test_serper_request_uses_query_operators_and_api_key_header():
 
     assert method == "POST"
     assert params is None
-    assert body["q"] == "прайс лист site:supplier.example OR site:catalog.example"
+    assert body["q"] == "прайс лист (site:supplier.example OR site:catalog.example)"
     assert body["num"] == 3
     assert body["tbs"] == "qdr:d5"
     assert headers["X-API-KEY"] == "serper-key"

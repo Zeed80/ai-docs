@@ -118,6 +118,13 @@ _OPERATIONS = {
         False,
     ),
     "tool_catalog.search_positions": ("POST", "/api/catalogs/search", [], "read", False),
+    "tool_catalog.select_for_surface": (
+        "POST",
+        "/api/tool-catalog/select-for-surface",
+        [],
+        "read",
+        False,
+    ),
     "tool_catalog.pause_parsing": (
         "POST",
         "/api/catalogs/{document_id}/pause",
@@ -895,6 +902,13 @@ _OPERATIONS = {
         "/api/technology/process-plans/draft-from-document",
         [],
         "write",
+        False,
+    ),
+    "tech.analyze_drawing_document": (
+        "POST",
+        "/api/technology/process-plans/analyze-drawing-document",
+        [],
+        "read",
         False,
     ),
     "tech.generate_tp_from_drawing": (
