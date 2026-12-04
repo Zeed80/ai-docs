@@ -445,11 +445,22 @@ class AIRouter:
                     # does not own it right now is refused with the reason.
                     from app.ai import gpu_runtime
 
-                    gpu_runtime.check_call(
-                        model.provider.value,
-                        getattr(resolved, "base_url", None),
-                        model.provider_model,
+                    has_explicit_gpu = resolved is not None and "gpu_device" in (
+                        getattr(resolved, "extra", None) or {}
                     )
+                    if has_explicit_gpu:
+                        gpu_runtime.check_call(
+                            model.provider.value,
+                            getattr(resolved, "base_url", None),
+                            model.provider_model,
+                            device_id=resolved.gpu_device_id,
+                        )
+                    else:
+                        gpu_runtime.check_call(
+                            model.provider.value,
+                            getattr(resolved, "base_url", None),
+                            model.provider_model,
+                        )
             except (KeyError, ValueError, RuntimeError) as exc:
                 # RuntimeError сюда добавлен по живому разбору: «модель не
                 # обслуживается ни одним узлом» приходит именно им, и раньше
@@ -506,12 +517,16 @@ class AIRouter:
             logical_call_no = None
             if budget_context is not None:
                 # This check deliberately precedes server startup/client creation.
-                # The bound durable slice supports only the proven single-POST
-                # Ollama chat/structured paths used by the orchestrator.
+                # The bound durable slice supports proven single-POST chat/structured
+                # paths (local Ollama/Strata, and cloud single-POST when opted in).
+                extra_kwargs = (
+                    {"cloud_override": True} if getattr(routing, "cloud_override", False) else {}
+                )
                 logical_call_no = await budget_context.begin_airouter_call(
                     provider=model.provider.value,
                     task=request.task.value,
                     has_images=bool(request.images),
+                    **extra_kwargs,
                 )
             # Container-bound servers (vLLM/llama.cpp) are started on demand and
             # auto-stopped when idle; bring the target up before dispatching.
@@ -596,20 +611,55 @@ class AIRouter:
 
         try:
             from app.ai import telemetry
+            from app.observability import tracing
 
             usage = response.usage if response else None
+            latency_ms = int((_time.perf_counter() - started) * 1000)
+            trace_ctx = tracing.current_trace_context()
+            trace_id = trace_ctx.trace_id if trace_ctx is not None else None
+            in_tok = usage.input_tokens if usage else None
+            out_tok = usage.output_tokens if usage else None
+            cr_tok = usage.cache_read_input_tokens if usage else None
+            cw_tok = usage.cache_creation_input_tokens if usage else None
             telemetry.record_call(
                 task=request.task.value,
                 model=model.name,
                 provider=model.provider.value,
-                latency_ms=int((_time.perf_counter() - started) * 1000),
+                latency_ms=latency_ms,
                 ok=ok,
-                input_tokens=usage.input_tokens if usage else None,
-                output_tokens=usage.output_tokens if usage else None,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read_tokens=cr_tok,
+                cache_creation_tokens=cw_tok,
+                trace_id=trace_id,
                 error=error,
             )
-        except Exception:
-            pass
+            operation = "embeddings" if request.task == AITask.EMBEDDING else "chat"
+            tracing.record_genai_span(
+                operation=operation,
+                system=model.provider.value,
+                model=model.provider_model or model.name,
+                task=request.task.value,
+                latency_ms=latency_ms,
+                ok=ok,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read_tokens=cr_tok,
+                cache_creation_tokens=cw_tok,
+                error=error,
+            )
+            if ok and response and not model.local_only and usage is not None:
+                from app.ai.cloud_spend_guard import estimate_and_record_cloud_call_cost
+
+                estimate_and_record_cloud_call_cost(
+                    model.name,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_input_tokens,
+                    usage.cache_creation_input_tokens,
+                )
+        except Exception as exc:
+            logger.debug("ai_telemetry_record_failed", model=model.name, error=str(exc))
 
     def _enforce_policy(self, request: AIRequest, model: ModelCapability, resolved=None) -> None:
         if resolved is not None:
@@ -626,6 +676,10 @@ class AIRouter:
             raise AIConfidentialityPolicyError(
                 f"Cloud model {model.name} requires allow_cloud=True"
             )
+        if cloud_requested:
+            from app.ai.cloud_spend_guard import enforce_daily_cloud_spend_limit
+
+            enforce_daily_cloud_spend_limit()
         if is_local:
             # Soft GPU lock: while LoRA training holds the card, local
             # inference fails fast with a human-readable reason instead of
@@ -634,8 +688,15 @@ class AIRouter:
             try:
                 from app.ai import gpu_lock
 
-                if gpu_lock.is_locked():
-                    raise AIGpuBusyError(gpu_lock.LOCK_MESSAGE)
+                dev_id = getattr(resolved, "gpu_device_id", 0) if resolved is not None else 0
+                if dev_id is not None:
+                    locked = (
+                        gpu_lock.is_locked()
+                        if dev_id == 0
+                        else gpu_lock.is_locked(device_id=dev_id)
+                    )
+                    if locked:
+                        raise AIGpuBusyError(gpu_lock.LOCK_MESSAGE)
             except AIGpuBusyError:
                 raise
             except Exception:  # noqa: BLE001

@@ -302,6 +302,10 @@ def _install_vector_acl_capture(**_kwargs) -> None:
 
 
 # Flat module — not discovered by autodiscover_tasks(related_name="tasks").
+# OBS-01: propagate W3C traceparent + request_id across Celery task boundaries.
+import structlog  # noqa: E402
+from celery.signals import before_task_publish, task_postrun, task_prerun  # noqa: E402
+
 from app.tasks import agent_cron as _agent_cron  # noqa: F401
 from app.tasks import agent_outbox as _agent_outbox  # noqa: F401
 from app.tasks import approval_escalation as _approval_escalation  # noqa: F401
@@ -326,3 +330,61 @@ from app.tasks import saved_query_alerts as _saved_query_alerts  # noqa: F401
 from app.tasks import tp_generation as _tp_generation  # noqa: F401
 from app.tasks import vector_acl as _vector_acl  # noqa: F401
 from app.tasks import work_orders as _work_orders  # noqa: F401
+
+
+@before_task_publish.connect
+def _propagate_trace_on_publish(headers: dict | None = None, **_kwargs) -> None:
+    if headers is None:
+        return
+    from app.observability.tracing import current_traceparent
+
+    tp = current_traceparent()
+    if tp and "traceparent" not in headers:
+        headers["traceparent"] = tp
+    req_id = structlog.contextvars.get_contextvars().get("request_id")
+    if req_id and "x_request_id" not in headers:
+        headers["x_request_id"] = str(req_id)
+
+
+@task_prerun.connect
+def _restore_trace_on_prerun(task=None, **_kwargs) -> None:
+    from app.observability.tracing import (
+        bind_trace_context,
+        current_trace_context,
+        parse_traceparent,
+    )
+
+    req = getattr(task, "request", None)
+    headers = getattr(req, "headers", None) or {}
+    tp_raw = headers.get("traceparent") or getattr(req, "traceparent", None)
+    req_id = headers.get("x_request_id") or getattr(req, "x_request_id", None)
+    previous_trace = current_trace_context()
+    # Snapshot the caller's context: in eager mode (tests, inline apply) the task
+    # runs inside an HTTP request, whose request_id/trace must survive postrun.
+    if req is not None:
+        try:
+            req._aiw_prev_log_ctx = dict(structlog.contextvars.get_contextvars())
+            req._aiw_prev_trace = previous_trace
+        except Exception:  # noqa: BLE001 — read-only request objects: degrade to clear
+            pass
+    parent = parse_traceparent(tp_raw) or previous_trace
+    ctx = bind_trace_context(parent, child=True) if parent is not None else bind_trace_context()
+    bind_vars: dict[str, str] = {"trace_id": ctx.trace_id, "span_id": ctx.span_id}
+    if req_id:
+        bind_vars["request_id"] = str(req_id)
+    structlog.contextvars.bind_contextvars(**bind_vars)
+
+
+@task_postrun.connect
+def _clear_trace_on_postrun(task=None, **_kwargs) -> None:
+    from app.observability.tracing import bind_trace_context, clear_trace_context
+
+    req = getattr(task, "request", None)
+    prev_log_ctx = getattr(req, "_aiw_prev_log_ctx", None) or {}
+    prev_trace = getattr(req, "_aiw_prev_trace", None)
+    clear_trace_context()
+    structlog.contextvars.clear_contextvars()
+    if prev_log_ctx:
+        structlog.contextvars.bind_contextvars(**prev_log_ctx)
+    if prev_trace is not None:
+        bind_trace_context(prev_trace)

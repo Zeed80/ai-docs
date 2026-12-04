@@ -25,6 +25,7 @@ OWNER_KEY = "gpu_runtime:owner"
 OLLAMA = "ollama"
 STRATA = "strata"
 OWNERS = (OLLAMA, STRATA)
+_AUTO: object = object()
 # The model Strata serves (its family's served name, e.g. "qwen3.6-35b-a3b").
 # Strata answers to ANY model name, so a slot left on another Strata family
 # would silently get this one; the guard refuses it with the reason instead.
@@ -38,14 +39,20 @@ class GpuRuntimeUnavailable(RuntimeError):
     """The call targets the runtime that does not own the GPU right now."""
 
 
-def current_owner() -> str | None:
+def _owner_key(device_id: int = 0) -> str:
+    if device_id < 0:
+        raise ValueError(f"Invalid GPU device_id: {device_id}")
+    return OWNER_KEY if device_id == 0 else f"{OWNER_KEY}:gpu{device_id}"
+
+
+def current_owner(device_id: int = 0) -> str | None:
     """``"ollama"`` / ``"strata"``; ``"ollama"`` when never switched; None if unreadable."""
     try:
         from app.utils.redis_client import get_sync_redis
 
-        raw = get_sync_redis().get(OWNER_KEY)
+        raw = get_sync_redis().get(_owner_key(device_id))
     except Exception as exc:  # noqa: BLE001 — unknown, not a decision
-        logger.warning("gpu_runtime_owner_unreadable", error=str(exc)[:200])
+        logger.warning("gpu_runtime_owner_unreadable", device_id=device_id, error=str(exc)[:200])
         return None
     if raw is None:
         return OLLAMA
@@ -53,13 +60,13 @@ def current_owner() -> str | None:
     return value if value in OWNERS else OLLAMA
 
 
-def set_owner(owner: str) -> None:
+def set_owner(owner: str, device_id: int = 0) -> None:
     if owner not in OWNERS:
         raise ValueError(f"unknown GPU runtime: {owner}")
     from app.utils.redis_client import get_sync_redis
 
-    get_sync_redis().set(OWNER_KEY, owner)
-    logger.info("gpu_runtime_owner_set", owner=owner)
+    get_sync_redis().set(_owner_key(device_id), owner)
+    logger.info("gpu_runtime_owner_set", owner=owner, device_id=device_id)
 
 
 def strata_model() -> str | None:
@@ -125,7 +132,30 @@ def is_gpu_ollama(base_url: str | None) -> bool:
     return _norm(base_url) == _norm(default)
 
 
-def check_call(provider: str, base_url: str | None = None, model: str | None = None) -> None:
+def _resolve_ollama_device_from_registry(base_url: str | None) -> tuple[bool, int | None]:
+    """Return ``(explicit, device_id)`` when ``base_url`` has ``extra['gpu_device']``."""
+    if not base_url:
+        return False, None
+    try:
+        from app.ai.provider_registry import list_instances
+        from app.ai.schemas import ProviderKind
+
+        target = _norm(base_url)
+        for inst in list_instances(ProviderKind.OLLAMA):
+            if _norm(inst.base_url) == target and "gpu_device" in (inst.extra or {}):
+                return True, inst.gpu_device_id
+    except Exception:  # noqa: BLE001
+        pass
+    return False, None
+
+
+def check_call(
+    provider: str,
+    base_url: str | None = None,
+    model: str | None = None,
+    *,
+    device_id: int | None = _AUTO,  # type: ignore[assignment]
+) -> None:
     """Raise ``GpuRuntimeUnavailable`` if ``provider`` may not be called now.
 
     ``model`` (Strata only): the provider model the call asks for — refused
@@ -133,7 +163,28 @@ def check_call(provider: str, base_url: str | None = None, model: str | None = N
     """
     if provider not in (OLLAMA, STRATA):
         return
-    owner = current_owner()
+    if device_id is None:
+        return
+
+    eff_device: int | None
+    if device_id is _AUTO:
+        if provider == OLLAMA:
+            explicit, resolved_dev = _resolve_ollama_device_from_registry(base_url)
+            if explicit:
+                eff_device = resolved_dev
+            elif is_gpu_ollama(base_url):
+                eff_device = 0
+            else:
+                return
+        else:
+            eff_device = 0
+    else:
+        eff_device = int(device_id)
+
+    if eff_device is None:
+        return
+
+    owner = current_owner() if eff_device == 0 else current_owner(device_id=eff_device)
     if owner is None:
         return
     if provider == STRATA and owner != STRATA:
@@ -141,7 +192,7 @@ def check_call(provider: str, base_url: str | None = None, model: str | None = N
             "Strata выключена: видеокарта отдана Ollama. Включите Strata в «Модели → "
             "Провайдеры» или назначьте слот на модель Ollama."
         )
-    if provider == OLLAMA and owner == STRATA and is_gpu_ollama(base_url):
+    if provider == OLLAMA and owner == STRATA:
         raise GpuRuntimeUnavailable(
             "Видеокарта отдана Strata: модели Ollama на GPU сейчас не запускаются. "
             "Назначьте слот на Strata или переключите видеокарту обратно на Ollama "

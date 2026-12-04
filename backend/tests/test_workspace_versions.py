@@ -89,9 +89,9 @@ def test_the_postgres_path_keeps_versions_and_refuses_a_stale_writer(monkeypatch
     from sqlalchemy import create_engine, text
 
     from app.ai.actor_context import set_acting_user
-    from app.config import settings
+    from app.config import settings, to_sync_db_url
 
-    url = test_engine.url.render_as_string(hide_password=False).replace("+asyncpg", "+psycopg2")
+    url = to_sync_db_url(test_engine.url.render_as_string(hide_password=False))
     engine = create_engine(url)
     monkeypatch.setattr(settings, "app_env", "development")
     monkeypatch.setattr(ws, "_engine", lambda: engine)

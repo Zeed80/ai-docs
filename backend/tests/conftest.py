@@ -45,12 +45,14 @@ os.environ["REDIS_URL"] = _TEST_REDIS_URL or "redis://127.0.0.1:1/0"
 
 # ── DB URL resolution ──────────────────────────────────────────────────────────
 
+from app.config import to_async_db_url
+
 
 def _resolve_db_url() -> tuple[str, str]:
     """Return (async_url, display_label) for the test database."""
     # 1. Explicit env var
     if url := os.environ.get("TEST_DATABASE_URL"):
-        return url.replace("postgresql://", "postgresql+asyncpg://", 1), "env:TEST_DATABASE_URL"
+        return to_async_db_url(url), "env:TEST_DATABASE_URL"
 
     # 2. Running stack — try POSTGRES_HOST env (container) then localhost (host)
     pg_host = os.environ.get("POSTGRES_HOST", "localhost")
@@ -138,9 +140,7 @@ async def test_engine(_pg_container):
     """One engine for the whole test session; schema created once."""
     if _DB_URL == "__testcontainers__":
         raw = _pg_container.get_connection_url()
-        url = raw.replace("psycopg2", "asyncpg", 1)
-        if "asyncpg" not in url:
-            url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
+        url = to_async_db_url(raw)
     else:
         url = _DB_URL
 

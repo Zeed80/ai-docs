@@ -121,6 +121,51 @@ class ResolvedProvider:
     name: str = ""
     extra: dict = field(default_factory=dict)
 
+    @property
+    def gpu_device_id(self) -> int | None:
+        """Return target GPU index for local nodes, or ``None`` for cloud/CPU nodes."""
+        if not self.is_local:
+            return None
+        raw = (self.extra or {}).get("gpu_device")
+        if raw is None:
+            return 0
+        if isinstance(raw, bool):
+            raise ValueError(f"Invalid gpu_device value: {raw!r}")
+        if isinstance(raw, str):
+            norm = raw.strip().lower()
+            if norm in ("cpu", "none", "-1"):
+                return None
+            if norm == "":
+                return 0
+            val = int(norm)
+        else:
+            val = int(raw)
+            if val == -1:
+                return None
+        if val < 0:
+            raise ValueError(f"Invalid gpu_device value: {val}")
+        return val
+
+
+def _norm_provider_url(url: str | None) -> str:
+    return (url or "").strip().lower().rstrip("/").removesuffix("/v1").rstrip("/")
+
+
+def resolve_gpu_device_for_url(kind: ProviderKind | str, base_url: str | None) -> int | None:
+    """Resolve the GPU device index for a provider kind/URL, or ``None`` for CPU/cloud."""
+    pk = ProviderKind(kind)
+    if pk not in _LOCAL_KINDS:
+        return None
+    target = _norm_provider_url(base_url)
+    instances = list_instances(pk)
+    if target:
+        for inst in instances:
+            if _norm_provider_url(inst.base_url) == target:
+                return inst.gpu_device_id
+    elif instances:
+        return instances[0].gpu_device_id
+    return 0 if pk in _LOCAL_KINDS else None
+
 
 # ── Redis cache ─────────────────────────────────────────────────────────────
 

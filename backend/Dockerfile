@@ -1,5 +1,5 @@
 # ── Stage 1: Build libredwg (dwg2dxf binary) ─────────────────────────────────
-FROM python:3.11-slim AS libredwg-builder
+FROM python:3.12-slim AS libredwg-builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential autoconf automake libtool pkg-config \
@@ -25,7 +25,14 @@ RUN curl -fsSL \
     && rm -rf /tmp/libredwg*
 
 # ── Stage 2: Runtime image ────────────────────────────────────────────────────
-FROM python:3.11-slim
+FROM python:3.12-slim
+
+COPY --from=ghcr.io/astral-sh/uv:0.10.0 /uv /uvx /bin/
+
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PROJECT_ENVIRONMENT=/opt/venv \
+    PATH="/opt/venv/bin:$PATH"
 
 WORKDIR /app
 
@@ -43,14 +50,12 @@ COPY --from=libredwg-builder /opt/libredwg/bin/dxf2dwg /usr/local/bin/dxf2dwg
 COPY --from=libredwg-builder /opt/libredwg/lib/libredwg.so* /usr/local/lib/
 RUN ldconfig
 
-COPY pyproject.toml constraints.txt ./
-# SQLAlchemy 2.1 (freshly released, pulled by an unpinned build) resolves the
-# plain "postgresql://" URL to the psycopg3 dialect, while the project ships
-# psycopg2-binary: every container died in alembic with "No module named
-# psycopg". Stay on the 2.0 series the config targets.
-RUN pip install --no-cache-dir --constraint constraints.txt .
-
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-install-project
 COPY . .
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-editable
 
 RUN groupadd --gid 10001 appuser \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser \

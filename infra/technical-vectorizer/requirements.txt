@@ -1,4 +1,4 @@
-numpy==1.21.6
+numpy>=1.26,<2
 cairocffi
 css_parser
 svgpathtools
@@ -14,7 +14,8 @@ hydra-core
 omegaconf
 einops
 fvcore
-fastapi
-uvicorn[standard]
-python-multipart
+fastapi>=0.115,<1
+uvicorn[standard]>=0.34
+pydantic>=2.7,<3
+python-multipart>=0.0.18
 opencv-python-headless

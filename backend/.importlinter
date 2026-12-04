@@ -1,0 +1,48 @@
+[importlinter]
+root_package = app
+# ARCH-04 ratchet: forbid new upward imports; known debt is listed explicitly
+# below and must only shrink. Run: cd backend && lint-imports
+include_external_packages = False
+
+[importlinter:contract:domain-not-api]
+name = Domain layer must not import HTTP API or app entrypoint
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    app.domain
+forbidden_modules =
+    app.api
+    app.main
+ignore_imports =
+    # Known debt (ARCH-04): move these DTOs/services out of app.api.
+    app.domain.action_receipts -> app.api.warehouse
+    app.domain.telegram_approvals -> app.api.approvals
+    app.domain.idle_reflection -> app.api.web_search
+    app.domain.delegations -> app.main
+
+[importlinter:contract:db-is-leaf]
+name = DB layer must not import API, AI, tasks or domain
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    app.db
+forbidden_modules =
+    app.api
+    app.main
+    app.ai
+    app.tasks
+    app.domain
+
+[importlinter:contract:observability-is-leaf]
+name = Observability must stay a leaf utility
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    app.observability
+forbidden_modules =
+    app.api
+    app.main
+    app.ai
+    app.tasks
+    app.domain
+    app.db

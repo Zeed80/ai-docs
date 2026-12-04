@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """FastAPI inference server wrapping the vendored Deep Vectorization of
 Technical Drawings line-primitive model (Egiazarian et al., ECCV 2020,
 MPL-2.0, github.com/Vahe1994/Deep-Vectorization-of-Technical-Drawings —
@@ -37,10 +36,17 @@ import pathlib
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from itertools import product
-from typing import List
+from typing import Annotated
 
 import numpy as np
+
+# Restore NumPy <1.24 scalar aliases referenced inside unmodified vendor/ modules.
+for _np_alias, _np_target in (("bool", np.bool_), ("int", int), ("float", float), ("object", object)):
+    if not hasattr(np, _np_alias):
+        setattr(np, _np_alias, _np_target)
+
 import torch
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from PIL import Image
@@ -48,10 +54,10 @@ from pydantic import BaseModel
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent / "vendor"))
 
-from vectorization import load_model  # noqa: E402
-from util_files.patchify import patchify  # noqa: E402
-from merging.utils.merging_functions import assemble_vector_patches_lines  # noqa: E402
-from util_files.geometric import liang_barsky_screen  # noqa: E402
+from merging.utils.merging_functions import assemble_vector_patches_lines
+from util_files.geometric import liang_barsky_screen
+from util_files.patchify import patchify
+from vectorization import load_model
 
 app = FastAPI(title="technical-vectorizer")
 logger = logging.getLogger("technical_vectorizer")
@@ -59,11 +65,10 @@ logger = logging.getLogger("technical_vectorizer")
 _MODEL = None
 _MODEL_LOCK = threading.Lock()
 _LAST_USED = 0.0
-# Модель нужна только в момент оцифровки чертежа, а держалась в видеопамяти с
-# запуска контейнера и не выгружалась никогда: 1.4 ГБ занято сутками при
-# последней векторизации позавчера. Приём тот же, что уже применён в соседнем
-# сайдкаре infra/vl-embedding: ленивая загрузка + выгрузка по простою.
-# 0 отключает выгрузку (например когда идёт пакетная оцифровка).
+# The model is only needed while digitizing a drawing; keeping it pinned in
+# VRAM from container startup occupied ~1.4 GB indefinitely. Use lazy loading
+# and idle unloading (same pattern as infra/vl-embedding); 0 disables unload
+# (for example during batch digitization).
 _IDLE_UNLOAD = float(os.environ.get("TECHNICAL_VECTORIZER_IDLE_UNLOAD", "600"))
 _DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 _CHECKPOINT = pathlib.Path(os.environ.get("TECHNICAL_VECTORIZER_CHECKPOINT", "/models/model_lines.weights"))
@@ -87,7 +92,7 @@ class SegmentOut(BaseModel):
 
 
 class VectorizeResponse(BaseModel):
-    segments: List[SegmentOut]
+    segments: list[SegmentOut]
     checkpoint_loaded: bool
 
 
@@ -104,11 +109,10 @@ def _serialize_state_dict(checkpoint: dict) -> dict:
     return checkpoint
 
 
-# Последний отказ загрузки на GPU. «CUDA error: all CUDA-capable devices are
-# busy or unavailable» при свободной карте — сломанный CUDA-контекст процесса:
-# сам он не восстанавливается (2026-09-19: три дня каждая векторизация — 500,
-# а /health отвечал ok, потому что модель не грузит). Нехватка памяти — другое
-# дело: карту держит соседний сервис, и она освободится сама.
+# Last GPU load failure. "CUDA error: all CUDA-capable devices are busy or
+# unavailable" while a GPU is free indicates a broken process CUDA context that
+# cannot self-recover. Out-of-memory / contention happens when a sibling
+# service holds the GPU and can fall back to CPU or retry once freed.
 _LOAD_ERROR: dict | None = None
 _BROKEN_CONTEXT = ("busy or unavailable", "unknown error", "initialization error")
 
@@ -119,33 +123,54 @@ def _note_load_failure(exc: BaseException) -> None:
     broken = any(marker in text for marker in _BROKEN_CONTEXT)
     _LOAD_ERROR = {"error": text[:300], "at": time.time(), "broken_context": broken}
     if broken:
-        # Процесс завершается: Docker (restart: unless-stopped) поднимет его с
-        # новым контекстом. Отложенно — чтобы текущий запрос успел получить 500.
-        logger.error("technical_vectorizer_cuda_context_broken — перезапуск процесса")
+        # Exit after returning 500 so Docker (restart: unless-stopped) restarts
+        # the container with a fresh CUDA context.
+        logger.error("technical_vectorizer_cuda_context_broken — restarting process")
         threading.Timer(1.0, lambda: os._exit(3)).start()
 
 
+def _load_checkpoint_file(checkpoint_path: pathlib.Path) -> dict:
+    """Load a serialized checkpoint on CPU across PyTorch <2.6 and 2.6+."""
+    try:
+        return torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    except TypeError:
+        return torch.load(checkpoint_path, map_location="cpu")
+
+
 def _load_model():
-    """Загрузить модель по требованию. Под замком: обработчики FastAPI без
-    async выполняются в пуле потоков, и две одновременные векторизации иначе
-    загрузили бы веса дважды."""
+    """Load the model on demand under lock so concurrent FastAPI thread-pool
+    requests do not load weights twice."""
     global _MODEL, _LAST_USED, _LOAD_ERROR
     with _MODEL_LOCK:
         _LAST_USED = time.time()
         if _MODEL is not None:
             return _MODEL
         started = time.time()
+        load_error_warning: dict | None = None
+        accelerator_err = getattr(torch, "AcceleratorError", RuntimeError)
         try:
             model = load_model(_SPEC).to(_DEVICE)
-        except RuntimeError as exc:
-            _note_load_failure(exc)
-            raise
+        except (RuntimeError, accelerator_err) as exc:
+            err_lower = str(exc).lower()
+            cpu_fallback = os.environ.get("TECHNICAL_VECTORIZER_CPU_FALLBACK", "1") == "1"
+            recoverable = "out of memory" in err_lower or "busy or unavailable" in err_lower
+            if cpu_fallback and recoverable:
+                load_error_warning = {
+                    "error": str(exc)[:300],
+                    "at": time.time(),
+                    "broken_context": False,
+                    "fallback_cpu": True,
+                }
+                logger.warning("technical_vectorizer_gpu_fallback_to_cpu error=%s", str(exc)[:300])
+                model = load_model(_SPEC).to(torch.device("cpu"))
+            else:
+                _note_load_failure(exc)
+                raise
         if _CHECKPOINT.exists():
-            # map_location="cpu", а не на устройство: load_state_dict копирует
-            # веса в уже размещённые на GPU параметры, поэтому загрузка прямо
-            # в видеопамять создавала вторую копию весов на время загрузки —
-            # лишний пик и фрагментация без единой выгоды.
-            checkpoint = _serialize_state_dict(torch.load(_CHECKPOINT, map_location="cpu"))
+            # Load onto CPU first because load_state_dict copies into the
+            # target device parameters; loading straight onto CUDA would create
+            # a second temporary copy in VRAM.
+            checkpoint = _serialize_state_dict(_load_checkpoint_file(_CHECKPOINT))
             model.load_state_dict(checkpoint["model_state_dict"])
             app.state.checkpoint_loaded = True
         else:
@@ -153,10 +178,12 @@ def _load_model():
             logger.warning("technical_vectorizer_checkpoint_missing", extra={"path": str(_CHECKPOINT)})
         model.eval()
         _MODEL = model
-        _LOAD_ERROR = None
+        _LOAD_ERROR = load_error_warning
+        first_param = next(model.parameters(), None)
+        loaded_device = first_param.device if first_param is not None else _DEVICE
         logger.info(
             "technical_vectorizer_loaded seconds=%.1f device=%s",
-            time.time() - started, _DEVICE,
+            time.time() - started, loaded_device,
         )
         return model
 
@@ -167,9 +194,8 @@ def _unload_model() -> None:
         if _MODEL is None:
             return
         _MODEL = None
-        # gc до empty_cache: nn.Module держит ссылочные циклы, и без сборки
-        # тензоры остаются живыми — кэш аллокатора освобождать нечего, и
-        # «выгрузка» освобождает заметно меньше, чем занимала загрузка.
+        # Run gc before empty_cache: nn.Module holds reference cycles, and
+        # tensors remain alive until collected.
         gc.collect()
         if _DEVICE.type == "cuda":
             torch.cuda.empty_cache()
@@ -178,17 +204,14 @@ def _unload_model() -> None:
 
 
 def _idle_watch() -> None:
-    # Тик заметно короче окна простоя: при окне 35 с и тике 30 с выгрузка
-    # ждала бы до двух тиков, и «не сработало» выглядело бы точно так же, как
-    # «сломано». Проверять чаще ничего не стоит — это спящий поток.
+    # Poll faster than the idle window so short timeouts fire promptly.
     while True:
         time.sleep(5)
         try:
             if _MODEL is not None and _IDLE_UNLOAD > 0 and time.time() - _LAST_USED > _IDLE_UNLOAD:
                 _unload_model()
         except Exception:
-            # Умерший сторож означал бы, что память держится вечно и никто об
-            # этом не узнает: логируем и продолжаем, а не выходим из цикла.
+            # Keep the idle watcher alive rather than silently leaking VRAM.
             logger.exception("technical_vectorizer_idle_watch_failed")
 
 
@@ -198,12 +221,11 @@ _IDLE_THREAD.start()
 
 @app.get("/health")
 def health() -> dict:
-    """Liveness only — намеренно НЕ загружает модель.
+    """Liveness only — intentionally does NOT load the model.
 
-    Healthcheck ходит каждые 30 с; загрузка весов здесь держала бы 1.4 ГБ
-    видеопамяти вечно и сводила бы выгрузку по простою на нет. Готовность
-    развёртывания проверяется наличием файла чекпоинта, а не тем, лежит ли он
-    сейчас в памяти.
+    Healthchecks run every 30s; loading weights here would pin ~1.4 GB of VRAM
+    forever and defeat idle unloading. Deployment readiness is checked via
+    checkpoint file presence.
     """
     if not _CHECKPOINT.exists():
         raise HTTPException(503, f"model checkpoint missing: {_CHECKPOINT}")
@@ -217,10 +239,9 @@ def health() -> dict:
         "loaded": _MODEL is not None,
         "idle_unload_seconds": _IDLE_UNLOAD,
         "idle_seconds": round(time.time() - _LAST_USED, 1) if _LAST_USED else None,
-        # Без этого «модель висит» и «сторож умер» неотличимы снаружи.
+        # Expose watcher health so a hung model and a dead thread are distinguishable.
         "idle_watcher_alive": _IDLE_THREAD.is_alive(),
-        # Последний отказ загрузки (нехватка видеопамяти и т. п.) — видно
-        # снаружи, а не только в журнале.
+        # Surface the most recent load failure (e.g. VRAM OOM / CPU fallback).
         "last_load_error": _LOAD_ERROR,
     }
 
@@ -255,23 +276,26 @@ def _clip_to_box(y_pred, box_size=(64, 64)):
     bbox = (0, 0, width, height)
     point1, point2 = y_pred[:2], y_pred[2:4]
     try:
-        clipped1, clipped2, is_drawn = liang_barsky_screen(point1, point2, bbox)
+        clipped1, clipped2, _is_drawn = liang_barsky_screen(point1, point2, bbox)
     except Exception:  # noqa: BLE001 — degenerate line, drop it
         return np.asarray([np.nan] * len(y_pred))
     if clipped1 and clipped2:
-        return np.asarray([clipped1, clipped2, y_pred[4:]]).ravel()
+        return np.concatenate([
+            np.asarray(clipped1, dtype=np.float64),
+            np.asarray(clipped2, dtype=np.float64),
+            np.asarray(y_pred[4:], dtype=np.float64),
+        ])
     return np.asarray([np.nan] * len(y_pred))
 
 
 @app.post("/vectorize", response_model=VectorizeResponse)
-async def vectorize(file: UploadFile = File(...)) -> VectorizeResponse:
+async def vectorize(file: Annotated[UploadFile, File(...)]) -> VectorizeResponse:
     content = await file.read()
     try:
         img = Image.open(io.BytesIO(content)).convert("L")
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise HTTPException(400, f"invalid image: {exc}") from exc
 
-    w0, h0 = img.size
     arr = np.asarray(img)
     pad_h = (32 - arr.shape[0] % 32) % 32
     pad_w = (32 - arr.shape[1] % 32) % 32
@@ -285,11 +309,22 @@ async def vectorize(file: UploadFile = File(...)) -> VectorizeResponse:
     try:
         patches_rgb, offsets = _split_to_patches(padded, _PATCH_SIZE)
         patch_images = _preprocess_patches(patches_rgb)
+        first_param = next(model.parameters(), None)
+        run_device = first_param.device if first_param is not None else _DEVICE
+        use_fp16 = (
+            run_device.type == "cuda"
+            and os.environ.get("TECHNICAL_VECTORIZER_FP16", "1") == "1"
+        )
         outputs = []
         for start in range(0, patch_images.shape[0], 400):
             end = min(start + 400, patch_images.shape[0])
-            with torch.no_grad():
-                out = model(patch_images[start:end].to(_DEVICE).float(), _MODEL_OUTPUT_COUNT)
+            batch = patch_images[start:end].to(run_device).float()
+            with torch.no_grad(), (
+                torch.autocast(device_type="cuda", dtype=torch.float16)
+                if use_fp16
+                else nullcontext()
+            ):
+                out = model(batch, _MODEL_OUTPUT_COUNT)
                 outputs.append(out.detach().cpu().numpy())
         patches_vector = np.concatenate(outputs, axis=0) * _PATCH_SIZE
 
@@ -299,7 +334,7 @@ async def vectorize(file: UploadFile = File(...)) -> VectorizeResponse:
         primitives = primitives[~np.isnan(primitives).any(axis=1)]
         primitives = primitives[primitives[:, 4] > _MIN_CONFIDENCE]
         primitives = primitives[primitives[:, 5] > _MIN_WIDTH]
-    except Exception as exc:  # noqa: BLE001 — any model failure must be a clear, loggable 500
+    except Exception as exc:  # any model failure must be a clear, loggable 500
         logger.exception("technical_vectorizer_inference_failed")
         raise HTTPException(500, f"model inference failed: {exc}") from exc
 

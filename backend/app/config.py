@@ -1,4 +1,39 @@
+import functools
+import importlib.util
+
 from pydantic_settings import BaseSettings
+
+_PG_SCHEMES = (
+    "postgresql+asyncpg://",
+    "postgresql+psycopg2://",
+    "postgresql+psycopg://",
+    "postgresql://",
+)
+
+
+@functools.lru_cache(maxsize=1)
+def sync_pg_scheme() -> str:
+    """Return SQLAlchemy sync PostgreSQL scheme, preferring psycopg v3 with psycopg2 fallback."""
+    if importlib.util.find_spec("psycopg") is not None:
+        return "postgresql+psycopg"
+    return "postgresql+psycopg2"
+
+
+def _normalize_pg_scheme(url: str, target_scheme: str) -> str:
+    for prefix in _PG_SCHEMES:
+        if url.startswith(prefix):
+            return f"{target_scheme}://{url[len(prefix) :]}"
+    return url
+
+
+def to_sync_db_url(url: str) -> str:
+    """Normalize a PostgreSQL URL to the active synchronous SQLAlchemy driver scheme."""
+    return _normalize_pg_scheme(url, sync_pg_scheme())
+
+
+def to_async_db_url(url: str) -> str:
+    """Normalize a PostgreSQL URL to the asyncpg SQLAlchemy driver scheme."""
+    return _normalize_pg_scheme(url, "postgresql+asyncpg")
 
 
 class Settings(BaseSettings):
@@ -36,7 +71,7 @@ class Settings(BaseSettings):
     @property
     def database_url_sync(self) -> str:
         return (
-            f"postgresql://{self.postgres_user}:{self.postgres_password}"
+            f"{sync_pg_scheme()}://{self.postgres_user}:{self.postgres_password}"
             f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
         )
 
@@ -196,6 +231,9 @@ class Settings(BaseSettings):
     # ComfyUI (image generation / editing — drawings studio). On-prem only.
     # Default targets the optional compose service; override: COMFYUI_URL=http://host:8188
     comfyui_url: str = "http://comfyui:8188"
+    # Плоский 2D-режим оцифровки схем и плоских чертежей (Unlimited-SVG в ComfyUI).
+    unlimited_svg_checkpoint: str = "unlimited_svg_bf16.safetensors"
+    unlimited_svg_timeout_s: float = 360.0
     # Оцифровка «по описанию»: грубый лист (основная линия тоньше, чем нужно
     # проверяльщикам) перед чтением увеличивается SeedVR2 в этом ComfyUI (план,
     # E17). Любой отказ — работа с исходником. CAD_AUTO_UPSCALE=false выключает.

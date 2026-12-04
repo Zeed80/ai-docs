@@ -44,50 +44,64 @@ def _value(run_id: str) -> bytes:
     return json.dumps({"run_id": run_id}).encode()
 
 
-def acquire(run_id: str) -> bool:
+def _lock_key(device_id: int = 0) -> str:
+    if device_id < 0:
+        raise ValueError(f"Invalid GPU device_id: {device_id}")
+    return GPU_LOCK_KEY if device_id == 0 else f"{GPU_LOCK_KEY}:gpu{device_id}"
+
+
+def acquire(run_id: str, device_id: int = 0) -> bool:
     """Try to take the lock. True = we own it (idempotent for the same
     run_id: re-acquiring our own lock refreshes it and succeeds)."""
     r = _redis()
-    if r.set(GPU_LOCK_KEY, _value(run_id), ex=GPU_LOCK_TTL_S, nx=True):
-        logger.info("gpu_lock_acquired", run_id=run_id)
+    key = _lock_key(device_id)
+    if r.set(key, _value(run_id), ex=GPU_LOCK_TTL_S, nx=True):
+        logger.info("gpu_lock_acquired", run_id=run_id, device_id=device_id)
         return True
-    holder_ = holder()
+    holder_ = holder() if device_id == 0 else holder(device_id=device_id)
     if holder_ and holder_.get("run_id") == run_id:
-        refresh(run_id)
+        if device_id == 0:
+            refresh(run_id)
+        else:
+            refresh(run_id, device_id=device_id)
         return True
-    logger.info("gpu_lock_busy", run_id=run_id, holder=holder_)
+    logger.info("gpu_lock_busy", run_id=run_id, device_id=device_id, holder=holder_)
     return False
 
 
-def refresh(run_id: str) -> bool:
+def refresh(run_id: str, device_id: int = 0) -> bool:
     """Extend the TTL — only if this run still holds the lock. GET+compare
     (not atomic, but the race window is harmless: a competing holder can only
     exist after a full TTL lapse, and the serialized lora queue means there
     is normally only one writer)."""
+    key = _lock_key(device_id)
     try:
-        if (holder() or {}).get("run_id") == run_id:
-            _redis().expire(GPU_LOCK_KEY, GPU_LOCK_TTL_S)
+        cur = holder() if device_id == 0 else holder(device_id=device_id)
+        if (cur or {}).get("run_id") == run_id:
+            _redis().expire(key, GPU_LOCK_TTL_S)
             return True
     except Exception:  # noqa: BLE001 — Redis hiccup; next refresh retries
         pass
     return False
 
 
-def release(run_id: str) -> None:
+def release(run_id: str, device_id: int = 0) -> None:
     """Drop the lock — only if this run holds it (a stale finisher must not
     release the lock a newer run now owns)."""
+    key = _lock_key(device_id)
     released = False
     try:
-        if (holder() or {}).get("run_id") == run_id:
-            _redis().delete(GPU_LOCK_KEY)
+        cur = holder() if device_id == 0 else holder(device_id=device_id)
+        if (cur or {}).get("run_id") == run_id:
+            _redis().delete(key)
             released = True
     except Exception:  # noqa: BLE001
         pass
-    logger.info("gpu_lock_released", run_id=run_id, released=released)
+    logger.info("gpu_lock_released", run_id=run_id, device_id=device_id, released=released)
 
 
-def holder() -> dict | None:
-    raw = _redis().get(GPU_LOCK_KEY)
+def holder(device_id: int = 0) -> dict | None:
+    raw = _redis().get(_lock_key(device_id))
     if not raw:
         return None
     try:
@@ -96,8 +110,9 @@ def holder() -> dict | None:
         return {"run_id": "unknown"}
 
 
-def is_locked() -> bool:
-    return holder() is not None
+def is_locked(device_id: int = 0) -> bool:
+    cur = holder() if device_id == 0 else holder(device_id=device_id)
+    return cur is not None
 
 
 def run_heartbeat_key(run_id: str) -> str:

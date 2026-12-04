@@ -35,57 +35,78 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         incoming = request.headers.get("X-Request-ID") or ""
         request_id = incoming if _REQUEST_ID.fullmatch(incoming) else str(uuid.uuid4())
 
+        from app.observability.tracing import (
+            bind_trace_context,
+            clear_trace_context,
+            format_traceparent,
+            parse_traceparent,
+        )
+
+        parent_trace = parse_traceparent(request.headers.get("traceparent"))
+        trace_ctx = bind_trace_context(parent_trace, child=parent_trace is not None)
+
         structlog.contextvars.clear_contextvars()
-        structlog.contextvars.bind_contextvars(request_id=request_id)
+        structlog.contextvars.bind_contextvars(
+            request_id=request_id,
+            trace_id=trace_ctx.trace_id,
+            span_id=trace_ctx.span_id,
+        )
 
         start = time.monotonic()
-        response: Response = await call_next(request)
-        duration_ms = int((time.monotonic() - start) * 1000)
+        try:
+            response: Response = await call_next(request)
+            duration_ms = int((time.monotonic() - start) * 1000)
 
-        response.headers["X-Request-ID"] = request_id
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        # SAMEORIGIN (not DENY) so the app can embed its own document/PDF
-        # download responses in the review iframe; cross-origin framing
-        # (clickjacking) is still blocked.
-        response.headers["X-Frame-Options"] = "SAMEORIGIN"
-        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+            response.headers["X-Request-ID"] = request_id
+            response.headers["traceparent"] = format_traceparent(trace_ctx)
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            # SAMEORIGIN (not DENY) so the app can embed its own document/PDF
+            # download responses in the review iframe; cross-origin framing
+            # (clickjacking) is still blocked.
+            response.headers["X-Frame-Options"] = "SAMEORIGIN"
+            response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+            response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
 
-        from app.config import settings
+            from app.config import settings
 
-        csp_exempt = any(request.url.path.startswith(p) for p in _CSP_EXEMPT_PATH_PREFIXES)
-        # Найдено при приёмке (Правило 0): middleware перезаписывал CSP, уже
-        # выставленный эндпоинтом, и более строгая политика выдачи вложений
-        # (`default-src 'none'; sandbox`) молча заменялась на общеприложенческую
-        # `script-src 'self'`. Ослаблять то, что эндпоинт ужесточил осознанно,
-        # нельзя: обратное — можно и нужно.
-        if (
-            settings.csp_enabled
-            and not csp_exempt
-            and "Content-Security-Policy" not in response.headers
-        ):
-            response.headers["Content-Security-Policy"] = (
-                "default-src 'self'; "
-                "script-src 'self'; "
-                "style-src 'self' 'unsafe-inline'; "
-                "img-src 'self' data: blob:; "
-                "connect-src 'self' ws: wss:; "
-                "frame-src 'self' blob:; "
-                # Chrome's built-in PDF viewer loads blob: PDFs via the object/
-                # plugin context — without object-src it falls back to
-                # default-src ('self') and the embedded PDF renders blank.
-                "object-src 'self' blob:; "
-                "frame-ancestors 'self';"
+            csp_exempt = any(request.url.path.startswith(p) for p in _CSP_EXEMPT_PATH_PREFIXES)
+            # Найдено при приёмке (Правило 0): middleware перезаписывал CSP, уже
+            # выставленный эндпоинтом, и более строгая политика выдачи вложений
+            # (`default-src 'none'; sandbox`) молча заменялась на общеприложенческую
+            # `script-src 'self'`. Ослаблять то, что эндпоинт ужесточил осознанно,
+            # нельзя: обратное — можно и нужно.
+            if (
+                settings.csp_enabled
+                and not csp_exempt
+                and "Content-Security-Policy" not in response.headers
+            ):
+                response.headers["Content-Security-Policy"] = (
+                    "default-src 'self'; "
+                    "script-src 'self'; "
+                    "style-src 'self' 'unsafe-inline'; "
+                    "img-src 'self' data: blob:; "
+                    "connect-src 'self' ws: wss:; "
+                    "frame-src 'self' blob:; "
+                    # Chrome's built-in PDF viewer loads blob: PDFs via the object/
+                    # plugin context — without object-src it falls back to
+                    # default-src ('self') and the embedded PDF renders blank.
+                    "object-src 'self' blob:; "
+                    "frame-ancestors 'self';"
+                )
+
+            if settings.app_env == "production":
+                response.headers["Strict-Transport-Security"] = (
+                    "max-age=31536000; includeSubDomains"
+                )
+
+            logger.info(
+                "http_request",
+                method=request.method,
+                path=request.url.path,
+                status=response.status_code,
+                duration_ms=duration_ms,
             )
-
-        if settings.app_env == "production":
-            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-
-        logger.info(
-            "http_request",
-            method=request.method,
-            path=request.url.path,
-            status=response.status_code,
-            duration_ms=duration_ms,
-        )
-        return response
+            return response
+        finally:
+            clear_trace_context()
+            structlog.contextvars.clear_contextvars()

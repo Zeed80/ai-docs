@@ -43,10 +43,22 @@ def record_call(
     ok: bool,
     input_tokens: int | None = None,
     output_tokens: int | None = None,
+    cache_read_tokens: int | None = None,
+    cache_creation_tokens: int | None = None,
+    trace_id: str | None = None,
     error: str | None = None,
 ) -> None:
     """Record one AI call attempt. Never raises."""
     field = f"{task}|{model}"
+    if trace_id is None:
+        try:
+            from app.observability.tracing import current_trace_context
+
+            ctx = current_trace_context()
+            if ctx is not None:
+                trace_id = ctx.trace_id
+        except Exception:  # noqa: BLE001
+            pass
     try:
         r = _redis()
         pipe = r.pipeline()
@@ -58,6 +70,10 @@ def record_call(
             pipe.hincrby(_AGG_KEY, f"{field}:tin", int(input_tokens))
         if output_tokens:
             pipe.hincrby(_AGG_KEY, f"{field}:tout", int(output_tokens))
+        if cache_read_tokens:
+            pipe.hincrby(_AGG_KEY, f"{field}:tcache_read", int(cache_read_tokens))
+        if cache_creation_tokens:
+            pipe.hincrby(_AGG_KEY, f"{field}:tcache_write", int(cache_creation_tokens))
         entry = {
             "ts": int(time.time()),
             "task": task,
@@ -65,6 +81,11 @@ def record_call(
             "provider": provider,
             "latency_ms": int(latency_ms),
             "ok": ok,
+            "trace_id": trace_id,
+            "cache_read_tokens": int(cache_read_tokens) if cache_read_tokens is not None else None,
+            "cache_creation_tokens": (
+                int(cache_creation_tokens) if cache_creation_tokens is not None else None
+            ),
             "error": (error or "")[:200] if error else None,
         }
         pipe.lpush(_RECENT_KEY, json.dumps(entry, ensure_ascii=False))

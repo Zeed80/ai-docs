@@ -16,14 +16,13 @@ import pytest
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
+from app.config import to_sync_db_url
 from app.db.models import Party
 
 
 @pytest.mark.asyncio
 async def test_upsert_party_concurrent_single_row(test_engine):
-    sync_url = test_engine.url.render_as_string(hide_password=False).replace(
-        "+asyncpg", "+psycopg2"
-    )
+    sync_url = to_sync_db_url(test_engine.url.render_as_string(hide_password=False))
     if not sync_url.startswith("postgresql"):
         pytest.skip("concurrency test requires PostgreSQL")
     try:

@@ -724,25 +724,35 @@ def refresh_state(kind: str, state: dict) -> dict:
 
 
 def persist_state_sync(instance_id: str, state: dict) -> None:
-    """Write the token state to Postgres from synchronous code (psycopg2)."""
-    import psycopg2
+    """Write the token state to Postgres from synchronous code (psycopg v3 or psycopg2)."""
+    import importlib.util
 
     from app.config import settings
 
-    conn = psycopg2.connect(
-        host=settings.postgres_host,
-        port=settings.postgres_port,
-        user=settings.postgres_user,
-        password=settings.postgres_password,
-        dbname=settings.postgres_db,
-        connect_timeout=10,
-    )
+    conn_kwargs = {
+        "host": settings.postgres_host,
+        "port": settings.postgres_port,
+        "user": settings.postgres_user,
+        "password": settings.postgres_password,
+        "dbname": settings.postgres_db,
+        "connect_timeout": 10,
+    }
+    if importlib.util.find_spec("psycopg") is not None:
+        import psycopg
+
+        conn = psycopg.connect(**conn_kwargs)
+    else:
+        import psycopg2
+
+        conn = psycopg2.connect(**conn_kwargs)
+
     try:
-        with conn, conn.cursor() as cur:
+        with conn.cursor() as cur:
             cur.execute(
                 "UPDATE provider_instances SET oauth_encrypted = %s, updated_at = now() WHERE id = %s",
                 (encode_state(state), instance_id),
             )
+        conn.commit()
     finally:
         conn.close()
 
