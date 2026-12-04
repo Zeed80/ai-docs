@@ -3873,6 +3873,148 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             )
             return {"assembly": assembly}
         domain_reader = _DOMAIN_READERS.get(digitization_type.normalized)
+        if vectorize_method == "flat_svg":
+            import asyncio as _asyncio
+
+            from app.ai.cad_flat import run_flat_svg_pipeline
+            from app.config import settings as _flat_settings
+            from app.services import cad_ir_store
+
+            await _record(
+                "flat_svg",
+                "started",
+                "Плоская 2D-векторизация листа через Unlimited-SVG (ComfyUI)",
+                {"checkpoint": _flat_settings.unlimited_svg_checkpoint},
+            )
+            try:
+                flat_result = await _asyncio.to_thread(
+                    run_flat_svg_pipeline,
+                    content,
+                    generation_id=generation_id,
+                    comfy_url=_flat_settings.comfyui_url,
+                    checkpoint=_flat_settings.unlimited_svg_checkpoint,
+                    timeout_s=_flat_settings.unlimited_svg_timeout_s,
+                )
+            except Exception as exc:  # noqa: BLE001 — fail explicitly without silent fallback
+                logger.exception("cad_flat_svg_failed", generation_id=generation_id)
+                return await _fail(f"Плоский режим (2D): {type(exc).__name__}: {str(exc)[:240]}")
+
+            raw_svg_path = f"image-gen/{owner_sub or 'shared'}/{generation_id}_unlimited_raw.svg"
+            upload_file(flat_result.raw_svg_bytes, raw_svg_path, "image/svg+xml")
+
+            import cv2 as _cv2
+            import numpy as _np
+
+            from app.ai.cad_flat.pipeline import _clean_sheet_for_svg
+
+            _dec = _cv2.imdecode(_np.frombuffer(content, dtype=_np.uint8), _cv2.IMREAD_COLOR)
+            _cleaned = (_clean_sheet_for_svg(_dec) if _dec is not None else content) or content
+
+            # Targeted VLM text pass: keeps exact Unlimited-SVG positions,
+            # merges split lines across tile seams, and transcribes major
+            # Cyrillic/GOST labels from clean crops via local VLM.
+            vlm_text_count = 0
+            text_source = "unlimited_svg"
+            try:
+                from app.ai.cad_flat.text_refine import refine_flat_texts_with_vlm
+
+                await _record(
+                    "flat_svg.text",
+                    "started",
+                    "Уточнение кириллических надписей и заголовков по вырезам (VLM)",
+                    {},
+                )
+                vlm_text_count = await refine_flat_texts_with_vlm(flat_result.ir, _cleaned)
+                if vlm_text_count > 0:
+                    text_source = "unlimited_svg+vlm_crops"
+                await _record(
+                    "flat_svg.text",
+                    "completed",
+                    f"Уточнено надписей через VLM: {vlm_text_count}",
+                    {"vlm_texts": vlm_text_count},
+                )
+            except Exception as exc:  # noqa: BLE001 — keep Unlimited-SVG text on VLM failure
+                logger.warning(
+                    "cad_flat_vlm_text_failed",
+                    generation_id=generation_id,
+                    error=str(exc)[:200],
+                )
+
+            # Pixel-accurate vertex snapping + recovery of small missed details
+            # (flanges, valves, weld dots) on uncovered non-text ink.
+            refine_stats: dict[str, int] = {}
+            try:
+                from app.ai.cad_flat.geometry_refine import refine_geometry_against_raster
+
+                _ref = refine_geometry_against_raster(flat_result.ir, _cleaned)
+                refine_stats = {
+                    "vertices_snapped": _ref.vertices_snapped,
+                    "added_segments": _ref.added_segments,
+                    "added_circles": _ref.added_circles,
+                }
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "cad_flat_geometry_refine_failed",
+                    generation_id=generation_id,
+                    error=str(exc)[:200],
+                )
+
+            flat_summary = {
+                **flat_result.summary_dict(),
+                "text_source": text_source,
+                "vlm_texts": vlm_text_count,
+                **refine_stats,
+            }
+
+            async with factory() as db:
+                gen = await db.get(ImageGeneration, gen_uuid)
+                if gen is None:
+                    return await _fail("Запись прогона не найдена")
+                gen.params = {
+                    **(gen.params or {}),
+                    "vectorize_method": "flat_svg",
+                    "flat_svg_report": flat_summary,
+                    "unlimited_raw_svg_path": raw_svg_path,
+                    "digitization_type": digitization_type.normalized,
+                    "cad_pipeline_manifest": pipeline_manifest,
+                    **(
+                        {"normalized_source_path": normalized_source_path}
+                        if normalized_source_path
+                        else {}
+                    ),
+                }
+                await cad_ir_store.save_revision(
+                    db,
+                    gen,
+                    flat_result.ir,
+                    origin="auto",
+                    created_by=owner_sub,
+                    keep_raster=None,
+                    thin_px=2,
+                    thick_px=4,
+                )
+                gen.status = ImageGenStatus.done
+                job = await studio_queue.job_for_generation(db, gen_uuid)
+                await studio_queue.mark_job_done(db, job)
+                await db.commit()
+
+            await _record(
+                "flat_svg",
+                "completed",
+                (
+                    f"Плоский 2D-чертёж собран: {flat_summary['entities_total']} сущностей, "
+                    f"покрытие {flat_summary['recall_4px'] * 100:.0f}% (дрейф {flat_summary['drift_med_px']} px), "
+                    f"зон к проверке: {len(flat_result.ir.unresolved_regions)}"
+                ),
+                flat_summary,
+            )
+            await _record(
+                "pipeline",
+                "completed",
+                "Плоская 2D-векторизация завершена — проверьте чертёж в редакторе",
+                {"terminal": True},
+            )
+            return {"flat_svg": True, **flat_summary}
         if vectorize_method == "views":
             try:
                 views_result = await _run_views_method(content, generation_id, owner_sub, _record)

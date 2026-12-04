@@ -5016,3 +5016,8 @@ class LoraTrainingRun(UUIDPrimaryKey, TimestampMixin, Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error: Mapped[str | None] = mapped_column(Text)
+
+
+from app.db.fk_indexes import ensure_foreign_key_indexes
+
+ensure_foreign_key_indexes(Base.metadata)

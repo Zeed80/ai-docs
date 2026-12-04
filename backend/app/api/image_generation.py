@@ -1971,7 +1971,11 @@ async def get_artifact(
             or params.get("cad_artifact_revision") != revision.revision
         ):
             raise HTTPException(409, "3D-артефакт не относится к текущей утверждённой ревизии.")
-    if kind in ("dxf", "dwg", "pdf") and gen.operation == "vectorize":
+    if (
+        kind in ("dxf", "dwg", "pdf")
+        and gen.operation == "vectorize"
+        and params.get("vectorize_method") != "flat_svg"
+    ):
         _revision, current_ir = await _load_current_ir(db, gen)
         if current_ir.scale is None or current_ir.scale_source is None:
             raise HTTPException(
@@ -2018,7 +2022,13 @@ async def get_artifact(
         await to_thread.run_sync(lambda: upload_file(dwg_data, path, _ARTIFACT_MEDIA_TYPES["dwg"]))
         gen.params = {**params, "dwg_path": path}
         await db.commit()
-        return Response(content=dwg_data, media_type=_ARTIFACT_MEDIA_TYPES["dwg"])
+        return Response(
+            content=dwg_data,
+            media_type=_ARTIFACT_MEDIA_TYPES["dwg"],
+            headers={
+                "Content-Disposition": f'attachment; filename="drawing-{generation_id.hex[:8]}.dwg"'
+            },
+        )
     if not path:
         raise HTTPException(404, "Артефакт не найден")
     data = download_file(path)
@@ -2026,7 +2036,11 @@ async def get_artifact(
 
     metrics.cad_export_total.labels(kind=kind, status="ok").inc()
     return Response(
-        content=data, media_type=_ARTIFACT_MEDIA_TYPES.get(kind, "application/octet-stream")
+        content=data,
+        media_type=_ARTIFACT_MEDIA_TYPES.get(kind, "application/octet-stream"),
+        headers={
+            "Content-Disposition": f'attachment; filename="drawing-{generation_id.hex[:8]}.{kind}"'
+        },
     )
 
 
