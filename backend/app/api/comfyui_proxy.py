@@ -166,7 +166,7 @@ def _inject_scaffolding(html: str) -> str:
     return new_html if n else tag + html
 
 
-@router.get(f"/{_BRIDGE_JS_PATH}")
+@router.get(f"/{_BRIDGE_JS_PATH}", include_in_schema=False)
 async def bridge_js(user: UserInfo = Depends(get_current_user)) -> Response:
     if not _can_access_proxy(user):
         raise HTTPException(403, "Недостаточно прав для ComfyUI")
@@ -177,7 +177,11 @@ async def bridge_js(user: UserInfo = Depends(get_current_user)) -> Response:
 # declaration order, and `/{path:path}` matches any suffix including
 # `__bridge.js` — without this ordering the catch-all would shadow it and
 # forward the request to ComfyUI instead of serving our own script.
-@router.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
+@router.api_route(
+    "/{path:path}",
+    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
+    include_in_schema=False,
+)
 async def proxy(
     path: str,
     request: Request,

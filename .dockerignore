@@ -8,3 +8,14 @@ mobile/dist
 *.jks
 *.keystore
 .git
+datasets
+cad-dataset-out
+cleanup_test_files
+test_vector_files
+backups
+test-results
+playwright-report
+docs
+*.db
+*.sqlite*
+eval_results_*.json

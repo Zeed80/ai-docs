@@ -109,9 +109,9 @@ async def test_local_session_rejected_when_epoch_bumped(fake_redis, no_user_chec
 @pytest.mark.asyncio
 async def test_local_session_rejected_when_jti_denylisted(fake_redis, no_user_checks):
     token = jwtmod.mint_local_session(sub="u-3", ttl_seconds=600, session_epoch=0)
-    from jose import jwt as _jose
+    import jwt as _pyjwt
 
-    jti = _jose.get_unverified_claims(token)["jti"]
+    jti = _pyjwt.decode(token, options={"verify_signature": False})["jti"]
     await jwtmod.revoke_session_jti(jti)
     with pytest.raises(Exception):
         await jwtmod._verify_token(token)

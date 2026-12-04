@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import secrets
 import time
 from datetime import UTC
 
+import jwt
 import structlog
 from fastapi import Cookie, Depends, HTTPException, status
 from starlette.requests import HTTPConnection
@@ -215,11 +217,6 @@ def mint_local_session(
     Pass the user's current epoch (see current_session_epoch) so a later bump
     invalidates this token.
     """
-    import secrets as _secrets
-    import time
-
-    from jose import jwt
-
     now = int(time.time())
     claims = {
         "sub": sub,
@@ -229,7 +226,7 @@ def mint_local_session(
         "groups": groups or [],
         "iss": _LOCAL_ISS,
         "token_use": _LOCAL_TOKEN_USE,
-        "jti": _secrets.token_urlsafe(12),
+        "jti": secrets.token_urlsafe(12),
         "epoch": session_epoch,
         "iat": now,
         "exp": now + ttl_seconds,
@@ -240,8 +237,6 @@ def mint_local_session(
 async def _verify_local_session(token: str) -> UserInfo:
     """Verify a backend-minted HS256 session token (see mint_local_session)."""
     try:
-        from jose import jwt
-
         claims = jwt.decode(
             token,
             _session_key(),
@@ -294,6 +289,33 @@ async def _verify_local_session(token: str) -> UserInfo:
         )
 
 
+def _decode_rs256_with_jwks(token: str, jwks: dict, header: dict) -> dict:
+    """Decode and verify an RS256 JWT against a JWKS dictionary."""
+    jwk_set = jwt.PyJWKSet.from_dict(jwks)
+    kid = header.get("kid")
+    if kid:
+        candidates = [k for k in jwk_set.keys if k.key_id == kid]
+    else:
+        candidates = [k for k in jwk_set.keys if k.key_type == "RSA"]
+    if not candidates:
+        raise jwt.InvalidTokenError("No matching JWK found")
+
+    last_err: jwt.PyJWTError | None = None
+    for jwk_key in candidates:
+        try:
+            return jwt.decode(
+                token,
+                jwk_key.key,
+                algorithms=["RS256"],
+                audience=settings.oauth_client_id or None,
+                options={"verify_aud": bool(settings.oauth_client_id)},
+            )
+        except jwt.PyJWTError as exc:
+            last_err = exc
+    assert last_err is not None
+    raise last_err
+
+
 async def _verify_token(token: str) -> UserInfo:
     """Verify JWT and extract claims.
 
@@ -301,24 +323,17 @@ async def _verify_token(token: str) -> UserInfo:
     path; everything else is verified as an Authentik RS256 token against JWKS.
     """
     try:
-        from jose import jwt
-
         try:
-            _alg = jwt.get_unverified_header(token).get("alg")
+            header = jwt.get_unverified_header(token)
+            _alg = header.get("alg")
         except Exception:
+            header = {}
             _alg = None
         if _alg == "HS256":
             return await _verify_local_session(token)
 
         jwks = await _get_jwks()
-
-        claims = jwt.decode(
-            token,
-            jwks,
-            algorithms=["RS256"],
-            audience=settings.oauth_client_id or None,
-            options={"verify_aud": bool(settings.oauth_client_id)},
-        )
+        claims = _decode_rs256_with_jwks(token, jwks, header)
 
         groups: list[str] = claims.get("groups", [])
         roles = _groups_to_roles(groups)

@@ -721,7 +721,7 @@ async def get_catalog_page_image(
     thumb_path = page_image_path(doc.storage_path, page_number, thumb=True)
     payload = png
     if size == "thumb":
-        payload = _thumbnail(png) or png
+        payload = (await asyncio.to_thread(_thumbnail, png)) or png
 
     try:
         await asyncio.to_thread(upload_file, png, full_path, "image/webp")
@@ -993,6 +993,7 @@ async def search_catalog(
                 catalog_document_id=(str(catalog_ids[0]) if len(catalog_ids) == 1 else None),
                 has_image=payload.has_image,
                 limit=200,
+                query_text=query_text,
             )
             vector_ids = [uuid.UUID(hit["entry_id"]) for hit in hits if hit.get("entry_id")]
     except Exception as exc:  # noqa: BLE001 — vector is one branch, not the search
@@ -1289,13 +1290,19 @@ async def find_similar_positions(
                 vector,
                 tool_type=tool_type,
                 limit=payload.limit * 4,
+                query_text=text,
             )
             if vector
             else []
         )
         if len(hits) < 3 and tool_type:
             # Too few of that kind — widen rather than answer "ничего нет".
-            hits = await asyncio.to_thread(search_tool_catalog, vector, limit=payload.limit * 4)
+            hits = await asyncio.to_thread(
+                search_tool_catalog,
+                vector,
+                limit=payload.limit * 4,
+                query_text=text,
+            )
             tool_type = None
     except Exception as exc:  # noqa: BLE001 — say why, do not pretend there are none
         raise HTTPException(
