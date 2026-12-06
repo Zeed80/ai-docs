@@ -24,7 +24,7 @@ import {
 import { tz } from "@/lib/user-time";
 
 const API = getApiBaseUrl();
-const MAX_UPLOAD_MB = 100;
+const MAX_UPLOAD_MB = 2048;
 const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
 
 type WorkspaceTab = "upload" | "registry" | "queue" | "graph" | "ntd";

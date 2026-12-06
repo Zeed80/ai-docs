@@ -26,12 +26,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import WorkArtifact, WorkOrder
 
-INPUT_MAX_FILES = 20
-INPUT_MAX_BYTES = 20 * 1024 * 1024
-OUTPUT_MAX_FILES = 20
-OUTPUT_MAX_BYTES = 50 * 1024 * 1024
+INPUT_MAX_FILES = 30
+INPUT_MAX_BYTES = 256 * 1024 * 1024
+OUTPUT_MAX_FILES = 30
+OUTPUT_MAX_BYTES = 256 * 1024 * 1024
 RESERVED_NAMES = frozenset({"main.py"})
-_SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+_SAFE_NAME = re.compile(r"^[A-Za-zА-Яа-яЁё0-9][A-Za-zА-Яа-яЁё0-9._ -]{0,149}$")
 # Magic numbers of native executables and libraries.
 _EXECUTABLE_MAGIC = (
     b"\x7fELF",  # Linux

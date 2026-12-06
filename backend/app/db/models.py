@@ -154,7 +154,7 @@ class Document(UUIDPrimaryKey, TimestampMixin, Base):
 
     file_name: Mapped[str] = mapped_column(String(500), nullable=False)
     file_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-    file_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    file_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
     mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
     storage_path: Mapped[str] = mapped_column(String(1000), nullable=False)
     page_count: Mapped[int | None] = mapped_column(Integer)
@@ -2285,7 +2285,7 @@ class WorkArtifact(UUIDPrimaryKey, TimestampMixin, Base):
     uri: Mapped[str | None] = mapped_column(Text)
     content_hash: Mapped[str | None] = mapped_column(String(128), index=True)
     content_type: Mapped[str | None] = mapped_column(String(150))
-    size_bytes: Mapped[int | None] = mapped_column(Integer)
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
     metadata_: Mapped[dict] = mapped_column("metadata", JSON, default=dict, nullable=False)
 
 
@@ -2604,7 +2604,7 @@ class ChatMessageAttachment(UUIDPrimaryKey, TimestampMixin, Base):
     )
     file_name: Mapped[str] = mapped_column(String(500), nullable=False)
     mime_type: Mapped[str | None] = mapped_column(String(100))
-    size_bytes: Mapped[int | None] = mapped_column(Integer)
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
     metadata_: Mapped[dict | None] = mapped_column("metadata", JSON)
 
     message: Mapped["ChatMessage | None"] = relationship(back_populates="attachments")
@@ -4358,7 +4358,7 @@ class RoomMessageAttachment(UUIDPrimaryKey, Base):
         GUID(), ForeignKey("room_messages.id"), nullable=False, index=True
     )
     file_name: Mapped[str] = mapped_column(String(500), nullable=False)
-    file_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    file_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
     mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
     storage_key: Mapped[str] = mapped_column(String(1000), nullable=False)
     document_id: Mapped[uuid.UUID | None] = mapped_column(

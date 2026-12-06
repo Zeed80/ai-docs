@@ -59,9 +59,8 @@ x-backend-env: &backend-env
   # Deployment domain: lets the mail-server deploy form and its setup guide
   # prefill mail.<домен> instead of making the admin retype it.
   TRAEFIK_DOMAIN: ${TRAEFIK_DOMAIN:-localhost}
-  # E26–E30: isolated script runs (supervisor below, profile "scripts").
-  # Off unless SCRIPT_RUNS_ENABLED=true; the key signs every request.
-  SCRIPT_RUNS_ENABLED: ${SCRIPT_RUNS_ENABLED:-false}
+  # E26–E30 + Workbench: isolated script runs under gVisor (runsc).
+  SCRIPT_RUNS_ENABLED: ${SCRIPT_RUNS_ENABLED:-true}
   SCRIPT_SUPERVISOR_URL: http://agent-script-supervisor:8078
   SCRIPT_SUPERVISOR_KEY: ${SCRIPT_SUPERVISOR_KEY:-}
   GPU_TEMP_HELPER_URL: http://gpu-temp-helper:9966
@@ -552,6 +551,7 @@ services:
       - embedded-llamacpp
     volumes:
       - llamacpp_models:/models
+      - /mnt/scratch-nvme:/mnt/scratch-nvme
     # Reachable internally as http://llama-server:8080. Host port published only in
     # dev (docker-compose.dev.yml) — never exposed in production.
     # Wrapper: start without model if GGUF missing (API-only mode for model management).
@@ -572,7 +572,9 @@ services:
         else
           MDL=$${LLAMACPP_MODEL:-/models/model.gguf}
         fi
+        mkdir -p /models/.slot-cache
         BASEARGS="--host 0.0.0.0 --port 8080 --ctx-size $$CTX --n-gpu-layers $$GPU --cache-type-k $$KV --cache-type-v $$KV --parallel $$PAR --metrics"
+        [ "$$PAR" = "1" ] && BASEARGS="$$BASEARGS --slot-save-path /models/.slot-cache"
         if [ -f "$$MDL" ]; then
           MODELARGS="--model $$MDL"
           [ "$$FA" = "true" ] && MODELARGS="$$MODELARGS --flash-attn on"
@@ -646,6 +648,7 @@ services:
       # Shared read-only access to llama.cpp GGUF models.
       # vLLM ≥0.6 can load GGUF directly: set VLLM_QUANTIZATION=gguf when activating.
       - llamacpp_models:/llamacpp-models:ro
+      - /mnt/scratch-nvme:/mnt/scratch-nvme
       # Persist HuggingFace downloads across container recreations so a vision
       # model isn't re-downloaded (~16 GB) every time the engine is updated.
       - vllm_hf_cache:/root/.cache/huggingface
@@ -788,6 +791,7 @@ services:
       API_KEY: ${STRATA_API_KEY:-}
     volumes:
       - strata_data:/data
+      - /mnt/scratch-nvme:/mnt/scratch-nvme
     # Reachable from the LAN (http://<server>:8090/v1). API_KEY is required:
     # without it Strata would answer anyone who reaches the port. Narrow with
     # STRATA_BIND=192.168.x.y, close with STRATA_BIND=127.0.0.1.
@@ -811,15 +815,21 @@ services:
         # owner-only and refuses to start otherwise ("runtime directory must be
         # owner-only (mode 0700)" - live, on the first restart after 0.2.1).
         gid="$${STRATA_SHARED_GID:-10001}"
-        mkdir -p /data/Strata-data /data/install
+        mkdir -p /data/Strata-data /data/install /data/slot-cache
         chgrp "$$gid" /data /data/aiw*.env /data/aiw-runtime.json /data/config /data/config/strata-*.json 2>/dev/null
         chmod g+rw /data/aiw*.env /data/aiw-runtime.json /data/config/strata-*.json 2>/dev/null
         chmod g+rwxs /data /data/config 2>/dev/null
-        for d in /data/install /data/Strata-data; do
+        for d in /data/install /data/Strata-data /data/slot-cache; do
           chgrp -R "$$gid" "$$d" 2>/dev/null
           chmod -R g+rwX "$$d" 2>/dev/null
           find "$$d" -type d -exec chmod g+s {} + 2>/dev/null
         done
+        if [ -d /mnt/scratch-nvme/strata ]; then
+          mkdir -p /mnt/scratch-nvme/strata/Strata-data 2>/dev/null
+          chgrp -R "$$gid" /mnt/scratch-nvme/strata 2>/dev/null
+          chmod -R g+rwX /mnt/scratch-nvme/strata 2>/dev/null
+          find /mnt/scratch-nvme/strata -type d -exec chmod g+s {} + 2>/dev/null
+        fi
         chmod -R go-rwx /data/state /data/home /data/config/strata 2>/dev/null
         umask 002
         # The server reads /data/aiw.env; a side download (strata_lifecycle's
@@ -845,17 +855,33 @@ services:
         case "$$FAMILY" in qwen) prefix="" ;; ornith) prefix="ornith-1.5-35b-a3b-" ;; *) prefix="$${FAMILY}-" ;; esac
         tag="$${prefix}$$(printf '%s' "$$MODEL" | tr 'A-Z' 'a-z')"
         cfg="/data/install/strata-$$tag.json"
+        data_dir="$${DATA_DIR:-}"
+        if [ -z "$$data_dir" ] && [ -f "$$cfg" ] && grep -q '/mnt/scratch-nvme/strata/Strata-data' "$$cfg" 2>/dev/null; then
+          data_dir=/mnt/scratch-nvme/strata/Strata-data
+        fi
+        data_dir="$${data_dir:-/data/Strata-data}"
+        mkdir -p "$$data_dir" 2>/dev/null || true
         case "$$(printf '%s' "$${VISION:-yes}" | tr 'A-Z' 'a-z')" in no|off|false|0) vis=no ;; *) vis=yes ;; esac
         # setup.py the way `strata launch` runs it (strata_cli/launch/runner.py:
         # ensure_model, setup_args), so the launch after it finds the model
         # "already installed with these choices" and serves it as it is.
         set -- --yes --no-start --family "$$FAMILY" --model "$$MODEL"
         [ -n "$${CONTEXT:-}" ] && set -- "$$@" --context "$$CONTEXT"
-        set -- "$$@" --vision "$$vis" --kv "$${KV:-int8}"
+        set -- "$$@" --vision "$$vis"
+        case "$$FAMILY" in ling-3.2-air) ;; *) set -- "$$@" --kv "$${KV:-int8}" ;; esac
         case "$$FAMILY" in qwen|coder) set -- "$$@" --experimental-speed-projection off ;; esac
-        set -- "$$@" --data-dir /data/Strata-data
-        [ -n "$${LOW_RAM:-}" ] && [ "$$LOW_RAM" != auto ] && set -- "$$@" --low-ram "$$LOW_RAM"
-        [ -n "$${RESIDENT_BUDGET_GIB:-}" ] && set -- "$$@" --resident-budget-gib "$$RESIDENT_BUDGET_GIB"
+        if [ "$$FAMILY" = "qwen4-35b-a3b" ]; then
+          [ "$${QWEN4_LOOP:-off}" = "on" ] && set -- "$$@" --loop on
+          [ "$${QWEN4_MTP_MODE:-auto}" = "off" ] && set -- "$$@" --mtp off
+        fi
+        set -- "$$@" --data-dir "$$data_dir"
+        case "$$FAMILY" in
+          hy4-flash|inkling-2-mini|ling-3.2-air|qwen4-35b-a3b) ;;
+          *)
+            [ -n "$${LOW_RAM:-}" ] && [ "$$LOW_RAM" != auto ] && set -- "$$@" --low-ram "$$LOW_RAM"
+            [ -n "$${RESIDENT_BUDGET_GIB:-}" ] && set -- "$$@" --resident-budget-gib "$$RESIDENT_BUDGET_GIB"
+            ;;
+        esac
         setup_pass() {
           ( cd /opt/strata/terminal && env -u PYTHONHOME -u VIRTUAL_ENV STRATA_CONTROL_INSTALL=1 \
               STRATA_INSTALL_DIR=/data/install STRATA_NEED_ENGINE=1 PYTHONNOUSERSITE=1 \
@@ -897,11 +923,14 @@ services:
                     for flag, v in flags.items():
                         while flag in argv:
                             i = argv.index(flag)
-                            del argv[i:i + 2]
+                            has_val = i + 1 < len(argv) and not str(argv[i + 1]).startswith("--")
+                            del argv[i:i + (2 if has_val else 1)]
                         # Managed values belong in args only: launch merges user_args
                         # back into args, so storing a value in both duplicates the flag.
-                        if v is not None and field == "args":
-                            argv += [flag, v]
+                        if v is True and field == "args":
+                            argv.append(flag)
+                        elif v not in (None, False) and field == "args":
+                            argv += [flag, str(v)]
                     # The launch state keeps old options in user_args and merges them
                     # back into args. Clean both or a removed flag returns on next start.
                     if field == "user_args" and not argv:
@@ -911,14 +940,31 @@ services:
                 cfg.write_text(json.dumps(c, indent=1))
                 print(f"[aiw] runtime settings applied to {cfg.name}: {sorted(keys) + sorted(flags)}")
         PY
-        unset LOW_RAM RESIDENT_BUDGET_GIB REINSTALL HOST INSTALL_ONLY AIW_ENV_FILE
+        unset LOW_RAM RESIDENT_BUDGET_GIB REINSTALL HOST INSTALL_ONLY AIW_ENV_FILE QWEN4_LOOP QWEN4_MTP_MODE DATA_DIR
         # The 0.2 serve layer auto-adds Flash-Next conversation-cache flags when its
         # binary probe finds their names. Shape engines reject those flags; Hy4 also
         # accepts only one request, so its config must not grow cache slots via parallel.
-        case "$FAMILY" in
-          hy4-flash|inkling-2-mini) export STRATA_NO_AUTO_CONVERSATION_CACHE=1 ;;
+        case "$$FAMILY" in
+          hy4-flash|inkling-2-mini|ling-3.2-air) export STRATA_NO_AUTO_CONVERSATION_CACHE=1 ;;
+          qwen4-35b-a3b)
+            case "$$MODEL" in
+              Compact|Balanced|Ultra) export STRATA_NO_AUTO_CONVERSATION_CACHE=1 ;;
+              *) unset STRATA_NO_AUTO_CONVERSATION_CACHE ;;
+            esac
+            ;;
           *) unset STRATA_NO_AUTO_CONVERSATION_CACHE ;;
         esac
+        # Linux 7.0+ MGLRU cgroup v2 memory.stat counters can fail Strata's sum check,
+        # making the C++ memory guard fall back to host /proc/meminfo and risk OOM.
+        cg_limit=$$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+        case "$$cg_limit" in
+          max|""|*[!0-9]*) unset STRATA_MEMORY_LIMIT_MIB ;;
+          *) export STRATA_MEMORY_LIMIT_MIB=$$((cg_limit / 1048576)) ;;
+        esac
+        if [ "$$data_dir" != "/data/Strata-data" ]; then
+          sed "s|--data-dir /data/Strata-data|--data-dir $$data_dir|g" /opt/strata/entrypoint.sh > /tmp/aiw-entrypoint.sh
+          exec /bin/sh /tmp/aiw-entrypoint.sh run
+        fi
         exec /opt/strata/entrypoint.sh run
     networks:
       - app
@@ -958,6 +1004,8 @@ services:
       # Strata's volume: the backend writes aiw.env (quant/context/images) and
       # reads which quants are installed.
       - strata_data:/strata-data
+      # Optional secondary NVMe mount for heavy AI model storage.
+      - /mnt/scratch-nvme:/mnt/scratch-nvme
       # LoRA uploads/datasets shared with worker+trainer (upload API writes here);
       # the ComfyUI node's loras dir — checkpoint deploys run in THIS container
       # (POST /api/lora/runs/{id}/deploy), not in a worker.
@@ -1006,7 +1054,6 @@ services:
     build:
       context: ./agent-script-supervisor
       dockerfile: Dockerfile
-    profiles: ["scripts"]
     restart: unless-stopped
     read_only: true
     tmpfs:
@@ -1086,8 +1133,14 @@ services:
     environment:
       <<: *backend-env
       SKIP_DB_MIGRATE: "1"
+      LLAMACPP_MODELS_DIR: /llamacpp-models
+      VLLM_MODELS_DIR: /vllm-models
     volumes:
       - ../aiagent:/aiagent:ro
+      - llamacpp_models:/llamacpp-models
+      - vllm_models:/vllm-models
+      - strata_data:/strata-data
+      - /mnt/scratch-nvme:/mnt/scratch-nvme
       # LoRA training (studio tab): datasets/runs shared with the trainer
       # container; the ComfyUI node's loras dir for checkpoint deploys.
       - lora_data:/lora-data
@@ -1130,8 +1183,14 @@ services:
     environment:
       <<: *backend-env
       SKIP_DB_MIGRATE: "1"
+      LLAMACPP_MODELS_DIR: /llamacpp-models
+      VLLM_MODELS_DIR: /vllm-models
     volumes:
       - ../aiagent:/aiagent:ro
+      - llamacpp_models:/llamacpp-models
+      - vllm_models:/vllm-models
+      - strata_data:/strata-data
+      - /mnt/scratch-nvme:/mnt/scratch-nvme
       - backend_data:/app/data
     healthcheck:
       test: ["CMD-SHELL", "celery -A app.tasks.celery_app inspect ping -d agent@$$HOSTNAME || exit 1"]
@@ -1151,6 +1210,7 @@ services:
     networks:
       - data_internal
       - untrusted_egress
+      - docker_control
       - app
 
   # === Celery Worker — GPU lane (STRICTLY sequential) ===
@@ -1178,8 +1238,14 @@ services:
     environment:
       <<: *backend-env
       SKIP_DB_MIGRATE: "1"
+      LLAMACPP_MODELS_DIR: /llamacpp-models
+      VLLM_MODELS_DIR: /vllm-models
     volumes:
       - ../aiagent:/aiagent:ro
+      - llamacpp_models:/llamacpp-models
+      - vllm_models:/vllm-models
+      - strata_data:/strata-data
+      - /mnt/scratch-nvme:/mnt/scratch-nvme
       - backend_data:/app/data
     extra_hosts:
       - "host-gateway:host-gateway"
@@ -1218,8 +1284,14 @@ services:
     environment:
       <<: *backend-env
       SKIP_DB_MIGRATE: "1"
+      LLAMACPP_MODELS_DIR: /llamacpp-models
+      VLLM_MODELS_DIR: /vllm-models
     volumes:
       - ../aiagent:/aiagent:ro
+      - llamacpp_models:/llamacpp-models
+      - vllm_models:/vllm-models
+      - strata_data:/strata-data
+      - /mnt/scratch-nvme:/mnt/scratch-nvme
       # Datasets/uploads/run outputs shared with the trainer container.
       - lora_data:/lora-data
       - backend_data:/app/data

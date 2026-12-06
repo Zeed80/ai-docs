@@ -279,6 +279,20 @@ export interface ModelItem {
   gated?: boolean;
   source?: string;
   vram_gb_estimate?: number;
+  storage_disk?: StorageDiskId | null;
+}
+
+export type StorageDiskId = "primary" | "extra";
+
+export interface StorageDiskInfo {
+  id: StorageDiskId;
+  label: string;
+  mount: string;
+  total_gb: number | null;
+  free_gb: number | null;
+  used_gb: number | null;
+  available: boolean;
+  reason: string | null;
 }
 
 // ── Strata (GPU-рантайм, переключаемый против GPU-Ollama) ───────────────────
@@ -313,6 +327,7 @@ export interface StrataQuant {
   experts_gb: number | null;
   ram_gb: number | null;
   installed: boolean;
+  storage_disk?: StorageDiskId | null;
   size_on_disk_gb: number | null;
   partial_on_disk_gb?: number | null;
   supports_vision?: boolean;
@@ -366,6 +381,8 @@ export interface StrataRelease {
   supported?: boolean | null;
   /** Newest version with a ready image for this card (may be older than `version`). */
   image_version?: string | null;
+  /** Newest version published as a ready Docker image in GHCR (may be older than `version`). */
+  published_version?: string | null;
   /** How image_version is obtained: published image, or built from the release's engine package. */
   install_method?: "pull" | "build";
   flavor?: string;
@@ -377,8 +394,9 @@ export interface StrataBuildJob {
   commit: string | null;
   image: string | null;
   then: "apply" | "create" | null;
-  /** pull: the published image; build: made from the release's engine package. */
-  method?: "pull" | "build";
+  /** pull: published image; build: signed feed package; source: CUDA source compile. */
+  method?: "pull" | "build" | "source";
+  archs?: string | null;
   started_at: string | null;
   exit_code: number | null;
   error: string | null;
@@ -391,11 +409,15 @@ export interface StrataServerInfo {
     commit: string | null;
     image: string;
     image_id: string;
+    build_method?: "pull" | "build" | "source" | null;
+    archs?: string | null;
   } | null;
   latest: StrataRelease;
   update_available: boolean;
   /** A newer release the panel cannot run yet (why), instead of offering it. */
   update_blocked?: string | null;
+  source_build_available?: boolean;
+  default_archs?: string;
   job: StrataBuildJob | null;
   error?: string;
 }
@@ -472,6 +494,7 @@ export interface StrataStatus {
   reserve_choices: number[];
   contexts: number[];
   disk_free_gb: number | null;
+  storage_disks?: StorageDiskInfo[];
   ram_total_gb: number | null;
   log_tail: string[];
   switch_revision: string | null;
@@ -482,6 +505,11 @@ export interface StrataStatus {
     parallel: number;
     conversation_cache_mib: number;
     ram_reserve_gb: number;
+    prompt_cache_spread?: boolean;
+    agent_cache_optimize?: boolean;
+    qwen4_effort?: "off" | "low" | "high" | "xhigh";
+    qwen4_mtp_mode?: "auto" | "on" | "off";
+    qwen4_loop?: boolean;
   };
   idle_choices: number[];
   parallel_choices: number[];

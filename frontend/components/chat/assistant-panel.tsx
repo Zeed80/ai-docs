@@ -97,6 +97,21 @@ function asClarify(raw: unknown): ClarifyQuestion | undefined {
   return { question: data.question, options, recommended: Boolean(data.recommended) };
 }
 
+interface TodoItem {
+  id: string;
+  title: string;
+  status: "pending" | "in_progress" | "done" | "skipped";
+  note?: string;
+}
+
+interface GeneratedArtifact {
+  document_id: string;
+  file_name: string;
+  file_size?: number;
+  mime_type?: string;
+  download_url: string;
+}
+
 interface ChatMessage {
   id: string;
   role: MessageRole;
@@ -109,6 +124,8 @@ interface ChatMessage {
   card?: ApprovalCard;
   irreversible?: boolean;
   planSteps?: { text: string; irreversible: boolean }[];
+  todoItems?: TodoItem[];
+  generatedFiles?: GeneratedArtifact[];
   clarify?: ClarifyQuestion;
   // W6: the pages this answer's [n] marks point to.
   webSources?: WebSource[];
@@ -386,6 +403,7 @@ export function AssistantPanel() {
   const [decisionPending, setDecisionPending] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [attachedFiles, setAttachedFiles] = useState<AttachedFile[]>([]);
+  const [activeTodo, setActiveTodo] = useState<TodoItem[]>([]);
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
   const [isSessionsLoading, setIsSessionsLoading] = useState(false);
@@ -893,6 +911,63 @@ export function AssistantPanel() {
       return;
     }
 
+    // Live Hermes-style todo checklist updates for multi-step engineering tasks.
+    if (type === "todo.updated") {
+      const rawItems = Array.isArray(data.items) ? data.items : [];
+      const parsed: TodoItem[] = rawItems
+        .filter((it): it is Record<string, unknown> => Boolean(it) && typeof it === "object")
+        .map((it, idx) => ({
+          id: String(it.id ?? `step-${idx + 1}`),
+          title: String(it.title ?? ""),
+          status: (["pending", "in_progress", "done", "skipped"].includes(String(it.status))
+            ? String(it.status)
+            : "pending") as TodoItem["status"],
+          note: typeof it.note === "string" ? it.note : undefined,
+        }))
+        .filter((it) => it.title.length > 0);
+      setActiveTodo(parsed);
+      return;
+    }
+
+    // Downloadable files created by workbench.run_python / workbench.create_file / tech.export_gost_forms.
+    if (type === "artifacts.created") {
+      const rawFiles = Array.isArray(data.files) ? data.files : [];
+      const parsedFiles: GeneratedArtifact[] = rawFiles
+        .filter((f): f is Record<string, unknown> => Boolean(f) && typeof f === "object" && typeof f.download_url === "string")
+        .map((f) => ({
+          document_id: String(f.document_id ?? ""),
+          file_name: String(f.file_name ?? "file"),
+          file_size: typeof f.file_size === "number" ? f.file_size : undefined,
+          mime_type: typeof f.mime_type === "string" ? f.mime_type : undefined,
+          download_url: String(f.download_url),
+        }));
+      if (parsedFiles.length > 0) {
+        setMessages((prev) => {
+          const idx = [...prev].reverse().findIndex((m) => m.role === "assistant");
+          if (idx === -1) {
+            return [
+              ...prev,
+              {
+                id: genId(),
+                role: "assistant",
+                content: "Подготовил файлы для скачивания:",
+                generatedFiles: parsedFiles,
+              },
+            ];
+          }
+          const realIdx = prev.length - 1 - idx;
+          return prev.map((m, i) => {
+            if (i !== realIdx) return m;
+            const existing = m.generatedFiles ?? [];
+            const seen = new Set(existing.map((e) => e.download_url));
+            const merged = [...existing, ...parsedFiles.filter((f) => !seen.has(f.download_url))];
+            return { ...m, generatedFiles: merged };
+          });
+        });
+      }
+      return;
+    }
+
     // Варианты ответа на вопрос агента — к его последнему сообщению.
     if (type === "clarify") {
       const clarify = asClarify(data);
@@ -1020,7 +1095,17 @@ export function AssistantPanel() {
       method: "POST",
       body: form,
     });
-    if (!res.ok) throw new Error(`${res.status}`);
+    if (!res.ok) {
+      let detail = `Ошибка ${res.status}`;
+      try {
+        const errBody = (await res.json()) as { detail?: string | { error?: string } };
+        if (typeof errBody.detail === "string") detail = errBody.detail;
+        else if (errBody.detail && typeof errBody.detail.error === "string") detail = errBody.detail.error;
+      } catch {
+        // ignore non-JSON error bodies
+      }
+      throw new Error(detail);
+    }
     const body = (await res.json()) as Record<string, unknown>;
     return (body.document_id ?? body.id ?? null) as string | null;
   }
@@ -1133,6 +1218,7 @@ export function AssistantPanel() {
         sizeBytes: f.size,
       }));
 
+    setActiveTodo([]);
     setMessages((prev) => [
       ...prev,
       {
@@ -1750,6 +1836,41 @@ export function AssistantPanel() {
                     <LinkifiedText text={msg.content ?? ""} sources={msg.webSources} />
                   </div>
                 </div>
+                {msg.generatedFiles && msg.generatedFiles.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pl-1 pt-1.5">
+                    {msg.generatedFiles.map((file, fi) => {
+                      const ext = (file.file_name.split(".").pop() || "FILE").toUpperCase().slice(0, 6);
+                      const sizeLabel =
+                        typeof file.file_size === "number" && file.file_size > 0
+                          ? file.file_size >= 1024 * 1024
+                            ? `${(file.file_size / (1024 * 1024)).toFixed(1)} МБ`
+                            : `${Math.max(1, Math.round(file.file_size / 1024))} КБ`
+                          : null;
+                      return (
+                        <a
+                          key={`${file.document_id || fi}-${file.file_name}`}
+                          href={file.download_url}
+                          download={file.file_name}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex min-w-0 max-w-full items-center gap-2 rounded-lg border border-emerald-700/60 bg-emerald-950/40 px-2.5 py-1.5 text-xs text-emerald-200 hover:bg-emerald-900/50 transition-colors"
+                          title={`Скачать ${file.file_name}`}
+                        >
+                          <span className="shrink-0 rounded bg-emerald-800/80 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-100">
+                            {ext}
+                          </span>
+                          <span className="truncate font-medium">{file.file_name}</span>
+                          {sizeLabel && (
+                            <span className="shrink-0 text-[10px] text-emerald-300/80">
+                              {sizeLabel}
+                            </span>
+                          )}
+                          <span className="shrink-0 text-emerald-300">↓</span>
+                        </a>
+                      );
+                    })}
+                  </div>
+                )}
                 {msg.webSources && msg.webSources.length > 0 && (
                   <WebSourcesFooter sources={msg.webSources} />
                 )}
@@ -2043,6 +2164,52 @@ export function AssistantPanel() {
         })}
         <div ref={messagesEndRef} />
       </div>
+
+      {/* Live multi-step engineering plan progress */}
+      {activeTodo.length > 0 && (
+        <div className="px-3 pt-2 border-t border-slate-700/70 bg-slate-800/60">
+          <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1">
+            <span className="font-medium text-slate-300">
+              План выполнения ({activeTodo.filter((t) => t.status === "done").length}/{activeTodo.length})
+            </span>
+            {!isStreaming && (
+              <button
+                type="button"
+                onClick={() => setActiveTodo([])}
+                className="text-[10px] text-slate-400 hover:text-slate-200"
+              >
+                Скрыть
+              </button>
+            )}
+          </div>
+          <ul className="space-y-0.5 max-h-28 overflow-y-auto pb-2 text-xs">
+            {activeTodo.map((item) => (
+              <li key={item.id} className="flex items-start gap-1.5 min-w-0">
+                <span className="shrink-0 mt-0.5 text-[11px]">
+                  {item.status === "done"
+                    ? "✓"
+                    : item.status === "in_progress"
+                      ? "⟳"
+                      : item.status === "skipped"
+                        ? "—"
+                        : "○"}
+                </span>
+                <span
+                  className={`min-w-0 break-words ${
+                    item.status === "done"
+                      ? "text-emerald-300/80 line-through"
+                      : item.status === "in_progress"
+                        ? "text-sky-300 font-medium"
+                        : "text-slate-300"
+                  }`}
+                >
+                  {item.title}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* Input area */}
       <div className="p-3 border-t border-slate-700 space-y-2">

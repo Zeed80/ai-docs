@@ -64,6 +64,8 @@ _OPERATIONS = {
     "computer_use.file_read": ("POST", "/api/computer-use/execute", [], "read", False),
     "computer_use.file_write": ("POST", "/api/computer-use/execute", [], "write", False),
     "computer_use.shell": ("POST", "/api/computer-use/execute", [], "execute", False),
+    "workbench.run_python": ("POST", "/api/workbench/run-python", [], "write", False),
+    "workbench.create_file": ("POST", "/api/workbench/create-file", [], "write", False),
     "tool_catalog.create_supplier": ("POST", "/api/tool-catalog/suppliers", [], "write", False),
     "tool_catalog.resolve_supplier": (
         "POST",

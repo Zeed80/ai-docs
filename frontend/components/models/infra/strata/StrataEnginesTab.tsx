@@ -35,6 +35,23 @@ export function StrataEnginesTab({
   );
 }
 
+function compareVer(a?: string | null, b?: string | null): number {
+  const parse = (v?: string | null) =>
+    (v ?? "")
+      .replace(/^v/, "")
+      .split(".")
+      .map((p) => Number.parseInt(p, 10))
+      .filter((n) => !Number.isNaN(n));
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
 function StrataEngineCard({
   st,
   onStatus,
@@ -47,16 +64,28 @@ function StrataEngineCard({
   const [notes, setNotes] = useState(false);
   const [uninstall, setUninstall] = useState(false);
   const [wipe, setWipe] = useState(false);
+  const [fromSource, setFromSource] = useState(false);
   const server = st.server ?? {
     current: null,
     latest: {},
     update_available: false,
     job: null,
   };
+  const [archs, setArchs] = useState(
+    server.current?.archs ?? server.default_archs ?? "86",
+  );
   const job = server.job;
   const latest = server.latest ?? {};
-  const target = latest.image_version ?? latest.version;
-  const willBuild = latest.install_method === "build";
+  const target = fromSource
+    ? (latest.version ?? server.current?.version)
+    : (latest.image_version ?? latest.version);
+  const willBuild = fromSource || latest.install_method === "build";
+  const hasNewerPrebuilt =
+    !fromSource &&
+    latest.install_method === "build" &&
+    !!latest.published_version &&
+    (!server.current?.version ||
+      compareVer(latest.published_version, server.current.version) > 0);
   const notCreated = st.phase === "not_created" && !server.current;
   const modelsGb = st.quants
     .filter((q) => q.installed && (q.engine ?? "strata") === "strata")
@@ -112,9 +141,15 @@ function StrataEngineCard({
             <span className="font-mono text-xs text-slate-400">
               {server.current?.version ?? "не установлена"}
             </span>
+            {server.current?.build_method === "source" && (
+              <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-indigo-900/60 text-indigo-200 border border-indigo-800/60">
+                из исходников
+                {server.current.archs ? ` · sm_${server.current.archs}` : ""}
+              </span>
+            )}
           </div>
           <div className="text-slate-500">
-            Qwen3.8 / Swift / Coder / Qwen3.6 / Ornith / Hy4 / Inkling
+            Qwen4 / Qwen3.8 / Swift / Coder / Qwen3.6 / Ornith / Ling-3.2 / Hy4 / Inkling
           </div>
         </div>
         {server.update_available && !job && (
@@ -124,6 +159,43 @@ function StrataEngineCard({
         )}
       </div>
 
+      {!job && (
+        <div className="space-y-1.5 rounded border border-slate-800/80 bg-slate-950/40 p-2">
+          <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={fromSource}
+              onChange={(e) => setFromSource(e.target.checked)}
+            />
+            Собрать из исходников (без готового образа)
+          </label>
+          {fromSource && (
+            <div className="space-y-1 pl-5">
+              <div className="flex items-center gap-2">
+                <span className="text-slate-400">CUDA arch:</span>
+                <input
+                  type="text"
+                  className={`${input} !w-36 !py-0.5 text-xs font-mono`}
+                  value={archs}
+                  onChange={(e) => setArchs(e.target.value)}
+                  placeholder="86"
+                />
+              </div>
+              <div className="text-[11px] text-slate-500">
+                Компиляция C++/CUDA (strata, vision, hy4, inkling, ling32, q4_lite) под GPU (86=RTX 30, 89=RTX 40, 120=RTX 50).
+              </div>
+            </div>
+          )}
+          {!fromSource && server.update_available && latest.install_method === "build" && (
+            <div className="text-[11px] text-amber-300/90 pl-5">
+              Готового Docker-образа {target} в GHCR пока нет (последний готовый в GHCR:{" "}
+              <span className="font-mono">{latest.published_version ?? "нет"}</span>) — образ будет
+              упакован локально из готовых бинарных архивов релиза GitHub (без компиляции CUDA).
+            </div>
+          )}
+        </div>
+      )}
+
       {notCreated && !job && (
         <button
           type="button"
@@ -131,19 +203,27 @@ function StrataEngineCard({
           disabled={busy || !!st.docker_error}
           onClick={() =>
             void run(
-              strataInstallServer,
-              ["Установка Strata началась", "Образ готовится в фоне"],
+              () =>
+                strataInstallServer(
+                  fromSource ? { from_source: true, archs } : undefined,
+                ),
+              [
+                "Установка Strata началась",
+                fromSource
+                  ? "Компиляция из исходников в фоне"
+                  : "Образ готовится в фоне",
+              ],
               "Установка не запущена",
             )
           }
         >
-          Установить Strata
+          {fromSource ? "Установить Strata (из исходников)" : "Установить Strata"}
         </button>
       )}
 
       {!notCreated && !job && (
         <div className="flex flex-wrap items-center gap-2">
-          {server.update_available && (
+          {(server.update_available || fromSource) && (
             <button
               type="button"
               className={btnPrimary}
@@ -151,9 +231,14 @@ function StrataEngineCard({
               aria-label={`Обновить Strata до ${target}`}
               onClick={() =>
                 void run(
-                  strataUpdate,
+                  () =>
+                    strataUpdate(
+                      fromSource ? { from_source: true, archs } : undefined,
+                    ),
                   [
-                    `Обновление Strata до ${target} началось`,
+                    fromSource
+                      ? `Сборка Strata ${target ?? ""} из исходников началась`
+                      : `Обновление Strata до ${target} началось`,
                     willBuild
                       ? "Сборка образа в фоне"
                       : "Скачивание образа в фоне",
@@ -162,7 +247,32 @@ function StrataEngineCard({
                 )
               }
             >
-              Обновить до {target}
+              {fromSource && !server.update_available
+                ? `Пересобрать ${target ?? ""} из исходников`
+                : fromSource
+                  ? `Обновить до ${target} (из исходников)`
+                  : latest.install_method === "build"
+                    ? `Обновить до ${target} (из пакетов релиза)`
+                    : `Обновить до ${target} (готовый образ)`}
+            </button>
+          )}
+          {hasNewerPrebuilt && (
+            <button
+              type="button"
+              className={btnSecondary}
+              disabled={busy}
+              onClick={() =>
+                void run(
+                  () => strataUpdate({ prefer_prebuilt: true }),
+                  [
+                    `Скачивание готового образа Strata ${latest.published_version} началось`,
+                    "Загрузка из GHCR в фоне",
+                  ],
+                  "Обновление не запущено",
+                )
+              }
+            >
+              Скачать готовый {latest.published_version} (GHCR)
             </button>
           )}
           <button
@@ -206,7 +316,11 @@ function StrataEngineCard({
         <div className="space-y-2 rounded border border-slate-700 p-2">
           <div className="text-slate-200">
             {job.stage === "building" &&
-              `${job.method === "build" ? "Собирается" : "Скачивается"} образ Strata ${job.version ?? ""}…`}
+              (job.method === "source"
+                ? `Компилируется из C++/CUDA-исходников образ Strata ${job.version ?? ""}…`
+                : job.method === "build"
+                  ? `Упаковывается образ Strata ${job.version ?? ""} из бинарных пакетов релиза (готового образа в GHCR ещё нет)…`
+                  : `Скачивается готовый образ Strata ${job.version ?? ""} из GHCR…`)}
             {job.stage === "built" && "Образ готов, применяю…"}
             {job.stage === "failed" &&
               `Ошибка сборки/скачивания ${job.version ?? ""} (код ${job.exit_code})`}

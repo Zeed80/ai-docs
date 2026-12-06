@@ -3,13 +3,15 @@
 import uuid
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.audit.service import log_action
+from app.auth.acting import get_effective_user
+from app.auth.models import UserInfo
 
 try:
     from app.ai.normcontrol_agent import run_normcontrol as _run_normcontrol_check
@@ -2104,7 +2106,9 @@ async def list_surface_specs(
 async def export_gost_forms(
     plan_id: uuid.UUID,
     payload: dict,
+    request: Request,
     db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_effective_user),
 ):
     """Skill: tech.export_gost_forms — Export ГОСТ ЕСТД forms МК (ГОСТ 3.1118) + ОК (ГОСТ 3.1404)."""
     plan = await db.get(
@@ -2127,9 +2131,61 @@ async def export_gost_forms(
     wb_bytes = renderer.render_full_package_xlsx(plan, list(plan.operations), forms=forms)
 
     filename = f"TP_{plan.product_code or plan_id}_{plan.version}.xlsx"
+    mime_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+    from app.config import settings as _settings
+
+    is_agent_call = bool(payload.get("save_document")) or (
+        request.headers.get("X-Internal-Agent") == "1"
+        or (
+            bool(_settings.agent_service_key)
+            and request.headers.get("X-API-Key") == _settings.agent_service_key
+        )
+    )
+    if is_agent_call:
+        import asyncio
+        import hashlib
+
+        from fastapi.responses import JSONResponse
+
+        from app.db.models import Document, DocumentStatus
+        from app.storage import upload_file
+
+        file_hash = hashlib.sha256(wb_bytes).hexdigest()
+        storage_path = f"documents/{file_hash[:2]}/{file_hash[2:4]}/{file_hash}"
+        await asyncio.to_thread(upload_file, wb_bytes, storage_path, mime_type)
+        doc = Document(
+            file_name=filename,
+            file_hash=file_hash,
+            file_size=len(wb_bytes),
+            mime_type=mime_type[:100],
+            storage_path=storage_path,
+            source_channel="agent_generated",
+            status=DocumentStatus.approved,
+            owner_sub=current_user.sub,
+            metadata_={"process_plan_id": str(plan_id), "forms": forms},
+        )
+        db.add(doc)
+        await db.commit()
+        file_info = {
+            "document_id": str(doc.id),
+            "file_name": filename,
+            "file_size": len(wb_bytes),
+            "mime_type": mime_type,
+            "download_url": f"/api/documents/{doc.id}/download",
+        }
+        return JSONResponse(
+            content={
+                "status": "ok",
+                **file_info,
+                "forms": forms,
+                "generated_files": [file_info],
+            }
+        )
+
     return StreamingResponse(
         iter([wb_bytes]),
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        media_type=mime_type,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 

@@ -296,10 +296,24 @@ async def generate_capability_plan(
     budget_context: Any | None = None,
 ) -> PlannedWork:
     """Ask the reasoning model for a bounded DAG grounded in the live manifest."""
-    from app.ai.model_resolver import get_reasoning_model
+    from app.ai import gpu_auto_switch
+    from app.ai.agent_config import get_builtin_agent_config
+    from app.ai.model_resolver import ModelConfig, get_reasoning_model
     from app.ai.ollama_client import generate_json
 
     model_config = get_reasoning_model()
+    if model_config.is_local and gpu_auto_switch.needs_switch(
+        model_config.provider, model_config.model
+    ):
+        # Step planning runs before execution — keep it on the resident local
+        # employee model instead of triggering a slow precision GPU swap.
+        cfg = get_builtin_agent_config()
+        worker_model = cfg.worker_model or cfg.model
+        worker_provider = cfg.worker_provider or cfg.provider
+        if worker_model and worker_provider:
+            candidate = ModelConfig(model=worker_model, provider=worker_provider)
+            if candidate.is_local:
+                model_config = candidate
     # Ф5 (AGENT_AUTONOMY_ROADMAP.md): self-learning connector hints — only
     # for exploratory orders (a bounded/grounded order's DAG doesn't involve
     # open-ended web discovery in the first place). Best-effort: an empty

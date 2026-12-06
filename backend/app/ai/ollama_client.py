@@ -678,6 +678,7 @@ async def generate_json(
     timeout_seconds: float = 120.0,
     salvage_truncated: bool = False,
     budget_context=None,
+    auto_switch_gpu: bool = False,
 ) -> dict:
     """Generate structured JSON — routes to the correct backend based on provider.
 
@@ -711,6 +712,27 @@ async def generate_json(
         _model, _provider = _runtime_ocr_model_and_provider()
         model = model or _model
         provider = provider or _provider
+    if auto_switch_gpu:
+        from app.ai import gpu_auto_switch
+
+        async with gpu_auto_switch.precision_gpu_session(
+            provider,
+            model,
+            base_url=settings.ollama_url if provider == "ollama" else None,
+            reason="direct_json",
+        ):
+            return await generate_json(
+                prompt,
+                model=model,
+                provider=provider,
+                system=system,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout_seconds=timeout_seconds,
+                salvage_truncated=salvage_truncated,
+                budget_context=budget_context,
+                auto_switch_gpu=False,
+            )
     logical_call_no = None
     if budget_context is not None:
         await budget_context.assert_supported_provider(provider)
@@ -1107,6 +1129,7 @@ async def reasoning_generate(
     max_tokens: int = 4096,
     format_json: bool = False,
     confidential: bool = False,
+    auto_switch_gpu: bool = False,
 ) -> str:
     """Generate using the reasoning backend.
 
@@ -1123,6 +1146,24 @@ async def reasoning_generate(
     cfg = get_reasoning_model(confidential=confidential)
     model_name = cfg.model
     provider = cfg.provider
+    if auto_switch_gpu:
+        from app.ai import gpu_auto_switch
+
+        async with gpu_auto_switch.precision_gpu_session(
+            provider,
+            model_name,
+            base_url=settings.ollama_url if provider == "ollama" else None,
+            reason="reasoning_generate",
+        ):
+            return await reasoning_generate(
+                prompt,
+                system=system,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                format_json=format_json,
+                confidential=confidential,
+                auto_switch_gpu=False,
+            )
     budget_context = _ambient_budget_context()
     if budget_context is not None:
         await budget_context.preflight_direct_text_call(provider)

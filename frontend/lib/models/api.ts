@@ -314,6 +314,7 @@ export const strataInstall = (body: {
   id: string;
   context?: number;
   vision?: boolean;
+  storage?: "primary" | "extra";
 }) =>
   request<{ ok: boolean; id: string; status: StrataStatus }>(
     "/api/local-models/strata/install",
@@ -350,6 +351,11 @@ export const strataRuntime = (body: {
   parallel?: number;
   conversation_cache_mib?: number;
   ram_reserve_gb?: number;
+  prompt_cache_spread?: boolean;
+  agent_cache_optimize?: boolean;
+  qwen4_effort?: "off" | "low" | "high" | "xhigh";
+  qwen4_mtp_mode?: "auto" | "on" | "off";
+  qwen4_loop?: boolean;
 }) =>
   request<{
     ok: boolean;
@@ -364,10 +370,17 @@ export const strataRuntime = (body: {
 export const strataCheckUpdate = () =>
   request<StrataServerInfo>("/api/local-models/strata/update?refresh=true");
 
-export const strataUpdate = () =>
+export const strataUpdate = (body?: {
+  from_source?: boolean;
+  prefer_prebuilt?: boolean;
+  archs?: string;
+}) =>
   request<{ ok: boolean; status: StrataStatus }>(
     "/api/local-models/strata/update",
-    { method: "POST" },
+    {
+      method: "POST",
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    },
   );
 
 export const strataRetryApply = () =>
@@ -382,10 +395,16 @@ export const strataDismissJob = () =>
     { method: "DELETE" },
   );
 
-export const strataInstallServer = () =>
+export const strataInstallServer = (body?: {
+  from_source?: boolean;
+  archs?: string;
+}) =>
   request<{ ok: boolean; status: StrataStatus }>(
     "/api/local-models/strata/server",
-    { method: "POST" },
+    {
+      method: "POST",
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    },
   );
 
 export const strataUninstall = (wipeModels: boolean) =>
@@ -413,6 +432,20 @@ export const strataCleanupPartial = (model: string) =>
     `/api/local-models/strata/quants/${encodeURIComponent(model)}/partial`,
     { method: "DELETE" },
   );
+
+export const strataMoveQuantDisk = (
+  model: string,
+  target_disk: "primary" | "extra",
+) =>
+  request<{
+    ok: boolean;
+    moved_gb: number;
+    storage_disk: "primary" | "extra";
+    status: StrataStatus;
+  }>(`/api/local-models/strata/quants/${encodeURIComponent(model)}/move-disk`, {
+    method: "POST",
+    body: JSON.stringify({ target_disk }),
+  });
 
 export const mayaCheckUpdate = () =>
   request<import("./types").MayaServerInfo>(

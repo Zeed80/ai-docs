@@ -8,7 +8,7 @@ description: "Подбор режущего инструмента по пове
 Если пользователь описывает поверхность детали (например: «отверстие Ø42 H7, глубина 60 мм, Ra 1.6, сталь 12Х18Н10Т» или «паз шириной 12 мм, Д16Т, Ra 0.8»), **начинай с `tool_catalog` `action=select_for_surface`**:
 - Передай `surface_type` (`hole`/`blind_hole`/`through_hole`/`thread_internal`/`thread_external`/`plane`/`pocket`/`slot`/`groove`/`external_cylinder`/`internal_cylinder`/`chamfer`), `workpiece_material`, `hardness_hrc`, `diameter_mm`, `depth_mm`, `width_mm`, `roughness_ra`, `tolerance`, `thread_spec`, `max_price`, `in_stock_only`, `web_fallback=true`.
 - Инструмент сам определит группу **ISO 513 (P/M/K/N/S/H)**, соберёт цепочку этапов (черновой → получистовой → чистовой), проверит предупреждения (`L/D ≥ 5` внутренний подвод СОЖ, `Ra ≤ 0.4` шлифование, `L/D ≥ 4` антивибрационная оправка), найдёт позиции в локальных каталогах, проверит остатки на складе и при нехватке доберёт варианты в интернете.
-- Опубликуй готовый `report` на Рабочий стол через `workspace.general` как есть; для точного расчёта режимов (`n`, `Vf`, мощность) дополни через `tech` `action=calculate_cutting_params`.
+- Опубликуй готовый `report` на Рабочий стол через `workspace.general` как есть; для точного расчёта режимов (`n`, `Vf`, мощность, основное время) дополни через `tech` `action=calculate_cutting_params` или `workbench.run_python`, а при необходимости выгрузи ведомость инструмента в `.xlsx`/`.docx` через `workbench.create_file`.
 
 ## 2. Критериальный поиск инструмента
 1. В локальных каталогах — `tool_catalog` `action=search_positions` (точный артикул + опечатки + смысл; фильтры `tool_type`, `supplier_id`, `has_price`, `has_image`).

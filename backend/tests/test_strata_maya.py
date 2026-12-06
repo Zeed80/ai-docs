@@ -117,3 +117,116 @@ def test_merge_curated_promotes_discovered_ornith_with_placeholder_setup_id():
     assert ornith_q4[0].setup_id == "ornith-1.5-35b-a3b-Q4_K_M"
     assert any(f.id == "glm53_flash" and f.engine == "maya" for f in merged.families)
     assert any(f.id == "minimax_m31" and f.engine == "maya" for f in merged.families)
+
+
+def test_maya_entrypoint_sets_agent_caching_defaults_and_keeps_engine_maya():
+    script = maya_lifecycle.MAYA_ENTRYPOINT_SCRIPT
+    assert 'MAYA_GLM_PREFIX_CUT="${MAYA_GLM_PREFIX_CUT:-1}"' in script
+    assert 'MAYA_DS4_SLOT_KEEP="${MAYA_DS4_SLOT_KEEP:-1}"' in script
+    assert 'MAYA_GLM_SLOTS="${MAYA_GLM_SLOTS:-4}"' in script
+    assert 'IK2_CHECKPOINTS="${IK2_CHECKPOINTS:-2048}"' in script
+    assert "--engine maya" in script
+
+
+def test_maya_builder_uses_dual_networks_when_docker_host_is_tcp(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("DOCKER_HOST", "tcp://docker-socket-proxy:2375")
+    created: list[dict] = []
+
+    async def fake_by_role(_role):
+        return None
+
+    async def fake_image(_name):
+        return None
+
+    async def fake_ensure():
+        return None
+
+    async def fake_self():
+        return {"Config": {"Labels": {"com.docker.compose.project": "infra"}}}
+
+    async def fake_post(path, json_body=None, **params):
+        if path == "/containers/create":
+            created.append(json_body)
+            return SimpleNamespace(status_code=201, text="", json=lambda: {"Id": "maya-b-1"})
+        return SimpleNamespace(status_code=204, text="", json=lambda: {})
+
+    monkeypatch.setattr(maya_lifecycle, "_by_role", fake_by_role)
+    monkeypatch.setattr(maya_lifecycle, "watch", lambda: None)
+    monkeypatch.setattr(strata_lifecycle, "_image", fake_image)
+    monkeypatch.setattr(strata_lifecycle, "_ensure_builder_image", fake_ensure)
+    monkeypatch.setattr(strata_lifecycle, "_self", fake_self)
+    monkeypatch.setattr(strata_lifecycle, "_post", fake_post)
+
+    asyncio.run(
+        maya_lifecycle.start_build(version="1.1.94", commit="c" * 40, then="apply", archs="86")
+    )
+    assert len(created) == 1
+    body = created[0]
+    assert body["HostConfig"]["NetworkMode"] == "infra_app"
+    assert set(body["NetworkingConfig"]["EndpointsConfig"]) == {
+        "infra_app",
+        "infra_docker_control",
+    }
+
+
+def test_maya_build_script_cleans_src_and_build_objects():
+    assert "trap 'rm -rf /src' EXIT" in maya_lifecycle.BUILD_FROM_RELEASE
+    assert "rm -rf /build /llama.cpp/build" in maya_lifecycle.BUILD_FROM_RELEASE
+
+
+def test_maya_prune_old_images_keeps_active_version_and_current(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    deleted: list[str] = []
+
+    async def fake_find():
+        return {
+            "Id": "maya-c-1",
+            "Image": "ai-workspace/project-maya:current",
+            "ImageID": "sha256:v1193",
+            "Labels": {maya_lifecycle.LABEL_VERSION: "1.1.93"},
+        }
+
+    async def fake_image(ref):
+        if ref == "ai-workspace/project-maya:current":
+            return {"Id": "sha256:v1193", "Config": {"Labels": {}}}
+        return None
+
+    async def fake_get(path, **params):
+        if path == "/images/json":
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: [
+                    {"Id": "sha256:v1185", "RepoTags": ["ai-workspace/project-maya:1.1.85"]},
+                    {"Id": "sha256:v1191", "RepoTags": ["ai-workspace/project-maya:1.1.91"]},
+                    {
+                        "Id": "sha256:v1193",
+                        "RepoTags": [
+                            "ai-workspace/project-maya:1.1.93",
+                            "ai-workspace/project-maya:current",
+                        ],
+                    },
+                ],
+            )
+        return SimpleNamespace(status_code=200, json=lambda: [])
+
+    async def fake_delete(path, **params):
+        deleted.append(path)
+        return SimpleNamespace(status_code=200, json=lambda: [])
+
+    monkeypatch.setattr(maya_lifecycle, "find_container", fake_find)
+    monkeypatch.setattr(strata_lifecycle, "_image", fake_image)
+    monkeypatch.setattr(strata_lifecycle, "_get", fake_get)
+    monkeypatch.setattr(strata_lifecycle, "_delete", fake_delete)
+
+    removed = asyncio.run(maya_lifecycle._prune_old_images())
+    assert removed == [
+        "ai-workspace/project-maya:1.1.85",
+        "ai-workspace/project-maya:1.1.91",
+    ]
+    assert "/images/ai-workspace/project-maya:1.1.93" not in deleted
+    assert "/images/ai-workspace/project-maya:current" not in deleted

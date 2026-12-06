@@ -88,7 +88,11 @@ class ImageGeneration(UUIDPrimaryKey, TimestampMixin, Base):
     """
 
     __tablename__ = "image_generations"
-    __table_args__ = (Index("ix_image_generations_owner_status", "owner_sub", "status"),)
+    __table_args__ = (
+        Index("ix_image_generations_owner_status", "owner_sub", "status"),
+        Index("ix_image_generations_created_at", "created_at"),
+        Index("ix_image_generations_owner_created_at", "owner_sub", "created_at"),
+    )
 
     owner_sub: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     operation: Mapped[str] = mapped_column(String(60), nullable=False, default="edit")

@@ -62,6 +62,25 @@ def test_acl_allows_expected_read_and_lifecycle_calls():
     ).encode("utf-8")
     assert check_docker_acl("POST", "/containers/create", create_hf) == (True, "ok")
 
+    create_extra = json.dumps(
+        {
+            "Image": "ai-workspace/strata:current",
+            "HostConfig": {
+                "Binds": ["infra_strata_data:/data", "/mnt/scratch-nvme:/mnt/scratch-nvme"]
+            },
+        }
+    ).encode("utf-8")
+    assert check_docker_acl("POST", "/containers/create", create_extra) == (True, "ok")
+
+    create_other = json.dumps(
+        {
+            "Image": "alpine",
+            "HostConfig": {"Binds": ["/mnt/other:/mnt/other"]},
+        }
+    ).encode("utf-8")
+    ok_other, reason_other = check_docker_acl("POST", "/containers/create", create_other)
+    assert ok_other is False and reason_other == "host_bind_forbidden:/mnt/other"
+
 
 def test_acl_rejects_privileged_host_ns_caps_binds_and_admin_endpoints():
     priv_body = json.dumps({"Image": "alpine", "HostConfig": {"Privileged": True}}).encode()
@@ -110,6 +129,16 @@ def test_acl_rejects_privileged_host_ns_caps_binds_and_admin_endpoints():
 
     ok, reason = check_docker_acl("DELETE", "/networks/app", b"")
     assert ok is False and reason == "blocked_volume_or_network_delete"
+
+    # Docker BuildKit session/grpc upgrade endpoints are required for Maya & Strata builds.
+    ok, reason = check_docker_acl("POST", "/v1.52/session", b"")
+    assert ok is True and reason == "allow_buildkit_session"
+
+    ok, reason = check_docker_acl("POST", "/v1.52/grpc", b"")
+    assert ok is True and reason == "allow_buildkit_session"
+
+    ok, reason = check_docker_acl("GET", "/v1.52/session", b"")
+    assert ok is False and reason == "endpoint_not_allowed"
 
 
 # ── Compose security invariants ──────────────────────────────────────────────

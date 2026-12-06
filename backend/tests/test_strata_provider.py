@@ -365,8 +365,14 @@ def test_idle_unload_keys_land_in_every_installed_config(tmp_path, monkeypatch):
     # Existing flags stay; the conversation cache is added after them.
     assert cfg["args"][:2] == ["--pack", "/data/packs/iq3_s"]
     assert cfg["args"][2:] == [
-        "--conversation-cache-mib", "6144", "--conversation-cache-slots", "4",
-    ]  # fmt: skip
+        "--conversation-cache-mib",
+        "6144",
+        "--conversation-cache-slots",
+        "8",
+        "--conversation-cache-min-tokens",
+        "2048",
+        "--prompt-cache-spread",
+    ]
     assert cfg["parallel"] == 2
     assert strata_manager.apply_runtime_keys() == []  # idempotent
 
@@ -425,7 +431,7 @@ def test_slotless_tasks_move_to_strata_and_come_back(monkeypatch):
 
     strata = strata_api.STRATA_MODEL_KEY
     chains = {
-        AITask.ENGINEERING_REASONING: ["apex_ollama", "q9_ollama"],
+        AITask.CAD_DRAWING_GRAPH_READ: ["apex_ollama", "q9_ollama"],
         AITask.EMBEDDING: ["emb_ollama"],
         AITask.STRUCTURED_EXTRACTION: ["q9_ollama"],
     }
@@ -475,16 +481,16 @@ def test_slotless_tasks_move_to_strata_and_come_back(monkeypatch):
 
     plan = {p.slot: p for p in strata_api._task_plan(vision=True)}
     # Slot-covered (structured_extraction) and vector tasks are not listed.
-    assert set(plan) == {"task:engineering_reasoning"}
-    assert plan["task:engineering_reasoning"].move
+    assert set(plan) == {"task:cad_drawing_graph_read"}
+    assert plan["task:cad_drawing_graph_read"].move
 
-    saved = asyncio.run(strata_api._move_tasks(Db(), ["engineering_reasoning"]))
-    assert chains[AITask.ENGINEERING_REASONING] == [strata, "apex_ollama", "q9_ollama"]
+    saved = asyncio.run(strata_api._move_tasks(Db(), ["cad_drawing_graph_read"]))
+    assert chains[AITask.CAD_DRAWING_GRAPH_READ] == [strata, "apex_ollama", "q9_ollama"]
     saved_tasks.update(saved)
 
     restored = asyncio.run(strata_api._restore_tasks(Db()))
-    assert restored == ["task:engineering_reasoning"]
-    assert chains[AITask.ENGINEERING_REASONING] == ["apex_ollama", "q9_ollama"]
+    assert restored == ["task:cad_drawing_graph_read"]
+    assert chains[AITask.CAD_DRAWING_GRAPH_READ] == ["apex_ollama", "q9_ollama"]
     assert saved_tasks == {}
 
 
@@ -583,6 +589,9 @@ def test_runtime_file_carries_ready_config_keys_for_the_container(tmp_path, monk
         "min_free_vram_mib": None,
         "before_load": None,
         "parallel": 2,
+        "env_to_user": True,
+        "anthropic_thinking": "on_request",
+        "effort_position": "end",
     }
     assert strata_manager.read_runtime()["idle_unload_s"] == 0
 
@@ -628,7 +637,9 @@ def test_parallel_and_conversation_cache_become_config_keys_and_flags(tmp_path, 
     assert body["config_keys"]["parallel"] == 2
     assert body["config_args"] == {
         "--conversation-cache-mib": "6144",
-        "--conversation-cache-slots": "4",
+        "--conversation-cache-slots": "8",
+        "--conversation-cache-min-tokens": "2048",
+        "--prompt-cache-spread": True,
     }
     strata_manager.write_runtime(parallel=1, conversation_cache_mib=0)
     body = json.loads((tmp_path / "aiw-runtime.json").read_text())
@@ -636,6 +647,8 @@ def test_parallel_and_conversation_cache_become_config_keys_and_flags(tmp_path, 
     assert body["config_args"] == {
         "--conversation-cache-mib": None,
         "--conversation-cache-slots": None,
+        "--conversation-cache-min-tokens": None,
+        "--prompt-cache-spread": True,
     }
     # Unchanged settings stay as they were.
     assert strata_manager.read_runtime()["idle_unload_s"] == 300
@@ -650,8 +663,8 @@ def test_inkling_parallel_and_shape_engine_cache_policy(tmp_path, monkeypatch):
     strata_manager.write_desired(
         model="inkling-2-mini-SQ-20", context=32768, vision=True, reinstall=False
     )
-    # The global Qwen default 2 is not valid for Inkling: its official default is 1.
-    assert "PARALLEL=1" in (tmp_path / "aiw.env").read_text()
+    # Inkling supports parallel 1, 2, 4, 8, 32, 64 (global default 2 is valid).
+    assert "PARALLEL=2" in (tmp_path / "aiw.env").read_text()
 
     strata_manager.write_runtime(parallel=4)
     body = json.loads((tmp_path / "aiw-runtime.json").read_text())
@@ -659,9 +672,11 @@ def test_inkling_parallel_and_shape_engine_cache_policy(tmp_path, monkeypatch):
     assert body["config_args"] == {
         "--conversation-cache-mib": None,
         "--conversation-cache-slots": None,
+        "--conversation-cache-min-tokens": None,
+        "--prompt-cache-spread": None,
     }
     with pytest.raises(strata_manager.StrataError):
-        strata_manager.write_runtime(parallel=2)
+        strata_manager.write_runtime(parallel=3)
     with pytest.raises(strata_manager.StrataError, match="не поддерживает"):
         strata_manager.write_runtime(conversation_cache_mib=2048)
 
@@ -718,7 +733,7 @@ async def test_even_bundled_variant_gets_official_install_preflight(
     monkeypatch.setattr(strata_lifecycle, "installer_variant", no_installer)
     monkeypatch.setattr(strata_manager, "_find_container", container)
     monkeypatch.setattr(strata_lifecycle, "server_version", version)
-    monkeypatch.setattr(strata_manager, "check_quant_fits_disk", lambda _vid: None)
+    monkeypatch.setattr(strata_manager, "check_quant_fits_disk", lambda _vid, **_kw: None)
     monkeypatch.setattr("app.ai.providers.strata_catalog_source.validate_install_plan", preflight)
     monkeypatch.setattr(strata_lifecycle, "run_installer", run_installer)
 
@@ -983,3 +998,129 @@ def test_parallel_change_reaches_the_launch_env(tmp_path, monkeypatch):
     strata_manager.write_runtime(parallel=1)
     text = (tmp_path / "aiw.env").read_text()
     assert "PARALLEL=1" in text and "PARALLEL=2" not in text and "MODEL=IQ3_S" in text
+
+
+@pytest.mark.asyncio
+async def test_delete_quant_cleans_orphaned_family_files_only_when_last_variant(
+    tmp_path, monkeypatch
+):
+    """Deleting the last variant of a family removes leftover shared files (e.g. Hy4 Engram/Vision),
+    while keeping shared family files when another variant of the same family stays installed."""
+    from app.ai.providers import strata_catalog_source
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    (tmp_path / "aiw.env").write_text("FAMILY=swift\nMODEL=IQ3_XXS\n")
+    (tmp_path / "install").mkdir()
+
+    # Case 1: last variant of hy4-flash -> leftover Engram & Vision in family folder must be cleaned.
+    hy4_cfg = tmp_path / "install" / "strata-hy4-flash-sq-64.json"
+    hy4_cfg.write_text("{}")
+    hy4_dir = tmp_path / "Strata-data" / "models" / "hy4-flash"
+    hy4_dir.mkdir(parents=True)
+    (hy4_dir / "Hy4-Flash-Engram-Q8.strata").write_bytes(b"x" * 2_000_000)
+    (hy4_dir / "Hy4-Flash-Vision.strata").write_bytes(b"y" * 1_000_000)
+
+    async def fake_version():
+        return {"version": "0.2.27"}
+
+    async def fake_installer():
+        return None
+
+    async def fake_remove(variant):
+        cfg = tmp_path / "install" / f"strata-{variant['setup_id'].lower()}.json"
+        if cfg.exists():
+            cfg.unlink()
+        return {"plan": {"model": variant["setup_id"].lower(), "gb": 62.0}, "failed": []}
+
+    monkeypatch.setattr(strata_lifecycle, "server_version", fake_version)
+    monkeypatch.setattr(strata_lifecycle, "installer_variant", fake_installer)
+    monkeypatch.setattr(strata_catalog_source, "remove_official_variant", fake_remove)
+
+    freed = await strata_manager.delete_quant("hy4-flash-SQ-64")
+    assert freed >= 62.0
+    assert not hy4_dir.exists()
+
+    # Case 2: two variants of qwen4-35b-a3b installed -> removing one keeps shared family dir.
+    q4_a = tmp_path / "install" / "strata-qwen4-35b-a3b-ud-iq4_xs.json"
+    q4_b = tmp_path / "install" / "strata-qwen4-35b-a3b-ud-q4_k_xl.json"
+    q4_a.write_text("{}")
+    q4_b.write_text("{}")
+    q4_dir = tmp_path / "Strata-data" / "models" / "qwen4-35b-a3b"
+    q4_dir.mkdir(parents=True)
+    shared = q4_dir / "mmproj-BF16.gguf"
+    shared.write_bytes(b"z" * 1000)
+
+    await strata_manager.delete_quant("qwen4-35b-a3b-UD-IQ4_XS")
+    assert shared.exists()
+    assert q4_b.exists()
+
+
+@pytest.mark.asyncio
+async def test_shared_ple_shard_of_installed_qwen4_is_not_reported_or_deleted_as_partial(
+    tmp_path, monkeypatch
+):
+    """UD-IQ4_XS references Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf as --ple-gguf.
+    It must never be shown as a partial of UD-Q4_K_XL or deleted by cleanup_partial."""
+    from app.ai.providers import maya_lifecycle
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    (tmp_path / "install").mkdir()
+    (tmp_path / "install" / "strata-qwen4-35b-a3b-ud-iq4_xs.json").write_text(
+        json.dumps(
+            {
+                "args": [
+                    "--native",
+                    "/data/Strata-data/models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf",
+                    "--ple-gguf",
+                    "/data/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+                ]
+            }
+        )
+    )
+    q4_dir = tmp_path / "Strata-data" / "models" / "qwen4-35b-a3b"
+    q4_dir.mkdir(parents=True)
+    ple = q4_dir / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+    ple.write_bytes(b"p" * 2_000_000)
+    (q4_dir / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf.done").write_text("ok")
+
+    assert (
+        strata_manager._size_on_disk_gb(
+            "qwen4-35b-a3b-UD-Q4_K_XL", include_shared=False, exclude_installed_refs=True
+        )
+        is None
+    )
+
+    async def no_dl():
+        return None
+
+    monkeypatch.setattr(strata_lifecycle, "installer_variant", no_dl)
+    monkeypatch.setattr(maya_lifecycle, "installer_variant", no_dl)
+
+    with pytest.raises(strata_manager.StrataError, match="не найдено"):
+        await strata_manager.cleanup_partial("qwen4-35b-a3b-UD-Q4_K_XL")
+    assert ple.exists()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_partial_removes_interrupted_shape_download(tmp_path, monkeypatch):
+    """Interrupted downloads of shape models (e.g. ling-3.2-air SQ-96) can be cleaned safely."""
+    from app.ai.providers import maya_lifecycle
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    ling_dir = tmp_path / "Strata-data" / "models" / "ling-3.2-air"
+    ling_dir.mkdir(parents=True)
+    (ling_dir / "Ling-3.2-Air-SQ-96.strata.part-01.part").write_bytes(b"a" * 2_000_000)
+    (ling_dir / "Ling-3.2-Air-SQ-96.strata.part-01.part.chunks").write_text("1")
+    install_env = tmp_path / "aiw-install.env"
+    install_env.write_text("FAMILY=ling-3.2-air\nMODEL=SQ-96\nSETUP_ID=ling-3.2-air-SQ-96\n")
+
+    async def no_dl():
+        return None
+
+    monkeypatch.setattr(strata_lifecycle, "installer_variant", no_dl)
+    monkeypatch.setattr(maya_lifecycle, "installer_variant", no_dl)
+
+    freed = await strata_manager.cleanup_partial("ling-3.2-air-SQ-96")
+    assert freed >= 0.0
+    assert not ling_dir.exists()
+    assert not install_env.exists()

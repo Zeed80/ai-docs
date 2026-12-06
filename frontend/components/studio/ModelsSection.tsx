@@ -8,6 +8,17 @@ import { apiFetch, mutFetch } from "@/lib/auth";
 
 const ADMIN = `${getApiBaseUrl()}/api/comfyui-admin`;
 
+interface StorageDisk {
+  id: "primary" | "extra";
+  label: string;
+  mount: string;
+  total_gb: number | null;
+  free_gb: number | null;
+  used_gb: number | null;
+  available: boolean;
+  reason: string | null;
+}
+
 interface Recommended {
   filename: string;
   label: string;
@@ -15,6 +26,7 @@ interface Recommended {
   vram: string;
   why: string;
   installed: boolean;
+  storage_disk?: "primary" | "extra" | null;
   available_to_download: boolean;
   size?: string | null;
   type?: string | null;
@@ -25,6 +37,8 @@ interface ModelsResponse {
   error?: string;
   installed: Record<string, string[]>;
   recommended: Recommended[];
+  storage_disks?: StorageDisk[];
+  file_disks?: Record<string, "primary" | "extra">;
 }
 
 interface QueueStatus {
@@ -41,7 +55,12 @@ export default function ModelsSection() {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [queue, setQueue] = useState<QueueStatus | null>(null);
+  const [targetDisk, setTargetDisk] = useState<"primary" | "extra">("primary");
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const extraAvailable =
+    data?.storage_disks?.find((d) => d.id === "extra")?.available ?? false;
+  const effectiveDisk: "primary" | "extra" =
+    targetDisk === "extra" && !extraAvailable ? "primary" : targetDisk;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -83,7 +102,7 @@ export default function ModelsSection() {
       const res = await mutFetch(`${ADMIN}/models/install`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ filename }),
+        body: JSON.stringify({ filename, storage: effectiveDisk }),
       });
       if (!res.ok) {
         const b = await res.json().catch(() => ({}));
@@ -134,6 +153,34 @@ export default function ModelsSection() {
             {t("installed_summary", { count: installedCount })}
           </p>
 
+          {data.storage_disks && data.storage_disks.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="text-muted-foreground">{t("disk_target")}</span>
+              {data.storage_disks.map((d) => {
+                const active = effectiveDisk === d.id;
+                return (
+                  <button
+                    key={d.id}
+                    type="button"
+                    disabled={!d.available || !!busy || (queue?.is_processing ?? false)}
+                    title={d.reason ?? `${d.label} (${d.mount})`}
+                    onClick={() => setTargetDisk(d.id)}
+                    className={`px-2 py-1 rounded border text-[11px] transition-colors ${
+                      active
+                        ? "border-primary bg-primary/15 text-foreground"
+                        : "border-border text-muted-foreground hover:text-foreground"
+                    } disabled:opacity-45 disabled:cursor-not-allowed`}
+                  >
+                    {d.id === "extra" ? t("disk_extra") : t("disk_primary")}
+                    {d.available && d.free_gb != null
+                      ? ` · ${t("disk_free", { gb: Math.round(d.free_gb) })}`
+                      : ` · ${t("disk_unavailable")}`}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {queue && queue.is_processing && (
             <div className="text-xs text-sky-500">
               {t("downloading", {
@@ -159,7 +206,14 @@ export default function ModelsSection() {
                 </div>
                 <div className="shrink-0">
                   {m.installed ? (
-                    <span className="text-xs text-emerald-500">
+                    <span className="inline-flex items-center gap-1.5 text-xs text-emerald-500">
+                      {m.storage_disk && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded border border-border text-muted-foreground">
+                          {m.storage_disk === "extra"
+                            ? t("disk_badge_extra")
+                            : t("disk_badge_primary")}
+                        </span>
+                      )}
                       {t("installed_check")}
                     </span>
                   ) : m.available_to_download ? (

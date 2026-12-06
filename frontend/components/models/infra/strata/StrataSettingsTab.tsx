@@ -26,6 +26,19 @@ export function StrataSettingsTab({
   const [parallel, setParallel] = useState(st.runtime.parallel);
   const [cacheMib, setCacheMib] = useState(st.runtime.conversation_cache_mib);
   const [reserve, setReserve] = useState(st.runtime.ram_reserve_gb ?? 0);
+  const [promptCacheSpread, setPromptCacheSpread] = useState(
+    st.runtime.prompt_cache_spread ?? true,
+  );
+  const [agentCacheOpt, setAgentCacheOpt] = useState(
+    st.runtime.agent_cache_optimize ?? true,
+  );
+  const [qwen4Effort, setQwen4Effort] = useState<
+    "off" | "low" | "high" | "xhigh"
+  >(st.runtime.qwen4_effort ?? "high");
+  const [qwen4MtpMode, setQwen4MtpMode] = useState<"auto" | "on" | "off">(
+    st.runtime.qwen4_mtp_mode ?? "auto",
+  );
+  const [qwen4Loop, setQwen4Loop] = useState(st.runtime.qwen4_loop ?? false);
   const [busy, setBusy] = useState(false);
 
   // Keep form synchronized when model or server runtime changes.
@@ -35,6 +48,11 @@ export function StrataSettingsTab({
     setParallel(st.runtime.parallel);
     setCacheMib(st.runtime.conversation_cache_mib);
     setReserve(st.runtime.ram_reserve_gb ?? 0);
+    setPromptCacheSpread(st.runtime.prompt_cache_spread ?? true);
+    setAgentCacheOpt(st.runtime.agent_cache_optimize ?? true);
+    setQwen4Effort(st.runtime.qwen4_effort ?? "high");
+    setQwen4MtpMode(st.runtime.qwen4_mtp_mode ?? "auto");
+    setQwen4Loop(st.runtime.qwen4_loop ?? false);
   }, [
     st.desired.id,
     st.runtime.idle_unload_s,
@@ -42,6 +60,11 @@ export function StrataSettingsTab({
     st.runtime.parallel,
     st.runtime.conversation_cache_mib,
     st.runtime.ram_reserve_gb,
+    st.runtime.prompt_cache_spread,
+    st.runtime.agent_cache_optimize,
+    st.runtime.qwen4_effort,
+    st.runtime.qwen4_mtp_mode,
+    st.runtime.qwen4_loop,
   ]);
 
   const supportsCache = st.conversation_cache_choices.length > 0;
@@ -53,7 +76,12 @@ export function StrataSettingsTab({
     freeComfy !== st.runtime.free_comfyui ||
     parallel !== st.runtime.parallel ||
     (supportsCache && cacheMib !== st.runtime.conversation_cache_mib) ||
-    reserve !== (st.runtime.ram_reserve_gb ?? 0);
+    reserve !== (st.runtime.ram_reserve_gb ?? 0) ||
+    promptCacheSpread !== (st.runtime.prompt_cache_spread ?? true) ||
+    agentCacheOpt !== (st.runtime.agent_cache_optimize ?? true) ||
+    qwen4Effort !== (st.runtime.qwen4_effort ?? "high") ||
+    qwen4MtpMode !== (st.runtime.qwen4_mtp_mode ?? "auto") ||
+    qwen4Loop !== (st.runtime.qwen4_loop ?? false);
 
   const applyAll = async () => {
     setBusy(true);
@@ -63,6 +91,11 @@ export function StrataSettingsTab({
         free_comfyui: freeComfy,
         parallel,
         ram_reserve_gb: reserve,
+        prompt_cache_spread: promptCacheSpread,
+        agent_cache_optimize: agentCacheOpt,
+        qwen4_effort: qwen4Effort,
+        qwen4_mtp_mode: qwen4MtpMode,
+        qwen4_loop: qwen4Loop,
       };
       if (supportsCache) payload.conversation_cache_mib = cacheMib;
       const r = await strataRuntime(payload);
@@ -183,6 +216,96 @@ export function StrataSettingsTab({
               переходит в low-RAM или streaming с диска и отвечает медленнее).
             </p>
           </details>
+        </div>
+      </div>
+
+      {/* Кэширование популярных агентов и параметры Qwen4 */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="rounded border border-slate-800 bg-slate-900/30 p-3 space-y-2.5">
+          <div className="font-medium text-slate-200">
+            Кэширование для агентов
+          </div>
+          <label className="flex items-start gap-2 text-slate-300">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={promptCacheSpread}
+              onChange={(e) => setPromptCacheSpread(e.target.checked)}
+            />
+            <span>
+              Геометрические чекпоинты промпта (<code>--prompt-cache-spread</code>)
+              <span className="block text-[11px] text-slate-500">
+                При сжатии или правке истории агент продолжает с ближайшего чекпоинта вместо пересчёта с нуля (0 доп. ОЗУ).
+              </span>
+            </span>
+          </label>
+          <label className="flex items-start gap-2 text-slate-300">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={agentCacheOpt}
+              onChange={(e) => setAgentCacheOpt(e.target.checked)}
+            />
+            <span>
+              Оптимизация префикса популярных агентов
+              <span className="block text-[11px] text-slate-500">
+                8 слотов и порог 2048 токенов защищают длинные сессии (Claude Code, OpenCode, «Света») от вытеснения короткими вызовами + сохранение KV-префикса при смене рассуждений.
+              </span>
+            </span>
+          </label>
+        </div>
+
+        <div className="rounded border border-slate-800 bg-slate-900/30 p-3 space-y-2.5">
+          <div className="font-medium text-slate-200">
+            Настройки Qwen4-35B-A3B
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-1.5 text-slate-300">
+              Рассуждения (effort)
+              <select
+                className={`${select} !w-auto`}
+                value={qwen4Effort}
+                onChange={(e) =>
+                  setQwen4Effort(
+                    e.target.value as "off" | "low" | "high" | "xhigh",
+                  )
+                }
+              >
+                <option value="high">high (по умолчанию)</option>
+                <option value="xhigh">xhigh (максимум)</option>
+                <option value="low">low (быстрее)</option>
+                <option value="off">off (без рассуждений)</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-1.5 text-slate-300">
+              MTP-драфтер
+              <select
+                className={`${select} !w-auto`}
+                value={qwen4MtpMode}
+                onChange={(e) =>
+                  setQwen4MtpMode(e.target.value as "auto" | "on" | "off")
+                }
+              >
+                <option value="auto">auto (рекомендуется)</option>
+                <option value="on">on (принудительно)</option>
+                <option value="off">off (выключен)</option>
+              </select>
+            </label>
+          </div>
+          <label className="flex items-start gap-2 text-slate-300">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={qwen4Loop}
+              onChange={(e) => setQwen4Loop(e.target.checked)}
+            />
+            <span>
+              Loop (2 прохода глубины)
+              <span className="block text-[11px] text-slate-500">
+                Повышает точность сложных ответов (~40% медленнее генерация; автоматически отключается при effort=off).
+              </span>
+            </span>
+          </label>
         </div>
       </div>
 

@@ -59,11 +59,38 @@ NOT_INSTALLED = (
 
 # Build Project Maya from a release tag using its official docker/build.sh.
 # DOCKER_BUILDKIT=1 enables the Dockerfile's ccache cache mount so rebuilds on
-# new releases recompile only changed kernels.
+# new releases recompile only changed kernels. Optional CUDA engines (maya-hy4,
+# maya-ik2, maya-ling) are also compiled when present in CMakeLists.txt.
 # $0 release tag (vX.Y.Z), $1 cuda major (13|12), $2 cuda archs (e.g. "86"), $3 target image
 BUILD_FROM_RELEASE = (
-    "set -e; apk add --no-cache bash git python3 tar coreutils >/dev/null; "
+    "set -e; trap 'rm -rf /src' EXIT; "
+    "apk add --no-cache bash git python3 tar coreutils >/dev/null; "
     'git clone -q --depth 1 --branch "$0" https://github.com/' + REPO + " /src; "
+    "python3 - <<'PY'\n"
+    "import pathlib\n"
+    "df = pathlib.Path('/src/docker/Dockerfile')\n"
+    "cm = pathlib.Path('/src/CMakeLists.txt')\n"
+    "if df.is_file() and cm.is_file():\n"
+    "    txt = df.read_text(encoding='utf-8')\n"
+    "    cm_txt = cm.read_text(encoding='utf-8')\n"
+    "    extras = [t for t in ('maya-hy4', 'maya-ik2', 'maya-ling') if f'add_executable({t}' in cm_txt]\n"
+    "    if extras and 'for opt in' not in txt:\n"
+    "        ex = ' '.join(extras)\n"
+    "        txt = txt.replace(\n"
+    '            \'for t in maya maya-ds4 maya-mm3; do cmake --build /build --target "$t" -j "$jobs" || exit 1; done;\',\n'
+    '            \'for t in maya maya-ds4 maya-mm3; do cmake --build /build --target "$t" -j "$jobs" || exit 1; done; \'\n'
+    '            f\'for opt in {ex}; do cmake --build /build --target "$opt" -j "$jobs" || true; done;\'\n'
+    "        )\n"
+    "        txt = txt.replace(\n"
+    '            \'for t in maya maya-ds4 maya-mm3; do cp "/build/$t" "/out/bin/$t" || exit 1; done\',\n'
+    '            \'for t in maya maya-ds4 maya-mm3; do cp "/build/$t" "/out/bin/$t" || exit 1; done && \'\n'
+    '            f\'for opt in {ex}; do [ -f "/build/$opt" ] && cp "/build/$opt" "/out/bin/$opt" || true; done\'\n'
+    "        )\n"
+    "    arch_line = 'sed -n \\'s/^CMAKE_CUDA_ARCHITECTURES:[A-Z]*=//p\\' /build/CMakeCache.txt > /out/cuda-architectures.txt'\n"
+    "    if arch_line in txt and 'rm -rf /build' not in txt:\n"
+    "        txt = txt.replace(arch_line, arch_line + ' && rm -rf /build /llama.cpp/build')\n"
+    "    df.write_text(txt, encoding='utf-8')\n"
+    "PY\n"
     'v="${0#v}"; built="' + IMAGE_REPO + ':$v-cuda$1"; '
     'DOCKER_BUILDKIT=1 bash /src/docker/build.sh --ref "$0" --cuda "$1" --archs "$2" '
     "--image " + IMAGE_REPO + "; "
@@ -79,7 +106,20 @@ for d in /data/maya /data/maya/configs /data/maya/packs /data/Strata-data/models
   chmod -R g+rwX "$d" 2>/dev/null || true
   find "$d" -type d -exec chmod g+s {} + 2>/dev/null || true
 done
+if [ -d /mnt/scratch-nvme/strata ]; then
+  mkdir -p /mnt/scratch-nvme/strata/Strata-data/models /mnt/scratch-nvme/strata/maya/packs 2>/dev/null || true
+  chgrp -R "$gid" /mnt/scratch-nvme/strata 2>/dev/null || true
+  chmod -R g+rwX /mnt/scratch-nvme/strata 2>/dev/null || true
+  find /mnt/scratch-nvme/strata -type d -exec chmod g+s {} + 2>/dev/null || true
+fi
 umask 002
+# Optimal agent & multi-turn session caching defaults (overridable via envfile):
+export MAYA_GLM_SLOTS="${MAYA_GLM_SLOTS:-4}"
+export MAYA_GLM_PREFIX_CUT="${MAYA_GLM_PREFIX_CUT:-1}"
+export MAYA_GLM_ROLE_STOP="${MAYA_GLM_ROLE_STOP:-1}"
+export MAYA_DS4_SLOT_KEEP="${MAYA_DS4_SLOT_KEEP:-1}"
+export IK2_CHECKPOINTS="${IK2_CHECKPOINTS:-2048}"
+export IK2_SESSION_CACHE_GB="${IK2_SESSION_CACHE_GB:-4}"
 envfile="${AIW_ENV_FILE:-/data/aiw.env}"
 set -a
 [ -f "$envfile" ] && . "$envfile"
@@ -94,6 +134,9 @@ PARALLEL="${PARALLEL:-1}"
 case "$FAMILY" in
   deepseek41) MAYA_ENGINE="maya-ds4" ;;
   minimax_m31) MAYA_ENGINE="maya-mm3" ;;
+  maya_hy4) MAYA_ENGINE="maya-hy4" ;;
+  maya_ik2) MAYA_ENGINE="maya-ik2" ;;
+  maya_ling) MAYA_ENGINE="maya-ling" ;;
   *) MAYA_ENGINE="maya" ;;
 esac
 cfg="/data/maya/configs/maya-$(printf '%s' "$SETUP_ID" | tr 'A-Z' 'a-z').json"
@@ -104,22 +147,35 @@ if [ "${INSTALL_ONLY:-0}" = "1" ] || [ ! -f "$cfg" ]; then
   trap 'exit 143' TERM INT
   while [ "$attempt" -lt "$max_attempts" ]; do
     attempt=$((attempt + 1))
-    "$PY" - "$SETUP_ID" "$FAMILY" "$MAYA_ENGINE" "$CONTEXT" "$VISION" "$cfg" <<'PY'
+    "$PY" - "$SETUP_ID" "$FAMILY" "$MAYA_ENGINE" "$CONTEXT" "$VISION" "$cfg" "${DATA_DIR:-}" <<'PY'
 import glob, json, os, pathlib, shutil, sys
-setup_id, family, engine, context, vision, cfg_path = sys.argv[1:7]
-models_dir = pathlib.Path("/data/Strata-data/models")
-pack_dir = pathlib.Path("/data/maya/packs") / setup_id.lower()
-pack_dir.mkdir(parents=True, exist_ok=True)
+setup_id, family, engine, context, vision, cfg_path, raw_data_dir = sys.argv[1:8]
 cfg_file = pathlib.Path(cfg_path)
+if not raw_data_dir and cfg_file.is_file():
+    try:
+        if "/mnt/scratch-nvme/strata/" in cfg_file.read_text(encoding="utf-8", errors="ignore"):
+            raw_data_dir = "/mnt/scratch-nvme/strata/Strata-data"
+    except OSError:
+        pass
+base_data = raw_data_dir or "/data/Strata-data"
+models_dir = pathlib.Path(base_data) / "models"
+models_dir.mkdir(parents=True, exist_ok=True)
+pack_root = (
+    pathlib.Path("/mnt/scratch-nvme/strata/maya/packs")
+    if base_data.startswith("/mnt/scratch-nvme/")
+    else pathlib.Path("/data/maya/packs")
+)
+pack_dir = pack_root / setup_id.lower()
+pack_dir.mkdir(parents=True, exist_ok=True)
 cfg_file.parent.mkdir(parents=True, exist_ok=True)
 
 sys.path.insert(0, "/opt/maya")
 os.chdir("/opt/maya")
 import maya  # type: ignore[import-not-found]
 
-# Engines (/opt/maya/build/maya, maya-ds4, maya-mm3) and .venv are already
-# pre-built in this Docker image; bypass host compiler/build checks so setup
-# runs official download, SHA-256 verification, packing, and config generation.
+# Engines (/opt/maya/build/maya, maya-ds4, maya-mm3, optional maya-hy4/ik2/ling)
+# and .venv are pre-built in this Docker image; bypass host compiler checks so
+# setup runs official download, SHA-256 verification, packing, and config write.
 _orig_which = shutil.which
 def _fake_which(cmd, *args, **kwargs):
     if cmd in ("g++", "nvcc"):
@@ -151,10 +207,14 @@ if hasattr(maya, "tool_version"):
 if hasattr(maya.S, "tool_version"):
     maya.S.tool_version = _fake_tool_ver
 maya.tools_step = lambda a, packages=None: pathlib.Path("/opt/maya/third_party/llama.cpp")
+built_targets = [
+    t for t in ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-ik2", "maya-ling")
+    if pathlib.Path("/opt/maya/build", t).is_file()
+] or ["maya", "maya-ds4", "maya-mm3"]
 maya.build_step = lambda a, pc, llama, target="maya": {
     "backend": "cuda",
     "archs": pc.get("archs", ["86"]),
-    "targets": ["maya", "maya-ds4", "maya-mm3"],
+    "targets": built_targets,
 }
 if hasattr(maya, "compile_vision"):
     maya.compile_vision = lambda *a, **kw: False
@@ -193,19 +253,28 @@ PY
   [ "$rc" -ne 0 ] && exit "$rc"
   [ "${INSTALL_ONLY:-0}" = "1" ] && exit 0
 fi
-"$PY" - "$cfg" <<'PY'
+"$PY" - "$cfg" "$FAMILY" <<'PY'
 import json, pathlib, sys
 cfg = pathlib.Path(sys.argv[1])
+family = sys.argv[2] if len(sys.argv) > 2 else ""
 rt = pathlib.Path("/data/aiw-runtime.json")
 if cfg.exists() and rt.exists():
     body = json.loads(rt.read_text(encoding="utf-8"))
-    keys = body.get("config_keys") or {}
+    keys = body.get("maya_config_keys") or body.get("config_keys") or {}
     c = json.loads(cfg.read_text(encoding="utf-8"))
     for k, v in keys.items():
+        if k in ("parallel", "env_to_user", "effort_position", "anthropic_thinking", "slot_cache_mib", "conversation_cache_gb", "effort", "qwen4_mtp_mode", "loop_direct_t1"):
+            continue
         if v is None:
             c.pop(k, None)
         else:
             c[k] = v
+    # GLM-5.3-Flash: ensure --kv-streaming on for fast long-context prefill on <=24 GB GPUs
+    if family == "glm53_flash":
+        args = [str(a) for a in (c.get("args") or [])]
+        if "--kv-streaming" not in args:
+            args += ["--kv-streaming", "on"]
+            c["args"] = args
     cfg.write_text(json.dumps(c, indent=1), encoding="utf-8")
 PY
 set -- "$PY" /opt/maya/serve/server.py --engine maya --config "$cfg" --host 0.0.0.0 --port "${PORT:-8080}"
@@ -442,7 +511,15 @@ async def start_build(*, version: str, commit: str, then: str, archs: str | None
         **(
             {
                 "Env": [f"DOCKER_HOST={docker_host}"],
-                "HostConfig": {"NetworkMode": f"{project}_docker_control"},
+                # Attach both project_app (internet + DNS for apk/git/pip) and
+                # project_docker_control (access to docker-socket-proxy:2375).
+                "HostConfig": {"NetworkMode": f"{project}_app"},
+                "NetworkingConfig": {
+                    "EndpointsConfig": {
+                        f"{project}_app": {},
+                        f"{project}_docker_control": {},
+                    }
+                },
             }
             if docker_host.startswith(("tcp://", "http://"))
             else {"HostConfig": {"Binds": ["/var/run/docker.sock:/var/run/docker.sock"]}}
@@ -465,6 +542,14 @@ async def start_build(*, version: str, commit: str, then: str, archs: str | None
     return {"image": image, "built": False}
 
 
+async def _prune_old_images(keep: str | None = None) -> list[str]:
+    """Remove previous ai-workspace/project-maya:* tags while protecting the active image."""
+    container = await find_container()
+    return await strata_lifecycle.prune_repo_images(
+        IMAGE_REPO, keep_image=keep, active_container=container, version_label=LABEL_VERSION
+    )
+
+
 async def _finish(
     image: str, then: str, *, version: str | None = None, commit: str | None = None
 ) -> None:
@@ -481,8 +566,17 @@ async def _finish(
     builder = await _by_role("builder")
     if builder:
         await strata_lifecycle._remove(builder["Id"])
+    await _prune_old_images(image)
+    await strata_lifecycle.prune_build_artifacts(prune_regular_cache=True)
     _clear_job_error()
     logger.info("maya_image_applied", image=image, then=then)
+    # Best-effort dynamic catalog refresh so newly published Maya quants appear immediately.
+    try:
+        from app.ai.providers import strata_catalog_source
+
+        await strata_catalog_source.refresh_catalog_best_effort()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("maya_post_update_catalog_refresh_failed", error=str(exc))
 
 
 async def advance_job() -> dict | None:
@@ -493,6 +587,7 @@ async def advance_job() -> dict | None:
         builder = await _by_role("builder")
         if builder:
             await strata_lifecycle._remove(builder["Id"])
+        await strata_lifecycle.prune_build_artifacts(prune_regular_cache=True)
         return None
     try:
         got = _redis().set(_APPLY_LOCK_KEY, "1", nx=True, ex=900)
@@ -534,6 +629,7 @@ async def dismiss_job() -> None:
     if c:
         await strata_lifecycle._remove(c["Id"])
     _clear_job_error()
+    await strata_lifecycle.prune_build_artifacts(prune_regular_cache=True)
 
 
 _watcher: asyncio.Task | None = None
@@ -565,6 +661,8 @@ async def resume() -> None:
     try:
         if await _by_role("builder"):
             watch()
+        else:
+            await _prune_old_images()
     except Exception as exc:  # noqa: BLE001
         logger.warning("maya_build_resume_failed", error=str(exc)[:200])
 
@@ -656,8 +754,9 @@ async def create_server(
         "PORT=8080",
         f"API_KEY={key}",
     ]
+    extra_bind = strata_lifecycle._extra_bind_from_self(me)
     host = {
-        "Binds": [f"{volume}:/data"],
+        "Binds": [f"{volume}:/data", *([extra_bind] if extra_bind else [])],
         "Runtime": "nvidia",
         "Ulimits": [{"Name": "memlock", "Soft": -1, "Hard": -1}],
         "ShmSize": SHM_BYTES,
@@ -707,14 +806,31 @@ async def recreate_server(
         await stop_server()
     target = image or (info.get("Config") or {}).get("Image") or f"{IMAGE_REPO}:{CURRENT_TAG}"
     old_labels = (info.get("Config") or {}).get("Labels") or {}
-    await strata_lifecycle._remove(c["Id"])
-    await create_server(
-        target,
-        version=version or old_labels.get(LABEL_VERSION),
-        commit=commit or old_labels.get(LABEL_COMMIT),
+    old_name = info["Name"].lstrip("/")
+    retired = f"{old_name}-retired-{int(time.time())}"
+    strata_lifecycle._ok(
+        await strata_lifecycle._post(f"/containers/{c['Id']}/rename", name=retired),
+        "rename maya",
+        204,
     )
-    if run:
-        await start_server()
+    try:
+        await create_server(
+            target,
+            version=version or old_labels.get(LABEL_VERSION),
+            commit=commit or old_labels.get(LABEL_COMMIT),
+        )
+        if run:
+            await start_server()
+    except Exception:
+        # Roll back to the previous container so a failed update never leaves Maya deleted.
+        new_c = await find_container()
+        if new_c and new_c["Id"] != c["Id"]:
+            await strata_lifecycle._remove(new_c["Id"])
+        await strata_lifecycle._post(f"/containers/{c['Id']}/rename", name=old_name)
+        if was_running:
+            await start_server()
+        raise
+    await strata_lifecycle._remove(c["Id"])
 
 
 async def start_server() -> None:
@@ -760,6 +876,20 @@ async def run_installer(vid: str, env_file: str) -> None:
     hc = info.get("HostConfig") or {}
     nets = list(((info.get("NetworkSettings") or {}).get("Networks") or {}).keys())
     name = info["Name"].lstrip("/").rsplit("-", 1)[0] + "-installer"
+    try:
+        extra_bind = strata_lifecycle._extra_bind_from_self(await strata_lifecycle._self())
+    except StrataError:
+        extra_bind = strata_lifecycle._extra_bind_from_self(None)
+    installer_host = strata_lifecycle._ensure_extra_bind(
+        {
+            "Binds": hc.get("Binds"),
+            "Mounts": hc.get("Mounts"),
+            "Runtime": hc.get("Runtime"),
+            "DeviceRequests": hc.get("DeviceRequests"),
+            "NetworkMode": nets[0] if nets else "bridge",
+        },
+        extra_bind,
+    )
     spec = {
         "Image": cfg.get("Image"),
         "Env": [
@@ -770,13 +900,7 @@ async def run_installer(vid: str, env_file: str) -> None:
         "Labels": {LABEL_ROLE: "installer", LABEL_VARIANT: vid},
         "Entrypoint": ["/bin/sh", "-c"],
         "Cmd": [MAYA_ENTRYPOINT_SCRIPT],
-        "HostConfig": {
-            "Binds": hc.get("Binds"),
-            "Mounts": hc.get("Mounts"),
-            "Runtime": hc.get("Runtime"),
-            "DeviceRequests": hc.get("DeviceRequests"),
-            "NetworkMode": nets[0] if nets else "bridge",
-        },
+        "HostConfig": installer_host,
     }
     created = strata_lifecycle._ok(
         await strata_lifecycle._post("/containers/create", json_body=spec, name=name),
@@ -866,6 +990,7 @@ async def uninstall(*, wipe_models: bool) -> dict:
         d = await strata_lifecycle._delete(f"/images/{img['Id']}", force="true")
         if d.status_code == 200:
             removed_images += img.get("RepoTags") or [img["Id"][:19]]
+    await strata_lifecycle.prune_build_artifacts(prune_regular_cache=True)
     freed = 0.0
     if wipe_models:
         maya_dir = strata_manager.data_dir() / "maya"
@@ -875,5 +1000,12 @@ async def uninstall(*, wipe_models: bool) -> dict:
                 shutil.rmtree(maya_dir)
             except PermissionError as exc:
                 raise StrataError(f"Нет прав на удаление {maya_dir}") from exc
+        extra_maya = strata_manager.extra_root() / "maya"
+        if extra_maya.is_dir():
+            freed += strata_manager._dir_size_gb(extra_maya) or 0.0
+            try:
+                shutil.rmtree(extra_maya)
+            except OSError:
+                pass
     logger.info("maya_uninstalled", images=removed_images, wipe_models=wipe_models, freed_gb=freed)
     return {"removed_images": removed_images, "freed_gb": round(freed, 1)}

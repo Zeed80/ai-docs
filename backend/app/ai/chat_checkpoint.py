@@ -3,7 +3,7 @@
 import hashlib
 import json
 
-MAX_CHECKPOINT_BYTES = 4_000_000
+MAX_CHECKPOINT_BYTES = 16_000_000
 PHASES = {
     "tools_planned",
     "tool_started",

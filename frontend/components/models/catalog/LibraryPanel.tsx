@@ -12,6 +12,10 @@ import {
   select,
 } from "@/components/ui/primitives/tokens";
 import { TariffsCard } from "@/components/models/catalog/TariffsCard";
+import {
+  DiskBadge,
+  StorageDiskPicker,
+} from "@/components/models/infra/strata/shared";
 import { detailText } from "@/lib/models/format";
 import { providerLabel } from "@/lib/models/labels";
 import type {
@@ -19,6 +23,8 @@ import type {
   ModelItem,
   ModelSource as Source,
   RepoFile,
+  StorageDiskId,
+  StorageDiskInfo,
 } from "@/lib/models/types";
 
 const API = getApiBaseUrl();
@@ -51,7 +57,13 @@ export function LibraryPanel() {
   const [files, setFiles] = useState<Record<string, RepoFile[] | "loading">>(
     {},
   );
+  const [storageDisks, setStorageDisks] = useState<StorageDiskInfo[]>([]);
+  const [targetDisk, setTargetDisk] = useState<StorageDiskId>("primary");
   const streamRefs = useRef<Record<string, EventSource>>({});
+  const extraAvailable =
+    storageDisks.find((d) => d.id === "extra")?.available ?? false;
+  const effectiveDisk: StorageDiskId =
+    targetDisk === "extra" && !extraAvailable ? "primary" : targetDisk;
 
   // Потоки прогресса закрывались только по терминальному статусу: уход с
   // вкладки во время скачивания оставлял соединение висеть, а браузер
@@ -96,6 +108,9 @@ export function LibraryPanel() {
         if (r.ok) {
           const data = await r.json();
           setLocalModels((prev) => ({ ...prev, [p]: data.models || [] }));
+          if (Array.isArray(data.storage_disks) && data.storage_disks.length) {
+            setStorageDisks(data.storage_disks);
+          }
         }
       } catch (e) {
         toast.error("Список локальных моделей не загрузился", String(e));
@@ -177,6 +192,29 @@ export function LibraryPanel() {
     }
   };
 
+  const doDeleteLlamacpp = async (name: string) => {
+    if (!confirm(`Удалить GGUF-модель «${name}»?`)) return;
+    try {
+      const r = await fetch(
+        `${API}/api/local-models/llamacpp/models/${encodeURIComponent(name)}`,
+        {
+          method: "DELETE",
+          headers: await csrfHeaders(),
+          credentials: "include",
+        },
+      );
+      if (!r.ok) {
+        const data = await r.json().catch(() => ({}));
+        toast.error("Не удалось удалить модель", detailText(data));
+      } else {
+        toast.ok(`Удалена модель ${name}`);
+      }
+      loadLocal();
+    } catch (e) {
+      toast.error("Не удалось выполнить действие", String(e));
+    }
+  };
+
   const doPullOllama = async () => {
     const name = pullName.trim();
     if (!name) return;
@@ -241,9 +279,18 @@ export function LibraryPanel() {
           ...(await csrfHeaders()),
         },
         credentials: "include",
-        body: JSON.stringify({ repo_id: repoId, filename, source: src }),
+        body: JSON.stringify({
+          repo_id: repoId,
+          filename,
+          source: src,
+          storage: effectiveDisk,
+        }),
       });
       const data = await r.json();
+      if (!r.ok) {
+        toast.error("Загрузка не запустилась", detailText(data));
+        return;
+      }
       const did = data.download_id;
       if (!did) {
         toast.error("Загрузка не запустилась");
@@ -347,6 +394,14 @@ export function LibraryPanel() {
             {searching ? "Поиск..." : "Найти"}
           </button>
         </div>
+      )}
+
+      {source !== "local" && (provider === "llamacpp" || provider === "vllm") && (
+        <StorageDiskPicker
+          disks={storageDisks}
+          value={effectiveDisk}
+          onChange={setTargetDisk}
+        />
       )}
 
       {/* Search results */}
@@ -565,6 +620,9 @@ export function LibraryPanel() {
                             Активна
                           </span>
                         )}
+                        {(p === "llamacpp" || p === "vllm") && (
+                          <DiskBadge disk={m.storage_disk} />
+                        )}
                         {name}
                       </div>
                       <div className="text-xs text-slate-400 flex gap-3">
@@ -601,6 +659,15 @@ export function LibraryPanel() {
                           onClick={() => doDeleteOllama(name)}
                           className={btnDanger}
                           title="Удалить модель из Ollama"
+                        >
+                          Удалить
+                        </button>
+                      )}
+                      {p === "llamacpp" && !m.active && (
+                        <button
+                          onClick={() => doDeleteLlamacpp(name)}
+                          className={btnDanger}
+                          title="Удалить GGUF-файл с диска"
                         >
                           Удалить
                         </button>

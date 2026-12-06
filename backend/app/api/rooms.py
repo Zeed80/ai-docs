@@ -33,10 +33,10 @@ router = APIRouter()
 logger = structlog.get_logger()
 
 _MIME_SIZE_LIMITS: dict[str, int] = {
-    "image/": 20 * 1024 * 1024,  # 20 MB
-    "video/": 200 * 1024 * 1024,  # 200 MB
-    "application/pdf": 50 * 1024 * 1024,
-    "": 50 * 1024 * 1024,  # default
+    "image/": 500 * 1024 * 1024,  # 500 MB
+    "video/": 2048 * 1024 * 1024,  # 2 GB
+    "application/pdf": 2048 * 1024 * 1024,
+    "": 2048 * 1024 * 1024,  # default 2 GB
 }
 
 _MENTION_RE = re.compile(r"@([\w\-\.]+)", re.UNICODE)

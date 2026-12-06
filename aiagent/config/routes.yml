@@ -248,14 +248,14 @@ skill_to_spec:
 # независимо от tier), затем by_tier по убыванию, затем default.
 response_budgets:
   by_output_type:
-    table: 8192
-    document: 8192
+    table: 16384
+    document: 16384
     chart: 8192
   by_tier:
-    large: 8192
-    medium: 4096
-    micro: 1024
-  default: 2048
+    large: 16384
+    medium: 8192
+    micro: 2048
+  default: 6144
 
 # Max auxiliary quality LLM calls per turn (model_tier.aux_quality_budget) —
 # planner/executor calls are structural (already tier-gated) and NOT counted

@@ -2536,6 +2536,10 @@ def fruitless_reads(calls: list[tuple[str, Any, Any]], seen: set[str]) -> bool |
     fruitless = True
     waiting = True
     for name, arguments, result in calls:
+        if name == "todo":
+            fruitless = False
+            waiting = False
+            continue
         args = arguments if isinstance(arguments, dict) else {}
         definition = _tool_definition(name, args)
         key = (
@@ -2681,7 +2685,9 @@ class AgentSession:
         self._iteration = 0
         # Per-turn response token budget, set by the orchestrator from task tier.
         # Keeps simple answers cheap (fast on local models) and lets reports grow.
-        self._response_budget: int = 2048
+        self._response_budget: int = 8192
+        self._todo_items: list[dict[str, str]] = []
+        self._published_digests: set[str] = set()
         # Per-turn worker model override, set by the orchestrator from task tier
         # (e.g. a small fast model for simple turns). None → use configured model.
         self._turn_model_override: str | None = None
@@ -2753,6 +2759,7 @@ class AgentSession:
                     "confirmation": confirmation,
                     "action_ids": getattr(self, "_checkpoint_action_ids", {}),
                     "completed_call": safe_completed,
+                    "todo_items": list(getattr(self, "_todo_items", []) or []),
                     "runtime": {
                         "system_prompt": self._effective_system(),
                         "config_sha256": hashlib.sha256(
@@ -2962,7 +2969,7 @@ class AgentSession:
 
     def set_response_budget(self, max_tokens: int) -> None:
         """Set the per-turn max response tokens (clamped to a sane range)."""
-        self._response_budget = max(256, min(int(max_tokens), 16384))
+        self._response_budget = max(256, min(int(max_tokens), 32768))
 
     def set_model_override(self, model: str | None) -> None:
         """Set a per-turn worker model. None → the configured worker/model."""
@@ -2970,7 +2977,49 @@ class AgentSession:
 
     # Capabilities a scoped session can always use.
     # sheets are a safe scratch area (no production DB writes).
-    _CORE_CAPABILITIES = frozenset({"workspace", "memory", "search", "sheets", "procedures"})
+    _CORE_CAPABILITIES = frozenset(
+        {"workspace", "memory", "search", "sheets", "procedures", "workbench"}
+    )
+
+    @staticmethod
+    def _todo_tool_schema() -> dict:
+        return {
+            "type": "function",
+            "function": {
+                "name": "todo",
+                "description": (
+                    "Внутренний чеклист шагов для сложных многоэтапных задач (3+ шагов: "
+                    "например чертёж → подбор инструмента → расчёт в Python → выпуск файлов → письмо). "
+                    "Вызывай action=write с актуальным списком items (до 15 пунктов), чтобы не "
+                    "потерять ни одного требования и показывать человеку живой прогресс. "
+                    "На простых 1-2 шаговых вопросах не нужен."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "write | read"},
+                        "items": {
+                            "type": "array",
+                            "description": "write: полный актуальный список шагов",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": {"type": "string"},
+                                    "title": {"type": "string"},
+                                    "status": {
+                                        "type": "string",
+                                        "description": "pending | in_progress | done | skipped",
+                                    },
+                                    "note": {"type": "string"},
+                                },
+                                "required": ["title", "status"],
+                            },
+                        },
+                    },
+                    "required": ["action"],
+                },
+            },
+        }
 
     def _tools_for_turn(self) -> list[dict]:
         """Every tool, or the scoped set for a narrow headless session.
@@ -2979,7 +3028,10 @@ class AgentSession:
         """
         scope = self._capability_scope
         if scope is None or gateway_config.skills_mode != "capabilities":
-            return self._with_deferred_tools(self._tools)
+            tools = self._with_deferred_tools(self._tools)
+            if scope is None:
+                tools = [*tools, self._todo_tool_schema()]
+            return tools
 
         def _tool_name(tool: dict) -> str:
             fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
@@ -3037,22 +3089,50 @@ class AgentSession:
                 "выполни просьбу пользователя тем, что уже известно, а чего не хватает — "
                 "назови в ответе."
             )
+        todo_items = getattr(self, "_todo_items", None) or []
+        if todo_items:
+            done_cnt = sum(1 for it in todo_items if it.get("status") == "done")
+            open_titles = [
+                str(it.get("title") or "")
+                for it in todo_items
+                if it.get("status") in {"pending", "in_progress"}
+            ]
+            if open_titles:
+                note = (
+                    f"{note} План задачи ({done_cnt}/{len(todo_items)} выполнено); "
+                    f"осталось: {'; '.join(open_titles[:5])}."
+                )
         return note
+
+    def _unfinished_todo_titles(self) -> list[str]:
+        return [
+            str(it.get("title") or "")
+            for it in (getattr(self, "_todo_items", None) or [])
+            if it.get("status") in {"pending", "in_progress"} and str(it.get("title") or "").strip()
+        ]
 
     def _messages_for_call(self) -> list[dict]:
         draft = getattr(self, "_completion_draft", None)
         if draft is not None:
             # The answer the model was about to give, then the check: kept out
             # of the history, so a reply "ГОТОВО" leaves no trace in it.
+            extra_todo = self._unfinished_todo_titles()
+            check_note = COMPLETION_CHECK_NOTE
+            if extra_todo:
+                check_note = (
+                    f"{check_note}\n\nВ твоём плане задачи (todo) ещё не закрыты пункты: "
+                    + "; ".join(extra_todo)
+                    + ". Выполни их или явно объясни причину."
+                )
             return [
                 *self.messages,
                 {"role": "assistant", "content": draft},
-                {"role": "system", "content": f"{self._call_note()}\n\n{COMPLETION_CHECK_NOTE}"},
+                {"role": "system", "content": f"{self._call_note()}\n\n{check_note}"},
             ]
         return [*self.messages, {"role": "system", "content": self._call_note()}]
 
     def _needs_completion_check(self) -> bool:
-        """The turn is ending, has changed nothing and was not checked yet."""
+        """The turn is ending, has changed nothing (or left open todo items) and was not checked yet."""
         if getattr(self, "_completion_checked", True):
             return False
         if self._capability_scope is not None:
@@ -3060,6 +3140,8 @@ class AgentSession:
             return False
         if (getattr(self, "_steps_left", 0) or 0) < 2:
             return False
+        if self._unfinished_todo_titles():
+            return True
         for message in self.messages[self._turn_start() + 1 :]:
             if any(_changes_something(call) for call in message.get("tool_calls") or []):
                 return False
@@ -3085,6 +3167,8 @@ class AgentSession:
         self._turn_user_message = message
         self._turn_reads = {}
         self._turn_writes = 0
+        self._todo_items = []
+        self._published_digests = set()
         self._completion_checked = False
         self._completion_draft = None
         self._trim_history()
@@ -3165,6 +3249,8 @@ class AgentSession:
         self._response_budget = runtime["response_budget"]
         self.total_tokens = dict(payload["tokens_used"])
         self._iteration = int(payload["iteration"])
+        self._todo_items = list(payload.get("todo_items") or [])
+        self._published_digests = set()
         self._granted_approvals.clear()
         self._pending_args_override = None
         await self._execute_tools_sequential(
@@ -3667,25 +3753,30 @@ class AgentSession:
                     self._remember_latest_turn(delivered_text)
                     break
 
-                # A desktop publish ends the tool phase: one tool-less call
-                # answers the whole request. Delivering the publish message
-                # itself lost the rest ("и скажи, что с этим делать" — the
-                # verifier blocked the turn), and letting the model keep its
-                # tools republished the table four times and ended on "Теперь
-                # привяжу…" (both live 2026-10-11).
-                publish_reply = self._terminal_publish_reply(results)
-                if publish_reply:
-                    await self._force_final_answer(
-                        instruction=(
-                            f"Результат уже на рабочем столе: {publish_reply} "
-                            "Ответь пользователю текстом на весь его запрос: кратко "
-                            "назови опубликованное и ответь на всё остальное, о чём "
-                            "он просил. Таблицу не пересказывай и не повторяй. "
-                            "НЕ вызывай инструменты — только текст."
-                        ),
-                        fallback=publish_reply,
-                    )
-                    break
+                # Emit downloadable file cards to chat UI when workbench / GOST export creates files.
+                created_files: list[dict[str, Any]] = []
+                for _tname, res in results:
+                    ans = _answer(res)
+                    if isinstance(ans, dict) and isinstance(ans.get("generated_files"), list):
+                        for item in ans["generated_files"]:
+                            if isinstance(item, dict) and item.get("download_url"):
+                                created_files.append(item)
+                if created_files:
+                    await self._send({"type": "artifacts.created", "files": created_files})
+
+                # Record published blocks to prevent duplicate re-publishes while allowing
+                # multi-deliverable engineering turns (MK + OK + files + email) to continue.
+                for tc, (tname, res) in zip(tool_calls, results, strict=False):
+                    pub = _published_payload(res)
+                    if pub is not None and pub.get("canvas_id"):
+                        fn_args = (tc.get("function") or {}).get("arguments") or {}
+                        if isinstance(fn_args, str):
+                            try:
+                                fn_args = json.loads(fn_args)
+                            except (TypeError, ValueError):
+                                fn_args = {}
+                        pub_sig = f"{tname}:{pub['canvas_id']}:{capability_args_digest(fn_args if isinstance(fn_args, dict) else {})}"
+                        self._published_digests.add(pub_sig)
 
                 calls = []
                 for tc, (_name, result) in zip(tool_calls, results, strict=False):
@@ -3827,52 +3918,58 @@ class AgentSession:
         return reason in {"length", "max_tokens", "max_output_tokens"}
 
     async def _continue_truncated_answer(self, full_text: str, message: dict) -> str | None:
-        """One continuation when the answer hit max_tokens mid-sentence.
-
-        Live W4 (Strata Swift): the reply ended on «указывается в паспорте/»
-        and was delivered as a finished answer — the user got half a
-        sentence with no sign anything was missing. finish_reason=length is
-        a fact of the response, not a guess from the wording: the model is
-        asked once to finish the thought, within the same turn budget. If
-        that fails, the caller marks the cut instead of hiding it.
-        """
-        self.messages.append(message)
-        self.messages.append(
-            {
-                "role": "user",
-                "content": (
-                    "Твой предыдущий ответ оборвался на пределе длины. "
-                    "Продолжи его РОВНО с места обрыва и закончи мысль кратко "
-                    "(несколько предложений). Не повторяй уже сказанное и не "
-                    "вызывай инструменты."
-                ),
-            }
-        )
-        acc: list[str] = []
-
-        async def _on_token(token: str) -> None:
-            acc.append(token)
-
-        try:
-            more = await _call_provider_streaming(
-                self._messages_for_call(),
-                [],
-                self._effective_system(),
-                self._config,
-                _on_token,
-                disable_thinking_override=True,
-                max_tokens=min(1024, self._response_budget),
-                budget_context=getattr(self, "_work_budget_context", None),
+        """Up to 3 seamless continuations when a long engineering answer hits max_tokens."""
+        combined = full_text.rstrip()
+        last_msg = message
+        for _attempt in range(3):
+            self.messages.append(last_msg)
+            self.messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Твой предыдущий ответ оборвался на пределе длины. "
+                        "Продолжи его РОВНО с места обрыва, сохраняя всю инженерную "
+                        "полноту и форматирование. Не повторяй уже сказанное и не "
+                        "вызывай инструменты."
+                    ),
+                }
             )
-            self._accumulate_usage(more)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("answer_continuation_failed", error=str(exc)[:200])
-            return None
-        extra = "".join(acc).strip() or str(more.get("content") or "").strip()
-        self.messages.pop()  # the continuation request is not part of the dialogue
-        if not extra:
-            return None
-        return f"{full_text.rstrip()} {extra}".strip()
+            acc: list[str] = []
+
+            async def _on_token(token: str) -> None:
+                acc.append(token)
+
+            try:
+                more = await _call_provider_streaming(
+                    self._messages_for_call(),
+                    [],
+                    self._effective_system(),
+                    self._config,
+                    _on_token,
+                    disable_thinking_override=True,
+                    max_tokens=min(4096, self._response_budget),
+                    budget_context=getattr(self, "_work_budget_context", None),
+                )
+                self._accumulate_usage(more)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("answer_continuation_failed", error=str(exc)[:200])
+                self.messages.pop()
+                self.messages.pop()
+                return combined if combined != full_text.rstrip() else None
+            extra = "".join(acc).strip() or str(more.get("content") or "").strip()
+            self.messages.pop()  # remove continuation prompt
+            self.messages.pop()  # remove intermediate truncated assistant chunk
+            if not extra:
+                break
+            combined = (
+                f"{combined}\n{extra}".strip()
+                if extra.startswith(("#", "-", "*", "|"))
+                else f"{combined} {extra}".strip()
+            )
+            last_msg = {"role": "assistant", "content": combined}
+            if not self._hit_token_limit(more):
+                return combined
+        return combined if combined != full_text.rstrip() else None
 
     async def _force_final_answer(
         self, *, instruction: str | None = None, fallback: str | None = None
@@ -4045,6 +4142,59 @@ class AgentSession:
                 }
                 await self._send({"type": "tool_result", "tool": fn_name, "result": result})
                 return fn_name, result, tc_id
+
+        # Built-in zero-latency session checklist tool (Hermes-style todo).
+        if fn_name == "todo":
+            todo_action = str(args.get("action") or "read").lower()
+            if todo_action == "write":
+                raw_items = args.get("items") or []
+                cleaned: list[dict[str, str]] = []
+                valid_statuses = {"pending", "in_progress", "done", "skipped"}
+                for idx, item in enumerate(raw_items[:15], start=1):
+                    if not isinstance(item, dict):
+                        continue
+                    title = str(item.get("title") or "").strip()
+                    if not title:
+                        continue
+                    status = str(item.get("status") or "pending").lower()
+                    if status not in valid_statuses:
+                        status = "pending"
+                    entry: dict[str, str] = {
+                        "id": str(item.get("id") or f"step-{idx}"),
+                        "title": title[:200],
+                        "status": status,
+                    }
+                    note = str(item.get("note") or "").strip()
+                    if note:
+                        entry["note"] = note[:300]
+                    cleaned.append(entry)
+                self._todo_items = cleaned
+                await self._send({"type": "todo.updated", "items": self._todo_items})
+            result = {
+                "status": "ok",
+                "items": self._todo_items,
+                "remaining": len(self._unfinished_todo_titles()),
+            }
+            await self._send({"type": "tool_result", "tool": fn_name, "result": result})
+            return fn_name, result, tc_id
+
+        # Duplicate workspace publish guard within the same turn.
+        if fn_name == "workspace" and isinstance(args, dict):
+            canvas_id = str(args.get("canvas_id") or "")
+            if canvas_id:
+                pub_sig = f"{fn_name}:{canvas_id}:{capability_args_digest(args)}"
+                if pub_sig in getattr(self, "_published_digests", set()):
+                    result = {
+                        "status": "already_published",
+                        "canvas_id": canvas_id,
+                        "message": (
+                            "Этот блок уже опубликован на Рабочем столе в текущем ходе — "
+                            "повторная публикация не нужна. Выполни оставшиеся части задания "
+                            "или дай итоговый ответ текстом."
+                        ),
+                    }
+                    await self._send({"type": "tool_result", "tool": fn_name, "result": result})
+                    return fn_name, result, tc_id
 
         # A deferred capability: describe answers here; call becomes the real
         # call, so every check below (gates, guesses, journal) applies to it.

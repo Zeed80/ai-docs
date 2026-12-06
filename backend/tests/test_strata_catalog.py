@@ -55,12 +55,15 @@ VARIANT_IDS = {
     "hy4-flash-SQ-64",
     "hy4-flash-SQ-96",
     "hy4-flash-SQ-128",
+    "hy4-flash-Q4_K_M_MTP_Q8_0",
+    "hy4-flash-Q4_K_M_MTP_Q8_0_Prune25",
     *{
         f"inkling-2-mini-{model}"
         for model in (
             "SQ-20",
             "SQ-15",
             "SQ-10",
+            "GSQ-RCO-IQ3_S",
             "UD-Q8_K_XL",
             "UD-Q4_K_XL",
             "UD-Q4_K_M",
@@ -84,6 +87,7 @@ VARIANT_IDS = {
             "UD-Q8_K_XL",
             "maya-xs",
             "maya-s",
+            "maya-m",
         )
     },
     *{f"ornith-1.5-35b-a3b-{model}" for model in ("Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0")},
@@ -91,8 +95,18 @@ VARIANT_IDS = {
     "glm-maya-s24",
     "glm-maya-s",
     "glm-maya-m",
+    "glm-maya-m-derisked",
+    "glm-maya-l",
     "minimax-maya-xs",
     "minimax-maya-s",
+    "hy4-flash-maya-xs",
+    "hy4-flash-maya-s",
+    "inkling-2-mini-maya-l",
+    *{
+        f"qwen4-35b-a3b-{model}"
+        for model in ("Compact", "Balanced", "Ultra", "UD-IQ3_XXS", "UD-IQ4_XS", "UD-Q4_K_XL")
+    },
+    "ling-3.2-air-SQ-96",
 }
 
 FAMILY_IDS = {
@@ -109,6 +123,10 @@ FAMILY_IDS = {
     "deepseek41",
     "glm53_flash",
     "minimax_m31",
+    "qwen4-35b-a3b",
+    "ling-3.2-air",
+    "maya_hy4",
+    "maya_ik2",
 }
 
 EXPECTED_SIZES = {
@@ -253,6 +271,54 @@ EXPECTED_CAPABILITIES = {
         "modalities": ["text", "tool_calling"],
         "max_context_tokens": 131072,
     },
+    "qwen4-35b-a3b": {
+        **_capability(
+            0.94,
+            0.82,
+            "Qwen4-35B-A3B (35B MoE, 3B active, PLE n-gram table + MTP draft sidecar + INT8 KV cache) "
+            "via Strata (strata-q4-lite / qwen4exp). Contexts up to 512K (.strata) or 1M (Unsloth GGUF). "
+            "Exclusive with GPU-Ollama.",
+        ),
+        "max_context_tokens": 524288,
+        "thinking_levels": ["low", "medium", "high"],
+        "thinking_level_default": "high",
+    },
+    "ling-3.2-air": {
+        "status": "candidate",
+        "modalities": ["text", "vision", "tool_calling"],
+        "max_context_tokens": 262144,
+        "supports_structured_output": True,
+        "supports_tool_calling": True,
+        "thinking_supported": True,
+        "thinking_enabled": False,
+        "local_only": True,
+        "vram_gb_estimate": 22.0,
+        "quality_score": 0.91,
+        "speed_score": 0.6,
+        "notes": "inclusionAI Ling-3.2-Air (104B-A7.4B MoE) via Strata (strata-ling32, MTP sidecar + Vision). Exclusive with GPU-Ollama.",
+    },
+    "maya_hy4": {
+        **_capability(
+            0.92,
+            0.5,
+            "Hy4-Flash via Project Maya (maya-hy4). Exclusive with GPU-Ollama and Strata.",
+        ),
+        "status": "candidate",
+        "max_context_tokens": 131072,
+        "thinking_level_default": "high",
+    },
+    "maya_ik2": {
+        **_capability(
+            0.9,
+            0.75,
+            "Inkling-2-Mini / Inkling-2-Small via Project Maya (maya-ik2). Exclusive with GPU-Ollama and Strata.",
+        ),
+        "status": "candidate",
+        "modalities": ["text", "tool_calling"],
+        "max_context_tokens": 131072,
+        "thinking_level_default": "high",
+        "vram_gb_estimate": 20.0,
+    },
 }
 
 
@@ -304,7 +370,7 @@ def test_bundled_snapshot_is_exact_and_legacy_compatible():
     assert catalog.source == "bundled"
     assert catalog.source_revision == "official-v0.2.20"
     assert {family.id for family in catalog.families} == FAMILY_IDS
-    assert len(catalog.variants) == 62
+    assert len(catalog.variants) == 78
     assert {variant.id for variant in catalog.variants} == VARIANT_IDS
     assert all(
         variant.id == variant.setup_id
@@ -395,7 +461,7 @@ def test_merge_adds_new_family_and_quant_without_mutating_previous():
     merged, counts = merge_catalogs(previous, incoming)
 
     assert counts == {"added": 2, "updated": 0, "retired": 0, "changed": True}
-    assert len(previous.families) == 13 and len(previous.variants) == 62
+    assert len(previous.families) == 17 and len(previous.variants) == 78
     assert set(family_map(merged)) == set(family_map(previous)) | {"newfam"}
     assert set(variant_map(merged)) == set(variant_map(previous)) | {"newfam-Q8_0"}
     assert merged.variants[-1].default_context == 65536
@@ -420,7 +486,7 @@ def test_bundled_upgrade_adds_history_and_promotes_without_retiring_existing():
     merged, counts = merge_curated_bundled(previous)
 
     assert counts["retired"] == 0 and counts["changed"] is True
-    assert len(merged.families) == 13 and len(merged.variants) == 62
+    assert len(merged.families) == 17 and len(merged.variants) == 78
     assert merged.source_revision == previous.source_revision
     promoted = next(family for family in merged.families if family.id == "gyro")
     assert promoted.runtime_profile == "gyro_gguf"
@@ -445,7 +511,7 @@ def test_merge_retires_missing_entries_and_reactivates_returned_ones():
 
     # One family and its three variants become tombstones; nothing is deleted.
     assert counts == {"added": 0, "updated": 0, "retired": 4, "changed": True}
-    assert len(retired.families) == 13 and len(retired.variants) == 62
+    assert len(retired.families) == 17 and len(retired.variants) == 78
     retired_family = next(family for family in retired.families if family.id == "swift")
     assert retired_family.origin == "retired" and not retired_family.upstream_present
     assert all(
@@ -457,7 +523,7 @@ def test_merge_retires_missing_entries_and_reactivates_returned_ones():
 
     repeated, repeated_counts = merge_catalogs(retired, incoming)
     assert repeated_counts == {"added": 0, "updated": 0, "retired": 0, "changed": False}
-    assert len(repeated.families) == 13 and len(repeated.variants) == 62
+    assert len(repeated.families) == 17 and len(repeated.variants) == 78
 
     reactivated, reactivated_counts = merge_catalogs(retired, _incoming(previous))
     assert reactivated_counts == {"added": 0, "updated": 4, "retired": 0, "changed": True}

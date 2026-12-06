@@ -102,11 +102,21 @@ class CpuTelemetryOut(BaseModel):
     fan_pct: float | None = None
 
 
+class SsdTelemetryOut(BaseModel):
+    id: str
+    label: str
+    model: str
+    temp_c: float
+    temp_controller_c: float | None = None
+    temp_nand_c: float | None = None
+
+
 class GpuTelemetryResponse(BaseModel):
     available: bool
     ts: float
     gpu: GpuTelemetryGPU | None = None
     cpu: CpuTelemetryOut | None = None
+    ssds: list[SsdTelemetryOut] = Field(default_factory=list)
 
 
 class CpuLimitUpdate(BaseModel):
@@ -145,6 +155,7 @@ class DownloadRequest(BaseModel):
     filename: str
     source: Literal["huggingface", "modelscope"] = "huggingface"
     url: str | None = None
+    storage: Literal["primary", "extra"] = "primary"
 
 
 class ProfileSaveRequest(BaseModel):
@@ -171,40 +182,46 @@ class RoutingUpdate(BaseModel):
 @router.get("/status")
 async def get_all_providers_status() -> dict:
     """Return status of all local providers + real GPU stats."""
+    import asyncio
 
     import httpx
 
+    from app.ai.providers.llamacpp_manager import get_llamacpp_status
     from app.ai.providers.vllm_manager import get_vllm_status
     from app.config import settings
 
-    # Ollama status
-    ollama_status = {"running": False, "url": str(settings.ollama_url), "models": []}
-    try:
-        async with httpx.AsyncClient(timeout=4.0) as client:
-            r = await client.get(f"{settings.ollama_url.rstrip('/')}/api/ps")
-            if r.status_code == 200:
-                data = r.json()
-                ollama_status["running"] = True
-                ollama_status["models"] = [m.get("name") for m in data.get("models", [])]
-                ollama_status["model_count"] = len(ollama_status["models"])
-    except Exception as exc:
-        ollama_status["error"] = str(exc)
+    async def _probe_ollama() -> dict:
+        status_dict: dict[str, Any] = {
+            "running": False,
+            "url": str(settings.ollama_url),
+            "models": [],
+        }
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                r = await client.get(f"{settings.ollama_url.rstrip('/')}/api/ps")
+                if r.status_code == 200:
+                    data = r.json()
+                    status_dict["running"] = True
+                    status_dict["models"] = [m.get("name") for m in data.get("models", [])]
+                    status_dict["model_count"] = len(status_dict["models"])
+        except Exception as exc:
+            status_dict["error"] = str(exc)
+        return status_dict
 
-    # llama.cpp status
-    from app.ai.providers.llamacpp_manager import get_llamacpp_status
+    async def _probe_llamacpp() -> dict:
+        try:
+            lc_status = await get_llamacpp_status()
+            return lc_status.model_dump()
+        except Exception as exc:
+            return {"running": False, "error": str(exc)}
 
-    try:
-        lc_status = await get_llamacpp_status()
-        llamacpp_status = lc_status.model_dump()
-    except Exception as exc:
-        llamacpp_status = {"running": False, "error": str(exc)}
-
-    # vLLM status
-    vllm_status = await get_vllm_status()
-
-    # GPU stats
-    gpu = await gpu_manager.get_gpu_stats()
-    allocations = await gpu_manager.get_allocations()
+    ollama_status, llamacpp_status, vllm_status, gpu, allocations = await asyncio.gather(
+        _probe_ollama(),
+        _probe_llamacpp(),
+        get_vllm_status(),
+        gpu_manager.get_gpu_stats(),
+        gpu_manager.get_allocations(),
+    )
 
     return {
         "providers": {
@@ -228,11 +245,12 @@ async def get_all_providers_status() -> dict:
 
 @router.get("/gpu-telemetry", response_model=GpuTelemetryResponse)
 async def get_gpu_telemetry() -> GpuTelemetryResponse:
-    """Live GPU telemetry for the UI status bar (cached ~3s on the backend)."""
+    """Live GPU, CPU and SSD telemetry for the UI status bar (cached ~3s on the backend)."""
     import time as _time
 
     gpu, cpu = await gpu_manager.get_hw_telemetry()
-    if gpu is None and cpu is None:
+    ssds = [SsdTelemetryOut(**s.__dict__) for s in gpu_manager.read_ssd_telemetry()]
+    if gpu is None and cpu is None and not ssds:
         return GpuTelemetryResponse(available=False, ts=_time.time())
     gpu_out = None
     if gpu is not None:
@@ -242,10 +260,22 @@ async def get_gpu_telemetry() -> GpuTelemetryResponse:
         cpu_out = CpuTelemetryOut(**{k: v for k, v in cpu.__dict__.items() if k != "ts"})
     return GpuTelemetryResponse(
         available=True,
-        ts=(gpu.ts if gpu else cpu.ts),
+        ts=(gpu.ts if gpu else cpu.ts if cpu else _time.time()),
         gpu=gpu_out,
         cpu=cpu_out,
+        ssds=ssds,
     )
+
+
+@router.get("/storage-disks")
+async def get_storage_disks() -> dict:
+    """Available storage disks and live free space for heavy local model downloads."""
+    from pathlib import Path
+
+    from app.ai.storage_disks import list_storage_disks
+
+    probe = Path(os.environ.get("LLAMACPP_MODELS_DIR", "/llamacpp-models"))
+    return {"disks": list_storage_disks(probe)}
 
 
 @router.post(
@@ -435,16 +465,27 @@ async def search_models(
 
 @router.get("/{provider}/models")
 async def list_provider_models(provider: ProviderName) -> dict:
+    from pathlib import Path
+
+    from app.ai.storage_disks import list_storage_disks
+
+    probe = Path(os.environ.get("LLAMACPP_MODELS_DIR", "/llamacpp-models"))
+    disks = list_storage_disks(probe)
+
     if provider == "llamacpp":
         from app.ai.providers.llamacpp_manager import list_gguf_models
 
         models = await list_gguf_models()
-        return {"provider": "llamacpp", "models": [m.model_dump() for m in models]}
+        return {
+            "provider": "llamacpp",
+            "models": [m.model_dump() for m in models],
+            "storage_disks": disks,
+        }
 
     if provider == "vllm":
         from app.ai.providers.vllm_manager import list_local_models
 
-        return {"provider": "vllm", "models": list_local_models()}
+        return {"provider": "vllm", "models": list_local_models(), "storage_disks": disks}
 
     if provider == "ollama":
         import httpx
@@ -549,6 +590,14 @@ async def delete_ollama_model(model_name: str) -> dict:
         raise HTTPException(status_code=503, detail=str(exc))
 
 
+@router.delete("/llamacpp/models/{filename:path}")
+async def delete_llamacpp_model_route(filename: str) -> dict:
+    """Delete a GGUF model from llama.cpp primary or extra storage."""
+    from app.ai.providers.llamacpp_manager import delete_gguf_model
+
+    return await delete_gguf_model(filename)
+
+
 @router.post("/{provider}/activate")
 async def activate_provider_model(provider: ProviderName, body: ActivateRequest) -> dict:
     # VRAM pre-check with optional auto-free of Ollama models
@@ -590,6 +639,21 @@ async def activate_provider_model(provider: ProviderName, body: ActivateRequest)
 @router.post("/{provider}/download")
 async def start_model_download(provider: ProviderName, body: DownloadRequest) -> dict:
     import asyncio
+    from pathlib import Path
+
+    from app.ai.storage_disks import require_extra_disk
+
+    if body.storage == "extra":
+        probe = Path(
+            os.environ.get(
+                "VLLM_MODELS_DIR" if provider == "vllm" else "LLAMACPP_MODELS_DIR",
+                "/vllm-models" if provider == "vllm" else "/llamacpp-models",
+            )
+        )
+        try:
+            require_extra_disk(probe)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     if provider == "llamacpp":
         from app.ai.providers.llamacpp_manager import (
@@ -617,17 +681,27 @@ async def start_model_download(provider: ProviderName, body: DownloadRequest) ->
             "error": None,
             "repo_id": body.repo_id,
             "filename": body.filename,
+            "storage": body.storage,
         }
         asyncio.create_task(
-            lc_download_model(dl_id, url, body.filename, body.source, repo_id=body.repo_id)
+            lc_download_model(
+                dl_id,
+                url,
+                body.filename,
+                body.source,
+                repo_id=body.repo_id,
+                storage=body.storage,
+            )
         )
-        return {"download_id": dl_id, "message": "Download started"}
+        return {"download_id": dl_id, "message": "Download started", "storage": body.storage}
 
     if provider == "vllm":
         from app.ai.providers.vllm_manager import start_download as vllm_download
 
-        did = await vllm_download(body.repo_id, body.filename, body.source, body.url)
-        return {"download_id": did}
+        did = await vllm_download(
+            body.repo_id, body.filename, body.source, body.url, storage=body.storage
+        )
+        return {"download_id": did, "storage": body.storage}
 
     raise HTTPException(status_code=400, detail=f"Download not supported for provider: {provider}")
 

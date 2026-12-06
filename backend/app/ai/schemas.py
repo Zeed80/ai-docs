@@ -145,6 +145,7 @@ class AIRequest(BaseModel):
     # ``_dispatch``, поэтому существующие вызовы менять не обязательно.
     max_output_tokens: int | None = None
     inference_params: dict[str, Any] | None = None
+    precision_auto_switch: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     model_config = ConfigDict(arbitrary_types_allowed=True)

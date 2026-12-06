@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import httpx
 import structlog
@@ -93,6 +95,113 @@ class CPUTelemetry:
     fan_rpm: int | None = None
     fan_pct: float | None = None
     ts: float = 0.0
+
+
+@dataclass
+class SsdTelemetry:
+    """Host NVMe/SATA SSD temperature telemetry read directly from /sys/class/hwmon."""
+
+    id: str
+    label: str
+    model: str
+    temp_c: float
+    temp_controller_c: float | None = None
+    temp_nand_c: float | None = None
+
+
+_SSD_BRAND_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("wd_black", "WD"),
+    ("wd blue", "WD"),
+    ("wd red", "WD"),
+    ("wdc", "WD"),
+    ("western digital", "WD"),
+    ("samsung", "Samsung"),
+    ("netac", "Netac"),
+    ("kingston", "Kingston"),
+    ("crucial", "Crucial"),
+    ("lexar", "Lexar"),
+    ("micron", "Micron"),
+    ("kioxia", "Kioxia"),
+    ("sk hynix", "Hynix"),
+    ("solidigm", "Solidigm"),
+    ("sabrent", "Sabrent"),
+    ("corsair", "Corsair"),
+    ("adata", "ADATA"),
+    ("xpg", "XPG"),
+    ("intel", "Intel"),
+)
+
+
+def _short_ssd_label(model: str) -> str:
+    low = model.lower()
+    for needle, short in _SSD_BRAND_PATTERNS:
+        if needle in low:
+            return short
+    m = re.match(r"([A-Za-z0-9]+)", model.strip())
+    if m and len(m.group(1)) <= 8:
+        return m.group(1)
+    return "SSD"
+
+
+def _read_valid_hwmon_temp_c(path: Path) -> float | None:
+    try:
+        raw_mc = int(path.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return None
+    # Filter invalid / 0-Kelvin (-273150 mC) readings from dead/ROM-mode controllers.
+    if raw_mc <= -50000 or raw_mc >= 200000:
+        return None
+    return round(raw_mc / 1000.0, 1)
+
+
+def read_ssd_telemetry(hwmon_root: Path | None = None) -> list[SsdTelemetry]:
+    """Read live NVMe/SATA SSD temperatures from Linux hwmon sysfs."""
+    root = hwmon_root or Path("/sys/class/hwmon")
+    if not root.is_dir():
+        return []
+    out: list[SsdTelemetry] = []
+    for h in sorted(root.glob("hwmon*")):
+        try:
+            sensor_name = (h / "name").read_text(encoding="ascii", errors="ignore").strip().lower()
+        except OSError:
+            continue
+        if sensor_name not in ("nvme", "drivetemp"):
+            continue
+        dev_dir = h / "device"
+        try:
+            model = (dev_dir / "model").read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            model = ""
+        if not model:
+            model = "NVMe SSD" if sensor_name == "nvme" else "SATA SSD"
+        if model.upper() == "MN-5236":
+            continue
+        temp_c = _read_valid_hwmon_temp_c(h / "temp1_input")
+        if temp_c is None:
+            continue
+        temp_ctrl = _read_valid_hwmon_temp_c(h / "temp2_input")
+        temp_nand = _read_valid_hwmon_temp_c(h / "temp3_input")
+        try:
+            dev_id = (dev_dir / "address").read_text(encoding="ascii", errors="ignore").strip()
+        except OSError:
+            dev_id = ""
+        if not dev_id:
+            try:
+                dev_id = os.path.basename(os.path.realpath(dev_dir))
+            except OSError:
+                dev_id = h.name
+        out.append(
+            SsdTelemetry(
+                id=dev_id or h.name,
+                label=_short_ssd_label(model),
+                model=model,
+                temp_c=temp_c,
+                temp_controller_c=temp_ctrl,
+                temp_nand_c=temp_nand,
+            )
+        )
+    out.sort(key=lambda s: (s.id, s.model))
+    return out
 
 
 # ---------------------------------------------------------------------------

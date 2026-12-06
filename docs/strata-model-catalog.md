@@ -119,6 +119,28 @@ Selected/downloading/orphan/unsupported записи удалять нельзя
 API: `POST /api/local-models/strata/catalog/refresh` (admin); 409 — параллельный
 refresh, 422 — невалидный каталог, 502 — локальный source недоступен.
 
+## Поддержка v0.2.26+, Qwen4, Ling-3.2, Project Maya и сборка из исходников
+
+- **Сборка Strata без готового образа (из исходников или из signed feed)**:
+  - Если релиз (например `v0.2.26`) опубликован с подписанным `strata-feed.json` + `strata-feed.json.sig` без готового GHCR-образа, `strata_lifecycle` автоматически собирает runtime-образ из проверенных feed-пакетов (включая все shape-движки: `hy4`, `inkling2`, `ling32`, `q4_lite`).
+  - По желанию пользователя в UI («Движки → Собрать из исходников (без готового образа)» + поле `CUDA arch`, например `86`) либо через `POST /api/local-models/strata/server` / `POST /api/local-models/strata/update` с `{"from_source": true, "archs": "86"}` Strata компилируется целиком из исходников GitHub (`tools/docker/Dockerfile.src` с `BUILD_LING32=1` + компиляция `q4_lite` — `strata` и `strata-q4-lite`).
+- **Обновление Project Maya**:
+  - Сборочный контейнер подключается одновременно к `{project}_app` (доступ в интернет/DNS для `apk`/`git`/`pip`) и `{project}_docker_control` (`docker-socket-proxy:2375`).
+  - `docker-socket-proxy` разрешает `POST /session` и `POST /grpc*` для Docker BuildKit (ccache cache mounts) при сохранении блокировки админ-эндпоинтов (`/swarm`, `/nodes`, `/secrets`, `/configs`, `/plugins`, `/distribution`, `/auth`).
+  - Пересоздание контейнера Maya выполняется атомарно через временное переименование `-retired-` с откатом при ошибке; старые образы `ai-workspace/project-maya:*` очищаются после успешного обновления; в образ дополнительно компилируются опциональные CUDA-движки (`maya-hy4`, `maya-ik2`, `maya-ling`); в хуке освобождения VRAM ComfyUI (`before_load`) для Maya используется `/opt/maya/.venv/bin/python`.
+- **Автоматическая очистка мусора после сборок Strata и Project Maya**:
+  - Внутри сборочных контейнеров стоит `trap 'rm -rf /src ...' EXIT` (даже при ошибке временные исходники и пакеты не занимают слой контейнера), а в stage-слоях `Dockerfile.aiw-src` и Maya удаляются промежуточные каталоги `/build` после упаковки бинарей.
+  - Для исходных сборок Strata добавлен BuildKit `ccache` cache mount (`id=strata-src-ccache`), ускоряющий повторную компиляцию.
+  - После `_finish()`, `prepare`, `dismiss_job()`, `uninstall()` и при старте backend (`resume()`) автоматически удаляются старые теги `ai-workspace/strata:*` и `ai-workspace/project-maya:*` (с защитой активного образа и `:current`), висячие `<none>` образы (`dangling=true`), одноразовые BuildKit-контексты (`source.local`), промежуточные слои (`regular`) и кэш старше 168 ч (при сохранении свежего `exec.cachemount` `ccache` и всех образов/контейнеров остановленных сервисов стека).
+- **Динамический каталог (Strata + Project Maya)**:
+  - В bundled-каталог (`strata_official_catalog.v1.json`) добавлены `qwen4-35b-a3b` (`Compact`, `Balanced`, `Ultra`, `UD-IQ3_XXS`, `UD-IQ4_XS`, `UD-Q4_K_XL`), `ling-3.2-air` (`SQ-96`), новые GGUF-варианты `hy4-flash` / `inkling-2-mini` и расширенные кванты Project Maya (`glm-maya-m-derisked`, `glm-maya-l`, `deepseek-v4.1-flash-maya-m`, `maya_hy4`, `maya_ik2`).
+  - Новые официальные семейства Strata из `strata_models()` с валидными размерами динамически получают рабочий профиль (`generic_shape` / `qwen36_own` / `gyro_gguf`) вместо блокировки в `unknown`; семейства без валидных метаданных остаются fail-closed (`unknown`, read-only).
+  - При обновлении каталога и после обновления Project Maya дополнительно выполняется read-only инспекция `/opt/maya/tools/maya_quants.py` в установленном образе Maya.
+- **Оптимальные настройки моделей и кэширование популярных агентов**:
+  - Strata (основной движок и Qwen4 GGUF): по умолчанию включены `--prompt-cache-spread` (геометрические чекпоинты промпта при сжатии/откате истории, 0 доп. ОЗУ), 8 слотов кэша разговоров с порогом `--conversation-cache-min-tokens 2048`, а также `env_to_user: true`, `effort_position: "end"` и `anthropic_thinking: "on_request"` для стабильных KV-префиксов в Claude Code, OpenCode и AI Docs («Света»).
+  - Qwen4-35B-A3B: контекст по умолчанию `131072` (до `512K` на `.strata`, до `1M` на Unsloth GGUF), `--kv int8`, `effort: "high"` (`off|low|high|xhigh`), MTP-драфтер `auto`, опциональный 2-step `Loop` (`qwen4_loop` + `loop_direct_t1`).
+  - Project Maya: в entrypoint по умолчанию выставляются `MAYA_GLM_SLOTS=4`, `MAYA_GLM_PREFIX_CUT=1`, `MAYA_GLM_ROLE_STOP=1`, `MAYA_DS4_SLOT_KEEP=1`, `IK2_CHECKPOINTS=2048`, `IK2_SESSION_CACHE_GB=4`, `--kv-streaming on` для GLM, а хук `before_load` (ComfyUI) использует `/opt/maya/.venv/bin/python`.
+
 ## Проверки
 
 ```bash

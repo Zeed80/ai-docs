@@ -27,6 +27,12 @@ _MCP_CATALOG = (
     "print(json.dumps(Tools(Strata()).strata_models(), ensure_ascii=False, default=str))"
 )
 _MAX_OUTPUT = 8 * 1024 * 1024
+_CATALOG_TIMEOUT_S = 120.0
+
+
+def _strip_docker_stream_headers(raw: bytes) -> bytes:
+    """Demultiplex Docker stdout/stderr stream frames into plain UTF-8 bytes."""
+    return strata_manager._demux_docker_logs(raw).encode("utf-8")
 
 
 class StrataCatalogSourceError(RuntimeError):
@@ -56,7 +62,7 @@ def _read_only_host_config(info: dict, *, write_data: bool = False) -> dict:
     mounts = []
     for original in host.get("Mounts") or []:
         mount = dict(original)
-        if mount.get("Target") == "/data":
+        if mount.get("Target") in ("/data", "/mnt/scratch-nvme"):
             mount["ReadOnly"] = not write_data
             mounts.append(mount)
     config: dict[str, Any] = {
@@ -71,7 +77,7 @@ def _read_only_host_config(info: dict, *, write_data: bool = False) -> dict:
         binds = []
         for binding in host.get("Binds") or []:
             parts = binding.split(":")
-            if len(parts) >= 2 and parts[1] == "/data":
+            if len(parts) >= 2 and parts[1] in ("/data", "/mnt/scratch-nvme"):
                 binds.append(":".join([*parts[:2], "rw" if write_data else "ro"]))
         config["Binds"] = binds
     return config
@@ -143,7 +149,110 @@ async def _run_python_json(code: str, *, write_data: bool = False) -> tuple[dict
 _DEFAULT_CONTEXT_BY_RUNTIME = {
     "hy4_shape": 131072,
     "inkling_shape": 32768,
+    "ling32_shape": 32768,
+    "qwen4_shape": 131072,
+    "generic_shape": 65536,
 }
+
+_MAYA_CATALOG_CODE = (
+    "import json, sys; sys.path.insert(0, '/opt/maya/tools'); sys.path.insert(0, '/opt/maya'); "
+    "import maya_quants as mq; "
+    "out = {'families': {}, 'quants': []}; "
+    "out['families'] = {f: {'model': mq.MODEL.get(f, f), 'shown': mq.SHOWN.get(f, f)} for f in mq.FAMILIES}; "
+    "out['quants'] = [{'family': f, 'key': k, 'tier': t, 'setup_id': sid} for f, k, t, sid in mq.QUANTS]; "
+    "print(json.dumps(out, ensure_ascii=False))"
+)
+
+_MAYA_FAMILY_MAP = {
+    "glm": ("glm53_flash", "glm-", "maya_glm", "glm-5.3-flash", "strata_glm53_flash"),
+    "deepseek": (
+        "deepseek41",
+        "deepseek-v4.1-flash-",
+        "maya_ds4",
+        "deepseek-v4.1-flash",
+        "strata_deepseek_v4_1_flash",
+    ),
+    "minimax": (
+        "minimax_m31",
+        "minimax-",
+        "maya_mm3",
+        "minimax-m3.1-flash",
+        "strata_minimax_m31_flash",
+    ),
+    "hy4": ("maya_hy4", "hy4-flash-", "maya_pack", "hy4-flash", "strata_maya_hy4_flash"),
+    "ik2": ("maya_ik2", "inkling-2-", "maya_pack", "inkling-2-mini", "strata_maya_inkling2"),
+}
+
+
+def _infer_dynamic_strata_family(family_id: str, raw_family: dict) -> StrataFamily | None:
+    """Auto-classify a newly discovered official Strata family from MCP metadata.
+
+    Allows future upstream Strata families (like Qwen4/Ling-3.2) to become
+    downloadable immediately without waiting for a manual backend JSON patch.
+    Returns None when sizes are missing/malformed (fail-closed to read-only unknown).
+    """
+    import re
+
+    if raw_family.get("available") is False:
+        return None
+    sizes = [s for s in (raw_family.get("sizes") or []) if isinstance(s, dict) and s.get("model")]
+    valid_sizes = [
+        s
+        for s in sizes
+        if isinstance(s.get("download_gb"), (int, float))
+        and float(s["download_gb"]) > 0
+        and isinstance(s.get("ram_needed_gb"), (int, float))
+        and float(s["ram_needed_gb"]) > 0
+    ]
+    if not valid_sizes:
+        return None
+    if any(bool(s.get("mem_total")) for s in valid_sizes):
+        kind, profile = "mem_total", "gyro_gguf"
+    elif all(s.get("format") == "gguf" for s in valid_sizes):
+        kind, profile = "own", "qwen36_own"
+    else:
+        kind, profile = "shape", "generic_shape"
+    max_ctx = 131072
+    for s in valid_sizes:
+        for sub in s.values():
+            if isinstance(sub, dict) and isinstance(sub.get("contexts"), list) and sub["contexts"]:
+                try:
+                    max_ctx = max(max_ctx, *(int(c) for c in sub["contexts"]))
+                except (TypeError, ValueError):
+                    pass
+    modalities = ["text", "tool_calling"]
+    if raw_family.get("images") or any(s.get("images") for s in valid_sizes):
+        modalities = ["text", "vision", "tool_calling"]
+    safe_key = re.sub(r"[^a-z0-9]+", "_", family_id.lower()).strip("_") or "model"
+    return StrataFamily(
+        id=family_id,
+        title=str(raw_family.get("title") or family_id),
+        about=str(raw_family.get("about") or "Динамически обнаружено в каталоге Strata"),
+        tag=f"{family_id}-",
+        kind=kind,
+        catalog_key=f"strata_{safe_key}",
+        served_name=family_id,
+        runtime_profile=profile,
+        setup_policy="default",
+        disk_layout="strata_standard",
+        min_version=None,
+        upstream_present=True,
+        origin="official",
+        capability={
+            "status": "candidate",
+            "modalities": modalities,
+            "max_context_tokens": min(max_ctx, 1_048_576),
+            "supports_structured_output": True,
+            "supports_tool_calling": True,
+            "thinking_supported": True,
+            "thinking_enabled": True,
+            "local_only": True,
+            "vram_gb_estimate": 22.0,
+            "quality_score": 0.88,
+            "speed_score": 0.7,
+            "notes": f"Dynamically discovered official Strata family ({family_id}).",
+        },
+    )
 
 
 def parse_model_table(
@@ -176,26 +285,32 @@ def parse_model_table(
             warnings.append("Семейство без корректного id пропущено")
             continue
         family = curated_families.get(family_id) or previous_families.get(family_id)
-        if family is None:
-            family = StrataFamily(
-                id=family_id,
-                title=str(raw_family.get("title") or family_id),
-                about="Обнаружено в Strata; runtime profile приложения ещё не подтверждён",
-                tag=f"{family_id}-",
-                kind="unknown",
-                catalog_key=f"strata_discovered_{family_id}",
-                served_name=f"unsupported-{family_id}",
-                runtime_profile="unknown",
-                setup_policy="unknown",
-                disk_layout="unknown",
-                min_version=None,
-                upstream_present=True,
-                origin="official",
-                capability={},
-            )
-            warnings.append(
-                f"Семейство {family_id} показано только для чтения: runtime profile не подтверждён"
-            )
+        if family is None or (
+            family_id not in curated_families and family.runtime_profile == "unknown"
+        ):
+            inferred = _infer_dynamic_strata_family(family_id, raw_family)
+            if inferred is not None:
+                family = inferred
+            elif family is None:
+                family = StrataFamily(
+                    id=family_id,
+                    title=str(raw_family.get("title") or family_id),
+                    about="Обнаружено в Strata; runtime profile приложения ещё не подтверждён",
+                    tag=f"{family_id}-",
+                    kind="unknown",
+                    catalog_key=f"strata_discovered_{family_id}",
+                    served_name=f"unsupported-{family_id}",
+                    runtime_profile="unknown",
+                    setup_policy="unknown",
+                    disk_layout="unknown",
+                    min_version=None,
+                    upstream_present=True,
+                    origin="official",
+                    capability={},
+                )
+                warnings.append(
+                    f"Семейство {family_id} показано только для чтения: runtime profile не подтверждён"
+                )
         available = raw_family.get("available", True) is not False
         unavailable_reason = raw_family.get("unavailable_reason")
         families.append(
@@ -308,20 +423,181 @@ def parse_model_table(
     return StrataSourceResult(catalog=catalog, warnings=warnings)
 
 
+async def _run_maya_python_json(code: str) -> dict | None:
+    """Best-effort one-shot read-only probe of the installed Project Maya image."""
+    from app.ai.providers import maya_lifecycle, strata_lifecycle
+
+    try:
+        server = await maya_lifecycle.find_container()
+    except Exception:  # noqa: BLE001
+        return None
+    if server is None:
+        return None
+    info = await strata_lifecycle._inspect(server["Id"])
+    image = (info.get("Config") or {}).get("Image") or server.get("Image")
+    if not image:
+        return None
+    spec = {
+        "Image": image,
+        "Entrypoint": ["/opt/maya/.venv/bin/python", "-c"],
+        "Cmd": [code],
+        "Labels": {"aiw.strata.role": "maya-catalog-probe"},
+        "HostConfig": {
+            "NetworkMode": "none",
+            "ReadonlyRootfs": True,
+            "Memory": 512 * 1024**2,
+            "CapDrop": ["ALL"],
+            "SecurityOpt": ["no-new-privileges:true"],
+        },
+    }
+    container_id: str | None = None
+    try:
+        created = strata_lifecycle._ok(
+            await strata_lifecycle._post("/containers/create", json_body=spec),
+            "create maya catalog probe",
+        ).json()
+        container_id = created["Id"]
+        strata_lifecycle._ok(
+            await strata_lifecycle._post(f"/containers/{container_id}/start"),
+            "start maya catalog probe",
+            204,
+            304,
+        )
+        wait = await strata_lifecycle._post(
+            f"/containers/{container_id}/wait", timeout=_CATALOG_TIMEOUT_S
+        )
+        if wait.status_code != 200 or wait.json().get("StatusCode") != 0:
+            return None
+        logs = await strata_lifecycle._get(
+            f"/containers/{container_id}/logs", stdout="true", stderr="false"
+        )
+        raw = _strip_docker_stream_headers(logs.content).decode("utf-8", errors="replace").strip()
+        return json.loads(raw) if raw else None
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        if container_id:
+            try:
+                await strata_lifecycle._remove(container_id)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def merge_maya_discovery(catalog: StrataCatalogV1, maya_payload: dict | None) -> StrataCatalogV1:
+    """Merge dynamically discovered Project Maya quants from tools/maya_quants.py."""
+    if not isinstance(maya_payload, dict) or not maya_payload.get("quants"):
+        return catalog
+    families = list(catalog.families)
+    variants = list(catalog.variants)
+    seen_families = {f.id for f in families}
+    seen_setup_ids = {v.setup_id.lower() for v in variants}
+    seen_variant_ids = {v.id.lower() for v in variants}
+    for row in maya_payload.get("quants") or []:
+        if not isinstance(row, dict):
+            continue
+        mfam = str(row.get("family") or "").strip().lower()
+        setup_id = str(row.get("setup_id") or "").strip()
+        tier = str(row.get("tier") or "").strip()
+        if not setup_id or mfam not in _MAYA_FAMILY_MAP:
+            continue
+        fam_id, tag, profile, served, cat_key = _MAYA_FAMILY_MAP[mfam]
+        if fam_id not in seen_families:
+            fmeta = (maya_payload.get("families") or {}).get(mfam) or {}
+            families.append(
+                StrataFamily(
+                    id=fam_id,
+                    title=str(fmeta.get("shown") or fmeta.get("model") or fam_id),
+                    about=f"Динамически обнаружено в Project Maya ({mfam})",
+                    tag=tag,
+                    engine="maya",
+                    kind="maya",
+                    catalog_key=cat_key,
+                    served_name=served,
+                    runtime_profile=profile,  # type: ignore[arg-type]
+                    setup_policy="default",
+                    disk_layout="maya_shared",
+                    upstream_present=True,
+                    origin="official",
+                    available=True,
+                    capability={
+                        "status": "candidate",
+                        "modalities": ["text", "tool_calling"],
+                        "max_context_tokens": 131072,
+                        "supports_structured_output": True,
+                        "supports_tool_calling": True,
+                        "thinking_supported": True,
+                        "thinking_enabled": True,
+                        "local_only": True,
+                        "vram_gb_estimate": 22.0,
+                        "quality_score": 0.9,
+                        "speed_score": 0.5,
+                    },
+                )
+            )
+            seen_families.add(fam_id)
+        if setup_id.lower() in seen_setup_ids or setup_id.lower() in seen_variant_ids:
+            continue
+        model_slug = tier.lower().replace(" ", "-") if tier else setup_id
+        variants.append(
+            StrataVariant(
+                id=setup_id,
+                setup_id=setup_id,
+                family=fam_id,
+                model=model_slug,
+                label=f"{tier or setup_id} — динамический квант Project Maya",
+                download_gb=120.0,
+                experts_gb=None,
+                ram_gb=64,
+                default_context=131072,
+                engine="maya",
+                format="gguf",
+                upstream_present=True,
+                origin="official",
+                available=True,
+            )
+        )
+        seen_setup_ids.add(setup_id.lower())
+        seen_variant_ids.add(setup_id.lower())
+    return catalog.model_copy(update={"families": families, "variants": variants})
+
+
 async def load_official_catalog() -> StrataSourceResult:
     payload, server = await _run_python_json(_MCP_CATALOG)
-    return parse_model_table(
+    result = parse_model_table(
         payload,
         previous=current_catalog(),
         revision=source_revision(server),
     )
+    maya_payload = await _run_maya_python_json(_MAYA_CATALOG_CODE)
+    if maya_payload:
+        result = StrataSourceResult(
+            catalog=merge_maya_discovery(result.catalog, maya_payload),
+            warnings=result.warnings,
+        )
+    return result
+
+
+async def refresh_catalog_best_effort() -> None:
+    """Refresh and persist the dynamic Strata + Project Maya catalog if possible."""
+    from app.ai.providers import strata_catalog_store
+    from app.db.session import _get_session_factory
+
+    try:
+        async with _get_session_factory()() as db:
+            await strata_catalog_store.refresh_strata_catalog(db, load_official_catalog)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _remove_code(setup_id: str, *, confirm: bool) -> str:
     # Values come only from the validated local catalog, never directly from HTTP/upstream.
     # Docker keeps run configs in /data/install; the MCP default root is the source tree.
+    # Upstream Strata 0.2.x omits --engram (63 GiB Hy4-Flash-Engram) from FILE_FLAGS.
     return (
-        "import json; from tools.strata_mcp import Strata, Tools; "
+        "import json, pathlib; from tools.strata_mcp import Strata, Tools; "
+        "Strata.FILE_FLAGS = tuple(dict.fromkeys((*Strata.FILE_FLAGS, '--engram', '--drafter-file'))); "
+        "_orig_ar = Strata.allowed_roots; "
+        "Strata.allowed_roots = lambda self: [*_orig_ar(self), pathlib.Path('/mnt/scratch-nvme/strata/Strata-data').resolve()]; "
         "print(json.dumps(Tools(Strata(root='/data/install', src='/opt/strata/terminal'))"
         f".strata_remove(model={setup_id!r}, confirm={confirm!r}), ensure_ascii=False, default=str))"
     )

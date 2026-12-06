@@ -17,9 +17,9 @@ import sys
 import tarfile
 
 FRAME = "===AIW-SCRIPT-RESULT==="
-LOG_LIMIT = 64 * 1024
-OUT_FILES = 20
-OUT_BYTES = 50 * 1024 * 1024
+LOG_LIMIT = 128 * 1024
+OUT_FILES = 30
+OUT_BYTES = 256 * 1024 * 1024
 
 
 def _bounded(data: bytes) -> tuple[str, bool]:
@@ -41,7 +41,15 @@ def main() -> None:
             capture_output=True,
             timeout=timeout,
             check=False,
-            env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp/work"},
+            env={
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "HOME": "/tmp/work",
+                "MPLBACKEND": "Agg",
+                "MPLCONFIGDIR": "/tmp/mpl",
+                "OPENBLAS_NUM_THREADS": "2",
+                "OMP_NUM_THREADS": "2",
+                "PYTHONIOENCODING": "utf-8",
+            },
         )
         out, err, code = child.stdout, child.stderr, child.returncode
         if code != 0:

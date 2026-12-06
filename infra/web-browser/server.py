@@ -223,7 +223,7 @@ MAX_TABS = int(os.environ.get("BROWSER_MAX_TABS", "8"))
 MAX_FRAMES = int(os.environ.get("BROWSER_MAX_FRAMES", "6"))
 # E35: downloads are read into memory under a size and time limit, at most a
 # few per session; the backend registers them through its artifact broker.
-DOWNLOAD_MAX_BYTES = int(os.environ.get("BROWSER_DOWNLOAD_MAX_BYTES", str(100 * 1024 * 1024)))
+DOWNLOAD_MAX_BYTES = int(os.environ.get("BROWSER_DOWNLOAD_MAX_BYTES", str(512 * 1024 * 1024)))
 DOWNLOAD_MAX_SECONDS = int(os.environ.get("BROWSER_DOWNLOAD_MAX_SECONDS", "180"))
 MAX_DOWNLOADS = int(os.environ.get("BROWSER_MAX_DOWNLOADS", "20"))
 _SIGNATURES = (

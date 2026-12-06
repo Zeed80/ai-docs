@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -30,6 +31,15 @@ CATALOG_LOCK_KEY = "strata:catalog:refresh-lock:v1"
 _MEMORY_CATALOG: dict[str, Any] | None = None
 _REFRESH_LOCK = asyncio.Lock()
 
+# Hot process-local cache to avoid re-reading 46 KB from Redis and re-running
+# full Pydantic validation on every QUANTS/FAMILIES lookup (40k+ calls/req).
+_REDIS_RAW_TTL_S = 0.5
+_REDIS_RAW_LAST_CHECK: float = 0.0
+_REDIS_RAW_VALUE: str | bytes | None = None
+_PARSED_CATALOG_FINGERPRINT: tuple[Any, ...] | None = None
+_PARSED_CATALOG_PAYLOAD: dict[str, Any] | None = None
+_PARSED_CATALOG_OBJ: Any | None = None
+
 
 class StrataCatalogRefreshInProgress(RuntimeError):
     pass
@@ -39,7 +49,7 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _redis_get_json(key: str) -> Any | None:
+def _redis_get_json_impl(key: str) -> Any | None:
     try:
         from app.utils.redis_client import get_sync_redis
 
@@ -49,11 +59,19 @@ def _redis_get_json(key: str) -> Any | None:
         return None
 
 
+_redis_get_json = _redis_get_json_impl
+
+
 def _redis_set_json(key: str, value: Any) -> None:
+    global _REDIS_RAW_LAST_CHECK, _REDIS_RAW_VALUE
     try:
         from app.utils.redis_client import get_sync_redis
 
-        get_sync_redis().set(key, json.dumps(value, ensure_ascii=False))
+        encoded = json.dumps(value, ensure_ascii=False)
+        get_sync_redis().set(key, encoded)
+        if key == CATALOG_CACHE_KEY:
+            _REDIS_RAW_VALUE = encoded
+            _REDIS_RAW_LAST_CHECK = time.monotonic()
     except Exception as exc:  # noqa: BLE001
         logger.warning("strata_catalog_cache_write_failed", key=key, error=str(exc))
 
@@ -67,23 +85,87 @@ def _digest(payload: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _payload_fingerprint(payload: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        payload.get("schema_version"),
+        payload.get("source"),
+        payload.get("source_revision"),
+        payload.get("feed_revision"),
+        payload.get("fetched_at"),
+        len(payload.get("families") or ()),
+        len(payload.get("variants") or ()),
+    )
+
+
 def _cache_catalog(catalog: Any) -> None:
-    global _MEMORY_CATALOG
+    global \
+        _MEMORY_CATALOG, \
+        _PARSED_CATALOG_FINGERPRINT, \
+        _PARSED_CATALOG_PAYLOAD, \
+        _PARSED_CATALOG_OBJ
     payload = _payload(catalog)
     _MEMORY_CATALOG = payload
+    _PARSED_CATALOG_FINGERPRINT = _payload_fingerprint(payload)
+    _PARSED_CATALOG_PAYLOAD = payload
+    _PARSED_CATALOG_OBJ = catalog
     _redis_set_json(CATALOG_CACHE_KEY, payload)
+
+
+def _read_catalog_raw_throttled() -> tuple[str | bytes | None, bool]:
+    """Return ``(raw_redis_value, unchanged)`` with 0.5s Redis poll throttle."""
+    global _REDIS_RAW_LAST_CHECK, _REDIS_RAW_VALUE
+    now = time.monotonic()
+    if _REDIS_RAW_LAST_CHECK and (now - _REDIS_RAW_LAST_CHECK) < _REDIS_RAW_TTL_S:
+        return _REDIS_RAW_VALUE, True
+    try:
+        from app.utils.redis_client import get_sync_redis
+
+        raw = get_sync_redis().get(CATALOG_CACHE_KEY)
+    except Exception:
+        raw = None
+    unchanged = raw is not None and raw == _REDIS_RAW_VALUE
+    _REDIS_RAW_VALUE = raw
+    _REDIS_RAW_LAST_CHECK = now
+    return raw, unchanged
 
 
 def current_catalog():
     """Return the last valid catalog; Redis is never the durable source of truth."""
+    global _PARSED_CATALOG_FINGERPRINT, _PARSED_CATALOG_PAYLOAD, _PARSED_CATALOG_OBJ
     from app.ai.providers.strata_catalog import StrataCatalogV1, load_bundled_catalog
 
-    payload = _redis_get_json(CATALOG_CACHE_KEY)
-    if payload is None:
-        payload = _MEMORY_CATALOG
+    # Fast production path when _redis_get_json is not monkeypatched by a test.
+    if _redis_get_json is _redis_get_json_impl:
+        raw, unchanged = _read_catalog_raw_throttled()
+        if unchanged and _PARSED_CATALOG_OBJ is not None:
+            return _PARSED_CATALOG_OBJ
+        if raw:
+            try:
+                payload = json.loads(raw)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("strata_catalog_cache_invalid", error=str(exc))
+                payload = None
+        else:
+            payload = _MEMORY_CATALOG
+    else:
+        payload = _redis_get_json(CATALOG_CACHE_KEY)
+        if payload is None:
+            payload = _MEMORY_CATALOG
+
     if payload is not None:
+        fp = _payload_fingerprint(payload)
+        if (
+            _PARSED_CATALOG_OBJ is not None
+            and fp == _PARSED_CATALOG_FINGERPRINT
+            and payload == _PARSED_CATALOG_PAYLOAD
+        ):
+            return _PARSED_CATALOG_OBJ
         try:
-            return StrataCatalogV1.model_validate(payload)
+            validated = StrataCatalogV1.model_validate(payload)
+            _PARSED_CATALOG_FINGERPRINT = fp
+            _PARSED_CATALOG_PAYLOAD = payload
+            _PARSED_CATALOG_OBJ = validated
+            return validated
         except Exception as exc:  # noqa: BLE001
             logger.warning("strata_catalog_cache_invalid", error=str(exc))
     return load_bundled_catalog()

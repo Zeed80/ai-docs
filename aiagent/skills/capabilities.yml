@@ -203,6 +203,27 @@ capabilities:
         action:
           type: string
           description: "discover_catalogs | attach_web_catalog | crawl_site | search_positions | select_for_surface | similar_positions | search_visual | list_catalogs | catalog_pages | pause_parsing | ingest_status | resolve_supplier | list_entries | list_uploads | reingest_upload | refresh | create_supplier | ingest_web_source | approve"
+        query:
+          type: string
+          description: "Поисковый запрос для search_positions / search_visual / similar_positions (артикул, обозначение или описание, например 'CNMG 120408', 'PCLNR 2525')"
+        tool_type:
+          type: string
+          description: "Фильтр типа инструмента для search_positions: insert (или turning_insert), holder, endmill, drill, tap, reamer, boring_bar, collet, chuck, other"
+        catalog_document_id:
+          type: string
+          description: "Фильтр по ID конкретного каталога (Document) для search_positions"
+        has_price:
+          type: boolean
+          description: "Для search_positions: только позиции с ценой"
+        has_image:
+          type: boolean
+          description: "Для search_positions: только позиции с изображением"
+        page:
+          type: integer
+          description: "Номер страницы результатов для search_positions (по умолчанию 1)"
+        page_size:
+          type: integer
+          description: "Количество позиций на странице для search_positions (1-200, по умолчанию 40)"
         surface_type:
           type: string
           description: "Для select_for_surface: тип поверхности (hole, blind_hole, through_hole, thread_internal, thread_external, plane, pocket, slot, groove, external_cylinder, internal_cylinder, chamfer)"
@@ -1539,6 +1560,76 @@ capabilities:
           description: "Количество записей (максимум 100, по умолчанию 20)"
           default: 20
       required: [vault_ref]
+
+  - name: workbench
+    description: >
+      Инженерная и офисная мастерская: безопасная Python-песочница под gVisor
+      (без сети и без доступа к хосту) и быстрый выпуск готовых файлов для
+      скачивания (DOCX, XLSX, PDF, DXF, PNG, SVG, CSV, MD, NC).
+      - run_python — выполнить Python-код в изолированном контейнере. Предустановлены:
+        numpy, scipy, sympy, pandas, openpyxl, python-docx, reportlab (шрифт DejaVuSans
+        для кириллицы и символов Ø, ±, Ra), pypdf, pymupdf (fitz), ezdxf, matplotlib,
+        pillow, tabulate, pyyaml. Используй для любых инженерных расчётов (допуски/посадки,
+        размерные цепи, режимы резания и нормы времени, прочность, массы), обработки
+        больших Excel/CSV/PDF/DXF/STEP/G-code файлов и генерации сложных документов или
+        графиков. Входные файлы из document_ids кладутся в /tmp/work/ (список имён — в
+        /tmp/work/inputs_manifest.json), словарь data — в /tmp/work/data.json. Все файлы,
+        сохранённые скриптом в /tmp/out/<имя>, автоматически сохраняются в системе и
+        возвращаются со ссылками download_url для скачивания человеком.
+      - create_file — быстро создать оформленный файл (.docx, .xlsx, .pdf, .csv, .md,
+        .txt, .json, .dxf, .nc) без написания Python-кода (передай file_name, format,
+        title, content, sections или sheets). Возвращает document_id и download_url.
+      Созидательный инструмент — подтверждение человека [GATE] не требуется.
+    path: /api/agent/cap/workbench
+    method: POST
+    gate_actions: []
+    non_recipeable_actions: [run_python, create_file]
+    parameters:
+      type: object
+      properties:
+        action:
+          type: string
+          description: "run_python | create_file"
+        code:
+          type: string
+          description: "run_python: Python-код (сохраняй выходные файлы в /tmp/out/)"
+        document_ids:
+          type: array
+          items:
+            type: string
+          description: "run_python: UUID документов, которые нужно передать в /tmp/work/"
+        data:
+          type: object
+          description: "run_python: произвольные данные, доступные как /tmp/work/data.json"
+        timeout_seconds:
+          type: integer
+          description: "run_python: таймаут выполнения в секундах (5..300, по умолчанию 90)"
+        file_name:
+          type: string
+          description: "create_file: имя файла, например Техпроцесс_Вал.xlsx или Письмо.docx"
+        format:
+          type: string
+          description: "create_file: docx | xlsx | pdf | md | csv | txt | json | dxf | nc"
+        title:
+          type: string
+          description: "create_file: заголовок документа"
+        content:
+          type: string
+          description: "create_file: основной текст документа"
+        sections:
+          type: array
+          items:
+            type: object
+          description: "create_file (docx/pdf/md): разделы [{heading, paragraphs, bullets, table: {columns, rows}}]"
+        sheets:
+          type: array
+          items:
+            type: object
+          description: "create_file (xlsx/csv): листы [{name, columns, rows}]"
+        publish_to_workspace:
+          type: boolean
+          description: "Опубликовать карточку скачивания на Рабочий стол (по умолчанию true)"
+      required: [action]
 
   - name: mcp
     description: >

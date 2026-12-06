@@ -9,14 +9,21 @@ import {
   strataRefreshCatalog,
   strataStopInstall,
 } from "@/lib/models/api";
-import type { StrataEngine, StrataQuant, StrataStatus } from "@/lib/models/types";
+import type {
+  StorageDiskId,
+  StrataEngine,
+  StrataQuant,
+  StrataStatus,
+} from "@/lib/models/types";
 import {
   btnSecondary,
+  DiskBadge,
   EngineBadge,
   errText,
   olderThan,
   QuantDelete,
   RAM_MODE,
+  StorageDiskPicker,
 } from "./shared";
 
 export function StrataCatalogTab({
@@ -34,6 +41,14 @@ export function StrataCatalogTab({
   const [engineFilter, setEngineFilter] = useState<"all" | StrataEngine>("all");
   const [onlyFits, setOnlyFits] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
+  const [targetDisk, setTargetDisk] = useState<StorageDiskId>("primary");
+  const extraAvailable =
+    st.storage_disks?.find((d) => d.id === "extra")?.available ?? false;
+  const effectiveDisk: StorageDiskId =
+    targetDisk === "extra" && !extraAvailable ? "primary" : targetDisk;
+  const selectedDiskFreeGb =
+    st.storage_disks?.find((d) => d.id === effectiveDisk)?.free_gb ??
+    st.disk_free_gb;
   const [expanded, setExpanded] = useState<Set<string>>(() => {
     // By default expand the family of the currently selected model.
     return new Set([st.desired.family]);
@@ -94,6 +109,7 @@ export function StrataCatalogTab({
         id: q.id,
         context: params?.context,
         vision: params?.vision,
+        storage: effectiveDisk,
       });
       onStatus(r.status);
       toast.ok(
@@ -158,6 +174,12 @@ export function StrataCatalogTab({
   return (
     <div className="space-y-3">
       {/* Панель поиска и фильтров */}
+      <StorageDiskPicker
+        disks={st.storage_disks}
+        value={effectiveDisk}
+        onChange={setTargetDisk}
+        disabled={busy || !!downloading}
+      />
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <input
           type="search"
@@ -297,6 +319,11 @@ export function StrataCatalogTab({
                                 скачана
                               </span>
                             )}
+                            {q.installed && q.storage_disk && (
+                              <span className="ml-1.5 inline-block align-middle">
+                                <DiskBadge disk={q.storage_disk} />
+                              </span>
+                            )}
                             {q.origin === "retired" && (
                               <span className="ml-1.5 text-amber-300 font-normal">
                                 архивная
@@ -324,6 +351,16 @@ export function StrataCatalogTab({
                               не помещается в ОЗУ/VRAM (будет streaming с диска)
                             </div>
                           )}
+                          {!q.installed &&
+                            selectedDiskFreeGb != null &&
+                            q.disk_need_gb != null &&
+                            selectedDiskFreeGb < q.disk_need_gb + 20 && (
+                              <div className="text-amber-300">
+                                мало места на выбранном диске (нужно ~
+                                {Math.round(q.disk_need_gb + 20)} ГБ, свободно{" "}
+                                {Math.round(selectedDiskFreeGb)} ГБ)
+                              </div>
+                            )}
                           {q.unsupported_reason && (
                             <div className="text-amber-300">
                               {q.unsupported_reason}

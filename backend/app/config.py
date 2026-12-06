@@ -289,9 +289,9 @@ class Settings(BaseSettings):
     ocr_max_pages: int = 15  # max PDF pages rendered for VLM OCR
     ocr_render_scale: float = 2.5  # PyMuPDF render matrix scale for OCR pages
 
-    # Upload limits
-    max_upload_size_mb: int = 100  # max single file size in MB
-    max_batch_size: int = 50  # max files per batch upload
+    # Upload limits (0 disables software size cap)
+    max_upload_size_mb: int = 2048  # max single file size in MB (2 GB default)
+    max_batch_size: int = 100  # max files per batch upload
 
     # Celery beat schedules (intervals in seconds or minutes)
     imap_poll_interval_minutes: int = 5
@@ -302,7 +302,7 @@ class Settings(BaseSettings):
     # Messages larger than this are fetched as headers only and marked
     # oversized; the body is pulled on demand. Without a cap one 60 MB letter
     # goes straight into the worker's memory.
-    imap_max_message_mb: int = 50
+    imap_max_message_mb: int = 200
     # Per-poll ceiling, so the first sync of a large mailbox cannot monopolise
     # the queue; the remainder is picked up on the next tick.
     imap_max_messages_per_poll: int = 200

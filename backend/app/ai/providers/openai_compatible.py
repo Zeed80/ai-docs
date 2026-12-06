@@ -210,9 +210,11 @@ def _inference_params(
     if provider_kind is None or provider_kind in _EXTRA_SAMPLING_KINDS:
         if "top_k" in params:
             result["top_k"] = params["top_k"]
-        if "min_p" in params:
+        # Strata shape engines (e.g. Ling-3.2-Air) reject min_p and penalty params
+        # with HTTP 400 ("samples with temperature, top_p, top_k and seed").
+        if "min_p" in params and provider_kind != "strata":
             result["min_p"] = params["min_p"]
-    if "repeat_penalty" in params:
+    if "repeat_penalty" in params and provider_kind != "strata":
         result["frequency_penalty"] = (
             params["repeat_penalty"] - 1.0
         )  # OpenAI uses frequency_penalty

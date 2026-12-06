@@ -60,6 +60,28 @@ def upload_file(
     return storage_path
 
 
+def upload_stream(
+    stream,
+    length: int,
+    storage_path: str,
+    content_type: str = "application/octet-stream",
+) -> str:
+    """Stream a file-like object directly to MinIO without buffering in RAM."""
+    client = get_minio_client()
+    bucket = settings.minio_bucket
+
+    stream.seek(0)
+    client.put_object(
+        bucket,
+        storage_path,
+        stream,
+        length=length,
+        content_type=content_type,
+    )
+    logger.info("minio_upload_stream", path=storage_path, size=length)
+    return storage_path
+
+
 def download_file(storage_path: str) -> bytes:
     """Download file from MinIO."""
     client = get_minio_client()

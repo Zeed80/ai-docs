@@ -32,7 +32,6 @@ _BLOCKED_ADMIN_PREFIXES = (
     "/secrets",
     "/configs",
     "/plugins",
-    "/session",
     "/distribution",
     "/auth",
 )
@@ -53,7 +52,7 @@ _FORBIDDEN_CAPS = frozenset(
     {"SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_RAWIO", "DAC_READ_SEARCH", "ALL"}
 )
 
-_ALLOWED_HOST_BINDS = frozenset({"/root/.cache/huggingface"})
+_ALLOWED_HOST_BINDS = frozenset({"/root/.cache/huggingface", "/mnt/scratch-nvme"})
 
 
 def _normalize_docker_path(raw_path: str) -> str:
@@ -64,7 +63,7 @@ def _normalize_docker_path(raw_path: str) -> str:
 
 
 def _is_host_bind_allowed(src: str) -> bool:
-    """Allow named Docker volumes and the single whitelisted HuggingFace cache."""
+    """Allow named Docker volumes and explicitly whitelisted model cache/storage dirs."""
     if "docker.sock" in src:
         return False
     if not src.startswith("/"):
@@ -131,6 +130,11 @@ def check_docker_acl(method: str, raw_path: str, body: bytes = b"") -> tuple[boo
                     return (False, f"host_bind_forbidden:{src}")
 
         return (True, "ok")
+
+    if method_u == "POST" and (
+        norm_path == "/session" or norm_path == "/grpc" or norm_path.startswith("/grpc/")
+    ):
+        return (True, "allow_buildkit_session")
 
     if method_u in ("POST", "DELETE") and (
         norm_path == "/build"

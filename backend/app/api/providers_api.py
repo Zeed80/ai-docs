@@ -743,9 +743,16 @@ async def list_models(
         except Exception as exc:  # noqa: BLE001
             logger.warning("catalog_availability_failed", error=str(exc))
     out: list[CatalogModelOut] = []
+    from app.ai.gpu_auto_switch import resolve_strata_installed_variant
+
     for key, cap in registry.models.items():
         if not include_disabled and cap.status.value == "disabled":
             continue
+        model_avail = avail.get(key, "unknown")
+        if cap.provider == ProviderKind.STRATA and resolve_strata_installed_variant(
+            cap.provider_model
+        ):
+            model_avail = "available"
         out.append(
             CatalogModelOut(
                 key=key,
@@ -764,7 +771,7 @@ async def list_models(
                 quality_score=cap.quality_score,
                 speed_score=cap.speed_score,
                 vram_gb_estimate=cap.vram_gb_estimate,
-                availability=avail.get(key, "unknown"),
+                availability=model_avail,
                 max_context_tokens=cap.max_context_tokens,
                 supports_tool_calling=cap.supports_tool_calling,
                 supports_structured_output=cap.supports_structured_output,
@@ -1775,7 +1782,14 @@ _SLOTS = [
         "ocr_fast",
         "Документы",
         "Быстрая (OCR/VLM)",
-        "OCR счётов, классификация и первичный VLM-анализ",
+        "OCR счётов и классификация документов",
+        True,
+    ),
+    (
+        "drawing_vlm",
+        "Документы",
+        "Чертежи и ТП (VLM)",
+        "Анализ чертежей ЕСКД, размеров, ТТ и техпроцессов (автопереключение GPU на точную модель)",
         True,
     ),
     (
@@ -1836,6 +1850,13 @@ _SLOTS = [
         "Не задано → та же модель, что у оркестратора",
         True,
     ),
+    (
+        "engineering_verify",
+        "Агент",
+        "Инженерная верификация и НТД",
+        "Сверка ГОСТ/НТД и инженерная проверка решений (автопереключение GPU на точную модель)",
+        True,
+    ),
     ("embedding", "Поиск", "Векторизация (embedding)", "Семантический поиск по документам", True),
     ("rerank", "Поиск", "Реранкинг", "Переранжирование результатов поиска", True),
     (
@@ -1872,6 +1893,7 @@ _SLOTS = [
 
 _SLOT_MODALITY = {
     "ocr_fast": "vision",
+    "drawing_vlm": "vision",
     "structured_extraction": "text",
     "ocr_large": "vision",
     "agent_orchestrator": "tool_calling",
@@ -1879,6 +1901,7 @@ _SLOT_MODALITY = {
     "agent_web": "text",
     "agent_compression": "text",
     "agent_auditor": "text",
+    "engineering_verify": "text",
     "embedding": "embedding",
     "rerank": "rerank",
     "cad_spec_read": "vision",
@@ -1891,10 +1914,12 @@ _SLOT_MODALITY = {
 # agent_config tri-state *_disable_thinking field(s). Slots absent here don't
 # support reasoning (embedding/rerank/ocr_large) → no toggle.
 _SLOT_THINKING_TASKS: dict[str, list[str]] = {
-    "ocr_fast": ["invoice_ocr", "classification", "drawing_analysis", "drawing_analysis_vlm"],
+    "ocr_fast": ["invoice_ocr", "classification"],
+    "drawing_vlm": ["drawing_analysis", "drawing_analysis_vlm"],
     "structured_extraction": ["structured_extraction", "long_context_summarization"],
     "agent_email": ["email_drafting"],
     "agent_web": ["web_research"],
+    "engineering_verify": ["engineering_reasoning"],
     "cad_spec_read": ["cad_spec_read"],
     "cad_text_ocr": ["cad_text_ocr"],
     "cad_spec_draft": ["cad_spec_draft"],
@@ -1942,6 +1967,10 @@ def _slot_current_model(slot: str, registry) -> str | None:
 
     if slot == "ocr_fast":
         return get_routing_for(AITask.INVOICE_OCR).primary
+    if slot == "drawing_vlm":
+        return get_routing_for(AITask.DRAWING_ANALYSIS_VLM).primary
+    if slot == "engineering_verify":
+        return get_routing_for(AITask.ENGINEERING_REASONING).primary
     if slot == "structured_extraction":
         return get_routing_for(AITask.STRUCTURED_EXTRACTION).primary
     if slot == "embedding":
@@ -2557,9 +2586,14 @@ def _slot_affected(slot: str) -> list[str]:
         return [
             AITask.INVOICE_OCR.value,
             AITask.CLASSIFICATION.value,
+        ]
+    if slot == "drawing_vlm":
+        return [
             AITask.DRAWING_ANALYSIS.value,
             AITask.DRAWING_ANALYSIS_VLM.value,
         ]
+    if slot == "engineering_verify":
+        return [AITask.ENGINEERING_REASONING.value]
     if slot == "structured_extraction":
         return [AITask.STRUCTURED_EXTRACTION.value, AITask.LONG_CONTEXT_SUMMARIZATION.value]
     if slot == "ocr_large":
@@ -2573,7 +2607,13 @@ def _slot_affected(slot: str) -> list[str]:
     if slot == "agent_web":
         return [AITask.WEB_RESEARCH.value]
     if slot == "cad_spec_read":
-        return [AITask.CAD_SPEC_READ.value]
+        return [
+            AITask.CAD_SPEC_READ.value,
+            AITask.CAD_DRAWING_GRAPH_READ.value,
+            AITask.CAD_DRAWING_GRAPH_LAYOUT.value,
+            AITask.CAD_DRAWING_GRAPH_FRAGMENT_READ.value,
+            AITask.CAD_DRAWING_GRAPH_EVIDENCE_VERIFY.value,
+        ]
     if slot == "cad_text_ocr":
         return [AITask.CAD_TEXT_OCR.value]
     if slot == "cad_spec_draft":
@@ -2608,6 +2648,32 @@ async def _loaded_index() -> dict[tuple[str, str], str]:
             for name, _vram in await _node_loaded_models(inst):
                 index.setdefault((kind.value, name), inst.name)
                 index.setdefault((kind.value, name.split(":")[0]), inst.name)
+    return index
+
+
+def _installed_autoswitch_models() -> dict[tuple[str, str], str]:
+    """Downloaded local models eligible for on-demand precision GPU auto-switch."""
+    index: dict[tuple[str, str], str] = {}
+    try:
+        from app.ai.providers import strata_manager
+
+        for vid in strata_manager.installed_quants():
+            meta = strata_manager.QUANTS.get(vid) or {}
+            fam = meta.get("family")
+            if fam:
+                index.setdefault((ProviderKind.STRATA.value, fam), "strata (auto-switch)")
+            index.setdefault((ProviderKind.STRATA.value, vid), "strata (auto-switch)")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from app.ai.providers import vllm_manager
+
+        for item in vllm_manager.list_local_models():
+            name = item.get("name")
+            if name:
+                index.setdefault((ProviderKind.VLLM.value, name), "vllm (auto-switch)")
+    except Exception:  # noqa: BLE001
+        pass
     return index
 
 
@@ -2810,7 +2876,12 @@ async def _validate_assignment_draft(
                 )
         # A loaded local model has proven it runs → suppress catalog-status and
         # not-loaded caveats; only real constraints (modality/confidential) stand.
-        is_loaded = cap.provider in _LOCAL_KINDS and _loaded_node_for(cap, loaded) is not None
+        from app.ai.gpu_auto_switch import PRECISION_AUTO_SWITCH_SLOTS
+
+        node_hit = _loaded_node_for(cap, loaded)
+        if node_hit is None and slot in PRECISION_AUTO_SWITCH_SLOTS:
+            node_hit = _loaded_node_for(cap, _installed_autoswitch_models())
+        is_loaded = cap.provider in _LOCAL_KINDS and node_hit is not None
         verification_warning = _verification_warning(slot, model_key, cap, is_loaded=is_loaded)
         if verification_warning is not None:
             warnings.append(verification_warning)
@@ -2900,11 +2971,14 @@ def _apply_slot_assignment(slot: str, model_key: str, registry) -> None:
             for t in (
                 AITask.INVOICE_OCR,
                 AITask.CLASSIFICATION,
-                AITask.DRAWING_ANALYSIS,
-                AITask.DRAWING_ANALYSIS_VLM,
             ):
                 _set_primary(t, key)
             _mirror_ai_config(DocumentGroup(vision_model=key))
+        elif slot == "drawing_vlm":
+            for t in (AITask.DRAWING_ANALYSIS, AITask.DRAWING_ANALYSIS_VLM):
+                _assign_task(t, key)
+        elif slot == "engineering_verify":
+            _assign_task(AITask.ENGINEERING_REASONING, key)
         elif slot == "structured_extraction":
             for t in (AITask.STRUCTURED_EXTRACTION, AITask.LONG_CONTEXT_SUMMARIZATION):
                 _set_primary(t, key)
@@ -2929,13 +3003,18 @@ def _apply_slot_assignment(slot: str, model_key: str, registry) -> None:
         elif slot == "cad_spec_read":
             # This slot has a safety-reviewed dedicated route. Do not retain an
             # old generic-VLM tail (notably qwen3-vl) after the operator changes
-            # its primary model through the UI.
+            # its primary model through the UI. Keep the companion drawing-graph
+            # reading tasks synchronized so they never stay pinned to a dead model.
             cad_route = registry.routes.get(AITask.CAD_SPEC_READ)
-            _assign_task(
+            cad_tail = list(cad_route.fallback_chain) if cad_route else []
+            for cad_task in (
                 AITask.CAD_SPEC_READ,
-                key,
-                fallback_keys=list(cad_route.fallback_chain) if cad_route else [],
-            )
+                AITask.CAD_DRAWING_GRAPH_READ,
+                AITask.CAD_DRAWING_GRAPH_LAYOUT,
+                AITask.CAD_DRAWING_GRAPH_FRAGMENT_READ,
+                AITask.CAD_DRAWING_GRAPH_EVIDENCE_VERIFY,
+            ):
+                _assign_task(cad_task, key, fallback_keys=cad_tail)
         elif slot == "cad_spec_draft":
             _set_primary(AITask.CAD_SPEC_DRAFT, key)
         elif slot == "agent_orchestrator":
@@ -3436,21 +3515,27 @@ async def slot_candidates(slot: str) -> list[ModelCandidateOut]:
         logger.warning("slot_candidates_availability_failed", error=str(exc))
         avail = {}
 
+    from app.ai.gpu_auto_switch import PRECISION_AUTO_SWITCH_SLOTS
+
+    autoswitch_idx = _installed_autoswitch_models() if slot in PRECISION_AUTO_SWITCH_SLOTS else {}
     out: list[ModelCandidateOut] = []
     for key, cap in registry.models.items():
         if cap.status == ModelStatus.DISABLED:
             continue
-        node = _loaded_node_for(cap, loaded)
+        node = _loaded_node_for(cap, loaded) or _loaded_node_for(cap, autoswitch_idx)
         verdict, reasons = _model_eligibility(
             slot, cap, is_loaded=node is not None, slot_local_only=slot_local_only
         )
+        cand_avail = avail.get(key, "unknown")
+        if node is not None and cap.provider in _LOCAL_KINDS and cand_avail != "available":
+            cand_avail = "available"
         out.append(
             ModelCandidateOut(
                 key=key,
                 provider=cap.provider.value,
                 provider_model=cap.provider_model,
                 node=node,
-                availability=avail.get(key, "unknown"),
+                availability=cand_avail,
                 modalities=sorted(m.value for m in cap.modalities),
                 thinking_supported=cap.thinking_supported,
                 thinking_levels=effective_thinking_levels(

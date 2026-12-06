@@ -92,6 +92,7 @@ from app.api import (
     warehouse,
     web_search,
     work_orders,
+    workbench,
     workspace,
     workspace_export,
 )
@@ -615,6 +616,9 @@ def create_app() -> FastAPI:
         telegram.router, prefix="/api/telegram", tags=["telegram"], dependencies=_auth
     )
     app.include_router(canvas.router, prefix="/api/canvas", tags=["canvas"], dependencies=_auth)
+    app.include_router(
+        workbench.router, prefix="/api/workbench", tags=["workbench"], dependencies=_auth
+    )
     app.include_router(
         workspace.router, prefix="/api/workspace", tags=["workspace"], dependencies=_auth
     )

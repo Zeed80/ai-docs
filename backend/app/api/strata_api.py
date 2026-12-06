@@ -97,6 +97,11 @@ class InstallIn(BaseModel):
     id: str | None = None
     context: int | None = None
     vision: bool | None = None
+    storage: Literal["primary", "extra"] = "primary"
+
+
+class MoveDiskIn(BaseModel):
+    target_disk: Literal["primary", "extra"]
 
 
 def _on_gpu_ollama(cap) -> bool:
@@ -505,15 +510,31 @@ def _follow_plan(new_key: str) -> tuple[dict[str, str], list[str], list[SlotPlan
     Strata holds one model: a slot left on the family it no longer holds is
     refused by gpu_runtime, so loading another family moves them along.
     """
+    from app.ai.agent_config import get_builtin_agent_config
+    from app.ai.gpu_auto_switch import (
+        PRECISION_AUTO_SWITCH_SLOTS,
+        resolve_strata_installed_variant,
+    )
     from app.ai.task_routing import get_task_routing
     from app.api import providers_api as pa
 
     registry = pa._registry()
+    cfg = get_builtin_agent_config()
+    followers = set(cfg.main_model_slots) if cfg.main_model_slots is not None else None
     slots: dict[str, str] = {}
     items: list[SlotPlanItem] = []
     for slot, _g, label, _h, _l in pa._SLOTS:
         key = pa._slot_current_model(slot, registry)
         if _is_strata_key(key) and key != new_key:
+            # Pinned precision auto-switch slots keep their chosen installed Strata model
+            # instead of being overwritten when the main Strata model changes.
+            if (
+                slot in PRECISION_AUTO_SWITCH_SLOTS
+                and followers is not None
+                and slot not in followers
+                and resolve_strata_installed_variant(key) is not None
+            ):
+                continue
             slots[slot] = new_key
             items.append(
                 SlotPlanItem(
@@ -689,17 +710,30 @@ async def strata_install(body: InstallIn | None = None) -> dict:
     """Download a model beside the running server (no downtime, the GPU stays where it is)."""
     body = body or InstallIn()
     try:
-        vid = await strata_manager.install_strata(body.id, context=body.context, vision=body.vision)
+        vid = await strata_manager.install_strata(
+            body.id, context=body.context, vision=body.vision, storage=body.storage
+        )
     except strata_manager.StrataError as exc:
         logger.warning(
             "strata_install_rejected",
             requested_model=body.id,
             context=body.context,
             vision=body.vision,
+            storage=body.storage,
             error=str(exc),
         )
         raise HTTPException(409, str(exc)) from exc
     return {"ok": True, "id": vid, "status": await strata_manager.status()}
+
+
+@router.post("/quants/{model}/move-disk", dependencies=_admin)
+async def strata_move_quant_disk(model: str, body: MoveDiskIn) -> dict:
+    """Move an installed Strata or Project Maya model between primary and extra disks."""
+    try:
+        res = await strata_manager.move_quant_disk(model, body.target_disk)
+    except strata_manager.StrataError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True, **res, "status": await strata_manager.status()}
 
 
 @router.delete("/install", dependencies=_admin)
@@ -767,11 +801,16 @@ class RuntimeIn(BaseModel):
     parallel: int | None = None
     conversation_cache_mib: int | None = None
     ram_reserve_gb: int | None = None
+    prompt_cache_spread: bool | None = None
+    agent_cache_optimize: bool | None = None
+    qwen4_effort: str | None = None
+    qwen4_mtp_mode: str | None = None
+    qwen4_loop: bool | None = None
 
 
 @router.put("/runtime", dependencies=_admin)
 async def strata_runtime(body: RuntimeIn) -> dict:
-    """Idle unload, ComfyUI hand-off, parallel slots, conversation cache, RAM reserve.
+    """Idle unload, ComfyUI hand-off, parallel slots, conversation cache, RAM reserve, agent caching, Qwen4 options.
 
     Applied by a restart: Strata reads them at start. A new RAM reserve also
     changes the container's memory limit (the container is recreated) and,
@@ -785,6 +824,11 @@ async def strata_runtime(body: RuntimeIn) -> dict:
             parallel=body.parallel,
             conversation_cache_mib=body.conversation_cache_mib,
             ram_reserve_gb=body.ram_reserve_gb,
+            prompt_cache_spread=body.prompt_cache_spread,
+            agent_cache_optimize=body.agent_cache_optimize,
+            qwen4_effort=body.qwen4_effort,
+            qwen4_mtp_mode=body.qwen4_mtp_mode,
+            qwen4_loop=body.qwen4_loop,
         )
         strata_manager.apply_runtime_keys()
         recreated = False
@@ -819,6 +863,12 @@ async def strata_runtime(body: RuntimeIn) -> dict:
 # ── Version, update, install, uninstall ─────────────────────────────────────
 
 
+class StrataServerIn(BaseModel):
+    from_source: bool = False
+    prefer_prebuilt: bool = False
+    archs: str | None = None
+
+
 @router.get("/update", dependencies=_admin)
 async def strata_update_info(refresh: bool = False) -> dict:
     if refresh:
@@ -827,10 +877,15 @@ async def strata_update_info(refresh: bool = False) -> dict:
 
 
 @router.post("/update", dependencies=_admin)
-async def strata_update() -> dict:
-    """Build the newest Strata release and recreate the server on it (models stay)."""
+async def strata_update(body: StrataServerIn | None = None) -> dict:
+    """Build or pull the newest Strata release and recreate the server on it (models stay)."""
+    body = body or StrataServerIn()
     try:
-        result = await strata_lifecycle.start_update()
+        result = await strata_lifecycle.start_update(
+            from_source=body.from_source,
+            prefer_prebuilt=body.prefer_prebuilt,
+            archs=body.archs,
+        )
     except strata_manager.StrataError as exc:
         raise HTTPException(409, str(exc)) from exc
     return {"ok": True, **result, "status": await strata_manager.status()}
@@ -851,10 +906,13 @@ async def strata_update_dismiss() -> dict:
 
 
 @router.post("/server", dependencies=_admin)
-async def strata_server_install() -> dict:
-    """Install Strata: the image (built from the newest release if missing) and its container."""
+async def strata_server_install(body: StrataServerIn | None = None) -> dict:
+    """Install Strata: the image (pulled, feed-built, or source-compiled) and its container."""
+    body = body or StrataServerIn()
     try:
-        result = await strata_lifecycle.install_server()
+        result = await strata_lifecycle.install_server(
+            from_source=body.from_source, archs=body.archs
+        )
     except strata_manager.StrataError as exc:
         raise HTTPException(409, str(exc)) from exc
     return {"ok": True, **result, "status": await strata_manager.status()}

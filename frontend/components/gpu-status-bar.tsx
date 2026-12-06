@@ -49,11 +49,21 @@ interface CpuTelemetry {
   fan_pct: number | null;
 }
 
+interface SsdTelemetry {
+  id: string;
+  label: string;
+  model: string;
+  temp_c: number;
+  temp_controller_c: number | null;
+  temp_nand_c: number | null;
+}
+
 interface GpuTelemetryResponse {
   available: boolean;
   ts: number;
   gpu: GpuTelemetry | null;
   cpu: CpuTelemetry | null;
+  ssds?: SsdTelemetry[];
 }
 
 interface PowerPreset {
@@ -115,6 +125,11 @@ function tempMemLevel(t: number): Level {
 function tempCpuLevel(t: number): Level {
   // Ryzen Tctl throttles at ~95 °C
   return t >= 90 ? "crit" : t >= 75 ? "warn" : "ok";
+}
+
+function tempSsdLevel(t: number): Level {
+  // NVMe SSDs typically warn at 65 °C and throttle around 75-80 °C
+  return t >= 75 ? "crit" : t >= 65 ? "warn" : "ok";
 }
 
 function utilLevel(u: number): Level {
@@ -1070,6 +1085,7 @@ export function GpuStatusBar({ variant }: { variant: "dark" | "light" }) {
   const [enabled, setEnabled] = useState(true);
   const [gpu, setGpu] = useState<GpuTelemetry | null>(null);
   const [cpu, setCpu] = useState<CpuTelemetry | null>(null);
+  const [ssds, setSsds] = useState<SsdTelemetry[]>([]);
   const failuresRef = useRef(0);
   const [hidden, setHidden] = useState(false);
   const [gpuLimitOpen, setGpuLimitOpen] = useState(false);
@@ -1097,12 +1113,14 @@ export function GpuStatusBar({ variant }: { variant: "dark" | "light" }) {
       });
       if (!r.ok) throw new Error(String(r.status));
       const body = (await r.json()) as GpuTelemetryResponse;
-      if (!body.available || (!body.gpu && !body.cpu)) {
+      const bodySsds = Array.isArray(body.ssds) ? body.ssds : [];
+      if (!body.available || (!body.gpu && !body.cpu && bodySsds.length === 0)) {
         throw new Error("unavailable");
       }
       failuresRef.current = 0;
       setGpu(body.gpu);
       setCpu(body.cpu);
+      setSsds(bodySsds);
       setHidden(false);
     } catch {
       failuresRef.current += 1;
@@ -1131,7 +1149,7 @@ export function GpuStatusBar({ variant }: { variant: "dark" | "light" }) {
     };
   }, [enabled, fetchTelemetry]);
 
-  if (!enabled || hidden || (!gpu && !cpu)) return null;
+  if (!enabled || hidden || (!gpu && !cpu && ssds.length === 0)) return null;
 
   const cls = LEVEL_CLASS[variant];
   const sep = variant === "dark" ? "text-slate-400" : "text-slate-300";
@@ -1139,7 +1157,7 @@ export function GpuStatusBar({ variant }: { variant: "dark" | "light" }) {
   const innerBorder =
     variant === "dark" ? "border-slate-700/60" : "border-slate-100";
   const rowCls =
-    "px-4 py-1 flex items-center gap-1.5 text-[10px] font-mono leading-none whitespace-nowrap overflow-hidden";
+    "px-4 py-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] font-mono leading-none";
 
   const joinSegments = (nodes: React.ReactNode[]) => {
     const out: React.ReactNode[] = [];
@@ -1285,41 +1303,53 @@ export function GpuStatusBar({ variant }: { variant: "dark" | "light" }) {
   };
 
   let cpuRow: React.ReactNode = null;
-  if (cpu) {
+  if (cpu || ssds.length > 0) {
     const canManageCpu =
-      cpu.freq_hw_min_mhz != null && cpu.freq_hw_max_mhz != null;
+      !!cpu && cpu.freq_hw_min_mhz != null && cpu.freq_hw_max_mhz != null;
     const isCapped =
+      !!cpu &&
       cpu.freq_limit_mhz != null &&
       cpu.freq_hw_max_mhz != null &&
       cpu.freq_limit_mhz < cpu.freq_hw_max_mhz * 0.98;
 
+    const ssdTooltips = ssds.map((s) => {
+      const extras = [
+        s.temp_controller_c != null
+          ? `контр. ${Math.round(s.temp_controller_c)}°C`
+          : null,
+        s.temp_nand_c != null ? `NAND ${Math.round(s.temp_nand_c)}°C` : null,
+      ].filter(Boolean);
+      return `${s.model}: ${Math.round(s.temp_c)}°C${extras.length ? ` (${extras.join(", ")})` : ""}`;
+    });
+
     const cpuTooltip = [
-      cpu.model,
-      cpu.threads != null ? `${cpu.threads} потоков` : null,
-      cpu.freq_limit_mhz != null
+      cpu?.model,
+      cpu?.threads != null ? `${cpu.threads} потоков` : null,
+      cpu?.freq_limit_mhz != null
         ? `лимит ${(cpu.freq_limit_mhz / 1000).toFixed(1)} ГГц`
         : null,
-      cpu.boost != null ? `буст ${cpu.boost ? "вкл" : "выкл"}` : null,
+      cpu?.boost != null ? `буст ${cpu.boost ? "вкл" : "выкл"}` : null,
+      ...ssdTooltips,
     ]
       .filter(Boolean)
       .join(" · ");
 
     const nodes: React.ReactNode[] = [];
-    if (cpu.utilization_pct != null) {
+    if (cpu?.utilization_pct != null) {
       nodes.push(
-        <span key="util" className={cls[utilLevel(cpu.utilization_pct)]}>
+        <span key="util" className={`${cls[utilLevel(cpu.utilization_pct)]} whitespace-nowrap`}>
           CPU {Math.round(cpu.utilization_pct)}%
         </span>,
       );
     }
-    if (cpu.temp_c != null) {
+    if (cpu?.temp_c != null) {
       nodes.push(
-        <span key="temp" className={cls[tempCpuLevel(cpu.temp_c)]}>
+        <span key="temp" className={`${cls[tempCpuLevel(cpu.temp_c)]} whitespace-nowrap`}>
           {Math.round(cpu.temp_c)}°
         </span>,
       );
     }
-    if (cpu.freq_mhz != null) {
+    if (cpu?.freq_mhz != null) {
       const freqLabel = `${(cpu.freq_mhz / 1000).toFixed(1)}ГГц${isCapped ? "↓" : ""}`;
       nodes.push(
         canManageCpu ? (
@@ -1329,46 +1359,76 @@ export function GpuStatusBar({ variant }: { variant: "dark" | "light" }) {
               setGpuLimitOpen(false);
               setCpuLimitOpen((v) => !v);
             }}
-            className={`${cls[isCapped ? "warn" : "ok"]} underline decoration-dotted underline-offset-2 hover:opacity-75 transition-opacity`}
+            className={`${cls[isCapped ? "warn" : "ok"]} whitespace-nowrap underline decoration-dotted underline-offset-2 hover:opacity-75 transition-opacity`}
             title={`Текущая частота, лимит ${cpu.freq_limit_mhz != null ? (cpu.freq_limit_mhz / 1000).toFixed(1) : "?"} ГГц — нажмите для управления`}
           >
             {freqLabel}
           </button>
         ) : (
-          <span key="freq" className={cls.ok}>
+          <span key="freq" className={`${cls.ok} whitespace-nowrap`}>
             {freqLabel}
           </span>
         ),
       );
     }
-    if (cpu.power_draw_w != null) {
+    if (cpu?.power_draw_w != null) {
       nodes.push(
-        <span key="power" className={cls.ok} title="Потребление CPU (RAPL)">
+        <span key="power" className={`${cls.ok} whitespace-nowrap`} title="Потребление CPU (RAPL)">
           {Math.round(cpu.power_draw_w)}W
         </span>,
       );
     }
-    if (cpu.fan_pct != null) {
+    if (cpu?.fan_pct != null) {
       nodes.push(
         <button
           key="fan"
           onClick={openCpuFanPopover}
-          className={`${cls.ok} underline decoration-dotted underline-offset-2 hover:opacity-75 transition-opacity`}
+          className={`${cls.ok} whitespace-nowrap underline decoration-dotted underline-offset-2 hover:opacity-75 transition-opacity`}
           title={`Вентилятор CPU${cpu.fan_rpm != null ? ` · ${cpu.fan_rpm} об/мин` : ""} — нажмите для управления`}
         >
           F {Math.round(cpu.fan_pct)}%
         </button>,
       );
-    } else if (cpu.fan_rpm != null) {
+    } else if (cpu?.fan_rpm != null) {
       nodes.push(
         <button
           key="fan"
           onClick={openCpuFanPopover}
-          className={`${cls.ok} underline decoration-dotted underline-offset-2 hover:opacity-75 transition-opacity`}
+          className={`${cls.ok} whitespace-nowrap underline decoration-dotted underline-offset-2 hover:opacity-75 transition-opacity`}
           title="Вентилятор CPU (об/мин) — нажмите для управления"
         >
           F {cpu.fan_rpm}
         </button>,
+      );
+    }
+    if (ssds.length === 1) {
+      const s = ssds[0];
+      nodes.push(
+        <span
+          key="ssd"
+          className={`${cls[tempSsdLevel(s.temp_c)]} whitespace-nowrap`}
+          title={ssdTooltips[0]}
+        >
+          SSD {Math.round(s.temp_c)}°
+        </span>,
+      );
+    } else if (ssds.length > 1) {
+      nodes.push(
+        <span
+          key="ssd"
+          className="whitespace-nowrap"
+          title={ssdTooltips.join("\n")}
+        >
+          <span className={cls.ok}>SSD </span>
+          {ssds.map((s, idx) => (
+            <span key={s.id}>
+              {idx > 0 ? <span className={sep}>/</span> : null}
+              <span className={cls[tempSsdLevel(s.temp_c)]}>
+                {Math.round(s.temp_c)}°
+              </span>
+            </span>
+          ))}
+        </span>,
       );
     }
     if (nodes.length > 0) {

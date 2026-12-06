@@ -1212,7 +1212,9 @@ async def verify_semantic_criteria(
     work_order_id: uuid.UUID, *, session_factory: Any | None = None
 ) -> bool:
     """Use a separate model call to judge unresolved semantic criteria."""
-    from app.ai.model_resolver import get_reasoning_model
+    from app.ai import gpu_auto_switch
+    from app.ai.agent_config import get_builtin_agent_config
+    from app.ai.model_resolver import ModelConfig, get_reasoning_model
     from app.ai.ollama_client import generate_json
     from app.ai.work_budget_context import DetachedVerifierBudgetContext
     from app.db.models import WorkAcceptanceCriterion, WorkOrder
@@ -1224,6 +1226,26 @@ async def verify_semantic_criteria(
     if snapshot is None:
         return False
     model = get_reasoning_model(confidential=True)
+    evidence_json = json.dumps(snapshot.evidence, ensure_ascii=False, default=str)
+    ev_lower = evidence_json.lower()
+    is_engineering_order = any(
+        marker in ev_lower
+        for marker in ('"tech.', '"cad.', '"ntd.', "analyze_drawing", "drawing_id", "гост", "ескд")
+    )
+    use_auto_switch = False
+    if model.is_local and gpu_auto_switch.needs_switch(model.provider, model.model):
+        if is_engineering_order:
+            use_auto_switch = True
+        else:
+            # Routine non-engineering turns stay on the resident fast local model
+            # instead of thrashing GPU after every ordinary chat message.
+            cfg = get_builtin_agent_config()
+            worker_model = cfg.worker_model or cfg.model
+            worker_provider = cfg.worker_provider or cfg.provider
+            if worker_model and worker_provider:
+                candidate = ModelConfig(model=worker_model, provider=worker_provider)
+                if candidate.is_local:
+                    model = candidate
     scope = f"{snapshot.work_order_id.hex}:r{snapshot.plan_revision}:{snapshot.digest[:24]}"
     budget_context = DetachedVerifierBudgetContext(
         work_order_id=snapshot.work_order_id,
@@ -1235,9 +1257,10 @@ async def verify_semantic_criteria(
     )
     try:
         verdict = await generate_json(
-            json.dumps(snapshot.evidence, ensure_ascii=False, default=str),
+            evidence_json,
             model=model.model,
             provider=model.provider,
+            auto_switch_gpu=use_auto_switch,
             system="""You are an independent acceptance verifier. Judge only from supplied evidence.
 owner_instructions revise the objective; a later instruction overrides an earlier one.
 When description holds the preceding conversation, the objective is a reply within it

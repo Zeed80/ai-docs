@@ -262,6 +262,8 @@ skills:
   - tech.normcontrol_resolve
   - tech.select_equipment_for_op
   - tech.surface_specs_list
+  - workbench.create_file
+  - workbench.run_python
   - workspace.general
   - workspace.invoice_pivot
   - workspace.sql_table

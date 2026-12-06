@@ -824,6 +824,36 @@ _BRANCH_WEIGHTS = {"exact": 2.0, "text": 1.0, "vector": 0.8}
 _CANDIDATE_LIMIT = 400
 
 
+_TOOL_TYPE_ALIASES: dict[str, str] = {
+    "end_mill": "endmill",
+    "endmills": "endmill",
+    "mill": "milling_cutter",
+    "milling": "milling_cutter",
+    "turning_insert": "insert",
+    "milling_insert": "insert",
+    "inserts": "insert",
+    "drills": "drill",
+    "taps": "tap",
+    "reamers": "reamer",
+    "holders": "holder",
+    "boring": "boring_bar",
+    "turning": "turning_tool",
+}
+
+
+def _resolve_tool_type(raw: str | None):
+    from app.db.models import ToolTypeEnum
+
+    if not raw:
+        return None
+    norm = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    norm = _TOOL_TYPE_ALIASES.get(norm, norm)
+    try:
+        return ToolTypeEnum(norm)
+    except ValueError:
+        return None
+
+
 def _apply_filters(query, payload: CatalogSearchRequest, supplier_ids: list[uuid.UUID]):
     query = query.where(ToolCatalogEntry.is_active.is_(True))
     if supplier_ids:
@@ -836,7 +866,9 @@ def _apply_filters(query, payload: CatalogSearchRequest, supplier_ids: list[uuid
     if payload.page_number:
         query = query.where(ToolCatalogEntry.catalog_page == payload.page_number)
     if payload.tool_type:
-        query = query.where(ToolCatalogEntry.tool_type == payload.tool_type)
+        resolved_tt = _resolve_tool_type(payload.tool_type)
+        if resolved_tt is not None:
+            query = query.where(ToolCatalogEntry.tool_type == resolved_tt)
     if payload.has_price is True:
         query = query.where(ToolCatalogEntry.price_value.isnot(None))
     if payload.has_price is False:

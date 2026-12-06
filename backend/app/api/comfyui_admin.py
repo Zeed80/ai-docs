@@ -16,6 +16,7 @@ import ipaddress
 import json
 import os
 import socket
+from typing import Literal
 
 import httpx
 import structlog
@@ -365,21 +366,76 @@ async def _manager_model_db() -> dict[str, dict]:
     return out
 
 
+_COMFY_TYPE_DIR_MAP: dict[str, str] = {
+    "checkpoints": "checkpoints",
+    "checkpoint": "checkpoints",
+    "unclip": "checkpoints",
+    "text_encoders": "text_encoders",
+    "clip": "text_encoders",
+    "vae": "vae",
+    "lora": "loras",
+    "t2i-adapter": "controlnet",
+    "t2i-style": "controlnet",
+    "controlnet": "controlnet",
+    "clip_vision": "clip_vision",
+    "gligen": "gligen",
+    "upscale": "upscale_models",
+    "embedding": "embeddings",
+    "embeddings": "embeddings",
+    "unet": "diffusion_models",
+    "diffusion_model": "diffusion_models",
+}
+
+
+def _comfy_primary_probe():
+    from pathlib import Path
+
+    p = Path("/comfyui-loras")
+    return p if p.exists() else Path("/")
+
+
+def _extra_comfy_files() -> set[str]:
+    import os
+
+    from app.ai.storage_disks import extra_mount_root, is_extra_disk_mounted
+
+    if not is_extra_disk_mounted(_comfy_primary_probe()):
+        return set()
+    root = extra_mount_root() / "comfyui" / "models"
+    if not root.is_dir():
+        return set()
+    found: set[str] = set()
+    for _dir, _subdirs, files in os.walk(root):
+        found.update(files)
+    return found
+
+
 @router.get("/models", dependencies=_admin)
 async def list_models() -> dict:
     """Installed models (by category) + curated recommended downloads."""
     from app.ai.comfyui_client import ComfyUIClient
     from app.ai.comfyui_models import available_models
+    from app.ai.storage_disks import list_storage_disks
 
+    disks = list_storage_disks(_comfy_primary_probe())
     installed: dict[str, list[str]] = {}
     try:
         client = ComfyUIClient.from_registry()
         object_info = await client.object_info()
         installed = {k: sorted(v) for k, v in available_models(object_info).items()}
     except Exception as exc:  # noqa: BLE001
-        return {"online": False, "error": str(exc), "installed": {}, "recommended": []}
+        return {
+            "online": False,
+            "error": str(exc),
+            "installed": {},
+            "recommended": [],
+            "storage_disks": disks,
+            "file_disks": {},
+        }
 
     all_installed = {f for files in installed.values() for f in files}
+    extra_files = _extra_comfy_files()
+    file_disks = {fn: ("extra" if fn in extra_files else "primary") for fn in all_installed}
     db = await _manager_model_db()
     recommended = []
     for rec in _STUDIO_RECOMMENDED:
@@ -389,10 +445,12 @@ async def list_models() -> dict:
         # not appear there yet. ComfyUI-Manager checks the file on disk directly,
         # so its ``installed`` flag is the authoritative, immediate source.
         mgr_installed = str((entry or {}).get("installed", "")).lower() == "true"
+        is_inst = mgr_installed or fn in all_installed
         recommended.append(
             {
                 **rec,
-                "installed": mgr_installed or fn in all_installed,
+                "installed": is_inst,
+                "storage_disk": ("extra" if fn in extra_files else "primary") if is_inst else None,
                 "available_to_download": entry is not None,
                 "size": (entry or {}).get("size"),
                 "type": (entry or {}).get("type"),
@@ -403,6 +461,8 @@ async def list_models() -> dict:
         "manager": True,
         "installed": installed,
         "recommended": recommended,
+        "storage_disks": disks,
+        "file_disks": file_disks,
     }
 
 
@@ -431,11 +491,14 @@ async def search_models(q: str) -> dict:
 class ModelInstallRequest(BaseModel):
     filename: str | None = None
     entry: dict | None = None  # a full ComfyUI-Manager model entry (optional)
+    storage: Literal["primary", "extra"] = "primary"
 
 
 @router.post("/models/install", dependencies=_admin)
 async def install_model(body: ModelInstallRequest) -> dict:
     """Download a model into ComfyUI via the ComfyUI-Manager queue."""
+    from app.ai.storage_disks import require_extra_disk
+
     entry = body.entry
     if entry is None:
         if not body.filename:
@@ -448,6 +511,20 @@ async def install_model(body: ModelInstallRequest) -> dict:
                 f"Модель '{body.filename}' не найдена в каталоге ComfyUI-Manager. "
                 "Добавьте её вручную в ComfyUI или укажите entry с url.",
             )
+    if body.storage == "extra":
+        try:
+            extra_root = require_extra_disk(_comfy_primary_probe())
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        raw_save = str(entry.get("save_path") or "").strip().strip("/")
+        if raw_save and raw_save != "default" and not raw_save.startswith("custom_nodes"):
+            if ".." in raw_save:
+                raise HTTPException(400, "Некорректный путь сохранения модели.")
+            sub = raw_save
+        else:
+            sub = _COMFY_TYPE_DIR_MAP.get(str(entry.get("type") or "").lower(), "etc")
+        (extra_root / "comfyui" / "models" / sub).mkdir(parents=True, exist_ok=True)
+        entry = {**entry, "save_path": f"_extra_disk/{sub}"}
     try:
         code = await _node_post("/manager/queue/install_model", json_body=entry)
         if code >= 400:
@@ -457,7 +534,7 @@ async def install_model(body: ModelInstallRequest) -> dict:
         raise
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(502, f"Не удалось запустить загрузку: {exc}")
-    return {"ok": True, "queued": entry.get("filename")}
+    return {"ok": True, "queued": entry.get("filename"), "storage": body.storage}
 
 
 @router.get("/models/install-status", dependencies=_admin)

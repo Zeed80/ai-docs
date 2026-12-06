@@ -59,9 +59,50 @@ def test_mcp_adapter_adds_official_variant_and_read_only_family():
     assert new.ram_gb == 100
     assert result.catalog.families[0].catalog_key == "strata_qwen3_8_flash_next"
     discovered = next(f for f in result.catalog.families if f.id == "never-seen-before")
-    assert discovered.runtime_profile == "unknown"
-    assert discovered.capability == {}
+    # Dynamic auto-classification: a newly discovered official Strata family with
+    # valid downloadable sizes gets a working generic_shape profile automatically.
+    assert discovered.runtime_profile == "generic_shape"
+    assert discovered.served_name == "never-seen-before"
+    assert discovered.capability["status"] == "candidate"
+
+
+def test_mcp_adapter_keeps_malformed_family_read_only():
+    payload = {
+        "families": [
+            {
+                "family": "qwen",
+                "sizes": [
+                    {"model": "IQ2_XS", "download_gb": 68, "experts_gb": 35, "ram_needed_gb": 48}
+                ],
+            },
+            {
+                "family": "broken-no-sizes",
+                "available": False,
+                "sizes": [{"model": "X", "download_gb": 1, "ram_needed_gb": 2}],
+            },
+        ]
+    }
+    result = source.parse_model_table(
+        payload, previous=load_bundled_catalog(), revision="image:test"
+    )
+    broken = next(f for f in result.catalog.families if f.id == "broken-no-sizes")
+    assert broken.runtime_profile == "unknown"
     assert "только для чтения" in result.warnings[0]
+
+
+def test_merge_maya_discovery_adds_new_upstream_quant():
+    bundled = load_bundled_catalog()
+    maya_payload = {
+        "families": {"glm": {"model": "GLM-5.3-Flash", "shown": "GLM-5.3-Flash"}},
+        "quants": [
+            {"family": "glm", "key": "Maya-XL", "tier": "Maya-XL", "setup_id": "glm-maya-xl"}
+        ],
+    }
+    merged = source.merge_maya_discovery(bundled, maya_payload)
+    added = next(v for v in merged.variants if v.id == "glm-maya-xl")
+    assert added.engine == "maya"
+    assert added.family == "glm53_flash"
+    assert added.setup_id == "glm-maya-xl"
 
 
 def test_curated_profile_promotes_previously_unknown_family():
@@ -190,7 +231,7 @@ def test_full_bundled_release_round_trips_through_mcp_adapter():
     result = source.parse_model_table(payload, previous=bundled, revision="official-v0.2.20-test")
 
     expected = {variant.id for variant in bundled.variants if variant.upstream_present}
-    assert len(result.catalog.families) == 13
+    assert len(result.catalog.families) == 17
     assert len(result.catalog.variants) == len(expected)
     assert {variant.id for variant in result.catalog.variants} == expected
     assert result.warnings == []
@@ -217,10 +258,39 @@ def test_discovered_family_cannot_be_written_or_downloaded(monkeypatch, tmp_path
     monkeypatch.setattr(store, "current_catalog", lambda: result.catalog)
     monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
     assert strata_manager.variant_supported("IQ4_NL") is True
-    assert strata_manager.variant_supported("never-seen-before-Q4") is False
+    # Valid discovered official Strata family is dynamically downloadable.
+    assert strata_manager.variant_supported("never-seen-before-Q4") is True
+
+    # Malformed family with no size metadata stays fail-closed (read-only).
+    bad = source.parse_model_table(
+        {
+            "families": [
+                {
+                    "family": "qwen",
+                    "sizes": [
+                        {
+                            "model": "IQ2_XS",
+                            "download_gb": 68,
+                            "experts_gb": 35,
+                            "ram_needed_gb": 48,
+                        }
+                    ],
+                },
+                {
+                    "family": "broken-fam",
+                    "available": False,
+                    "sizes": [{"model": "X", "download_gb": 1, "ram_needed_gb": 2}],
+                },
+            ]
+        },
+        previous=load_bundled_catalog(),
+        revision="image:test",
+    )
+    monkeypatch.setattr(store, "current_catalog", lambda: bad.catalog)
+    assert strata_manager.variant_supported("broken-fam-X") is False
     with pytest.raises(strata_manager.StrataError, match="не подтверждён"):
         strata_manager.write_desired(
-            model="never-seen-before-Q4", context=65536, vision=True, reinstall=False
+            model="broken-fam-X", context=65536, vision=True, reinstall=False
         )
 
 
@@ -240,7 +310,7 @@ async def test_snapshot_registry_and_cache_survive_redis_flush(db_session, monke
     monkeypatch.setattr(store, "_redis_set_json", lambda key, value: cache.__setitem__(key, value))
     monkeypatch.setattr(store, "_MEMORY_CATALOG", None)
     catalog = await store.ensure_strata_catalog(db_session)
-    assert len(catalog.variants) == 62
+    assert len(catalog.variants) == 78
     assert "strata:catalog:v1" in cache
     cache.clear()
     monkeypatch.setattr(store, "_MEMORY_CATALOG", None)
@@ -266,7 +336,7 @@ async def test_snapshot_registry_and_cache_survive_redis_flush(db_session, monke
         .scalars()
         .all()
     )
-    assert len(entries) == 12
+    assert len(entries) == 16
     assert {entry.verification_status for entry in entries} == {"manual", "discovered"}
 
 
@@ -284,7 +354,7 @@ async def test_existing_snapshot_receives_bundled_curated_upgrade(db_session, mo
 
     upgraded = await store.ensure_strata_catalog(db_session)
 
-    assert len(upgraded.families) == 13 and len(upgraded.variants) == 62
+    assert len(upgraded.families) == 17 and len(upgraded.variants) == 78
     assert next(f for f in upgraded.families if f.id == "deepseek41").engine == "maya"
     snapshots = (
         (await db_session.execute(__import__("sqlalchemy").select(StrataCatalogSnapshot)))
@@ -369,6 +439,8 @@ async def test_official_removal_is_plan_then_apply_without_path_interpretation(m
     assert [write for _code, write in calls] == [False, True]
     assert "Strata(root='/data/install', src='/opt/strata/terminal')" in calls[0][0]
     assert "family=" not in calls[0][0]
+    assert "'--engram'" in calls[0][0]
+    assert "'--drafter-file'" in calls[0][0]
 
 
 @pytest.mark.asyncio

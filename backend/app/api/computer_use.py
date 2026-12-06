@@ -477,17 +477,22 @@ async def _perform(
     if action == "file_read":
         path = _safe_path(target, list(grant.allowed_roots or []))
         data = await asyncio.to_thread(path.read_bytes)
-        limit = min(int(body.get("max_bytes", 1_000_000)), 5_000_000)
-        if len(data) > limit:
+        offset = max(0, int(body.get("offset", 0)))
+        limit = min(int(body.get("max_bytes", 10_000_000)), 100_000_000)
+        if offset == 0 and len(data) > limit:
             raise HTTPException(status_code=413, detail="File exceeds granted read limit")
+        chunk = data[offset : offset + limit]
         digest = hashlib.sha256(data).hexdigest()
-        return {"content": data.decode("utf-8", errors="replace"), "size": len(data)}, {
-            "sha256": digest
-        }
+        return {
+            "content": chunk.decode("utf-8", errors="replace"),
+            "size": len(data),
+            "offset": offset,
+            "next_offset": offset + len(chunk) if offset + len(chunk) < len(data) else None,
+        }, {"sha256": digest}
     if action == "file_write":
         path = _safe_path(target, list(grant.allowed_roots or []))
         content = str(body.get("content") or "").encode()
-        if len(content) > 5_000_000:
+        if len(content) > 100_000_000:
             raise HTTPException(status_code=413, detail="File exceeds broker write limit")
         path.parent.mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(path.write_bytes, content)

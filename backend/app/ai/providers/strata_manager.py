@@ -20,12 +20,13 @@ server's API would not guarantee for the RAM side.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import shutil
 import struct
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 import httpx
@@ -42,9 +43,28 @@ ENV_FILE_NAME = "aiw.env"
 INSTALL_ENV_FILE_NAME = "aiw-install.env"
 
 
+_MAPS_CACHE_KEY: tuple[int, str | None, str | None, object, int, int] | None = None
+_MAPS_CACHE_VAL: tuple[dict[str, dict], dict[str, dict]] | None = None
+
+
 class _FamiliesMapping(Mapping[str, dict]):
     def __getitem__(self, key: str) -> dict:
         return _catalog_maps()[0][key]
+
+    def __contains__(self, key: object) -> bool:
+        return key in _catalog_maps()[0]
+
+    def get(self, key: str, default=None):
+        return _catalog_maps()[0].get(key, default)
+
+    def keys(self):
+        return _catalog_maps()[0].keys()
+
+    def values(self):
+        return _catalog_maps()[0].values()
+
+    def items(self):
+        return _catalog_maps()[0].items()
 
     def __iter__(self):
         return iter(_catalog_maps()[0])
@@ -57,6 +77,21 @@ class _VariantsMapping(Mapping[str, dict]):
     def __getitem__(self, key: str) -> dict:
         return _catalog_maps()[1][key]
 
+    def __contains__(self, key: object) -> bool:
+        return key in _catalog_maps()[1]
+
+    def get(self, key: str, default=None):
+        return _catalog_maps()[1].get(key, default)
+
+    def keys(self):
+        return _catalog_maps()[1].keys()
+
+    def values(self):
+        return _catalog_maps()[1].values()
+
+    def items(self):
+        return _catalog_maps()[1].items()
+
     def __iter__(self):
         return iter(_catalog_maps()[1])
 
@@ -65,11 +100,25 @@ class _VariantsMapping(Mapping[str, dict]):
 
 
 def _catalog_maps() -> tuple[dict[str, dict], dict[str, dict]]:
+    global _MAPS_CACHE_KEY, _MAPS_CACHE_VAL
     from app.ai.providers.strata_catalog import family_map, variant_map
     from app.ai.providers.strata_catalog_store import current_catalog
 
     catalog = current_catalog()
-    return family_map(catalog), variant_map(catalog)
+    key = (
+        id(catalog),
+        getattr(catalog, "source_revision", None),
+        getattr(catalog, "feed_revision", None),
+        getattr(catalog, "fetched_at", None),
+        len(catalog.families),
+        len(catalog.variants),
+    )
+    if _MAPS_CACHE_KEY == key and _MAPS_CACHE_VAL is not None:
+        return _MAPS_CACHE_VAL
+    maps = (family_map(catalog), variant_map(catalog))
+    _MAPS_CACHE_KEY = key
+    _MAPS_CACHE_VAL = maps
+    return maps
 
 
 # Live read-only views over the active durable catalog, including retained keys.
@@ -187,29 +236,64 @@ IDLE_CHOICES = (0, 60, 300, 600, 1800)
 PARALLEL_CHOICES = (1, 2)
 INKLING_PARALLEL_CHOICES = (1, 2, 4, 8, 32, 64)
 MAYA_PARALLEL_CHOICES = (1, 2, 4)
-SHAPE_RUNTIME_PROFILES = {"hy4_shape", "inkling_shape"}
-MAYA_RUNTIME_PROFILES = {"maya_glm", "maya_ds4", "maya_mm3"}
+SHAPE_RUNTIME_PROFILES = {
+    "hy4_shape",
+    "inkling_shape",
+    "ling32_shape",
+    "qwen4_shape",
+    "generic_shape",
+}
+MAYA_RUNTIME_PROFILES = {"maya_glm", "maya_ds4", "maya_mm3", "maya_pack"}
 _RUNTIME_CONTEXTS = {
     "hy4_shape": (8192, 32768, 65536, 131072),
     "inkling_shape": (8192, 32768, 65536, 131072, 262144),
+    "ling32_shape": (8192, 32768, 65536, 131072, 262144),
+    "qwen4_shape": (8192, 32768, 65536, 131072, 262144, 524288),
+    "generic_shape": (8192, 32768, 65536, 131072, 262144),
     "maya_glm": (32768, 65536, 131072, 262144),
     "maya_ds4": (32768, 65536, 131072, 262144),
     "maya_mm3": (32768, 65536, 131072),
+    "maya_pack": (32768, 65536, 131072),
 }
+QWEN4_GGUF_CONTEXTS = (8192, 32768, 65536, 131072, 262144, 524288, 1048576)
+QWEN4_EFFORT_CHOICES = ("off", "low", "high", "xhigh")
+QWEN4_MTP_CHOICES = ("auto", "on", "off")
 
 
 def _runtime_profile(vid: str) -> str:
     return FAMILIES[QUANTS[vid]["family"]]["runtime_profile"]
 
 
+def _is_qwen4_gguf(vid: str) -> bool:
+    q = QUANTS.get(vid) or {}
+    return q.get("family") == "qwen4-35b-a3b" and (
+        q.get("format") == "gguf" or str(q.get("model") or "").startswith("UD-")
+    )
+
+
+def _supports_generic_strata_cache(vid: str) -> bool:
+    """True for models running on the main ``strata`` binary (incl. Qwen4 GGUF)."""
+    profile = _runtime_profile(vid)
+    if profile == "qwen4_shape":
+        return _is_qwen4_gguf(vid)
+    if profile == "hy4_shape" and (QUANTS.get(vid) or {}).get("format") == "gguf":
+        return True
+    return profile not in (SHAPE_RUNTIME_PROFILES | MAYA_RUNTIME_PROFILES)
+
+
 def context_choices(vid: str) -> tuple[int, ...]:
-    return _RUNTIME_CONTEXTS.get(_runtime_profile(vid), CONTEXTS)
+    profile = _runtime_profile(vid)
+    if profile == "qwen4_shape" and _is_qwen4_gguf(vid):
+        return QWEN4_GGUF_CONTEXTS
+    return _RUNTIME_CONTEXTS.get(profile, CONTEXTS)
 
 
 def parallel_choices(vid: str) -> tuple[int, ...]:
     profile = _runtime_profile(vid)
-    if profile == "hy4_shape":
+    if profile in ("hy4_shape", "ling32_shape", "generic_shape"):
         return (1,)
+    if profile == "qwen4_shape":
+        return PARALLEL_CHOICES if _is_qwen4_gguf(vid) else (1,)
     if profile == "inkling_shape":
         return INKLING_PARALLEL_CHOICES
     if profile in MAYA_RUNTIME_PROFILES:
@@ -224,7 +308,8 @@ def _parallel_for(vid: str, runtime: dict) -> int:
 
 
 CONVERSATION_CACHE_CHOICES = (0, 2048, 4096, 6144, 8192)
-CONVERSATION_CACHE_SLOTS = 4
+CONVERSATION_CACHE_SLOTS = 8
+CONVERSATION_CACHE_MIN_TOKENS = 2048
 DEFAULT_RUNTIME = {
     "idle_unload_s": 300,
     "free_comfyui": True,
@@ -235,6 +320,17 @@ DEFAULT_RUNTIME = {
     # becomes the container's memory limit and the expert placement setup is
     # told to use (ram_plan).
     "ram_reserve_gb": 0,
+    # Geometric prompt-cache checkpoints (--prompt-cache-spread): resumes near
+    # history edits/compaction for coding & chat agents at zero extra RAM.
+    "prompt_cache_spread": True,
+    # Agent session caching optimizations (env_to_user, effort_position=end,
+    # anthropic_thinking=on_request, --conversation-cache-min-tokens 2048,
+    # Inkling single-slot parking).
+    "agent_cache_optimize": True,
+    # Qwen4-35B-A3B specific defaults (effort, MTP draft sidecar, 2-step Loop).
+    "qwen4_effort": "high",
+    "qwen4_mtp_mode": "auto",
+    "qwen4_loop": False,
 }
 RESERVE_CHOICES = (0, 4, 8, 12, 16, 24, 32)
 
@@ -250,6 +346,37 @@ def data_dir() -> Path:
     return Path(os.environ.get("STRATA_DATA_DIR", settings.strata_data_dir))
 
 
+def extra_root() -> Path:
+    from app.ai.storage_disks import extra_mount_root
+
+    return extra_mount_root() / "strata"
+
+
+def extra_strata_data_dir() -> Path:
+    return extra_root() / STRATA_DATA
+
+
+def _extra_available() -> bool:
+    from app.ai.storage_disks import is_extra_disk_mounted
+
+    return is_extra_disk_mounted(data_dir())
+
+
+def _allowed_fs_roots() -> list[Path]:
+    roots = [data_dir().resolve()]
+    er = extra_root()
+    if er.exists():
+        roots.append(er.resolve())
+    return roots
+
+
+def _is_safe_storage_path(target: Path) -> bool:
+    if target.is_symlink():
+        return False
+    resolved = target.resolve(strict=False)
+    return any(resolved.is_relative_to(r) for r in _allowed_fs_roots())
+
+
 # Strata 0.2 on the volume: models, packs and MTP under Strata-data
 # (`strata launch --data-dir`), run configs in install/ (STRATA_INSTALL_DIR).
 # The 0.1.x image kept models/packs/mtp in the volume root and run configs in
@@ -260,10 +387,20 @@ INSTALL_DIR = "install"
 LEGACY_CONFIG_DIR = "config"
 MAYA_CONFIG_DIR = "maya/configs"
 MAYA_PACKS_DIR = "maya/packs"
+CONTAINER_PRIMARY_STRATA_DATA = "/data/Strata-data"
+CONTAINER_PRIMARY_MAYA_PACKS = "/data/maya/packs"
 
 
 def models_dir() -> Path:
     return data_dir() / STRATA_DATA / "models"
+
+
+def _all_models_dirs() -> list[Path]:
+    dirs = [models_dir()]
+    em = extra_strata_data_dir() / "models"
+    if em.is_dir():
+        dirs.append(em)
+    return dirs
 
 
 def _setup_id(model: str) -> str:
@@ -273,15 +410,122 @@ def _setup_id(model: str) -> str:
 def _model_dir(model: str) -> Path:
     setup_id = _setup_id(model)
     new = models_dir() / setup_id
-    return new if new.exists() else data_dir() / "models" / setup_id
+    if new.exists():
+        return new
+    extra = extra_strata_data_dir() / "models" / setup_id
+    if extra.exists():
+        return extra
+    return data_dir() / "models" / setup_id
 
 
 def _pack_dir(model: str) -> Path:
     setup_id = _setup_id(model)
     if variant_engine(model) == "maya":
-        return data_dir() / MAYA_PACKS_DIR / _tag(setup_id)
+        primary = data_dir() / MAYA_PACKS_DIR / _tag(setup_id)
+        if primary.exists():
+            return primary
+        extra = extra_root() / MAYA_PACKS_DIR / _tag(setup_id)
+        if extra.exists():
+            return extra
+        return primary
     new = data_dir() / STRATA_DATA / "packs" / _tag(setup_id)
-    return new if new.exists() else data_dir() / "packs" / _tag(setup_id)
+    if new.exists():
+        return new
+    extra = extra_strata_data_dir() / "packs" / _tag(setup_id)
+    if extra.exists():
+        return extra
+    return data_dir() / "packs" / _tag(setup_id)
+
+
+def _iter_strings(obj) -> list[str]:
+    out: list[str] = []
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            out.extend(_iter_strings(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            out.extend(_iter_strings(item))
+    return out
+
+
+_UNSET = object()
+
+
+def _cached_walk_files(
+    directory: Path, dir_files_cache: dict[Path, list[tuple[Path, str, int]]] | None
+) -> list[tuple[Path, str, int]]:
+    if dir_files_cache is not None and directory in dir_files_cache:
+        return dir_files_cache[directory]
+    entries: list[tuple[Path, str, int]] = []
+    if directory.is_dir():
+        for root, _dirs, files in os.walk(directory):
+            for name in sorted(files):
+                full = Path(root) / name
+                try:
+                    size = full.stat().st_size
+                except OSError:
+                    size = 0
+                entries.append((full, name, size))
+    if dir_files_cache is not None:
+        dir_files_cache[directory] = entries
+    return entries
+
+
+def quant_storage_disk(
+    model: str,
+    *,
+    installed_set: set[str] | None = None,
+    precomputed_size_gb: object = _UNSET,
+    protected_refs: set[str] | None = None,
+    dir_files_cache: dict[Path, list[tuple[Path, str, int]]] | None = None,
+) -> str | None:
+    """Return 'primary' or 'extra' for an installed or partially downloaded quant."""
+    from app.ai.storage_disks import extra_mount_root
+
+    extra_prefix = str(extra_mount_root()).rstrip("/") + "/"
+    extra_prefixes = (extra_prefix, "/mnt/scratch-nvme/")
+    is_inst = (
+        (model in installed_set) if installed_set is not None else (model in installed_quants())
+    )
+    if is_inst:
+        cfg = _installed_config(model)
+        for s in _iter_strings(cfg):
+            if any(s.startswith(p) for p in extra_prefixes):
+                return "extra"
+        return "primary"
+    # Partial files on disk (not installed): check extra root first, then primary
+    setup_id = _setup_id(model)
+    em_dir = extra_strata_data_dir() / "models"
+    ep_dir = (
+        extra_root() / MAYA_PACKS_DIR / _tag(setup_id)
+        if variant_engine(model) == "maya"
+        else extra_strata_data_dir() / "packs" / _tag(setup_id)
+    )
+    if (em_dir / setup_id).exists() or ep_dir.exists():
+        return "extra"
+    if _runtime_profile(model) in SHAPE_RUNTIME_PROFILES:
+        extra_fam = em_dir / QUANTS[model]["family"]
+        if extra_fam.is_dir():
+            marker = QUANTS[model]["model"].lower()
+            for _full, fname, _sz in _cached_walk_files(extra_fam, dir_files_cache):
+                if marker in fname.lower():
+                    return "extra"
+    size_check = (
+        _size_on_disk_gb(
+            model,
+            include_shared=False,
+            exclude_installed_refs=True,
+            protected_refs=protected_refs,
+            dir_files_cache=dir_files_cache,
+        )
+        if precomputed_size_gb is _UNSET
+        else precomputed_size_gb
+    )
+    if size_check:
+        return "primary"
+    return None
 
 
 def _config_path(model: str) -> Path:
@@ -358,7 +602,8 @@ def _env_lines(vid: str, context: int, vision: bool, ram: dict | None) -> list[s
         )
     q = QUANTS[vid]
     ram = ram or ram_plan(vid, context)
-    parallel = _parallel_for(vid, read_runtime())
+    runtime = read_runtime()
+    parallel = _parallel_for(vid, runtime)
     lines = [
         "# Written by the AI workspace backend (strata_manager). Sourced by the",
         "# strata/maya container before launch.",
@@ -375,6 +620,9 @@ def _env_lines(vid: str, context: int, vision: bool, ram: dict | None) -> list[s
     ]
     if ram.get("resident_budget_gib"):
         lines.append(f"RESIDENT_BUDGET_GIB={ram['resident_budget_gib']}")
+    if q["family"] == "qwen4-35b-a3b":
+        lines.append(f"QWEN4_LOOP={'on' if runtime.get('qwen4_loop') else 'off'}")
+        lines.append(f"QWEN4_MTP_MODE={runtime.get('qwen4_mtp_mode', 'auto')}")
     return lines
 
 
@@ -391,6 +639,8 @@ def write_desired(
     vid = resolve_variant(family, model)
     check_vram_fit(vid, context, vision=vision)
     lines = _env_lines(vid, context, vision, ram)
+    if vid in installed_quants() and quant_storage_disk(vid) == "extra":
+        lines.append(f"DATA_DIR={extra_strata_data_dir()}")
     if reinstall:
         # One-shot: the compose command drops this line before starting setup.
         lines.append("REINSTALL=1")
@@ -405,13 +655,15 @@ def write_desired(
     _publish_served(vid)
 
 
-def write_install_env(vid: str, context: int, vision: bool) -> str:
+def write_install_env(vid: str, context: int, vision: bool, *, storage: str = "primary") -> str:
     """The env file of a side download (strata_lifecycle's installer container).
 
     A separate file, so a download never changes what the server starts with.
     Returns its path inside the container.
     """
     lines = [*_env_lines(vid, context, vision, None), "INSTALL_ONLY=1"]
+    if storage == "extra":
+        lines.append(f"DATA_DIR={extra_strata_data_dir()}")
     _atomic_write(data_dir() / INSTALL_ENV_FILE_NAME, "\n".join(lines) + "\n")
     return f"/data/{INSTALL_ENV_FILE_NAME}"
 
@@ -667,6 +919,11 @@ def write_runtime(
     parallel: int | None = None,
     conversation_cache_mib: int | None = None,
     ram_reserve_gb: int | None = None,
+    prompt_cache_spread: bool | None = None,
+    agent_cache_optimize: bool | None = None,
+    qwen4_effort: str | None = None,
+    qwen4_mtp_mode: str | None = None,
+    qwen4_loop: bool | None = None,
 ) -> dict:
     """Change some runtime settings; None leaves a setting as it is."""
     runtime = read_runtime()
@@ -686,9 +943,7 @@ def write_runtime(
         runtime["parallel"] = parallel
     if conversation_cache_mib is not None:
         desired = read_desired()
-        if desired["known"] and _runtime_profile(desired["id"]) in (
-            SHAPE_RUNTIME_PROFILES | MAYA_RUNTIME_PROFILES
-        ):
+        if desired["known"] and not _supports_generic_strata_cache(desired["id"]):
             raise StrataError("Этот движок не поддерживает общий кэш разговоров")
         if conversation_cache_mib not in CONVERSATION_CACHE_CHOICES:
             raise StrataError(
@@ -706,9 +961,33 @@ def write_runtime(
                 f"из {total:.0f}: меньше 24 ГБ не хватит ни одной модели"
             )
         runtime["ram_reserve_gb"] = ram_reserve_gb
+    if prompt_cache_spread is not None:
+        runtime["prompt_cache_spread"] = bool(prompt_cache_spread)
+    if agent_cache_optimize is not None:
+        runtime["agent_cache_optimize"] = bool(agent_cache_optimize)
+    if qwen4_effort is not None:
+        eff = str(qwen4_effort).strip().lower()
+        if eff not in QWEN4_EFFORT_CHOICES:
+            raise StrataError(
+                f"Уровень рассуждений Qwen4 должен быть одним из {', '.join(QWEN4_EFFORT_CHOICES)}"
+            )
+        runtime["qwen4_effort"] = eff
+    if qwen4_mtp_mode is not None:
+        mode = str(qwen4_mtp_mode).strip().lower()
+        if mode not in QWEN4_MTP_CHOICES:
+            raise StrataError(
+                f"Режим MTP Qwen4 должен быть одним из {', '.join(QWEN4_MTP_CHOICES)}"
+            )
+        runtime["qwen4_mtp_mode"] = mode
+    if qwen4_loop is not None:
+        runtime["qwen4_loop"] = bool(qwen4_loop)
     _save_runtime(runtime)
     if parallel is not None:
         _set_env_value("PARALLEL", str(parallel))
+    if qwen4_loop is not None:
+        _set_env_value("QWEN4_LOOP", "on" if runtime["qwen4_loop"] else "off")
+    if qwen4_mtp_mode is not None:
+        _set_env_value("QWEN4_MTP_MODE", str(runtime["qwen4_mtp_mode"]))
     return runtime
 
 
@@ -739,29 +1018,81 @@ def _save_runtime(runtime: dict) -> None:
     vid = desired["id"] if desired["known"] else DEFAULT_QUANT
     body["config_keys"] = _config_keys(body, vid)
     body["config_args"] = _config_args(body, vid)
+    body["maya_config_keys"] = _maya_config_keys(body)
     _atomic_write(path, json.dumps(body, indent=1))
+
+
+def _maya_config_keys(runtime: dict) -> dict:
+    """Run-config keys tailored for Project Maya (uses /opt/maya/.venv/bin/python)."""
+    idle = int(runtime["idle_unload_s"])
+    return {
+        "idle_unload_s": idle or None,
+        "min_free_vram_mib": int(runtime["min_free_vram_mib"]) if idle else None,
+        "before_load": (
+            _comfyui_free_command("maya") if idle and runtime["free_comfyui"] else None
+        ),
+    }
 
 
 def _config_keys(runtime: dict, vid: str | None = None) -> dict:
     """Run-config keys for these settings; None means "remove the key"."""
+    target = vid or DEFAULT_QUANT
+    engine = variant_engine(target)
+    if engine == "maya":
+        return _maya_config_keys(runtime)
     idle = int(runtime["idle_unload_s"])
-    parallel = _parallel_for(vid or DEFAULT_QUANT, runtime)
-    return {
+    parallel = _parallel_for(target, runtime)
+    profile = _runtime_profile(target)
+    out: dict = {
         "idle_unload_s": idle or None,
         "min_free_vram_mib": int(runtime["min_free_vram_mib"]) if idle else None,
-        "before_load": _comfyui_free_command() if idle and runtime["free_comfyui"] else None,
+        "before_load": (
+            _comfyui_free_command("strata") if idle and runtime["free_comfyui"] else None
+        ),
         "parallel": parallel if parallel > 1 else None,
     }
+    if runtime.get("agent_cache_optimize", True):
+        out["env_to_user"] = True
+        out["anthropic_thinking"] = "on_request"
+        if profile != "hy4_shape":
+            out["effort_position"] = "end"
+        if profile == "inkling_shape" and parallel == 1:
+            total_ram = ram_total_gb() or 64.0
+            out["slot_cache_mib"] = 4096 if total_ram >= 48 else 2048
+            out["conversation_cache_gb"] = 8
+    else:
+        out["env_to_user"] = None
+        out["anthropic_thinking"] = None
+        out["effort_position"] = None
+    if profile == "qwen4_shape":
+        out["effort"] = runtime.get("qwen4_effort", "high")
+        out["qwen4_mtp_mode"] = runtime.get("qwen4_mtp_mode", "auto")
+        out["loop_direct_t1"] = True if runtime.get("qwen4_loop") else None
+    if parallel <= 1 and profile != "hy4_shape":
+        out["slot_save_path"] = "/data/slot-cache"
+    return out
 
 
 def _config_args(runtime: dict, vid: str | None = None) -> dict:
-    """Engine flags in the run config's "args"; None means "remove the flag and its value"."""
+    """Engine flags in the run config's "args"; None removes, True adds bare flag."""
+    target = vid or DEFAULT_QUANT
+    if not _supports_generic_strata_cache(target):
+        return {
+            "--conversation-cache-mib": None,
+            "--conversation-cache-slots": None,
+            "--conversation-cache-min-tokens": None,
+            "--prompt-cache-spread": None,
+        }
     mib = int(runtime["conversation_cache_mib"])
-    if _runtime_profile(vid or DEFAULT_QUANT) in (SHAPE_RUNTIME_PROFILES | MAYA_RUNTIME_PROFILES):
-        mib = 0
+    agent_opt = bool(runtime.get("agent_cache_optimize", True))
+    spread = bool(runtime.get("prompt_cache_spread", True))
     return {
         "--conversation-cache-mib": str(mib) if mib else None,
         "--conversation-cache-slots": str(CONVERSATION_CACHE_SLOTS) if mib else None,
+        "--conversation-cache-min-tokens": (
+            str(CONVERSATION_CACHE_MIN_TOKENS) if (mib and agent_opt) else None
+        ),
+        "--prompt-cache-spread": True if spread else None,
     }
 
 
@@ -777,16 +1108,21 @@ def merge_run_config(cfg: dict, keys: dict, args: dict) -> dict:
             new.pop(key, None)
         else:
             new[key] = value
+    if "slot_save_path" not in keys and keys.get("parallel"):
+        new.pop("slot_save_path", None)
     for field in ("args", "user_args"):
         argv = list(new.get(field) or [])
         for flag, value in args.items():
             while flag in argv:
                 i = argv.index(flag)
-                del argv[i : i + 2]
+                has_val = i + 1 < len(argv) and not str(argv[i + 1]).startswith("--")
+                del argv[i : i + (2 if has_val else 1)]
             # Managed values belong in args only: launch merges user_args back
             # into args, so storing a value in both would duplicate the flag.
-            if value is not None and field == "args":
-                argv += [flag, value]
+            if value is True and field == "args":
+                argv.append(flag)
+            elif value not in (None, False) and field == "args":
+                argv += [flag, str(value)]
         # Launch moves unknown/generated flags to user_args and merges them back
         # on every start. Removing a flag only from args therefore does not
         # disable it: shape engines kept receiving the generic cache options.
@@ -799,6 +1135,7 @@ def merge_run_config(cfg: dict, keys: dict, args: dict) -> dict:
 
 # The 0.2 image has no curl: the hook runs the Terminal's own Python.
 STRATA_PYTHON = "/opt/strata/terminal/python/bin/python3"
+MAYA_PYTHON = "/opt/maya/.venv/bin/python"
 _COMFYUI_FREE = (
     "import sys, urllib.request; urllib.request.urlopen(urllib.request.Request("
     'sys.argv[1], data=b\'{"unload_models": true, "free_memory": true}\', '
@@ -806,9 +1143,10 @@ _COMFYUI_FREE = (
 )
 
 
-def _comfyui_free_command() -> list[str]:
+def _comfyui_free_command(engine: str = "strata") -> list[str]:
     url = settings.comfyui_url.rstrip("/") + "/free"
-    return [STRATA_PYTHON, "-c", _COMFYUI_FREE, url]
+    python_bin = MAYA_PYTHON if engine == "maya" else STRATA_PYTHON
+    return [python_bin, "-c", _COMFYUI_FREE, url]
 
 
 def apply_runtime_keys() -> list[str]:
@@ -927,23 +1265,90 @@ def _dir_size_gb(path: Path) -> float | None:
     return round(total / 1e9, 1)
 
 
-def _shape_variant_size_gb(model: str) -> float | None:
+def _installed_referenced_names(installed: Iterable[str] | None = None) -> set[str]:
+    """Basenames of files explicitly referenced by any installed run config (+ .done markers)."""
+    names: set[str] = set()
+    for qid in installed if installed is not None else installed_quants():
+        cfg = _installed_config(qid)
+        if not isinstance(cfg, dict):
+            continue
+        refs: list[str] = []
+        for field in ("args", "args_written", "user_args"):
+            for item in cfg.get(field) or []:
+                if isinstance(item, str) and "/" in item:
+                    refs.append(item)
+        vision = cfg.get("vision")
+        if isinstance(vision, dict):
+            for item in vision.values():
+                if isinstance(item, str) and "/" in item:
+                    refs.append(item)
+        for key in ("qwen4_mtp", "qwen4_loop", "ling32_mtp", "tokenizer"):
+            val = cfg.get(key)
+            if isinstance(val, str) and "/" in val:
+                refs.append(val)
+        for raw in refs:
+            base = os.path.basename(raw.rstrip("/"))
+            if base:
+                names.add(base)
+                names.add(f"{base}.done")
+    return names
+
+
+def _shape_variant_files(
+    model: str,
+    *,
+    exclude_installed_refs: bool = False,
+    protected_refs: set[str] | None = None,
+    dir_files_cache: dict[Path, list[tuple[Path, str, int]]] | None = None,
+) -> list[Path]:
     """Variant-owned files in the shared family directory used by shape engines."""
     meta = QUANTS[model]
-    directory = models_dir() / meta["family"]
-    if not directory.is_dir():
-        return None
     marker = meta["model"].lower()
-    total = 0
-    for root, _dirs, files in os.walk(directory):
-        for name in files:
-            # Shared Engram/vision files are not attributed to one variant.
+    protected = (
+        protected_refs
+        if protected_refs is not None
+        else (_installed_referenced_names() if exclude_installed_refs else set())
+    )
+    matched: list[Path] = []
+    for base in _all_models_dirs():
+        directory = base / meta["family"]
+        if not directory.is_dir():
+            continue
+        for full, name, _sz in _cached_walk_files(directory, dir_files_cache):
             if marker not in name.lower():
                 continue
-            try:
-                total += os.path.getsize(os.path.join(root, name))
-            except OSError:
-                pass
+            if name in protected:
+                continue
+            matched.append(full)
+    return matched
+
+
+def _shape_variant_size_gb(
+    model: str,
+    *,
+    exclude_installed_refs: bool = False,
+    protected_refs: set[str] | None = None,
+    dir_files_cache: dict[Path, list[tuple[Path, str, int]]] | None = None,
+) -> float | None:
+    """Variant-owned files in the shared family directory used by shape engines."""
+    meta = QUANTS[model]
+    marker = meta["model"].lower()
+    protected = (
+        protected_refs
+        if protected_refs is not None
+        else (_installed_referenced_names() if exclude_installed_refs else set())
+    )
+    total = 0
+    for base in _all_models_dirs():
+        directory = base / meta["family"]
+        if not directory.is_dir():
+            continue
+        for _full, name, sz in _cached_walk_files(directory, dir_files_cache):
+            if marker not in name.lower():
+                continue
+            if name in protected:
+                continue
+            total += sz
     if total == 0:
         return None
     return round(total / 1e9, 1)
@@ -973,16 +1378,17 @@ _MAYA_SHARED_DIRS: dict[str, tuple[str, ...]] = {
 
 def _sum_rel_dirs_gb(rel_dirs: tuple[str, ...]) -> float | None:
     total = 0
-    for rel in rel_dirs:
-        d = models_dir() / rel
-        if not d.is_dir():
-            continue
-        for root, _dirs, files in os.walk(d):
-            for f in files:
-                try:
-                    total += os.path.getsize(os.path.join(root, f))
-                except OSError:
-                    pass
+    for base in _all_models_dirs():
+        for rel in rel_dirs:
+            d = base / rel
+            if not d.is_dir():
+                continue
+            for root, _dirs, files in os.walk(d):
+                for f in files:
+                    try:
+                        total += os.path.getsize(os.path.join(root, f))
+                    except OSError:
+                        pass
     if total == 0:
         return None
     return round(total / 1e9, 1)
@@ -999,14 +1405,29 @@ def _maya_dirs_size_gb(model: str, *, include_shared: bool = True) -> float | No
     return round(own_gb + (shared_gb or 0.0), 1)
 
 
-def _size_on_disk_gb(model: str, *, include_shared: bool = True) -> float | None:
+def _size_on_disk_gb(
+    model: str,
+    *,
+    include_shared: bool = True,
+    exclude_installed_refs: bool = False,
+    protected_refs: set[str] | None = None,
+    dir_files_cache: dict[Path, list[tuple[Path, str, int]]] | None = None,
+) -> float | None:
     if variant_engine(model) == "maya":
         parts = [
             _maya_dirs_size_gb(model, include_shared=include_shared),
             _dir_size_gb(_pack_dir(model)),
         ]
     elif _runtime_profile(model) in SHAPE_RUNTIME_PROFILES:
-        parts = [_shape_variant_size_gb(model), _dir_size_gb(_pack_dir(model))]
+        parts = [
+            _shape_variant_size_gb(
+                model,
+                exclude_installed_refs=exclude_installed_refs,
+                protected_refs=protected_refs,
+                dir_files_cache=dir_files_cache,
+            ),
+            _dir_size_gb(_pack_dir(model)),
+        ]
     else:
         parts = [_dir_size_gb(_model_dir(model)), _dir_size_gb(_pack_dir(model))]
     found = [p for p in parts if p is not None]
@@ -1041,11 +1462,10 @@ def installer_progress_metrics(
     return {"progress_pct": pct, "speed_mb_s": speed_mb_s, "eta_s": eta_s}
 
 
-def disk_free_gb() -> float | None:
-    try:
-        return round(shutil.disk_usage(data_dir()).free / 1e9, 1)
-    except OSError:
-        return None
+def disk_free_gb(storage: str = "primary") -> float | None:
+    from app.ai.storage_disks import disk_free_gb_for
+
+    return disk_free_gb_for("extra" if storage == "extra" else "primary", data_dir())
 
 
 def ram_total_gb() -> float | None:
@@ -1253,49 +1673,29 @@ def _phase(
     return "loading"
 
 
-async def status() -> dict:
-    from app.ai.providers import maya_lifecycle, strata_lifecycle
-    from app.ai.providers.strata_catalog_store import catalog_status
+_INFLIGHT_STATUS_TASK: asyncio.Task | None = None
 
-    desired = read_desired()
-    active_engine = desired["engine"]
-    container = None
-    docker_error = None
-    try:
-        container = (
-            await maya_lifecycle.find_container()
-            if active_engine == "maya"
-            else await _find_container()
-        )
-    except Exception as exc:  # noqa: BLE001
-        docker_error = str(exc)[:200]
-    state = container.get("State") if container else None
-    h = await health() if state == "running" and not desired["install_only"] else None
-    logs: list[str] = []
-    # Running but not answering yet (setup, load) — or stopped while the GPU is
-    # Strata's: the tail says why (live: "not enough VRAM for 2 slots").
-    crashed = state not in (None, "running") and gpu_runtime.current_owner() == gpu_runtime.STRATA
-    if (state == "running" and h is None) or crashed:
-        try:
-            logs = await log_tail(40, container["Id"] if container else None)
-        except Exception:  # noqa: BLE001
-            logs = []
-    try:
-        server = await strata_lifecycle.update_info()
-    except Exception as exc:  # noqa: BLE001 — the panel still shows the rest
-        server = {"error": str(exc)[:200]}
-    try:
-        maya_server = await maya_lifecycle.update_info()
-    except Exception as exc:  # noqa: BLE001
-        maya_server = {"installed": False, "error": str(exc)[:200]}
-    maya_installed = bool(maya_server.get("installed"))
+
+def _collect_disk_and_quants_sync(
+    *,
+    desired: dict,
+    maya_installed: bool,
+    active_dl_vid: str | None,
+) -> tuple[list[str], list[dict], float | None, dict, dict, list[dict]]:
+    """Run synchronous disk/catalog scanning off the asyncio event loop."""
+    families_dict, quants_dict = _catalog_maps()
     installed = installed_quants()
-    orphans = _orphan_installs([vid for vid in installed if vid in QUANTS])
+    installed_set = set(installed)
+    orphans = _orphan_installs([vid for vid in installed if vid in quants_dict])
     ram = ram_total_gb()
     runtime = read_runtime()
-    active_cfg = _installed_config(desired["id"]) if desired["id"] in installed else {}
+    active_cfg = _installed_config(desired["id"]) if desired["id"] in installed_set else {}
+    protected_refs = _installed_referenced_names(installed)
+    dir_files_cache: dict[Path, list[tuple[Path, str, int]]] = {}
+    vision_by_family = {fid: family_supports_vision(fid) for fid in families_dict}
+
     quants = []
-    for vid, meta in QUANTS.items():
+    for vid, meta in quants_dict.items():
         supported = variant_supported(vid)
         eng = variant_engine(vid)
         plan = (
@@ -1303,16 +1703,32 @@ async def status() -> dict:
             if supported
             else None
         )
-        family = FAMILIES[meta["family"]]
+        family = families_dict[meta["family"]]
         available = bool(meta.get("available", True) and family.get("available", True))
         engine_ready = maya_installed if eng == "maya" else True
         downloadable = (
             bool(meta.get("upstream_present", True)) and supported and available and engine_ready
         )
-        size_on_disk = _size_on_disk_gb(vid)
-        is_installed = vid in installed
+        is_installed = vid in installed_set
+        size_on_disk = (
+            _size_on_disk_gb(
+                vid,
+                protected_refs=protected_refs,
+                dir_files_cache=dir_files_cache,
+            )
+            if is_installed
+            else _size_on_disk_gb(
+                vid,
+                include_shared=False,
+                exclude_installed_refs=True,
+                protected_refs=protected_refs,
+                dir_files_cache=dir_files_cache,
+            )
+        )
         partial_gb = (
-            size_on_disk if (not is_installed and size_on_disk and size_on_disk > 0) else None
+            size_on_disk
+            if (not is_installed and vid != active_dl_vid and size_on_disk and size_on_disk > 0)
+            else None
         )
         quants.append(
             {
@@ -1326,16 +1742,23 @@ async def status() -> dict:
                 "experts_gb": meta.get("experts_gb"),
                 "ram_gb": meta["ram_gb"],
                 "installed": is_installed,
+                "storage_disk": quant_storage_disk(
+                    vid,
+                    installed_set=installed_set,
+                    precomputed_size_gb=size_on_disk,
+                    protected_refs=protected_refs,
+                    dir_files_cache=dir_files_cache,
+                ),
                 # Model files + the expert pack built from them.
                 "size_on_disk_gb": size_on_disk if is_installed else None,
                 "partial_on_disk_gb": partial_gb,
-                "supports_vision": family_supports_vision(meta["family"]),
+                "supports_vision": vision_by_family.get(meta["family"], True),
                 # Below setup's own figure the model runs in the low-RAM mode
                 # (slower: the GPU holds the hot experts, the rest is in RAM).
                 "low_ram_mode": bool(plan and plan["mode"] in ("resident", "mmap")),
                 "ram_mode": plan["mode"] if plan else None,
                 "fits_ram": plan["fits"] if plan else None,
-                "catalog_key": catalog_key(vid),
+                "catalog_key": family["catalog_key"],
                 "min_version": meta.get("min_version") or family.get("min_version"),
                 "installed_settings": installed_settings(vid) if is_installed else None,
                 "origin": meta.get("origin", "official"),
@@ -1398,6 +1821,7 @@ async def status() -> dict:
                 **orphan,
                 "engine": "strata",
                 "installed": True,
+                "storage_disk": "primary",
                 "size_on_disk_gb": None,
                 "partial_on_disk_gb": None,
                 "supports_vision": False,
@@ -1415,6 +1839,90 @@ async def status() -> dict:
                 "delete_blocker": "Неизвестные установки приложение не удаляет",
             }
         )
+    return installed, orphans, ram, runtime, active_cfg, quants
+
+
+async def status() -> dict:
+    global _INFLIGHT_STATUS_TASK
+    task = _INFLIGHT_STATUS_TASK
+    if task is not None and not task.done():
+        return await asyncio.shield(task)
+    task = asyncio.create_task(_compute_status())
+    _INFLIGHT_STATUS_TASK = task
+    try:
+        return await asyncio.shield(task)
+    finally:
+        if _INFLIGHT_STATUS_TASK is task:
+            _INFLIGHT_STATUS_TASK = None
+
+
+async def _compute_status() -> dict:
+    from app.ai.providers import maya_lifecycle, strata_lifecycle
+    from app.ai.providers.strata_catalog_store import catalog_status
+
+    desired = read_desired()
+    active_engine = desired["engine"]
+
+    container_coro = (
+        maya_lifecycle.find_container() if active_engine == "maya" else _find_container()
+    )
+    container_res, server_res, maya_res, installer_res = await asyncio.gather(
+        container_coro,
+        strata_lifecycle.update_info(),
+        maya_lifecycle.update_info(),
+        strata_lifecycle.installer_status(),
+        return_exceptions=True,
+    )
+
+    container = None if isinstance(container_res, BaseException) else container_res
+    docker_error = str(container_res)[:200] if isinstance(container_res, BaseException) else None
+    server = (
+        {"error": str(server_res)[:200]} if isinstance(server_res, BaseException) else server_res
+    )
+    maya_server = (
+        {"installed": False, "error": str(maya_res)[:200]}
+        if isinstance(maya_res, BaseException)
+        else maya_res
+    )
+    if isinstance(installer_res, BaseException):
+        installer = {"stage": "failed", "variant": None, "log_tail": [str(installer_res)[:200]]}
+    else:
+        installer = installer_res
+    if installer is None:
+        try:
+            installer = await maya_lifecycle.installer_status()
+        except Exception as exc:  # noqa: BLE001
+            installer = {
+                "stage": "failed",
+                "variant": None,
+                "engine": "maya",
+                "log_tail": [str(exc)[:200]],
+            }
+
+    state = container.get("State") if container else None
+    h = await health() if state == "running" and not desired["install_only"] else None
+    logs: list[str] = []
+    # Running but not answering yet (setup, load) — or stopped while the GPU is
+    # Strata's: the tail says why (live: "not enough VRAM for 2 slots").
+    crashed = state not in (None, "running") and gpu_runtime.current_owner() == gpu_runtime.STRATA
+    if (state == "running" and h is None) or crashed:
+        try:
+            logs = await log_tail(40, container["Id"] if container else None)
+        except Exception:  # noqa: BLE001
+            logs = []
+
+    maya_installed = bool(maya_server.get("installed"))
+    active_dl_vid = (
+        installer.get("variant")
+        if isinstance(installer, dict) and installer.get("stage") in ("starting", "downloading")
+        else None
+    )
+    installed, orphans, ram, runtime, active_cfg, quants = await asyncio.to_thread(
+        _collect_disk_and_quants_sync,
+        desired=desired,
+        maya_installed=maya_installed,
+        active_dl_vid=active_dl_vid,
+    )
     owner = gpu_runtime.current_owner()
     catalog = catalog_status()
     current_image = (server.get("current") or {}).get("image_id")
@@ -1445,21 +1953,6 @@ async def status() -> dict:
         if desired["known"] and variant_supported(desired["id"])
         else None
     )
-    installer = None
-    try:
-        installer = await strata_lifecycle.installer_status()
-    except Exception as exc:  # noqa: BLE001
-        installer = {"stage": "failed", "variant": None, "log_tail": [str(exc)[:200]]}
-    if installer is None:
-        try:
-            installer = await maya_lifecycle.installer_status()
-        except Exception as exc:  # noqa: BLE001
-            installer = {
-                "stage": "failed",
-                "variant": None,
-                "engine": "maya",
-                "log_tail": [str(exc)[:200]],
-            }
     runtime_view = dict(runtime)
     if desired["known"]:
         runtime_view["parallel"] = _parallel_for(desired["id"], runtime)
@@ -1467,8 +1960,7 @@ async def status() -> dict:
     parallels = parallel_choices(desired["id"]) if desired["known"] else PARALLEL_CHOICES
     cache_choices = (
         []
-        if desired["known"]
-        and _runtime_profile(desired["id"]) in (SHAPE_RUNTIME_PROFILES | MAYA_RUNTIME_PROFILES)
+        if desired["known"] and not _supports_generic_strata_cache(desired["id"])
         else list(CONVERSATION_CACHE_CHOICES)
     )
     return {
@@ -1490,6 +1982,7 @@ async def status() -> dict:
         "quants": quants,
         "contexts": list(contexts),
         "disk_free_gb": disk_free_gb(),
+        "storage_disks": _list_strata_storage_disks(),
         "ram_total_gb": ram,
         "log_tail": logs[-12:],
         "runtime": runtime_view,
@@ -1554,8 +2047,8 @@ def disk_need_gb(model: str) -> float:
         return round(meta["download_gb"], 1)
     if profile in SHAPE_RUNTIME_PROFILES:
         # MCP download_gb already includes the native build/GGUF, drafter and
-        # vision. Hy4 also includes its shared Engram shard; no pack is built.
-        return round(meta["download_gb"], 1)
+        # vision; GGUF shape builds (e.g. Qwen4 Unsloth) also need prepare_gb.
+        return round(meta["download_gb"] + (meta.get("prepare_gb") or 0), 1)
     if profile == "nvfp4_pack":
         # NVFP4 and NVFP4-NVIDIA are ready packs. QAD additionally needs the
         # official prepare workspace, but not a second experts_gb pack.
@@ -1592,14 +2085,28 @@ def set_switch_tasks(chains: dict[str, list[str]]) -> None:
         r.delete(_SWITCH_TASKS_KEY)
 
 
-def check_quant_fits_disk(model: str) -> None:
+def _list_strata_storage_disks() -> list[dict]:
+    from app.ai.storage_disks import list_storage_disks
+
+    return list_storage_disks(data_dir())
+
+
+def check_quant_fits_disk(model: str, *, storage: str = "primary") -> None:
     if model in installed_quants():
         return
+    if storage == "extra":
+        from app.ai.storage_disks import require_extra_disk
+
+        try:
+            require_extra_disk(data_dir())
+        except ValueError as exc:
+            raise StrataError(str(exc)) from exc
     need = disk_need_gb(model)
-    free = disk_free_gb()
+    free = disk_free_gb() if storage == "primary" else disk_free_gb(storage)
+    disk_name = "дополнительном диске" if storage == "extra" else "основном диске"
     if free is not None and free < need + 20:
         raise StrataError(
-            f"Мало места для {model}: нужно ~{need:.0f} ГБ (+20 ГБ запаса), свободно {free:.0f} ГБ"
+            f"Мало места на {disk_name} для {model}: нужно ~{need:.0f} ГБ (+20 ГБ запаса), свободно {free:.0f} ГБ"
         )
 
 
@@ -1670,6 +2177,47 @@ NOT_INSTALLED = (
 )
 
 
+def _cleanup_orphaned_family_files(model: str, *, active_download: str | None = None) -> float:
+    """Remove leftover shared family files when no variant of the family remains installed."""
+    fam = (QUANTS.get(model) or {}).get("family")
+    if not fam:
+        return 0.0
+    for other in installed_quants():
+        if (QUANTS.get(other) or {}).get("family") == fam:
+            return 0.0
+    if active_download and (QUANTS.get(active_download) or {}).get("family") == fam:
+        return 0.0
+    mroots = {p.resolve(strict=False) for p in _all_models_dirs()}
+    candidates: list[Path] = []
+    for base in _all_models_dirs():
+        candidates.append(base / fam)
+    for target in (_model_dir(model), _pack_dir(model)):
+        if target not in candidates:
+            candidates.append(target)
+    extra_freed = 0.0
+    for target in candidates:
+        if not target.exists() or target.is_symlink():
+            continue
+        resolved = target.resolve(strict=False)
+        if resolved in mroots or not _is_safe_storage_path(target):
+            continue
+        sz = _dir_size_gb(target) or 0.0
+        try:
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+            extra_freed += sz
+        except OSError as exc:
+            logger.warning(
+                "strata_orphan_family_cleanup_failed",
+                model=model,
+                path=str(target),
+                error=str(exc)[:200],
+            )
+    return round(extra_freed, 1)
+
+
 async def delete_quant(model: str) -> float:
     """Remove one quant's files from the volume; returns the GB freed."""
     from app.ai.providers import maya_lifecycle, strata_lifecycle
@@ -1691,11 +2239,27 @@ async def delete_quant(model: str) -> float:
         raise StrataError(f"{model} сейчас скачивается. Остановите скачивание, затем удаляйте.")
     if eng == "maya":
         targets = [_pack_dir(model), _config_path(model)]
+        cfg = _installed_config(model)
+        # Also clean Maya's own model dir when no other installed variant references it
+        other_refs: set[str] = set()
+        for other in installed_quants():
+            if other != model:
+                other_refs.update(_iter_strings(_installed_config(other)))
+        installer_model_dir = (
+            (cfg.get("installer") or {}).get("model_dir") if isinstance(cfg, dict) else None
+        )
+        if isinstance(installer_model_dir, str) and installer_model_dir:
+            host_dir = _container_to_backend_path(installer_model_dir)
+            if (
+                host_dir
+                and host_dir.exists()
+                and not any(installer_model_dir in s for s in other_refs)
+            ):
+                targets.append(host_dir)
         if not any(t.exists() for t in targets):
             raise StrataError(f"{model} не скачана — удалять нечего")
-        root = data_dir().resolve()
         for target in targets:
-            if target.is_symlink() or not target.resolve(strict=False).is_relative_to(root):
+            if not _is_safe_storage_path(target):
                 raise StrataError(f"Небезопасный путь установки {model}: {target.name}")
         freed = _size_on_disk_gb(model) or 0.0
         try:
@@ -1719,8 +2283,18 @@ async def delete_quant(model: str) -> float:
             result = await remove_official_variant(dict(QUANTS[model]))
         except StrataCatalogSourceError as exc:
             raise StrataError(str(exc)) from exc
-        freed = (result.get("plan") or {}).get("gb") or result.get("freed_gb") or 0.0
-        logger.info("strata_quant_deleted_official", model=model, freed_gb=freed)
+        extra_freed = _cleanup_orphaned_family_files(model, active_download=running_dl)
+        freed = round(
+            float((result.get("plan") or {}).get("gb") or result.get("freed_gb") or 0.0)
+            + extra_freed,
+            1,
+        )
+        logger.info(
+            "strata_quant_deleted_official",
+            model=model,
+            freed_gb=freed,
+            extra_freed_gb=extra_freed,
+        )
         return float(freed)
 
     # Legacy 0.1 images have no removal MCP. Only the old, locally curated
@@ -1767,17 +2341,62 @@ async def cleanup_partial(model: str) -> float:
         await maya_lifecycle.installer_variant(),
     ):
         raise StrataError(f"{model} сейчас скачивается. Сначала остановите скачивание.")
+    install_env = data_dir() / INSTALL_ENV_FILE_NAME
     if _runtime_profile(model) in SHAPE_RUNTIME_PROFILES:
-        raise StrataError(
-            f"Для {model} файлы лежат в общей папке семейства — очистка остатков не поддерживается"
-        )
+        shape_files = _shape_variant_files(model, exclude_installed_refs=True)
+        pack_targets = [p for p in (_pack_dir(model),) if p.exists()]
+        if not shape_files and not pack_targets:
+            raise StrataError(f"Остаточных файлов {model} на диске не найдено")
+        for target in (*shape_files, *pack_targets):
+            if not _is_safe_storage_path(target):
+                raise StrataError(f"Небезопасный путь {model}: {target.name}")
+        freed = _size_on_disk_gb(model, include_shared=False, exclude_installed_refs=True) or 0.0
+        try:
+            for path in shape_files:
+                path.unlink(missing_ok=True)
+            for target in pack_targets:
+                if target.is_dir():
+                    shutil.rmtree(target)
+                elif target.exists():
+                    target.unlink()
+            fam = QUANTS[model]["family"]
+            other_installed = any(
+                (QUANTS.get(q) or {}).get("family") == fam for q in installed_quants()
+            )
+            other_partial = any(
+                other != model
+                and (QUANTS.get(other) or {}).get("family") == fam
+                and _shape_variant_files(other, exclude_installed_refs=True)
+                for other in QUANTS
+            )
+            if not other_installed and not other_partial:
+                freed = round(freed + _cleanup_orphaned_family_files(model), 1)
+            else:
+                for base in _all_models_dirs():
+                    fam_dir = base / fam
+                    if fam_dir.is_dir():
+                        for walk_root, _dirs, _files in os.walk(fam_dir, topdown=False):
+                            dpath = Path(walk_root)
+                            if dpath == base:
+                                continue
+                            try:
+                                dpath.rmdir()
+                            except OSError:
+                                pass
+            if install_env.is_file() and _read_env_file(install_env).get("SETUP_ID") == _setup_id(
+                model
+            ):
+                install_env.unlink(missing_ok=True)
+        except PermissionError as exc:
+            raise StrataError(f"Нет прав на очистку остатков {model} в томе Strata.") from exc
+        logger.info("strata_partial_cleaned", model=model, freed_gb=freed)
+        return freed
     targets = [_model_dir(model), _pack_dir(model)]
     existing = [t for t in targets if t.exists()]
     if not existing:
         raise StrataError(f"Остаточных файлов {model} на диске не найдено")
-    root = data_dir().resolve()
     for target in existing:
-        if target.is_symlink() or not target.resolve(strict=False).is_relative_to(root):
+        if not _is_safe_storage_path(target):
             raise StrataError(f"Небезопасный путь {model}: {target.name}")
     freed = _size_on_disk_gb(model) or 0.0
     try:
@@ -1786,6 +2405,10 @@ async def cleanup_partial(model: str) -> float:
                 shutil.rmtree(target)
             elif target.exists():
                 target.unlink()
+        if install_env.is_file() and _read_env_file(install_env).get("SETUP_ID") == _setup_id(
+            model
+        ):
+            install_env.unlink(missing_ok=True)
     except PermissionError as exc:
         raise StrataError(f"Нет прав на очистку остатков {model} в томе Strata.") from exc
     logger.info("strata_partial_cleaned", model=model, freed_gb=freed)
@@ -1793,11 +2416,17 @@ async def cleanup_partial(model: str) -> float:
 
 
 async def install_strata(
-    vid: str | None = None, *, context: int | None = None, vision: bool | None = None
+    vid: str | None = None,
+    *,
+    context: int | None = None,
+    vision: bool | None = None,
+    storage: str = "primary",
 ) -> str:
     """Download and set up a variant without serving it, beside a running server."""
     from app.ai.providers import maya_lifecycle, strata_lifecycle
 
+    if storage not in ("primary", "extra"):
+        raise StrataError(f"Неизвестный диск хранения: {storage}")
     desired = read_desired()
     vid = vid or desired["id"]
     if vid not in QUANTS:
@@ -1817,7 +2446,7 @@ async def install_strata(
     )
     if running:
         raise StrataError(f"Уже скачивается {running}. Дождитесь окончания или остановите его.")
-    check_quant_fits_disk(vid)
+    check_quant_fits_disk(vid, storage=storage)
     eng = variant_engine(vid)
     context = context or desired["context"]
     vision = desired["vision"] if vision is None else vision
@@ -1830,9 +2459,9 @@ async def install_strata(
             raise StrataError(maya_lifecycle.NOT_INSTALLED)
         if not family_supports_vision(QUANTS[vid]["family"]):
             vision = False
-        env_file = write_install_env(vid, context, vision)
+        env_file = write_install_env(vid, context, vision, storage=storage)
         await maya_lifecycle.run_installer(vid, env_file)
-        logger.info("maya_install_started", model=vid)
+        logger.info("maya_install_started", model=vid, storage=storage)
         return vid
     container = await _find_container()
     current = await strata_lifecycle.server_version(container) if container else None
@@ -1854,10 +2483,353 @@ async def install_strata(
         await validate_install_plan(dict(QUANTS[vid]))
     except StrataCatalogSourceError as exc:
         raise StrataError(str(exc)) from exc
-    env_file = write_install_env(vid, context, vision)
+    env_file = write_install_env(vid, context, vision, storage=storage)
     await strata_lifecycle.run_installer(vid, env_file)
-    logger.info("strata_install_started", model=vid)
+    logger.info("strata_install_started", model=vid, storage=storage)
     return vid
+
+
+# ── Move installed quant between primary and extra disks ────────────────────
+
+_MOVE_DISK_LOCK_KEY = "strata:move_disk_lock"
+_MOVE_DISK_ASYNC_LOCK = None
+_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})(\.gguf)$", re.IGNORECASE)
+
+
+def _container_to_backend_path(raw: str) -> Path | None:
+    """Map a Strata/Maya container path onto the backend's mounted filesystem."""
+    if raw.startswith(CONTAINER_PRIMARY_STRATA_DATA + "/"):
+        rel = raw.removeprefix(CONTAINER_PRIMARY_STRATA_DATA + "/")
+        return data_dir() / STRATA_DATA / rel
+    if raw.startswith(CONTAINER_PRIMARY_MAYA_PACKS + "/"):
+        rel = raw.removeprefix(CONTAINER_PRIMARY_MAYA_PACKS + "/")
+        return data_dir() / MAYA_PACKS_DIR / rel
+    extra_base = str(extra_root()).rstrip("/")
+    if raw.startswith(extra_base + "/"):
+        return Path(raw)
+    if raw.startswith("/mnt/scratch-nvme/strata/"):
+        rel = raw.removeprefix("/mnt/scratch-nvme/strata/")
+        return extra_root() / rel
+    return None
+
+
+def _rewrite_strings(obj, replacements: list[tuple[str, str]]):
+    if isinstance(obj, str):
+        for old, new in replacements:
+            if obj == old or obj.startswith(old + "/"):
+                return new + obj[len(old) :]
+        return obj
+    if isinstance(obj, list):
+        return [_rewrite_strings(item, replacements) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _rewrite_strings(v, replacements) for k, v in obj.items()}
+    return obj
+
+
+def _expand_move_sources(paths: list[Path]) -> list[Path]:
+    """Expand multi-part GGUF shards and .done companion markers; drop paths inside selected dirs."""
+    expanded: set[Path] = set()
+    for p in paths:
+        if not p.exists():
+            continue
+        expanded.add(p)
+        if p.is_file():
+            done = p.with_name(p.name + ".done")
+            if done.exists():
+                expanded.add(done)
+            m = _SHARD_RE.match(p.name)
+            if m and p.parent.is_dir():
+                stem, _idx, total, ext = m.groups()
+                for sib in p.parent.glob(f"{stem}-*-of-{total}{ext}"):
+                    expanded.add(sib)
+                    sib_done = sib.with_name(sib.name + ".done")
+                    if sib_done.exists():
+                        expanded.add(sib_done)
+    dirs = [p for p in expanded if p.is_dir()]
+    final: list[Path] = []
+    for p in sorted(expanded, key=lambda x: len(x.parts)):
+        if any(p != d and p.is_relative_to(d) for d in dirs):
+            continue
+        final.append(p)
+    return final
+
+
+def _tree_bytes(path: Path) -> int:
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    if not path.is_dir():
+        return 0
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total
+
+
+def _sync_move_quant_files(
+    model: str,
+    target_disk: str,
+    cfg: dict,
+    cfg_path: Path,
+    other_refs: set[Path],
+) -> dict:
+    src_strata_c = (
+        CONTAINER_PRIMARY_STRATA_DATA if target_disk == "extra" else str(extra_strata_data_dir())
+    )
+    dst_strata_c = (
+        str(extra_strata_data_dir()) if target_disk == "extra" else CONTAINER_PRIMARY_STRATA_DATA
+    )
+    src_maya_c = (
+        CONTAINER_PRIMARY_MAYA_PACKS
+        if target_disk == "extra"
+        else str(extra_root() / MAYA_PACKS_DIR)
+    )
+    dst_maya_c = (
+        str(extra_root() / MAYA_PACKS_DIR)
+        if target_disk == "extra"
+        else CONTAINER_PRIMARY_MAYA_PACKS
+    )
+    src_strata_fs = data_dir() / STRATA_DATA if target_disk == "extra" else extra_strata_data_dir()
+    dst_strata_fs = extra_strata_data_dir() if target_disk == "extra" else data_dir() / STRATA_DATA
+    src_maya_fs = (
+        data_dir() / MAYA_PACKS_DIR if target_disk == "extra" else extra_root() / MAYA_PACKS_DIR
+    )
+    dst_maya_fs = (
+        extra_root() / MAYA_PACKS_DIR if target_disk == "extra" else data_dir() / MAYA_PACKS_DIR
+    )
+
+    raw_paths: list[Path] = []
+    for s in _iter_strings(cfg):
+        if s.startswith(src_strata_c + "/") or s.startswith(src_maya_c + "/"):
+            bp = _container_to_backend_path(s)
+            if bp is not None:
+                raw_paths.append(bp)
+    # Include Maya pack dir if present on source disk
+    if variant_engine(model) == "maya":
+        pdir = src_maya_fs / _tag(_setup_id(model))
+        if pdir.exists():
+            raw_paths.append(pdir)
+    sources = _expand_move_sources(raw_paths)
+    if not sources:
+        raise StrataError(f"Не найдены файлы модели {model} на исходном диске")
+
+    pairs: list[tuple[Path, Path]] = []
+    bytes_to_copy = 0
+    bytes_total = 0
+    for src in sources:
+        if not _is_safe_storage_path(src):
+            raise StrataError(f"Небезопасный путь при переносе {model}: {src.name}")
+        if src.is_relative_to(src_strata_fs):
+            dst = dst_strata_fs / src.relative_to(src_strata_fs)
+        elif src.is_relative_to(src_maya_fs):
+            dst = dst_maya_fs / src.relative_to(src_maya_fs)
+        else:
+            continue
+        sz = _tree_bytes(src)
+        bytes_total += sz
+        if not (dst.exists() and _tree_bytes(dst) == sz):
+            bytes_to_copy += sz
+        pairs.append((src, dst))
+
+    dst_strata_fs.mkdir(parents=True, exist_ok=True)
+    if variant_engine(model) == "maya":
+        dst_maya_fs.mkdir(parents=True, exist_ok=True)
+    free_bytes = shutil.disk_usage(dst_strata_fs).free
+    headroom = 2 * 1024**3
+    if free_bytes < bytes_to_copy + headroom:
+        raise StrataError(
+            f"Недостаточно места на целевом диске для переноса {model}: "
+            f"нужно ~{(bytes_to_copy + headroom) / 1e9:.1f} ГБ, свободно {free_bytes / 1e9:.1f} ГБ"
+        )
+
+    created_dst: list[Path] = []
+    try:
+        for src, dst in pairs:
+            sz = _tree_bytes(src)
+            if dst.exists() and _tree_bytes(dst) == sz:
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if src.is_dir():
+                tmp_dst = dst.with_name(f".{dst.name}.moving-{os.getpid()}")
+                if tmp_dst.exists():
+                    shutil.rmtree(tmp_dst)
+                shutil.copytree(src, tmp_dst)
+                if dst.exists():
+                    shutil.rmtree(dst)
+                tmp_dst.replace(dst)
+            else:
+                tmp_dst = dst.with_name(f".{dst.name}.moving-{os.getpid()}")
+                shutil.copy2(src, tmp_dst)
+                tmp_dst.replace(dst)
+            created_dst.append(dst)
+    except Exception as exc:
+        for p in reversed(created_dst):
+            try:
+                if p.is_dir():
+                    shutil.rmtree(p)
+                else:
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise StrataError(f"Ошибка копирования файлов {model}: {exc}") from exc
+
+    replacements = [(src_strata_c, dst_strata_c), (src_maya_c, dst_maya_c)]
+    new_cfg = _rewrite_strings(cfg, replacements)
+    _atomic_write(cfg_path, json.dumps(new_cfg, indent=1))
+
+    run_sh = data_dir() / INSTALL_DIR / f"run-{_tag(_setup_id(model))}.sh"
+    if run_sh.is_file():
+        try:
+            txt = run_sh.read_text(encoding="utf-8")
+            for old, new in replacements:
+                txt = txt.replace(old, new)
+            _atomic_write(run_sh, txt)
+        except (OSError, StrataError):
+            pass
+
+    # Delete exclusive source files only AFTER config is atomically updated.
+    for src, _dst in pairs:
+        src_res = src.resolve(strict=False)
+        shared = any(
+            src_res == ref
+            or src_res.is_relative_to(ref)
+            or (src.is_dir() and ref.is_relative_to(src_res))
+            for ref in other_refs
+        )
+        if shared:
+            continue
+        try:
+            if src.is_dir():
+                shutil.rmtree(src)
+            elif src.exists():
+                src.unlink()
+        except OSError as exc:
+            logger.warning("strata_move_source_cleanup_failed", path=str(src), error=str(exc)[:200])
+        # Prune empty parent folders inside models/packs (never removing models/packs root)
+        parent = src.parent
+        stop_roots = {
+            src_strata_fs,
+            src_strata_fs / "models",
+            src_strata_fs / "packs",
+            src_strata_fs / "mtp",
+            src_maya_fs,
+        }
+        while parent not in stop_roots and parent.is_relative_to(src_strata_fs.parent):
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+
+    return {"moved_gb": round(bytes_total / 1e9, 1), "storage_disk": target_disk}
+
+
+async def move_quant_disk(model: str, target_disk: str) -> dict:
+    """Move an installed Strata/Maya quant between primary and extra storage disks."""
+    import asyncio
+
+    from app.ai.providers import maya_lifecycle, strata_lifecycle
+    from app.ai.storage_disks import require_extra_disk
+
+    global _MOVE_DISK_ASYNC_LOCK
+    if _MOVE_DISK_ASYNC_LOCK is None:
+        _MOVE_DISK_ASYNC_LOCK = asyncio.Lock()
+
+    if target_disk not in ("primary", "extra"):
+        raise StrataError(f"Неизвестный целевой диск: {target_disk}")
+    if model not in QUANTS:
+        raise StrataError(f"Неизвестное квантование: {model}")
+    if not variant_supported(model):
+        raise StrataError(f"Runtime profile {model} не подтверждён — перенос запрещён")
+    if model not in installed_quants():
+        raise StrataError(f"{model} не скачана — переносить нечего")
+    if target_disk == "extra":
+        try:
+            require_extra_disk(data_dir())
+        except ValueError as exc:
+            raise StrataError(str(exc)) from exc
+    current_disk = quant_storage_disk(model)
+    if current_disk == target_disk:
+        raise StrataError("Модель уже находится на выбранном диске")
+    running_dl = (await strata_lifecycle.installer_variant()) or (
+        await maya_lifecycle.installer_variant()
+    )
+    if running_dl:
+        raise StrataError(
+            f"Сейчас идёт скачивание {running_dl}. Дождитесь окончания или остановите его."
+        )
+
+    desired = read_desired()
+    if model == desired["id"]:
+        eng = variant_engine(model)
+        c = await maya_lifecycle.find_container() if eng == "maya" else await _find_container()
+        if c and c.get("State") == "running":
+            raise StrataError(
+                "Модель сейчас запущена. Остановите сервер или переключитесь на другую модель перед переносом."
+            )
+
+    cfg_path = _config_path(model)
+    if not cfg_path.is_file():
+        raise StrataError(f"Конфигурация {model} не найдена ({cfg_path.name})")
+    cfg = _installed_config(model)
+    if not cfg:
+        raise StrataError(f"Не удалось прочитать конфигурацию {model}")
+
+    # Collect normalized paths referenced by all OTHER installed quants
+    other_refs: set[Path] = set()
+    for other in installed_quants():
+        if other == model:
+            continue
+        ocfg = _installed_config(other)
+        for s in _iter_strings(ocfg):
+            bp = _container_to_backend_path(s)
+            if bp is not None:
+                for p in _expand_move_sources([bp]):
+                    other_refs.add(p.resolve(strict=False))
+
+    if _MOVE_DISK_ASYNC_LOCK.locked():
+        raise StrataError("Перенос модели между дисками уже выполняется")
+
+    redis_locked = False
+    try:
+        from app.utils.redis_client import get_sync_redis
+
+        redis_locked = bool(get_sync_redis().set(_MOVE_DISK_LOCK_KEY, model, nx=True, ex=3600))
+        if not redis_locked:
+            raise StrataError("Перенос модели между дисками уже выполняется")
+    except StrataError:
+        raise
+    except Exception:  # noqa: BLE001 — unit tests without Redis still use process lock
+        redis_locked = False
+
+    try:
+        async with _MOVE_DISK_ASYNC_LOCK:
+            result = await asyncio.to_thread(
+                _sync_move_quant_files, model, target_disk, cfg, cfg_path, other_refs
+            )
+            if desired["known"] and desired["id"] == model:
+                write_desired(
+                    model=model,
+                    context=desired["context"],
+                    vision=desired["vision"],
+                    reinstall=desired["reinstall_pending"],
+                )
+            logger.info("strata_quant_moved_disk", model=model, **result)
+            return result
+    finally:
+        if redis_locked:
+            try:
+                from app.utils.redis_client import get_sync_redis
+
+                get_sync_redis().delete(_MOVE_DISK_LOCK_KEY)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 async def stop_strata() -> None:

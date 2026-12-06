@@ -1377,6 +1377,7 @@ class AgentOrchestrator:
                         # Cloud auditor is opt-in (protected setting); the AI
                         # router still blocks confidential content from cloud.
                         allow_cloud=bool(config.auditor_allow_cloud),
+                        precision_auto_switch=bool(config.auditor_model),
                         preferred_model=_registry_model_name(
                             config.auditor_model or config.worker_model or config.model
                         ),

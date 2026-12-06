@@ -95,6 +95,28 @@ class MemoryBuildResult:
     review_items_created: int
 
 
+def _fallback_universal_text(document: Document) -> str:
+    """Extract text for office/CAD/archive files when OCR text is empty."""
+    mime = (document.mime_type or "").lower()
+    if mime == "application/pdf" or mime.startswith("image/"):
+        return ""
+    storage_path = getattr(document, "storage_path", None)
+    if not storage_path:
+        return ""
+    try:
+        from app.ai.universal_file_reader import extract_universal_document_text
+        from app.storage import download_file
+
+        universal = extract_universal_document_text(
+            download_file(storage_path),
+            file_name=document.file_name or "",
+            mime_type=document.mime_type or "",
+        )
+        return (universal.text or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 async def build_document_memory_async(
     db: AsyncSession,
     document: Document,
@@ -117,8 +139,11 @@ async def build_document_memory_async(
     chunks_created = evidence_created = mentions_created = edges_created = review_items_created = 0
     document_entities: dict[str, dict[str, KnowledgeNode]] = {}
 
-    chunks = _split_chunks(text or document.file_name)
-    context_prefix = build_chunk_context(document, text=text, extra_meta=context_meta)
+    effective_text = (text or "").strip() or _fallback_universal_text(document)
+    chunks = _split_chunks(effective_text or document.file_name)
+    context_prefix = build_chunk_context(
+        document, text=effective_text or text, extra_meta=context_meta
+    )
     for index, chunk_text in enumerate(chunks):
         chunk = DocumentChunk(
             document_id=document.id,
@@ -234,8 +259,11 @@ def build_document_memory_sync(
     chunks_created = evidence_created = mentions_created = edges_created = review_items_created = 0
     document_entities: dict[str, dict[str, KnowledgeNode]] = {}
 
-    chunks = _split_chunks(text or document.file_name)
-    context_prefix = build_chunk_context(document, text=text, extra_meta=context_meta)
+    effective_text = (text or "").strip() or _fallback_universal_text(document)
+    chunks = _split_chunks(effective_text or document.file_name)
+    context_prefix = build_chunk_context(
+        document, text=effective_text or text, extra_meta=context_meta
+    )
     for index, chunk_text in enumerate(chunks):
         chunk = DocumentChunk(
             document_id=document.id,

@@ -42,9 +42,13 @@ RuntimeProfile = Literal[
     "nvfp4_pack",
     "hy4_shape",
     "inkling_shape",
+    "ling32_shape",
+    "qwen4_shape",
+    "generic_shape",
     "maya_glm",
     "maya_ds4",
     "maya_mm3",
+    "maya_pack",
     "unknown",
 ]
 SetupPolicy = Literal["default", "disable_experimental_speed_projection", "unknown"]
@@ -223,11 +227,23 @@ def _as_catalog(value: CatalogInput) -> StrataCatalogV1:
     return StrataCatalogV1.model_validate(dict(value))
 
 
+_BUNDLED_CACHE: tuple[int, StrataCatalogV1] | None = None
+
+
 def load_bundled_catalog() -> StrataCatalogV1:
     """Load and fully validate the offline snapshot shipped with the backend."""
+    global _BUNDLED_CACHE
+    try:
+        mtime_ns = BUNDLED_CATALOG_PATH.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = -1
+    if _BUNDLED_CACHE is not None and _BUNDLED_CACHE[0] == mtime_ns:
+        return _BUNDLED_CACHE[1]
     with BUNDLED_CATALOG_PATH.open(encoding="utf-8") as handle:
         payload = json.load(handle)
-    return StrataCatalogV1.model_validate(payload)
+    parsed = StrataCatalogV1.model_validate(payload)
+    _BUNDLED_CACHE = (mtime_ns, parsed)
+    return parsed
 
 
 def family_map(catalog: CatalogInput) -> dict[str, dict[str, Any]]:

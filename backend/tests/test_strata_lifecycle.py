@@ -43,9 +43,11 @@ def test_shape_launch_disables_generic_parallel_and_auto_conversation_cache(data
     assert strata_manager._config_args(runtime, "hy4-flash-SQ-64") == {
         "--conversation-cache-mib": None,
         "--conversation-cache-slots": None,
+        "--conversation-cache-min-tokens": None,
+        "--prompt-cache-spread": None,
     }
     assert strata_manager.parallel_choices("inkling-2-mini-SQ-20") == (1, 2, 4, 8, 32, 64)
-    assert "hy4-flash|inkling-2-mini) export STRATA_NO_AUTO_CONVERSATION_CACHE=1" in (
+    assert "hy4-flash|inkling-2-mini|ling-3.2-air) export STRATA_NO_AUTO_CONVERSATION_CACHE=1" in (
         strata_lifecycle.ENTRYPOINT_SCRIPT
     )
 
@@ -762,11 +764,230 @@ def test_build_job_runs_stratas_own_publish_script(monkeypatch):
         "cuda13",
         "ai-workspace/strata:0.2.6",
     )
-    assert 'docker/publish.sh --release-tag "$0" --flavors "$1"' in script
+    assert 'publish.sh" --release-tag "$0" --flavors "$1"' in script
+    assert "fetch-engines.py" in script and "--shape-engine" in script
     assert "--no-latest --keep-images" in script and "--push" not in script
     # build.sh of 0.2.4+ leaves tools/dsv41/*.py out of the image: glob widened.
     assert "tools/**/*.py" in script and script.index("sed -i") < script.index("publish.sh")
     assert body["Labels"][strata_lifecycle.LABEL_METHOD] == "build"
+
+
+def test_has_engine_package_accepts_signed_feed_assets():
+    assert (
+        strata_lifecycle.has_engine_package(
+            [
+                "strata-feed.json",
+                "strata-feed.json.sig",
+                "strata-q4-lite-0.1.74-linux-x86_64-cuda-cuda13.tar.gz",
+            ],
+            "cuda13",
+        )
+        is True
+    )
+    assert strata_lifecycle.has_engine_package(["strata-feed.json"], "cuda13") is False
+
+
+def test_source_build_and_dual_network_builder(monkeypatch):
+    monkeypatch.setattr(strata_lifecycle.settings, "strata_image_flavor", "cuda13")
+    monkeypatch.setenv("DOCKER_HOST", "tcp://docker-socket-proxy:2375")
+    created = _build_harness(monkeypatch)
+    asyncio.run(
+        strata_lifecycle.start_build(
+            version="0.2.26", commit="b" * 40, then="apply", method="source", archs="86"
+        )
+    )
+    body = created[0]
+    sh, flag, script, tag, flavor, archs, image = body["Cmd"]
+    assert (sh, flag, tag, flavor, archs, image) == (
+        "sh",
+        "-c",
+        "v0.2.26",
+        "cuda13",
+        "86",
+        "ai-workspace/strata:0.2.26-src",
+    )
+    assert "Dockerfile.src" in script and "strata-q4-lite" in script and "BUILD_LING32=1" in script
+    assert body["Labels"][strata_lifecycle.LABEL_METHOD] == "source"
+    assert body["Labels"][strata_lifecycle.LABEL_ARCHS] == "86"
+    # Dual-network attachment: app for internet/DNS, docker_control for socket proxy.
+    assert body["HostConfig"]["NetworkMode"] == "infra_app"
+    assert set(body["NetworkingConfig"]["EndpointsConfig"]) == {
+        "infra_app",
+        "infra_docker_control",
+    }
+
+
+def test_qwen4_settings_and_bare_flag_merge(data):
+    runtime = strata_manager.read_runtime()
+    assert runtime["prompt_cache_spread"] is True
+    assert runtime["agent_cache_optimize"] is True
+    assert runtime["qwen4_effort"] == "high"
+    assert runtime["qwen4_mtp_mode"] == "auto"
+    assert runtime["qwen4_loop"] is False
+
+    # .strata build: standalone engine (1 slot, 512K max, no generic cache flags)
+    assert strata_manager.parallel_choices("qwen4-35b-a3b-Balanced") == (1,)
+    assert max(strata_manager.context_choices("qwen4-35b-a3b-Balanced")) == 524288
+    assert (
+        strata_manager._config_args(runtime, "qwen4-35b-a3b-Balanced")["--prompt-cache-spread"]
+        is None
+    )
+
+    # GGUF build: main strata binary (2 slots, 1M max, supports --prompt-cache-spread & conversation cache)
+    assert strata_manager.parallel_choices("qwen4-35b-a3b-UD-IQ4_XS") == (1, 2)
+    assert max(strata_manager.context_choices("qwen4-35b-a3b-UD-IQ4_XS")) == 1048576
+    gguf_args = strata_manager._config_args(runtime, "qwen4-35b-a3b-UD-IQ4_XS")
+    assert gguf_args["--prompt-cache-spread"] is True
+    assert gguf_args["--conversation-cache-slots"] == "8"
+    assert gguf_args["--conversation-cache-min-tokens"] == "2048"
+
+    # Bare boolean flag must not append "True" as a value argument
+    merged = strata_manager.merge_run_config(
+        {"args": ["--model", "x"]},
+        strata_manager._config_keys(runtime, "qwen4-35b-a3b-UD-IQ4_XS"),
+        gguf_args,
+    )
+    assert "--prompt-cache-spread" in merged["args"]
+    assert "True" not in merged["args"]
+    assert merged["effort"] == "high"
+    assert merged["qwen4_mtp_mode"] == "auto"
+    assert merged["env_to_user"] is True
+    assert merged["effort_position"] == "end"
+    assert merged["anthropic_thinking"] == "on_request"
+
+    # Maya ComfyUI free command uses Maya's own venv python
+    assert strata_manager._comfyui_free_command("maya")[0] == "/opt/maya/.venv/bin/python"
+    assert strata_manager._comfyui_free_command("strata")[0] == strata_manager.STRATA_PYTHON
+
+
+def test_build_scripts_clean_temp_dirs_and_use_ccache():
+    assert "trap 'rm -rf /src /tmp/strata-pkgs /tmp/strata-docker-ctx.*' EXIT" in (
+        strata_lifecycle.BUILD_FROM_RELEASE
+    )
+    assert "DOCKER_BUILDKIT=1" in strata_lifecycle.BUILD_FROM_RELEASE
+    assert "load_trusted_keys" in strata_lifecycle.BUILD_FROM_RELEASE
+    assert "feedmod.fetch" in strata_lifecycle.BUILD_FROM_RELEASE
+    assert "COPY terminal-src/tools/packaging/ /opt/strata/terminal/packaging/" in (
+        strata_lifecycle.BUILD_FROM_RELEASE
+    )
+    assert "id=strata-terminal-pkg-cache" in strata_lifecycle.BUILD_FROM_RELEASE
+    assert "ThreadPoolExecutor" in strata_lifecycle.BUILD_FROM_RELEASE
+    assert "trap 'rm -rf /src' EXIT" in strata_lifecycle.BUILD_FROM_SOURCE
+
+
+def test_published_versions_uses_manifest_head_fallback():
+    class FakeClient:
+        async def get(self, url, **kw):
+            if "ghcr.io/token" in url:
+                return SimpleNamespace(
+                    status_code=200,
+                    raise_for_status=lambda: None,
+                    json=lambda: {"token": "tok"},
+                )
+            return SimpleNamespace(
+                status_code=200,
+                headers={},
+                raise_for_status=lambda: None,
+                json=lambda: {"tags": ["0.2.24-cuda13", "latest-cuda13"]},
+            )
+
+        async def head(self, url, **kw):
+            return SimpleNamespace(status_code=200 if "0.2.26-cuda13" in url else 404)
+
+    found = asyncio.run(
+        strata_lifecycle.published_versions(FakeClient(), "cuda13", check_version="0.2.26")
+    )
+    assert found == ["0.2.24", "0.2.26"]
+
+
+def test_start_update_prefer_prebuilt_pulls_published_version(monkeypatch):
+    _update_harness(
+        monkeypatch,
+        current="0.2.22",
+        latest={
+            "version": "0.2.26",
+            "published_version": "0.2.24",
+            "image_version": "0.2.26",
+            "install_method": "build",
+            "image_commit": "f" * 40,
+            "supported": True,
+        },
+    )
+    seen: dict = {}
+
+    async def build(**kw):
+        seen.update(kw)
+        return {"image": "x", "built": False}
+
+    monkeypatch.setattr(strata_lifecycle, "start_build", build)
+    asyncio.run(strata_lifecycle.start_update(prefer_prebuilt=True))
+    assert seen["version"] == "0.2.24" and seen["method"] == "pull"
+    assert "id=strata-src-ccache" in strata_lifecycle.BUILD_FROM_SOURCE
+    assert "rm -rf /src/build /src/build-vision /src/build-q4geom /src/build-q4lite" in (
+        strata_lifecycle.BUILD_FROM_SOURCE
+    )
+
+
+def test_prune_build_artifacts_and_repo_images(monkeypatch):
+    calls: list[tuple[str, str, dict]] = []
+
+    async def fake_post(path, *, json_body=None, timeout=30.0, **params):
+        calls.append(("POST", path, params))
+        return SimpleNamespace(status_code=200, json=lambda: {"SpaceReclaimed": 1024 * 1024})
+
+    async def fake_get(path, **params):
+        calls.append(("GET", path, params))
+        if path == "/images/json":
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: [
+                    {
+                        "Id": "sha256:old1",
+                        "RepoTags": ["ai-workspace/strata:0.2.24"],
+                    },
+                    {
+                        "Id": "sha256:cur",
+                        "RepoTags": [
+                            "ai-workspace/strata:0.2.26",
+                            "ai-workspace/strata:current",
+                        ],
+                    },
+                ],
+            )
+        return SimpleNamespace(status_code=200, json=lambda: [])
+
+    async def fake_delete(path, **params):
+        calls.append(("DELETE", path, params))
+        return SimpleNamespace(status_code=200, json=lambda: [])
+
+    async def fake_image(ref):
+        if ref in ("ai-workspace/strata:current", "ai-workspace/strata:0.2.26"):
+            return {
+                "Id": "sha256:cur",
+                "Config": {"Labels": {strata_lifecycle.LABEL_VERSION: "0.2.26"}},
+            }
+        return None
+
+    monkeypatch.setattr(strata_lifecycle, "_post", fake_post)
+    monkeypatch.setattr(strata_lifecycle, "_get", fake_get)
+    monkeypatch.setattr(strata_lifecycle, "_delete", fake_delete)
+    monkeypatch.setattr(strata_lifecycle, "_image", fake_image)
+
+    removed = asyncio.run(strata_lifecycle.prune_repo_images("ai-workspace/strata"))
+    assert removed == ["ai-workspace/strata:0.2.24"]
+
+    stats = asyncio.run(strata_lifecycle.prune_build_artifacts(prune_regular_cache=True))
+    assert stats["images_reclaimed_bytes"] == 1024 * 1024
+    assert stats["cache_reclaimed_bytes"] == 3 * 1024 * 1024
+    post_paths = [
+        (p, json.loads(params.get("filters", "{}"))) for m, p, params in calls if m == "POST"
+    ]
+    assert ("/images/prune", {"dangling": ["true"]}) in post_paths
+    assert ("/build/prune", {"type": ["source.local"]}) in post_paths
+    assert ("/build/prune", {"type": ["regular"]}) in post_paths
+    assert ("/build/prune", {"until": ["168h"]}) in post_paths
+    # Never run unfiltered /containers/prune (would delete stopped stack containers like vllm/llama)
+    assert all(p != "/containers/prune" for _, p, _ in calls)
 
 
 def test_update_builds_when_the_release_has_only_a_package(monkeypatch):
@@ -827,7 +1048,140 @@ def test_install_rejection_is_logged_with_model_and_reason(monkeypatch):
                 "requested_model": "unsloth-UD-IQ2_XS",
                 "context": 65536,
                 "vision": True,
+                "storage": "primary",
                 "error": "Docker отклонил запуск installer",
             },
         )
     ]
+
+
+def test_launch_script_exports_strata_memory_limit_mib_from_cgroup():
+    import subprocess
+
+    script = strata_lifecycle.ENTRYPOINT_SCRIPT
+    assert "STRATA_MEMORY_LIMIT_MIB" in script
+    snippet = (
+        'case "$1" in '
+        'max|""|*[!0-9]*) unset STRATA_MEMORY_LIMIT_MIB ;; '
+        "*) export STRATA_MEMORY_LIMIT_MIB=$(($1 / 1048576)) ;; "
+        'esac; printf "%s" "${STRATA_MEMORY_LIMIT_MIB:-}"'
+    )
+    out_num = subprocess.check_output(["sh", "-c", snippet, "_", "59270545408"], text=True)
+    assert out_num == "56524"
+    out_max = subprocess.check_output(["sh", "-c", snippet, "_", "max"], text=True)
+    assert out_max == ""
+
+
+def test_source_build_dockerfile_patch_has_no_unbound_vars_and_sets_origin_rpath(tmp_path):
+    """Regression for Strata v0.2.28 source build exit code 1:
+    - upstream Dockerfile.src read $lingarch in a separate RUN layer (empty -> package_engine.py exit 1),
+    - q4_block used $real/$sm60 from the first RUN layer and missed $ORIGIN RPATH + strata-vision,
+    - compile & package layers were split so multi-GB .o files were snapshotted before rm -rf.
+    """
+    import os
+    import re
+    import subprocess
+    import sys
+
+    match = re.search(
+        r"python3 - \"\$df\" \"\$2\" <<'PY'\n(.*?)\nPY\n", strata_lifecycle.BUILD_FROM_SOURCE, re.S
+    )
+    assert match, "embedded Dockerfile patcher not found in BUILD_FROM_SOURCE"
+    patcher = match.group(1)
+
+    sample_df = tmp_path / "Dockerfile.src"
+    sample_df.write_text(
+        "ARG CUDA_IMAGE=nvidia/cuda:13.0.0-devel-ubuntu24.04\n"
+        "FROM ${CUDA_IMAGE} AS engine-build\n"
+        "RUN apt-get update && apt-get install -y --no-install-recommends \\\n"
+        "        build-essential ca-certificates git libgomp1 libatomic1 python3 \\\n"
+        "    && rm -rf /var/lib/apt/lists/*\n"
+        "WORKDIR /src\n"
+        'ARG CUDA_ARCHITECTURES="86"\n'
+        "ARG BUILD_VISION=1\n"
+        "ARG BUILD_HY4=1\n"
+        "ARG BUILD_INKLING=1\n"
+        "ARG BUILD_LING32=0\n"
+        "ARG ENGINE_VERSION=\n"
+        "RUN set -e; \\\n"
+        '    real=""; for a in $(echo "$CUDA_ARCHITECTURES" | tr \';,\' \'  \'); do real="$real;${a}-real"; done; real=${real#;}; \\\n'
+        "    last=$(echo \"$CUDA_ARCHITECTURES\" | tr ';,' '  ' | awk '{print $NF}'); \\\n"
+        "    sm60=OFF; for a in $(echo \"$CUDA_ARCHITECTURES\" | tr ';,' '  '); do if [ \"$a\" -lt 75 ]; then sm60=ON; fi; done; \\\n"
+        '    hy4=OFF; [ "$BUILD_HY4" = "1" ] && hy4=ON || true; \\\n'
+        '    ink=OFF; [ "$BUILD_INKLING" = "1" ] && ink=ON || true; \\\n'
+        '    ling=OFF; lingarch=""; if [ "$BUILD_LING32" = "1" ]; then ling=ON; for a in $(echo "$CUDA_ARCHITECTURES" | tr \';,\' \'  \'); do if [ "$a" -ge 75 ]; then lingarch="$lingarch;${a}-real"; fi; done; lingarch="${lingarch#;};$last-virtual"; fi; \\\n'
+        "    /venv/bin/cmake -G Ninja -S engine -B build -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \\\n"
+        '        -DSTRATA_EXPERIMENTAL_SM60=$sm60 -DSTRATA_BUILD_HY4=$hy4 -DSTRATA_BUILD_INKLING=$ink -DSTRATA_BUILD_LING32=$ling -DLING32_CUDA=$ling "-DLING32_CUDA_ARCH=${lingarch:-86}" \\\n'
+        '        "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \\\n'
+        '    /venv/bin/cmake --build build --target strata -j "$(nproc)"; \\\n'
+        '    if [ "$BUILD_VISION" = "1" ]; then \\\n'
+        "      /venv/bin/cmake -G Ninja -S terminal/tools/vision -B build-vision -DCMAKE_BUILD_TYPE=Release \\\n"
+        '          -DSTRATA_VISION_CUDA=ON -DSTRATA_PORTABLE=ON "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \\\n'
+        '      /venv/bin/cmake --build build-vision --target strata-vision -j "$(nproc)"; \\\n'
+        "    fi\n"
+        "RUN set -e; \\\n"
+        "    mkdir -p /stage /engine /shapes; \\\n"
+        '    ver="0.1.75.0"; cudafull="13.0"; cudamajor="13"; mindriver=580.65; \\\n'
+        '    archs=""; for a in $(echo "$CUDA_ARCHITECTURES" | tr \';,\' \'  \'); do archs="$archs --arch sm_$a"; done; \\\n'
+        "    last=$(echo \"$CUDA_ARCHITECTURES\" | tr ';,' '  ' | awk '{print $NF}'); \\\n"
+        '    if [ "$BUILD_LING32" = "1" ]; then \\\n'
+        '      ling_archs=""; for a in $(echo "$lingarch" | tr \';,\' \'  \'); do a=${a%-real}; a=${a%-virtual}; ling_archs="$ling_archs --arch sm_$a"; done; \\\n'
+        '      python3 tools/packaging/package_engine.py --src /stage-ling32 --backend cuda --shape ling32 --entrypoint strata-ling32 --version "$ver" --out /shapes/ling32/engine $ling_archs \\\n'
+        "          --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id \"docker-source-${ver}-cuda${cudafull}\" --include 'licenses/*'; \\\n"
+        "    fi; \\\n"
+        "    for d in /engine/*/ /shapes/*/engine/*/; do \\\n"
+        '      [ -d "$d" ] || continue; \\\n'
+        '      python3 tools/packaging/package_engine.py --verify "$d"; \\\n'
+        '      python3 tools/packaging/binary_deps.py "$d"; \\\n'
+        "    done\n",
+        encoding="utf-8",
+    )
+
+    out_df = tmp_path / "Dockerfile.aiw-src"
+    patched_script = patcher.replace("'/src/Dockerfile.aiw-src'", repr(str(out_df)))
+
+    for arch_arg in ("86", "60;75;86"):
+        subprocess.run([sys.executable, "-c", patched_script, str(sample_df), arch_arg], check=True)
+        txt = out_df.read_text(encoding="utf-8")
+
+        assert txt.startswith("# syntax=docker/dockerfile:1\n")
+        assert "build-essential ccache patchelf binutils ca-certificates" in txt
+        assert "-DLING32_VENDORED_ZSTD=ON" in txt
+        assert (
+            "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN'"
+            in txt
+        )
+        assert "-DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1" in txt
+        assert "cp build-vision/bin/strata-vision /stage-q4/" in txt
+        assert "--include strata-vision --include strata-q4-lite" in txt
+        assert 'echo "$lingarch"' not in txt
+        assert "q4_real=" in txt and "q4_sm60=" in txt and "q4_last=" in txt
+        # Compile and packaging+cleanup are joined into a single ccache-mounted RUN layer.
+        assert txt.count("RUN --mount=type=cache,id=strata-src-ccache") == 1
+        assert "RUN set -e;" not in txt
+        assert (
+            "rm -rf /src/build /src/build-vision /src/build-q4geom /src/build-q4lite /stage /stage-*"
+            in txt
+        )
+
+        # Extract the joined RUN command and validate POSIX sh syntax (`sh -n`).
+        run_match = re.search(
+            r"RUN --mount=type=cache,id=strata-src-ccache,target=/root/\.cache/ccache (.*)\nLABEL ",
+            txt,
+            re.S,
+        )
+        assert run_match, "joined RUN block not found"
+        shell_cmd = run_match.group(1).replace("\\\n", "\n")
+        subprocess.run(["sh", "-n", "-c", shell_cmd], check=True)
+
+        # Verify ling_archs expansion under `sh -eu` (no unbound variables).
+        ling_line = next(line for line in shell_cmd.splitlines() if "ling_archs=" in line)
+        out_archs = subprocess.check_output(
+            ["sh", "-eu", "-c", f'{ling_line} printf "%s" "$ling_archs"'],
+            env={**os.environ, "CUDA_ARCHITECTURES": arch_arg},
+            text=True,
+        ).strip()
+        if arch_arg == "86":
+            assert out_archs == "--arch sm_86 --arch compute_86"
+        else:
+            assert out_archs == "--arch sm_75 --arch sm_86 --arch compute_86"

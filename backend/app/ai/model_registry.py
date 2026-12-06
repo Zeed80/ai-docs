@@ -204,6 +204,29 @@ def set_preferred_instance(model_key: str, instance_name: str | None) -> None:
         logger.warning("model_preferred_instance_write_failed", error=str(exc))
 
 
+_REGISTRY_CACHE_KEY: tuple[str, int, tuple[Any, ...]] | None = None
+_REGISTRY_CACHE_VAL: ModelRegistry | None = None
+
+
+def _redis_overlay_snapshot() -> tuple[Any, ...] | None:
+    """Single Redis MGET for all 4 registry overlay keys; None if unavailable."""
+    try:
+        from app.utils.redis_client import get_sync_redis
+
+        client = get_sync_redis()
+        if not hasattr(client, "mget"):
+            return None
+        vals = client.mget(
+            _CATALOG_OVERLAY_KEY,
+            _CAPABILITY_OVERLAY_KEY,
+            _THINKING_OVERLAY_KEY,
+            _PREFERRED_INSTANCE_KEY,
+        )
+        return tuple(v if isinstance(v, (bytes, str)) else None for v in vals)
+    except Exception:
+        return None
+
+
 class ModelRegistry:
     def __init__(
         self,
@@ -217,6 +240,7 @@ class ModelRegistry:
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> ModelRegistry:
+        global _REGISTRY_CACHE_KEY, _REGISTRY_CACHE_VAL
         registry_path = Path(path)
         if not registry_path.exists() and str(registry_path).startswith("backend/"):
             registry_path = Path(str(registry_path).removeprefix("backend/"))
@@ -228,6 +252,25 @@ class ModelRegistry:
             beside = Path(__file__).resolve().parent / "config" / registry_path.name
             if beside.exists():
                 registry_path = beside
+        try:
+            mtime_ns = registry_path.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = -1
+        overlay_snap = _redis_overlay_snapshot()
+        cache_key = (
+            (str(registry_path), mtime_ns, overlay_snap) if overlay_snap is not None else None
+        )
+        if (
+            cache_key is not None
+            and _REGISTRY_CACHE_KEY == cache_key
+            and _REGISTRY_CACHE_VAL is not None
+        ):
+            cached = _REGISTRY_CACHE_VAL
+            return cls(
+                providers=dict(cached.providers),
+                models={k: v.model_copy() for k, v in cached.models.items()},
+                routes=dict(cached.routes),
+            )
         raw = yaml.safe_load(registry_path.read_text(encoding="utf-8"))
         providers = {
             ProviderKind(key): ProviderConfig(kind=ProviderKind(key), **value)
@@ -301,7 +344,16 @@ class ModelRegistry:
             AITask(key): TaskRoute(task=AITask(key), **value)
             for key, value in raw.get("routes", {}).items()
         }
-        return cls(providers=providers, models=models, routes=routes)
+        built = cls(providers=providers, models=models, routes=routes)
+        if cache_key is not None:
+            _REGISTRY_CACHE_KEY = cache_key
+            _REGISTRY_CACHE_VAL = built
+            return cls(
+                providers=dict(built.providers),
+                models={k: v.model_copy() for k, v in built.models.items()},
+                routes=dict(built.routes),
+            )
+        return built
 
     def add_model(self, key: str, capability: ModelCapability, *, persist: bool = True) -> None:
         """Register a model in the catalog at runtime and persist it to the overlay.

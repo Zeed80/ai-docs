@@ -749,22 +749,44 @@ async def ingest_document(
     current_user: UserInfo = Depends(get_current_user),
 ):
     """Skill: doc.ingest — Accept file, store, create Document record."""
-    content = await file.read()
-    file_size = len(content)
+    import tempfile
 
-    # File size limit check (before antivirus — saves resources on huge files)
-    max_bytes = settings.max_upload_size_mb * 1024 * 1024
-    if file_size > max_bytes:
-        raise HTTPException(
-            status_code=413,
-            detail={
-                "stage": "validation",
-                "file_name": file.filename or "unknown",
-                "error": f"File too large: {file_size // (1024 * 1024)} MB exceeds limit of {settings.max_upload_size_mb} MB",
-            },
-        )
+    # Stream upload in 4 MB chunks into a spooled temp file while computing SHA-256
+    # and enforcing the configurable upload cap (0 = unlimited).
+    max_bytes = (
+        settings.max_upload_size_mb * 1024 * 1024
+        if settings.max_upload_size_mb and settings.max_upload_size_mb > 0
+        else 0
+    )
+    hasher = hashlib.sha256()
+    file_size = 0
+    spool = tempfile.SpooledTemporaryFile(max_size=32 * 1024 * 1024)
+    try:
+        while True:
+            chunk = await file.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            file_size += len(chunk)
+            if max_bytes and file_size > max_bytes:
+                spool.close()
+                raise HTTPException(
+                    status_code=413,
+                    detail={
+                        "stage": "validation",
+                        "file_name": file.filename or "unknown",
+                        "error": f"File too large: {file_size // (1024 * 1024)} MB exceeds limit of {settings.max_upload_size_mb} MB",
+                    },
+                )
+            hasher.update(chunk)
+            spool.write(chunk)
+    except HTTPException:
+        raise
+    except Exception:
+        spool.close()
+        raise
 
     if file_size == 0:
+        spool.close()
         raise HTTPException(
             status_code=422,
             detail={
@@ -774,24 +796,36 @@ async def ingest_document(
             },
         )
 
-    file_hash = hashlib.sha256(content).hexdigest()
+    file_hash = hasher.hexdigest()
 
-    # ClamAV antivirus scan (skipped gracefully if clamd not available)
-    from app.security.clamav import scan_bytes
+    # Read in-memory bytes only for files <= 50 MB (ClamAV stream cap & inline archive/eml helpers).
+    _INLINE_LIMIT = 50 * 1024 * 1024
+    content: bytes = b""
+    if file_size <= _INLINE_LIMIT:
+        spool.seek(0)
+        content = spool.read()
 
-    scan = scan_bytes(content)
-    if not scan.is_clean:
-        raise HTTPException(
-            status_code=422,
-            detail=f"File rejected by antivirus scanner: {scan.threat}",
-        )
-    if not scan.skipped:
-        logger.info("clamav_scan_clean", file_hash=file_hash)
+    # ClamAV antivirus scan (skipped gracefully if clamd not available or file exceeds clamd stream cap)
+    if file_size <= _INLINE_LIMIT:
+        from app.security.clamav import scan_bytes
+
+        scan = scan_bytes(content)
+        if not scan.is_clean:
+            spool.close()
+            raise HTTPException(
+                status_code=422,
+                detail=f"File rejected by antivirus scanner: {scan.threat}",
+            )
+        if not scan.skipped:
+            logger.info("clamav_scan_clean", file_hash=file_hash)
+    else:
+        logger.info("clamav_skipped_large_file", file_hash=file_hash, file_size=file_size)
 
     # SHA-256 dedup check
     existing = await db.execute(select(Document).where(Document.file_hash == file_hash))
     duplicate = existing.scalar_one_or_none()
     if duplicate:
+        spool.close()
         logger.info("duplicate_detected", file_hash=file_hash, original_id=str(duplicate.id))
         return DocumentIngestResponse(
             id=duplicate.id,
@@ -818,21 +852,32 @@ async def ingest_document(
         allowed_result.scalar_one_or_none() is not None or ext in DEFAULT_ALLOWED_EXTENSIONS
     )
 
-    # Store to MinIO (even suspicious files — reviewer may release them)
+    # Store to MinIO (streaming for large files so RAM is not doubled)
     import asyncio
 
     storage_path = f"documents/{file_hash[:2]}/{file_hash[2:4]}/{file_hash}"
     try:
-        from app.storage import upload_file
+        from app.storage import upload_file, upload_stream
 
-        await asyncio.to_thread(
-            upload_file,
-            content,
-            storage_path,
-            file.content_type or "application/octet-stream",
-        )
+        if file_size <= _INLINE_LIMIT:
+            await asyncio.to_thread(
+                upload_file,
+                content,
+                storage_path,
+                file.content_type or "application/octet-stream",
+            )
+        else:
+            await asyncio.to_thread(
+                upload_stream,
+                spool,
+                file_size,
+                storage_path,
+                file.content_type or "application/octet-stream",
+            )
     except Exception as e:
         logger.warning("minio_upload_failed", error=str(e), path=storage_path)
+    finally:
+        spool.close()
 
     # Fast type detection: extension → MIME → manual override (in that priority order)
     mime_type_str = file.content_type or "application/octet-stream"
@@ -1055,11 +1100,15 @@ async def ingest_document(
             from app.domain.file_types import DEFAULT_ALLOWED_EXTENSIONS as _ALLOWED_EXTS
             from app.storage import upload_file as _upload_file
 
-            max_files = 50
-            max_total_bytes = 200 * 1024 * 1024
+            max_files = 100
+            max_total_bytes = max(512, settings.max_upload_size_mb or 512) * 1024 * 1024
             total_bytes = 0
             zip_children: list[Document] = []
 
+            if not content and doc.storage_path:
+                from app.storage import download_file as _download_file
+
+                content = await asyncio.to_thread(_download_file, doc.storage_path)
             with _zipfile.ZipFile(_io.BytesIO(content)) as zf:
                 for info in zf.infolist():
                     if len(zip_children) >= max_files:
@@ -1617,11 +1666,12 @@ class DocumentTextOut(BaseModel):
 async def read_document_text(
     document_id: uuid.UUID,
     offset: int = Query(0, ge=0),
-    limit: int = Query(4000, ge=200, le=20000),
+    limit: int = Query(12000, ge=200, le=100000),
     page: int | None = Query(None, ge=1, description="1-based page number to read"),
     page_from: int | None = Query(None, ge=1, description="1-based start page"),
     page_to: int | None = Query(None, ge=1, description="1-based end page (inclusive)"),
     query: str | None = Query(None, description="Search term to jump to matching passages"),
+    sheet: str | None = Query(None, description="Excel sheet name to read"),
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
 ):
@@ -1656,6 +1706,23 @@ async def read_document_text(
             pdf_pages = [(p.page_number + 1, p.text or "") for p in pdf.pages]
         except Exception:  # noqa: BLE001 — fall through to stored text
             text = ""
+    elif not (doc.mime_type or "").startswith("image/") and getattr(doc, "storage_path", None):
+        try:
+            from app.ai.universal_file_reader import extract_universal_document_text
+            from app.storage import download_file
+
+            universal = extract_universal_document_text(
+                download_file(doc.storage_path),
+                file_name=doc.file_name or "",
+                mime_type=doc.mime_type or "",
+                sheet=sheet,
+            )
+            if universal.text.strip():
+                text = universal.text
+                source = f"universal:{universal.detected_format}"
+                pages_total = universal.pages_or_sheets
+        except Exception:  # noqa: BLE001 — fall through to stored chunks/extraction
+            text = ""
 
     # Load stored OCR chunks / cached OCR text if text is empty OR if PDF has blank scanned pages
     ocr_text = ""
@@ -1678,7 +1745,7 @@ async def read_document_text(
             except Exception:
                 pass
 
-    if not text.strip() and ocr_text.strip():
+    if not text.strip() and ocr_text.strip() and ocr_text.strip() != (doc.file_name or "").strip():
         text = ocr_text
         source = "ocr_chunks"
     elif source == "pdf_text_layer" and blank_pages and len(ocr_text.strip()) > len(text.strip()):
@@ -1700,6 +1767,25 @@ async def read_document_text(
         elif raw:
             text = json.dumps(raw, ensure_ascii=False)
         source = "extraction" if text.strip() else source
+    if not text.strip() and getattr(doc, "storage_path", None):
+        try:
+            from app.ai.universal_file_reader import extract_universal_document_text
+            from app.storage import download_file
+
+            raw_bytes = download_file(doc.storage_path)
+            universal = extract_universal_document_text(
+                raw_bytes,
+                file_name=doc.file_name,
+                mime_type=doc.mime_type,
+                sheet=sheet,
+            )
+            if universal and universal.text.strip():
+                text = universal.text
+                source = universal.source
+                if pages_total is None and universal.pages_total is not None:
+                    pages_total = universal.pages_total
+        except Exception:  # noqa: BLE001 — fall through to 422
+            pass
     if not text.strip():
         raise HTTPException(status_code=422, detail="No text available for this document")
 

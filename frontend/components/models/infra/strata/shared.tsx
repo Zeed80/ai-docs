@@ -5,6 +5,8 @@ import { useToast } from "@/components/ui/primitives/Toast";
 import { btn } from "@/components/ui/primitives/tokens";
 import { strataDeleteQuant } from "@/lib/models/api";
 import type {
+  StorageDiskId,
+  StorageDiskInfo,
   StrataEngine,
   StrataPhase,
   StrataRamMode,
@@ -45,7 +47,8 @@ export const RAM_MODE: Record<StrataRamMode, string> = {
   maya: "стриминг VRAM → RAM → NVMe",
 };
 
-export const ctxLabel = (n: number) => `${Math.round(n / 1024)}K`;
+export const ctxLabel = (n: number) =>
+  n >= 1048576 ? `${Math.round(n / 1048576)}M` : `${Math.round(n / 1024)}K`;
 
 export const idleLabel = (sec: number) =>
   sec === 0 ? "никогда" : sec < 60 ? `${sec} с` : `${Math.round(sec / 60)} мин`;
@@ -81,6 +84,65 @@ export function EngineBadge({ engine }: { engine?: StrataEngine }) {
     >
       {isMaya ? "Maya" : "Strata"}
     </span>
+  );
+}
+
+export function DiskBadge({ disk }: { disk?: StorageDiskId | null }) {
+  if (!disk) return null;
+  const isExtra = disk === "extra";
+  return (
+    <span
+      className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
+        isExtra
+          ? "bg-violet-950/70 text-violet-200 border border-violet-700/60"
+          : "bg-slate-800/80 text-slate-300 border border-slate-700/80"
+      }`}
+      title={isExtra ? "Дополнительный NVMe (/mnt/scratch-nvme)" : "Основной NVMe (/)"}
+    >
+      {isExtra ? "Доп. диск" : "Основной"}
+    </span>
+  );
+}
+
+export function StorageDiskPicker({
+  disks,
+  value,
+  onChange,
+  disabled,
+}: {
+  disks?: StorageDiskInfo[];
+  value: StorageDiskId;
+  onChange: (disk: StorageDiskId) => void;
+  disabled?: boolean;
+}) {
+  if (!disks || disks.length === 0) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+      <span className="text-slate-400">Диск для скачивания:</span>
+      {disks.map((d) => {
+        const active = value === d.id;
+        const isDisabled = disabled || !d.available;
+        return (
+          <button
+            key={d.id}
+            type="button"
+            disabled={isDisabled}
+            title={d.reason ?? `${d.label} (${d.mount})`}
+            onClick={() => onChange(d.id)}
+            className={`px-2 py-1 rounded border text-[11px] transition-colors ${
+              active
+                ? "border-blue-500 bg-blue-950/50 text-blue-100"
+                : "border-slate-700 bg-slate-900/60 text-slate-300 hover:bg-slate-800"
+            } disabled:opacity-45 disabled:cursor-not-allowed`}
+          >
+            {d.label}
+            {d.available && d.free_gb != null
+              ? ` · ${Math.round(d.free_gb)} ГБ своб.`
+              : " · не смонтирован"}
+          </button>
+        );
+      })}
+    </div>
   );
 }
 

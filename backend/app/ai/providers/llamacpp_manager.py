@@ -162,6 +162,7 @@ class GgufModel(BaseModel):
     size_human: str
     active: bool = False
     is_mmproj: bool = False  # True for mmproj-*.gguf vision projector files
+    storage_disk: str = "primary"  # "primary" | "extra"
 
 
 class TokensUpdate(BaseModel):
@@ -210,6 +211,7 @@ class DownloadRequest(BaseModel):
     filename: str
     source: str = "huggingface"  # huggingface | modelscope | url
     url: str | None = None  # override download URL
+    storage: str = "primary"  # "primary" | "extra"
 
 
 class DownloadStatus(BaseModel):
@@ -234,9 +236,34 @@ class ActivateModelResponse(BaseModel):
 # ── Docker helpers ────────────────────────────────────────────────────────────
 
 
+def _extra_models_dir() -> Path:
+    from app.ai.storage_disks import extra_mount_root
+
+    return extra_mount_root() / "llamacpp"
+
+
+def _target_models_dir(storage: str = "primary") -> Path:
+    if storage == "extra":
+        from app.ai.storage_disks import require_extra_disk
+
+        require_extra_disk(_MODELS_DIR)
+        return _extra_models_dir()
+    return _MODELS_DIR
+
+
 def _backend_to_server_path(backend_path: str) -> str:
-    """Translate /llamacpp-models/foo.gguf → /models/foo.gguf (llama-server view)."""
+    """Translate /llamacpp-models/foo.gguf → /models/foo.gguf (llama-server view).
+
+    Files on the extra NVMe (/mnt/scratch-nvme/llamacpp/...) share the identical
+    mount path inside both backend and llama-server, so they pass through as-is.
+    """
     p = Path(backend_path)
+    extra_dir = _extra_models_dir()
+    try:
+        p.relative_to(extra_dir)
+        return str(p)
+    except ValueError:
+        pass
     try:
         rel = p.relative_to(_MODELS_DIR)
     except ValueError:
@@ -722,10 +749,18 @@ async def get_ms_model_files(repo_id: str) -> list[HFFile]:
 
 
 async def list_gguf_models() -> list[GgufModel]:
+    from app.ai.storage_disks import is_extra_disk_mounted
+
     active_path = _load_config().get("model", "")
     result: list[GgufModel] = []
-    if _MODELS_DIR.exists():
-        for p in sorted(_MODELS_DIR.rglob("*.gguf")):
+    scan_dirs: list[tuple[Path, str]] = [(_MODELS_DIR, "primary")]
+    extra_dir = _extra_models_dir()
+    if is_extra_disk_mounted(_MODELS_DIR) and extra_dir.exists():
+        scan_dirs.append((extra_dir, "extra"))
+    for base_dir, disk_id in scan_dirs:
+        if not base_dir.exists():
+            continue
+        for p in sorted(base_dir.rglob("*.gguf")):
             size = p.stat().st_size
             is_mmproj = p.name.startswith("mmproj")
             result.append(
@@ -736,19 +771,25 @@ async def list_gguf_models() -> list[GgufModel]:
                     size_human=_human_size(size),
                     active=(str(p) == active_path),
                     is_mmproj=is_mmproj,
+                    storage_disk=disk_id,
                 )
             )
     return result
 
 
 async def delete_gguf_model(filename: str) -> dict:
+    from app.ai.storage_disks import is_extra_disk_mounted
+
     if not re.match(r"^[\w\-\. ]+\.gguf$", filename):
         raise HTTPException(status_code=400, detail="Invalid filename")
-    path = _MODELS_DIR / filename
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="Model not found")
-    path.unlink()
-    return {"deleted": filename}
+    candidates = [_MODELS_DIR / filename]
+    if is_extra_disk_mounted(_MODELS_DIR):
+        candidates.append(_extra_models_dir() / filename)
+    for path in candidates:
+        if path.exists():
+            path.unlink()
+            return {"deleted": filename}
+    raise HTTPException(status_code=404, detail="Model not found")
 
 
 async def activate_model(body: dict) -> ActivateModelResponse:
@@ -910,6 +951,11 @@ async def start_download(req: DownloadRequest, background_tasks: BackgroundTasks
     else:
         raise HTTPException(status_code=400, detail="Unknown source")
 
+    if req.storage == "extra":
+        try:
+            _target_models_dir("extra")
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     dest_name = req.filename
     _downloads[dl_id] = {
         "status": "pending",
@@ -918,9 +964,17 @@ async def start_download(req: DownloadRequest, background_tasks: BackgroundTasks
         "error": None,
         "repo_id": req.repo_id,
         "filename": req.filename,
+        "storage": req.storage,
     }
-    background_tasks.add_task(_download_model, dl_id, url, dest_name, req.source)
-    return {"message": "Download started", "download_id": dl_id, "dest": dest_name}
+    background_tasks.add_task(
+        _download_model, dl_id, url, dest_name, req.source, storage=req.storage
+    )
+    return {
+        "message": "Download started",
+        "download_id": dl_id,
+        "dest": dest_name,
+        "storage": req.storage,
+    }
 
 
 async def cancel_download(dl_id: str) -> dict:
@@ -989,7 +1043,9 @@ async def _list_repo_gguf_files(repo_id: str, source: str) -> list[str]:
         return []
 
 
-async def _maybe_download_mmproj(repo_id: str | None, source: str, model_filename: str) -> None:
+async def _maybe_download_mmproj(
+    repo_id: str | None, source: str, model_filename: str, *, storage: str = "primary"
+) -> None:
     """Auto-fetch a vision model's mmproj projector alongside its main GGUF.
 
     llama-server needs the mmproj-*.gguf companion to enable vision; its
@@ -1007,7 +1063,8 @@ async def _maybe_download_mmproj(repo_id: str | None, source: str, model_filenam
     # matters more than size here.
     mmprojs.sort(key=lambda f: (0 if "f16" in f.lower() else 1, f))
     mmproj = mmprojs[0]
-    dest = _MODELS_DIR / Path(mmproj).name
+    target_dir = _target_models_dir(storage)
+    dest = target_dir / Path(mmproj).name
     if dest.exists():
         return
     if source == "huggingface":
@@ -1015,8 +1072,10 @@ async def _maybe_download_mmproj(repo_id: str | None, source: str, model_filenam
     else:
         url = f"https://modelscope.cn/api/v1/models/{repo_id}/repo?FilePath={mmproj}"
     dl_id = f"{repo_id}/{mmproj}".replace("/", "__")
-    logger.info("llamacpp_mmproj_autodownload", repo=repo_id, mmproj=mmproj)
-    await _download_model(dl_id, url, Path(mmproj).name, source)  # repo_id=None → no recursion
+    logger.info("llamacpp_mmproj_autodownload", repo=repo_id, mmproj=mmproj, storage=storage)
+    await _download_model(
+        dl_id, url, Path(mmproj).name, source, storage=storage
+    )  # repo_id=None → no recursion
 
 
 async def _download_model(
@@ -1025,10 +1084,13 @@ async def _download_model(
     dest_name: str,
     source: str = "huggingface",
     repo_id: str | None = None,
+    *,
+    storage: str = "primary",
 ) -> None:
-    _MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    dest = _MODELS_DIR / dest_name
-    tmp = _MODELS_DIR / f"{dest_name}.tmp"
+    target_dir = _target_models_dir(storage)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest = target_dir / dest_name
+    tmp = target_dir / f"{dest_name}.tmp"
     _downloads[dl_id] = {
         **_downloads.get(dl_id, {}),
         "status": "downloading",
@@ -1077,7 +1139,7 @@ async def _download_model(
         # Vision models need their mmproj projector next to the model — fetch it
         # automatically so a single download yields a working vision model.
         try:
-            await _maybe_download_mmproj(repo_id, source, dest_name)
+            await _maybe_download_mmproj(repo_id, source, dest_name, storage=storage)
         except Exception as exc:  # noqa: BLE001 — never fail the main download
             logger.warning("mmproj_autodownload_failed", dl_id=dl_id, error=str(exc)[:120])
     except Exception as e:

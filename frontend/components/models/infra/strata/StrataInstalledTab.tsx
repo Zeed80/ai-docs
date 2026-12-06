@@ -7,12 +7,14 @@ import {
   strataCleanupPartial,
   strataConfig,
   strataLoad,
+  strataMoveQuantDisk,
 } from "@/lib/models/api";
-import type { StrataQuant, StrataStatus } from "@/lib/models/types";
+import type { StorageDiskId, StrataQuant, StrataStatus } from "@/lib/models/types";
 import {
   btnPrimary,
   btnSecondary,
   ctxLabel,
+  DiskBadge,
   EngineBadge,
   errText,
   familyTitle,
@@ -36,6 +38,9 @@ export function StrataInstalledTab({
 }) {
   const toast = useToast();
   const [busy, setBusy] = useState(false);
+  const [movingId, setMovingId] = useState<string | null>(null);
+  const extraDisk = st.storage_disks?.find((d) => d.id === "extra");
+  const extraAvailable = extraDisk?.available ?? false;
 
   const installed = st.quants.filter((q) => q.installed);
   const partials = st.quants.filter(
@@ -92,6 +97,24 @@ export function StrataInstalledTab({
       toast.error("Не удалось сохранить параметры", errText(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const moveDisk = async (q: StrataQuant, target: StorageDiskId) => {
+    setBusy(true);
+    setMovingId(q.id);
+    try {
+      const r = await strataMoveQuantDisk(q.id, target);
+      onStatus(r.status);
+      toast.ok(
+        `${q.id} перенесена`,
+        `${target === "extra" ? "На доп. диск" : "На основной диск"} (~${r.moved_gb.toFixed(1)} ГБ)`,
+      );
+    } catch (e) {
+      toast.error("Не удалось перенести модель", errText(e));
+    } finally {
+      setBusy(false);
+      setMovingId(null);
     }
   };
 
@@ -152,6 +175,7 @@ export function StrataInstalledTab({
                 <div className="flex-1 min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <EngineBadge engine={q.engine} />
+                    <DiskBadge disk={q.storage_disk} />
                     <span className="text-slate-100 font-medium">
                       {familyTitle(st, q.family)} · {q.model}
                     </span>
@@ -199,6 +223,38 @@ export function StrataInstalledTab({
                       onClick={() => void loadModel(q)}
                     >
                       Загрузить
+                    </button>
+                  )}
+                  {q.supported && (
+                    <button
+                      type="button"
+                      className={btnSecondary}
+                      disabled={
+                        busy ||
+                        (selected && running) ||
+                        (q.storage_disk !== "extra" && !extraAvailable)
+                      }
+                      title={
+                        selected && running
+                          ? "Остановите сервер или выберите другую модель перед переносом"
+                          : q.storage_disk !== "extra" && !extraAvailable
+                            ? (extraDisk?.reason ?? "Дополнительный диск не смонтирован")
+                            : q.storage_disk === "extra"
+                              ? "Перенести модель на основной NVMe"
+                              : "Перенести модель на дополнительный NVMe"
+                      }
+                      onClick={() =>
+                        void moveDisk(
+                          q,
+                          q.storage_disk === "extra" ? "primary" : "extra",
+                        )
+                      }
+                    >
+                      {movingId === q.id
+                        ? "Перенос…"
+                        : q.storage_disk === "extra"
+                          ? "На основной"
+                          : "На доп. диск"}
                     </button>
                   )}
                   {!selected && q.deletable && (

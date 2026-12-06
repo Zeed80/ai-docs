@@ -423,6 +423,10 @@ class AIRouter:
         chain_budget = _FAST_TASK_CHAIN_BUDGET.get(request.task)
         chain_started = _time.perf_counter()
 
+        import contextlib
+
+        from app.ai import gpu_auto_switch
+
         filtered_candidates = [name for name in candidates if name]
         for model_name in filtered_candidates:
             if chain_budget is not None and _time.perf_counter() - chain_started > chain_budget:
@@ -437,10 +441,20 @@ class AIRouter:
             # model no longer in the catalog) must not abort the whole turn — skip
             # to the next configured candidate. Confidentiality policy errors are
             # NOT caught here: they propagate as a hard stop (below).
+            use_auto_switch = False
             try:
                 model = self.registry.get_model(model_name)
                 provider, resolved = self._resolve_provider(model)
-                if model.provider not in getattr(self, "_injected_kinds", ()):
+                use_auto_switch = bool(
+                    (
+                        request.precision_auto_switch
+                        or request.task in gpu_auto_switch.PRECISION_AUTO_SWITCH_TASKS
+                    )
+                    and model.provider not in getattr(self, "_injected_kinds", ())
+                )
+                if not use_auto_switch and model.provider not in getattr(
+                    self, "_injected_kinds", ()
+                ):
                     # GPU-Ollama and Strata never share the card: the one that
                     # does not own it right now is refused with the reason.
                     from app.ai import gpu_runtime
@@ -537,17 +551,47 @@ class AIRouter:
             except Exception as exc:
                 logger.debug("ensure_server_running_failed", model=model_name, error=str(exc))
             started = _time.perf_counter()
-            try:
-                deadline = chain_started + chain_budget if chain_budget is not None else None
-                response = await self._run_candidate(
-                    provider,
-                    request,
-                    model,
-                    per_call_timeout=per_call_timeout,
-                    deadline=deadline,
-                    budget_context=budget_context,
-                    logical_call_no=logical_call_no,
+            switch_cm = (
+                gpu_auto_switch.precision_gpu_session(
+                    model.provider.value,
+                    model.provider_model,
+                    base_url=getattr(resolved, "base_url", None),
+                    reason=request.task.value,
                 )
+                if use_auto_switch
+                else contextlib.nullcontext()
+            )
+            try:
+                async with switch_cm:
+                    if use_auto_switch:
+                        from app.ai import gpu_runtime
+
+                        has_explicit_gpu = resolved is not None and "gpu_device" in (
+                            getattr(resolved, "extra", None) or {}
+                        )
+                        if has_explicit_gpu:
+                            gpu_runtime.check_call(
+                                model.provider.value,
+                                getattr(resolved, "base_url", None),
+                                model.provider_model,
+                                device_id=resolved.gpu_device_id,
+                            )
+                        else:
+                            gpu_runtime.check_call(
+                                model.provider.value,
+                                getattr(resolved, "base_url", None),
+                                model.provider_model,
+                            )
+                    deadline = chain_started + chain_budget if chain_budget is not None else None
+                    response = await self._run_candidate(
+                        provider,
+                        request,
+                        model,
+                        per_call_timeout=per_call_timeout,
+                        deadline=deadline,
+                        budget_context=budget_context,
+                        logical_call_no=logical_call_no,
+                    )
                 response.proposed_tool_calls = self._filter_tool_calls(request, response)
                 # Reranking providers deliberately return scores=[] instead of
                 # raising when a model technically responds but can't produce a

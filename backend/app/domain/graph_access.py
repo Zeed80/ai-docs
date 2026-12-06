@@ -238,3 +238,6 @@ class GraphAccess:
                     continue
             result.append(edge)
         return result
+
+    async def edge_visible(self, edge: KnowledgeEdge) -> bool:
+        return bool(await self.visible_edges([edge]))

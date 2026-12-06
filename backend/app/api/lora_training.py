@@ -54,7 +54,7 @@ logger = structlog.get_logger()
 
 _ALLOWED_UPLOAD_SUFFIXES = {".png", ".jpg", ".jpeg", ".dxf", ".dwg", ".pdf"}
 _COMFYUI_LORAS_DIR = pathlib.Path("/comfyui-loras")
-_MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+_MAX_UPLOAD_BYTES = 2048 * 1024 * 1024
 _MAX_LORA_BYTES = 4 * 1024 * 1024 * 1024  # a rank-128 LoRA is ~hundreds of MB
 _PREPARING_STALE = timedelta(minutes=15)
 _QUEUED_STALE = timedelta(minutes=30)

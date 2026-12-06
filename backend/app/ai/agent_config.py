@@ -91,7 +91,7 @@ class BuiltinAgentConfig(BaseModel):
     openai_compatible_url: str = "http://localhost:8001/v1"
     backend_url: str = "http://localhost:8000"
     temperature: float = Field(0.1, ge=0.0, le=2.0)
-    max_steps: int = Field(16, ge=1, le=60)
+    max_steps: int = Field(48, ge=1, le=200)
     llm_timeout_seconds: int = Field(600, ge=10, le=1800)
     backend_timeout_seconds: int = Field(30, ge=5, le=300)
     approval_timeout_seconds: int = Field(120, ge=10, le=1800)
@@ -104,7 +104,7 @@ class BuiltinAgentConfig(BaseModel):
     # planner. The 8s *default* is unchanged; only operators who pick a slow
     # planning model need to raise this.
     orchestrator_plan_timeout_seconds: float = Field(8.0, ge=2.0, le=180.0)
-    max_worker_steps: int = Field(18, ge=1, le=60)
+    max_worker_steps: int = Field(64, ge=1, le=200)
     # After a completed multi-step order a background model call may propose a
     # procedure for the owner to approve (hermes-agent's self-written skills).
     procedure_autopropose_enabled: bool = False
@@ -115,14 +115,13 @@ class BuiltinAgentConfig(BaseModel):
     deferred_capabilities: list[str] = Field(
         default_factory=lambda: [
             "image_studio",
-            "sheets",
-            "engineering",
             "normalization",
-            "cad_review",
             "mcp",
             "vault",
         ]
     )
+    # One-time migration marker for universal engineering autonomy defaults.
+    agent_autonomy_v2_migrated: bool = False
     memory_enabled: bool = True
     audit_enabled: bool = True
     # Learned recipes replay their recorded calls without the model. Off: the
@@ -194,12 +193,12 @@ class BuiltinAgentConfigUpdate(BaseModel):
     openai_compatible_url: str | None = None
     backend_url: str | None = None
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
-    max_steps: int | None = Field(default=None, ge=1, le=60)
+    max_steps: int | None = Field(default=None, ge=1, le=200)
     llm_timeout_seconds: int | None = Field(default=None, ge=10, le=1800)
     backend_timeout_seconds: int | None = Field(default=None, ge=5, le=300)
     approval_timeout_seconds: int | None = Field(default=None, ge=10, le=1800)
     orchestrator_plan_timeout_seconds: float | None = Field(default=None, ge=2.0, le=180.0)
-    max_worker_steps: int | None = Field(default=None, ge=1, le=60)
+    max_worker_steps: int | None = Field(default=None, ge=1, le=200)
     procedure_autopropose_enabled: bool | None = None
     deferred_capabilities: list[str] | None = None
     memory_enabled: bool | None = None
@@ -377,6 +376,38 @@ def get_builtin_agent_config() -> BuiltinAgentConfig:
     user_chose_model = bool(str(saved.get("model") or "").strip())
     if env_reasoning_model and not user_chose_model:
         merged["model"] = env_reasoning_model
+
+    # One-time upgrade for older saved configs still pinned to tiny E52 caps
+    # or hiding engineering capabilities (tech/engineering/cad_review/sheets).
+    if saved and not saved.get("agent_autonomy_v2_migrated"):
+        changed = False
+        if int(merged.get("max_steps") or 0) <= 16:
+            merged["max_steps"] = 48
+            changed = True
+        if int(merged.get("max_worker_steps") or 0) <= 18:
+            merged["max_worker_steps"] = 64
+            changed = True
+        raw_deferred = list(merged.get("deferred_capabilities") or [])
+        promoted = {"tech", "engineering", "cad_review", "sheets", "workbench"}
+        cleaned_deferred = [c for c in raw_deferred if c not in promoted]
+        if cleaned_deferred != raw_deferred:
+            merged["deferred_capabilities"] = cleaned_deferred
+            changed = True
+        merged["agent_autonomy_v2_migrated"] = True
+        if changed:
+            saved_copy = {
+                **saved,
+                **{
+                    k: merged[k]
+                    for k in (
+                        "max_steps",
+                        "max_worker_steps",
+                        "deferred_capabilities",
+                        "agent_autonomy_v2_migrated",
+                    )
+                },
+            }
+            _redis_set_agent_config(saved_copy)
 
     return BuiltinAgentConfig(**merged)
 

@@ -91,16 +91,187 @@ LEGACY_ENV = ("HOST", "LOW_RAM", "RESIDENT_BUDGET_GIB", "REINSTALL", "KV_STREAMI
 # widened to tools/**/*.py, which still matches tools/*.py; a build.sh that
 # no longer has the line is left as it is.
 _TOOLS_GLOB_FIX = "s#':(glob)tools/[*].py'#':(glob)tools/**/*.py'#"
+# Build a Strata runtime image from a release's signed update feed (strata-feed.json).
+# Supports both v0.2.25+ (tools/docker/) and legacy (<0.2.25, docker/), and fetches
+# ALL shape engines listed in the signed feed (hy4, inkling2, ling32, q4_lite, ...).
+# $0 release tag (vX.Y.Z), $1 flavor (cuda13|cuda12), $2 target image
 BUILD_FROM_RELEASE = (
-    "set -e; apk add --no-cache git python3 tar coreutils >/dev/null; "
+    "set -e; trap 'rm -rf /src /tmp/strata-pkgs /tmp/strata-docker-ctx.*' EXIT; "
+    "export DOCKER_BUILDKIT=1; "
+    "apk add --no-cache bash git python3 tar coreutils >/dev/null; "
     'git clone -q --depth 1 --branch "$0" https://github.com/' + REPO + " /src; "
-    'sed -i "' + _TOOLS_GLOB_FIX + '" /src/docker/build.sh; '
-    'v="${0#v}"; built="' + IMAGE_REPO + ':$v-$1"; '
-    'sh /src/docker/publish.sh --release-tag "$0" --flavors "$1" --image '
+    'v="${0#v}"; '
+    'ddir="/src/tools/docker"; [ -d "$ddir" ] || ddir="/src/docker"; '
+    '[ -f "$ddir/build.sh" ] && sed -i "' + _TOOLS_GLOB_FIX + '" "$ddir/build.sh" || true; '
+    'if [ -f "$ddir/fetch-engines.py" ]; then '
+    '  python3 - "$0" "$1" "$ddir" "$2" <<\'PY\'\n'
+    "import concurrent.futures, importlib.util, pathlib, subprocess, sys\n"
+    "tag, flavor, ddir, target_img = sys.argv[1:5]\n"
+    "ddir_path = pathlib.Path(ddir)\n"
+    "df = ddir_path / 'Dockerfile'\n"
+    "if df.is_file():\n"
+    "    txt = df.read_text(encoding='utf-8')\n"
+    "    if 'syntax=docker/dockerfile' not in txt:\n"
+    "        txt = '# syntax=docker/dockerfile:1\\n' + txt\n"
+    "    txt = txt.replace(\n"
+    "        'COPY terminal-src/tools/packaging/package_engine.py terminal-src/tools/packaging/binary_deps.py /opt/strata/terminal/packaging/',\n"
+    "        'COPY terminal-src/tools/packaging/ /opt/strata/terminal/packaging/',\n"
+    "    )\n"
+    "    txt = txt.replace(\n"
+    "        'RUN python3 /src/tools/packaging/package_terminal.py --out /out --cache /cache',\n"
+    "        'RUN --mount=type=cache,id=strata-terminal-pkg-cache,target=/cache python3 /src/tools/packaging/package_terminal.py --out /out --cache /cache',\n"
+    "    )\n"
+    "    df.write_text(txt, encoding='utf-8')\n"
+    "sys.path.insert(0, '/src/terminal')\n"
+    "spec = importlib.util.spec_from_file_location('fetch_engines', ddir_path / 'fetch-engines.py')\n"
+    "fe = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(fe)\n"
+    "source = f'https://github.com/" + REPO + "/releases/download/{tag}'\n"
+    "trusted = (getattr(fe.signing, 'load_trusted_keys', None) or fe.signing.trusted_keys)()\n"
+    "feed = fe.feedmod.fetch(source, trusted) if hasattr(fe.feedmod, 'fetch') else fe.feedmod.load(source, trusted)[0]\n"
+    "main_pkg = fe.pick(feed, flavor)\n"
+    "if main_pkg is None:\n"
+    "    raise SystemExit(f'fetch-engines: no engine package for {flavor} in {tag}')\n"
+    "out = pathlib.Path('/tmp/strata-pkgs')\n"
+    "shape_items = []\n"
+    "for shape in sorted({p.shape for p in getattr(feed, 'shape_engines', []) if getattr(p, 'shape', None)}):\n"
+    "    sp = fe.pick_shape(feed, shape, flavor, main_pkg)\n"
+    "    if sp is not None:\n"
+    "        shape_items.append((shape, sp, f'shapes/{shape}'))\n"
+    "def _prefetch(item):\n"
+    "    pkg, subdir = item\n"
+    "    base = (out / subdir) if subdir else out\n"
+    "    base.mkdir(parents=True, exist_ok=True)\n"
+    "    folder = base / fe.updater.folder_name(pkg)\n"
+    "    manifest = folder / fe.ec.MANIFEST\n"
+    "    if folder.is_dir() and manifest.is_file() and fe.transfer.sha256_file(manifest) == pkg.manifest_sha256:\n"
+    "        return\n"
+    "    archive = out / '.partial' / pkg.url.rsplit('/', 1)[-1]\n"
+    "    archive.parent.mkdir(parents=True, exist_ok=True)\n"
+    "    fe.log(f'  downloading {pkg.url} ({pkg.size / (1 << 20):.0f} MiB)')\n"
+    "    fe.transfer.download(feed.url(pkg.url), archive, size=pkg.size, sha256=pkg.sha256)\n"
+    "    try:\n"
+    "        fe.updater.extract(archive, folder, pkg.format, pkg.installed_bytes)\n"
+    "    finally:\n"
+    "        archive.unlink(missing_ok=True)\n"
+    "with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:\n"
+    "    list(pool.map(_prefetch, [(main_pkg, '')] + [(sp, sd) for _, sp, sd in shape_items]))\n"
+    "main_dir = fe.fetch_one(feed, main_pkg, out, trusted)\n"
+    "build_flavor = fe.FLAVORS[flavor][2]\n"
+    "cmd = ['sh', str(ddir_path / 'build.sh'), '--flavor', build_flavor,\n"
+    "       '--version', tag.lstrip('v'), '--tag', target_img, '--engine', str(main_dir)]\n"
+    "for shape, sp, sd in shape_items:\n"
+    "    sdir = fe.fetch_one(feed, sp, out, trusted, subdir=sd)\n"
+    "    cmd += ['--shape-engine', f'{shape}:{sdir}']\n"
+    "subprocess.run(cmd, check=True)\n"
+    "PY\n"
+    "else "
+    '  built="' + IMAGE_REPO + ':$v-$1"; '
+    '  sh "$ddir/publish.sh" --release-tag "$0" --flavors "$1" --image '
     + IMAGE_REPO
     + " --no-latest --keep-images; "
-    'docker tag "$built" "$2"; [ "$built" = "$2" ] || docker rmi "$built" >/dev/null'
+    '  docker tag "$built" "$2"; [ "$built" = "$2" ] || docker rmi "$built" >/dev/null; '
+    "fi"
 )
+
+# Full C++/CUDA source build of Strata (without prebuilt GHCR images or binary packages).
+# Compiles strata, strata-vision, strata-hy4, strata-inkling, strata-ling32, AND q4_lite
+# (both strata at q4_lite geometry and standalone strata-q4-lite) from GitHub source.
+# Uses BuildKit ccache cache mount (id=strata-src-ccache) and removes intermediate
+# build/stage directories inside the same layer so multi-GB .o files are never kept.
+# $0 release tag (vX.Y.Z), $1 flavor (cuda13|cuda12), $2 cuda archs (e.g. "86"), $3 target image
+BUILD_FROM_SOURCE = (
+    "set -e; trap 'rm -rf /src' EXIT; "
+    "apk add --no-cache bash git python3 tar coreutils >/dev/null; "
+    'git clone -q --depth 1 --branch "$0" https://github.com/' + REPO + " /src; "
+    'v="${0#v}"; commit="$(git -C /src rev-parse HEAD)"; '
+    'case "$1" in cuda12) cuda_img="nvidia/cuda:12.9.2-devel-ubuntu24.04" ;; *) cuda_img="nvidia/cuda:13.0.0-devel-ubuntu24.04" ;; esac; '
+    'df="/src/tools/docker/Dockerfile.src"; [ -f "$df" ] || df="/src/docker/Dockerfile.src"; '
+    '[ -f "$df" ] || { echo "Dockerfile.src not found in $0" >&2; exit 2; }; '
+    'python3 - "$df" "$2" <<\'PY\'\n'
+    "import pathlib, sys\n"
+    "df = pathlib.Path(sys.argv[1])\n"
+    "archs = sys.argv[2]\n"
+    "txt = df.read_text(encoding='utf-8')\n"
+    "if not txt.lstrip().startswith('# syntax='):\n"
+    "    txt = '# syntax=docker/dockerfile:1\\n' + txt\n"
+    "txt = txt.replace('build-essential ca-certificates', 'build-essential ccache patchelf binutils ca-certificates', 1)\n"
+    "ccache_env = 'ENV CCACHE_DIR=/root/.cache/ccache CCACHE_MAXSIZE=20G CCACHE_COMPILERCHECK=content\\n'\n"
+    "txt = txt.replace('WORKDIR /src\\n', ccache_env + 'WORKDIR /src\\n', 1)\n"
+    "rpath_flags = \"-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN' \"\n"
+    "ccache_flags = '-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache '\n"
+    "txt = txt.replace('-DSTRATA_ENABLE_CUDA=ON ', '-DSTRATA_ENABLE_CUDA=ON -DLING32_VENDORED_ZSTD=ON ' + rpath_flags + ccache_flags)\n"
+    "txt = txt.replace('-DSTRATA_VISION_CUDA=ON ', '-DSTRATA_VISION_CUDA=ON ' + rpath_flags + ccache_flags)\n"
+    "txt = txt.replace('RUN set -e; \\\\\\n    real=\"\"', 'RUN --mount=type=cache,id=strata-src-ccache,target=/root/.cache/ccache set -e; \\\\\\n    real=\"\"', 1)\n"
+    "old_ling_archs = 'ling_archs=\"\"; for a in $(echo \"$lingarch\" | tr \\';,\\' \\'  \\'); do a=${a%-real}; a=${a%-virtual}; ling_archs=\"$ling_archs --arch sm_$a\"; done;'\n"
+    "new_ling_archs = 'ling_archs=\"\"; last=$(echo \"$CUDA_ARCHITECTURES\" | tr \\';,\\' \\'  \\' | awk \\'{print $NF}\\'); for a in $(echo \"$CUDA_ARCHITECTURES\" | tr \\';,\\' \\'  \\'); do if [ \"$a\" -ge 75 ]; then ling_archs=\"$ling_archs --arch sm_$a\"; fi; done; ling_archs=\"$ling_archs --arch compute_$last\";'\n"
+    "txt = txt.replace(old_ling_archs, new_ling_archs, 1)\n"
+    "q4_block = '''\n"
+    "    if [ -f engine/src/q4lite/CMakeLists.txt ]; then \\\n"
+    '      q4_real=""; for a in $(echo "$CUDA_ARCHITECTURES" | tr \';,\' \'  \'); do q4_real="$q4_real;${a}-real"; done; q4_real=${q4_real#;}; \\\n'
+    "      q4_last=$(echo \"$CUDA_ARCHITECTURES\" | tr ';,' '  ' | awk '{print $NF}'); \\\n"
+    "      q4_sm60=OFF; for a in $(echo \"$CUDA_ARCHITECTURES\" | tr ';,' '  '); do if [ \"$a\" -lt 75 ]; then q4_sm60=ON; fi; done; \\\n"
+    "      /venv/bin/cmake -G Ninja -S engine -B build-q4geom -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON "
+    + "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN' "
+    + "-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DSTRATA_BUILD_TESTS=OFF \\\n"
+    "          -DSTRATA_GEOMETRY=q4_lite -DSTRATA_EXPERIMENTAL_SM60=$q4_sm60 -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON \\\n"
+    '          -DSTRATA_Q6K_EXPERTS=ON "-DCMAKE_CUDA_ARCHITECTURES=${q4_real};${q4_last}-virtual"; \\\n'
+    '      /venv/bin/cmake --build build-q4geom --target strata -j "$(nproc)"; \\\n'
+    "      /venv/bin/cmake -G Ninja -S engine/src/q4lite -B build-q4lite -DCMAKE_BUILD_TYPE=Release \\\n"
+    "          -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN' \\\n"
+    "          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \\\n"
+    '          "-DQ4LITE_CUDA_ARCH=${CUDA_ARCHITECTURES}" -DQ4LITE_VENDORED_ZSTD=ON -DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1; \\\n'
+    '      /venv/bin/cmake --build build-q4lite --target strata-q4-lite -j "$(nproc)"; \\\n'
+    "      mkdir -p /stage-q4 /shapes/q4_lite/engine; \\\n"
+    "      cp build-q4geom/strata /stage-q4/strata; \\\n"
+    "      cp build-q4lite/strata-q4-lite /stage-q4/strata-q4-lite; \\\n"
+    "      [ -f build-q4geom/libstrata_kq.so ] && cp build-q4geom/libstrata_kq.so /stage-q4/ || true; \\\n"
+    "      [ -f build-vision/bin/strata-vision ] && cp build-vision/bin/strata-vision /stage-q4/ || true; \\\n"
+    "      cp /stage/BUILD.json /stage-q4/BUILD.json; \\\n"
+    "      python3 tools/packaging/collect_libs.py --binary build-q4geom/strata --search /usr/local/cuda/lib64 --out /stage-q4 --also 'libcublasLt.so*'; \\\n"
+    "      python3 tools/packaging/collect_libs.py --binary build-q4lite/strata-q4-lite --search /usr/local/cuda/lib64 --out /stage-q4; \\\n"
+    '      for f in /stage-q4/strata* /stage-q4/*.so /stage-q4/*.so.*; do [ -f "$f" ] && [ ! -L "$f" ] && head -c4 "$f" | grep -q ELF && patchelf --set-rpath \'$ORIGIN\' "$f" 2>/dev/null || true; done; \\\n'
+    '      python3 tools/packaging/package_engine.py --src /stage-q4 --backend cuda --shape q4_lite --version "$ver" --out /shapes/q4_lite/engine $archs --arch "compute_$q4_last" \\\n'
+    '          --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" \\\n'
+    "          --include SYSTEM-LIBS.txt --include 'libstrata_kq*' --include strata-vision --include strata-q4-lite --include 'licenses/*'; \\\n"
+    "    fi; \\\n"
+    "'''\n"
+    "joined_boundary = '    fi\\nRUN set -e; \\\\\\n    mkdir -p /stage /engine /shapes;'\n"
+    "if joined_boundary in txt:\n"
+    "    txt = txt.replace(joined_boundary, '    fi; \\\\\\n    mkdir -p /stage /engine /shapes;', 1)\n"
+    "else:\n"
+    "    txt = txt.replace('RUN set -e; \\\\\\n    mkdir -p /stage /engine /shapes;', 'RUN --mount=type=cache,id=strata-src-ccache,target=/root/.cache/ccache set -e; \\\\\\n    mkdir -p /stage /engine /shapes;', 1)\n"
+    'rpath_sanitize = \'    for s in /stage /stage-hy4 /stage-inkling /stage-ling32 /stage-q4; do [ -d "$s" ] || continue; for f in "$s"/strata* "$s"/*.so "$s"/*.so.*; do [ -f "$f" ] && [ ! -L "$f" ] && head -c4 "$f" | grep -q ELF && patchelf --set-rpath \\\'$ORIGIN\\\' "$f" 2>/dev/null || true; done; done; \\\\\\n\'\n'
+    "anchor = '    for d in /engine/*/ /shapes/*/engine/*/; do \\\\'\n"
+    "if anchor in txt and 'build-q4lite' not in txt:\n"
+    "    txt = txt.replace(anchor, q4_block.lstrip('\\n') + rpath_sanitize + anchor, 1)\n"
+    "verify_done = '      python3 tools/packaging/binary_deps.py \"$d\"; \\\\\\n    done'\n"
+    "if verify_done in txt:\n"
+    "    txt = txt.replace(verify_done, verify_done + '; \\\\\\n    rm -rf /src/build /src/build-vision /src/build-q4geom /src/build-q4lite /stage /stage-*', 1)\n"
+    'txt += f\'\\nLABEL aiw.strata.method="source" aiw.strata.archs="{archs}"\\n\'\n'
+    "pathlib.Path('/src/Dockerfile.aiw-src').write_text(txt, encoding='utf-8')\n"
+    "PY\n"
+    "DOCKER_BUILDKIT=1 docker build -f /src/Dockerfile.aiw-src "
+    '--build-arg "CUDA_IMAGE=$cuda_img" '
+    '--build-arg "CUDA_ARCHITECTURES=$2" '
+    '--build-arg "STRATA_COMMIT=$commit" '
+    '--build-arg "STRATA_VERSION=$v" '
+    '--build-arg "BUILD_VISION=1" '
+    '--build-arg "BUILD_HY4=1" '
+    '--build-arg "BUILD_INKLING=1" '
+    '--build-arg "BUILD_LING32=1" '
+    '-t "$3" /src'
+)
+
+DEFAULT_SOURCE_ARCHS = "86"
+_ARCHS_RE = re.compile(r"^\d+(?:[;,]\d+)*$")
+
+
+def _check_archs(archs: str | None) -> str:
+    raw = (archs or "").strip() or DEFAULT_SOURCE_ARCHS
+    if not _ARCHS_RE.match(raw):
+        raise StrataError(f"Некорректный список CUDA arch: {raw!r} (пример: 86 или 86;89)")
+    return raw.replace(",", ";")
 
 
 def release_image(version: str) -> str:
@@ -115,39 +286,71 @@ NEWER_WITHOUT_IMAGE = "Strata {version} вышла без готового об�
 _PUBLISHED_TAG = re.compile(r"^(\d+(?:\.\d+)+)-(.+)$")
 
 
-async def published_versions(client: httpx.AsyncClient, flavor: str) -> list[str]:
+async def published_versions(
+    client: httpx.AsyncClient, flavor: str, *, check_version: str | None = None
+) -> list[str]:
     """Versions with a ready image for ``flavor`` in ghcr, oldest first.
 
-    A GitHub release is not an image: 0.2.4-0.2.6 came out with no image
-    while the newest tag was 0.2.3, and the panel pulled 0.2.6-cuda13 —
-    "manifest unknown" (live, 2026-10-26).
+    A GitHub release is not an image: 0.2.4-0.2.6 and 0.2.25-0.2.26 came out
+    with no GHCR image. When ``check_version`` is given and absent from the tag
+    listing, a direct manifest HEAD check ensures newly pushed GHCR images are
+    always pulled instead of rebuilt.
     """
     repo = IMAGE_SOURCE.removeprefix("ghcr.io/")
     t = await client.get("https://ghcr.io/token", params={"scope": f"repository:{repo}:pull"})
     t.raise_for_status()
-    r = await client.get(
-        f"https://ghcr.io/v2/{repo}/tags/list",
-        params={"n": 1000},
-        headers={"Authorization": f"Bearer {t.json()['token']}"},
-    )
-    r.raise_for_status()
-    found = []
-    for tag in r.json().get("tags") or []:
-        m = _PUBLISHED_TAG.match(tag)
-        if m and m.group(2) == flavor:
-            found.append(m.group(1))
+    auth = {"Authorization": f"Bearer {t.json()['token']}"}
+    found: set[str] = set()
+    next_url: str | None = f"https://ghcr.io/v2/{repo}/tags/list?n=1000"
+    for _ in range(5):
+        if not next_url:
+            break
+        r = await client.get(next_url, headers=auth)
+        r.raise_for_status()
+        for tag in r.json().get("tags") or []:
+            m = _PUBLISHED_TAG.match(tag)
+            if m and m.group(2) == flavor:
+                found.add(m.group(1))
+        link = (r.headers.get("link") or "").strip() if hasattr(r, "headers") else ""
+        m_link = re.search(r'<([^>]+)>\s*;\s*rel="?next"?', link)
+        if m_link:
+            href = m_link.group(1)
+            next_url = href if href.startswith("http") else f"https://ghcr.io{href}"
+        else:
+            next_url = None
+    if check_version and check_version not in found:
+        try:
+            head = await client.head(
+                f"https://ghcr.io/v2/{repo}/manifests/{check_version}-{flavor}",
+                headers={
+                    **auth,
+                    "Accept": (
+                        "application/vnd.oci.image.index.v1+json, "
+                        "application/vnd.docker.distribution.manifest.v2+json, "
+                        "application/vnd.oci.image.manifest.v1+json"
+                    ),
+                },
+            )
+            if head.status_code == 200:
+                found.add(check_version)
+        except Exception:  # noqa: BLE001 — best-effort direct manifest probe
+            pass
     return sorted(found, key=version_tuple)
 
 
 def has_engine_package(asset_names: list[str], flavor: str) -> bool:
-    """Does the release carry the Linux engine package an image of ``flavor`` is built from?
+    """Does the release carry a signed feed or Linux engine package for ``flavor``?
 
-    Strata's own docker/publish.sh builds the published images from these
-    packages; when a release has the package but no image yet, the same script
-    builds it here (no CUDA compile: minutes, not an hour).
+    Since v0.2.26, releases may ship a signed ``strata-feed.json`` +
+    ``strata-feed.json.sig`` referencing verified engine packages (e.g. engine
+    from 0.2.25 + new shape engine ``strata-q4-lite`` in 0.2.26) without
+    re-uploading ``strata-engine-*.tar.gz`` on the same release tag.
     """
     if not flavor.startswith("cuda"):
         return False  # only the CUDA flavors map onto the setting today
+    names = set(asset_names)
+    if "strata-feed.json" in names and "strata-feed.json.sig" in names:
+        return True
     pattern = re.compile(rf"^strata-engine-[\d.]+-linux-x86_64-cuda-{re.escape(flavor)}\.tar\.gz$")
     return any(pattern.match(name) for name in asset_names)
 
@@ -179,8 +382,9 @@ LABEL_TARGET_IMAGE = "aiw.strata.target_image"
 # the image waits, and "Обновить" later switches to it without compiling).
 LABEL_THEN = "aiw.strata.then"
 LABEL_VARIANT = "aiw.strata.variant"
-# builder: pull (the release's published image) | build (from its engine package)
+# builder: pull (published GHCR image) | build (signed feed package) | source (CUDA source compile)
 LABEL_METHOD = "aiw.strata.method"
+LABEL_ARCHS = "aiw.strata.archs"
 
 _RELEASE_KEY = "strata:latest_release"
 _RELEASE_TTL_S = 6 * 3600
@@ -198,15 +402,21 @@ ENTRYPOINT_SCRIPT = r"""# The backend (uid/gid 10001, appuser) writes aiw.env, a
 # owner-only and refuses to start otherwise ("runtime directory must be
 # owner-only (mode 0700)" - live, on the first restart after 0.2.1).
 gid="${STRATA_SHARED_GID:-10001}"
-mkdir -p /data/Strata-data /data/install
+mkdir -p /data/Strata-data /data/install /data/slot-cache
 chgrp "$gid" /data /data/aiw*.env /data/aiw-runtime.json /data/config /data/config/strata-*.json 2>/dev/null
 chmod g+rw /data/aiw*.env /data/aiw-runtime.json /data/config/strata-*.json 2>/dev/null
 chmod g+rwxs /data /data/config 2>/dev/null
-for d in /data/install /data/Strata-data; do
+for d in /data/install /data/Strata-data /data/slot-cache; do
   chgrp -R "$gid" "$d" 2>/dev/null
   chmod -R g+rwX "$d" 2>/dev/null
   find "$d" -type d -exec chmod g+s {} + 2>/dev/null
 done
+if [ -d /mnt/scratch-nvme/strata ]; then
+  mkdir -p /mnt/scratch-nvme/strata/Strata-data 2>/dev/null
+  chgrp -R "$gid" /mnt/scratch-nvme/strata 2>/dev/null
+  chmod -R g+rwX /mnt/scratch-nvme/strata 2>/dev/null
+  find /mnt/scratch-nvme/strata -type d -exec chmod g+s {} + 2>/dev/null
+fi
 chmod -R go-rwx /data/state /data/home /data/config/strata 2>/dev/null
 umask 002
 # The server reads /data/aiw.env; a side download (strata_lifecycle's
@@ -232,17 +442,33 @@ MODEL="${MODEL:-IQ2_XS}"
 case "$FAMILY" in qwen) prefix="" ;; ornith) prefix="ornith-1.5-35b-a3b-" ;; *) prefix="${FAMILY}-" ;; esac
 tag="${prefix}$(printf '%s' "$MODEL" | tr 'A-Z' 'a-z')"
 cfg="/data/install/strata-$tag.json"
+data_dir="${DATA_DIR:-}"
+if [ -z "$data_dir" ] && [ -f "$cfg" ] && grep -q '/mnt/scratch-nvme/strata/Strata-data' "$cfg" 2>/dev/null; then
+  data_dir=/mnt/scratch-nvme/strata/Strata-data
+fi
+data_dir="${data_dir:-/data/Strata-data}"
+mkdir -p "$data_dir" 2>/dev/null || true
 case "$(printf '%s' "${VISION:-yes}" | tr 'A-Z' 'a-z')" in no|off|false|0) vis=no ;; *) vis=yes ;; esac
 # setup.py the way `strata launch` runs it (strata_cli/launch/runner.py:
 # ensure_model, setup_args), so the launch after it finds the model
 # "already installed with these choices" and serves it as it is.
 set -- --yes --no-start --family "$FAMILY" --model "$MODEL"
 [ -n "${CONTEXT:-}" ] && set -- "$@" --context "$CONTEXT"
-set -- "$@" --vision "$vis" --kv "${KV:-int8}"
+set -- "$@" --vision "$vis"
+case "$FAMILY" in ling-3.2-air) ;; *) set -- "$@" --kv "${KV:-int8}" ;; esac
 case "$FAMILY" in qwen|coder) set -- "$@" --experimental-speed-projection off ;; esac
-set -- "$@" --data-dir /data/Strata-data
-[ -n "${LOW_RAM:-}" ] && [ "$LOW_RAM" != auto ] && set -- "$@" --low-ram "$LOW_RAM"
-[ -n "${RESIDENT_BUDGET_GIB:-}" ] && set -- "$@" --resident-budget-gib "$RESIDENT_BUDGET_GIB"
+if [ "$FAMILY" = "qwen4-35b-a3b" ]; then
+  [ "${QWEN4_LOOP:-off}" = "on" ] && set -- "$@" --loop on
+  [ "${QWEN4_MTP_MODE:-auto}" = "off" ] && set -- "$@" --mtp off
+fi
+set -- "$@" --data-dir "$data_dir"
+case "$FAMILY" in
+  hy4-flash|inkling-2-mini|ling-3.2-air|qwen4-35b-a3b) ;;
+  *)
+    [ -n "${LOW_RAM:-}" ] && [ "$LOW_RAM" != auto ] && set -- "$@" --low-ram "$LOW_RAM"
+    [ -n "${RESIDENT_BUDGET_GIB:-}" ] && set -- "$@" --resident-budget-gib "$RESIDENT_BUDGET_GIB"
+    ;;
+esac
 setup_pass() {
   ( cd /opt/strata/terminal && env -u PYTHONHOME -u VIRTUAL_ENV STRATA_CONTROL_INSTALL=1 \
       STRATA_INSTALL_DIR=/data/install STRATA_NEED_ENGINE=1 PYTHONNOUSERSITE=1 \
@@ -284,11 +510,14 @@ for cfg in (pathlib.Path(sys.argv[1]), pathlib.Path("/data/state/strata/launch/d
             for flag, v in flags.items():
                 while flag in argv:
                     i = argv.index(flag)
-                    del argv[i:i + 2]
+                    has_val = i + 1 < len(argv) and not str(argv[i + 1]).startswith("--")
+                    del argv[i:i + (2 if has_val else 1)]
                 # Managed values belong in args only: launch merges user_args
                 # back into args, so storing a value in both duplicates the flag.
-                if v is not None and field == "args":
-                    argv += [flag, v]
+                if v is True and field == "args":
+                    argv.append(flag)
+                elif v not in (None, False) and field == "args":
+                    argv += [flag, str(v)]
             # The launch state keeps old options in user_args and merges them
             # back into args. Clean both or a removed flag returns on next start.
             if field == "user_args" and not argv:
@@ -298,14 +527,31 @@ for cfg in (pathlib.Path(sys.argv[1]), pathlib.Path("/data/state/strata/launch/d
         cfg.write_text(json.dumps(c, indent=1))
         print(f"[aiw] runtime settings applied to {cfg.name}: {sorted(keys) + sorted(flags)}")
 PY
-unset LOW_RAM RESIDENT_BUDGET_GIB REINSTALL HOST INSTALL_ONLY AIW_ENV_FILE
+unset LOW_RAM RESIDENT_BUDGET_GIB REINSTALL HOST INSTALL_ONLY AIW_ENV_FILE QWEN4_LOOP QWEN4_MTP_MODE DATA_DIR
 # The 0.2 serve layer auto-adds Flash-Next conversation-cache flags when its
 # binary probe finds their names. Shape engines reject those flags; Hy4 also
 # accepts only one request, so its config must not grow cache slots via parallel.
 case "$FAMILY" in
-  hy4-flash|inkling-2-mini) export STRATA_NO_AUTO_CONVERSATION_CACHE=1 ;;
+  hy4-flash|inkling-2-mini|ling-3.2-air) export STRATA_NO_AUTO_CONVERSATION_CACHE=1 ;;
+  qwen4-35b-a3b)
+    case "$MODEL" in
+      Compact|Balanced|Ultra) export STRATA_NO_AUTO_CONVERSATION_CACHE=1 ;;
+      *) unset STRATA_NO_AUTO_CONVERSATION_CACHE ;;
+    esac
+    ;;
   *) unset STRATA_NO_AUTO_CONVERSATION_CACHE ;;
 esac
+# Linux 7.0+ MGLRU cgroup v2 memory.stat counters can fail Strata's sum check,
+# making the C++ memory guard fall back to host /proc/meminfo and risk OOM.
+cg_limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+case "$cg_limit" in
+  max|""|*[!0-9]*) unset STRATA_MEMORY_LIMIT_MIB ;;
+  *) export STRATA_MEMORY_LIMIT_MIB=$((cg_limit / 1048576)) ;;
+esac
+if [ "$data_dir" != "/data/Strata-data" ]; then
+  sed "s|--data-dir /data/Strata-data|--data-dir $data_dir|g" /opt/strata/entrypoint.sh > /tmp/aiw-entrypoint.sh
+  exec /bin/sh /tmp/aiw-entrypoint.sh run
+fi
 exec /opt/strata/entrypoint.sh run
 """
 
@@ -444,7 +690,7 @@ async def latest_release(*, force: bool = False) -> dict:
                 "checked_at": int(time.time()),
             }
             flavor = settings.strata_image_flavor
-            published = await published_versions(client, flavor)
+            published = await published_versions(client, flavor, check_version=out["version"])
             assets = [a.get("name") or "" for a in rel.get("assets") or []]
             image_version, method = install_plan(
                 out["version"], published, buildable=has_engine_package(assets, flavor)
@@ -512,7 +758,18 @@ async def server_version(container: dict | None = None) -> dict | None:
     if not commit and ":" in image:
         tag = image.rsplit(":", 1)[1]  # ai-workspace/strata:a0116b2 (built), :0.2.1 (pulled)
         commit = tag if tag != version else None
-    return {"version": version, "commit": commit, "image": image, "image_id": image_id}
+    build_method = labels.get(LABEL_METHOD) or (
+        "source" if labels.get("com.strata.build") == "from-source" else None
+    )
+    archs = labels.get(LABEL_ARCHS)
+    return {
+        "version": version,
+        "commit": commit,
+        "image": image,
+        "image_id": image_id,
+        "build_method": build_method,
+        "archs": archs,
+    }
 
 
 async def update_info() -> dict:
@@ -550,6 +807,8 @@ async def update_info() -> dict:
         "latest": latest,
         "update_available": available,
         "update_blocked": blocked,
+        "source_build_available": bool(latest.get("version")),
+        "default_archs": DEFAULT_SOURCE_ARCHS,
         "job": job,
     }
 
@@ -576,27 +835,36 @@ async def _ensure_builder_image() -> None:
         )
 
 
-def target_image(version: str) -> str:
-    return f"{IMAGE_REPO}:{version}"
+def target_image(version: str, *, source: bool = False) -> str:
+    return f"{IMAGE_REPO}:{version}-src" if source else f"{IMAGE_REPO}:{version}"
 
 
-async def start_build(*, version: str, commit: str, then: str, method: str = "pull") -> dict:
+async def start_build(
+    *,
+    version: str,
+    commit: str,
+    then: str,
+    method: str = "pull",
+    archs: str | None = None,
+) -> dict:
     """Get Strata ``version``'s image in the background; ``then``: apply | create | prepare.
 
-    ``method``: "pull" the published image, or "build" it from the release's
-    engine package with Strata's own docker/publish.sh (the image they would
-    publish: the package is checked against the signed feed first).
+    ``method``:
+      - ``"pull"``: pull the published GHCR image
+      - ``"build"``: assemble from verified signed feed packages (minutes, no CUDA compile)
+      - ``"source"``: compile all C++/CUDA engines from GitHub source (Dockerfile.src + q4_lite)
     """
     if not release_supported(version):
         raise StrataError(TOO_OLD.format(min=MIN_VERSION, version=version))
+    cuda_archs = _check_archs(archs) if method == "source" else None
     current = await _by_role("builder")
     if current and current.get("State") == "running":
         raise StrataError("Образ Strata уже готовится")
     if current:
         await _remove(current["Id"])
     _clear_job_error()
-    image = target_image(version)
-    if await _image(image):
+    image = target_image(version, source=(method == "source"))
+    if method != "source" and await _image(image):
         # Fetched before (prepared ahead, or an earlier attempt whose apply
         # failed): go straight to the next step.
         if then != "prepare":
@@ -607,7 +875,18 @@ async def start_build(*, version: str, commit: str, then: str, method: str = "pu
         project = _project_name(await _self())
     except StrataError:
         project = "infra"
-    if method == "build":
+    if method == "source":
+        source = f"v{version}"
+        cmd = [
+            "sh",
+            "-c",
+            BUILD_FROM_SOURCE,
+            source,
+            settings.strata_image_flavor,
+            cuda_archs or DEFAULT_SOURCE_ARCHS,
+            image,
+        ]
+    elif method == "build":
         source = f"v{version}"
         cmd = ["sh", "-c", BUILD_FROM_RELEASE, source, settings.strata_image_flavor, image]
     else:
@@ -617,21 +896,32 @@ async def start_build(*, version: str, commit: str, then: str, method: str = "pu
         script = 'docker pull "$0" && docker tag "$0" "$1" && docker rmi "$0" >/dev/null'
         cmd = ["sh", "-c", script, source, image]
     docker_host = os.environ.get("DOCKER_HOST", "").strip()
+    labels = {
+        LABEL_ROLE: "builder",
+        LABEL_VERSION: version,
+        LABEL_COMMIT: commit,
+        LABEL_TARGET_IMAGE: image,
+        LABEL_THEN: then,
+        LABEL_METHOD: method,
+    }
+    if cuda_archs:
+        labels[LABEL_ARCHS] = cuda_archs
     body = {
         "Image": BUILDER_IMAGE,
         "Cmd": cmd,
-        "Labels": {
-            LABEL_ROLE: "builder",
-            LABEL_VERSION: version,
-            LABEL_COMMIT: commit,
-            LABEL_TARGET_IMAGE: image,
-            LABEL_THEN: then,
-            LABEL_METHOD: method,
-        },
+        "Labels": labels,
         **(
             {
                 "Env": [f"DOCKER_HOST={docker_host}"],
-                "HostConfig": {"NetworkMode": f"{project}_docker_control"},
+                # Attach both project_app (internet + DNS for apk/git/feed) and
+                # project_docker_control (access to docker-socket-proxy:2375).
+                "HostConfig": {"NetworkMode": f"{project}_app"},
+                "NetworkingConfig": {
+                    "EndpointsConfig": {
+                        f"{project}_app": {},
+                        f"{project}_docker_control": {},
+                    }
+                },
             }
             if docker_host.startswith(("tcp://", "http://"))
             else {"HostConfig": {"Binds": ["/var/run/docker.sock:/var/run/docker.sock"]}}
@@ -684,7 +974,7 @@ async def job_status() -> dict | None:
     if stage == "built" and error:
         stage = "apply_failed"
     try:
-        logs = await strata_manager.log_tail(30 if stage != "building" else 12, c["Id"])
+        logs = await strata_manager.log_tail(100 if stage != "building" else 16, c["Id"])
     except Exception:  # noqa: BLE001
         logs = []
     return {
@@ -710,6 +1000,7 @@ async def advance_job() -> dict | None:
         builder = await _by_role("builder")
         if builder:
             await _remove(builder["Id"])
+        await prune_build_artifacts(prune_regular_cache=True)
         logger.info("strata_image_prepared", image=job["image"])
         return None
     try:
@@ -747,6 +1038,7 @@ async def dismiss_job() -> None:
     if c:
         await _remove(c["Id"])
     _clear_job_error()
+    await prune_build_artifacts(prune_regular_cache=True)
 
 
 async def refresh_catalog(*, only_if_image_changed: bool = False) -> None:
@@ -770,30 +1062,146 @@ async def refresh_catalog(*, only_if_image_changed: bool = False) -> None:
         logger.warning("strata_catalog_automatic_refresh_failed", error=str(exc)[:500])
 
 
-async def _prune_old_images(keep_image: str) -> list[str]:
-    """Remove older ``ai-workspace/strata:<tag>`` images after a successful upgrade.
+async def prune_build_artifacts(*, prune_regular_cache: bool = True) -> dict:
+    """Best-effort cleanup of dangling images, BuildKit stage cache, and exited probes.
 
-    Keeps ``keep_image`` and ``ai-workspace/strata:current``. Best-effort: never
-    raises so a cleanup failure cannot turn a working upgrade into an error.
+    Safe by construction:
+      - Only prunes ``dangling=true`` images (never ``all=true`` / stopped services).
+      - Prunes ``source.local`` and ``regular`` BuildKit records after a build while
+        keeping ``exec.cachemount`` (ccache mounts) warm up to 168h.
+      - Only removes exited one-shot Strata/Maya probe containers by explicit label
+        (never touches stopped stack containers like vllm/llama.cpp/strata/maya).
     """
-    keep_tags = {keep_image, f"{IMAGE_REPO}:{CURRENT_TAG}"}
+    images_reclaimed = 0
+    cache_reclaimed = 0
+    removed_probes = 0
+    try:
+        r = await _post(
+            "/images/prune",
+            filters=json.dumps({"dangling": ["true"]}),
+            timeout=120.0,
+        )
+        if r.status_code == 200:
+            images_reclaimed += int((r.json() or {}).get("SpaceReclaimed") or 0)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("strata_dangling_images_prune_failed", error=str(exc)[:200])
+
+    cache_filters: list[dict] = []
+    if prune_regular_cache:
+        cache_filters.append({"type": ["source.local"]})
+        cache_filters.append({"type": ["regular"]})
+    cache_filters.append({"until": ["168h"]})
+    for flt in cache_filters:
+        try:
+            r = await _post("/build/prune", filters=json.dumps(flt), timeout=120.0)
+            if r.status_code == 200:
+                cache_reclaimed += int((r.json() or {}).get("SpaceReclaimed") or 0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("strata_build_cache_prune_failed", filter=flt, error=str(exc)[:200])
+
+    for role in ("catalog", "maya-catalog-probe"):
+        try:
+            r = await _get(
+                "/containers/json",
+                all="true",
+                filters=json.dumps({"label": [f"{LABEL_ROLE}={role}"]}),
+            )
+            if r.status_code == 200:
+                for c in r.json() or []:
+                    if c.get("State") != "running" and c.get("Id"):
+                        await _remove(c["Id"])
+                        removed_probes += 1
+        except Exception:  # noqa: BLE001
+            pass
+
+    if images_reclaimed or cache_reclaimed or removed_probes:
+        logger.info(
+            "strata_build_garbage_pruned",
+            images_reclaimed_mb=round(images_reclaimed / (1024 * 1024), 1),
+            cache_reclaimed_mb=round(cache_reclaimed / (1024 * 1024), 1),
+            removed_probes=removed_probes,
+        )
+    return {
+        "images_reclaimed_bytes": images_reclaimed,
+        "cache_reclaimed_bytes": cache_reclaimed,
+        "removed_probes": removed_probes,
+    }
+
+
+async def prune_repo_images(
+    repo: str,
+    *,
+    keep_image: str | None = None,
+    active_container: dict | None = None,
+    version_label: str = LABEL_VERSION,
+) -> list[str]:
+    """Remove older ``<repo>:<tag>`` images while protecting the active image & :current.
+
+    When ``keep_image`` is None (startup sweep), preserves both ``:current`` and the
+    active version tag on the active image ID so older releases are cleaned safely.
+    """
+    keep_tags = {f"{repo}:{CURRENT_TAG}"}
+    if keep_image:
+        keep_tags.add(keep_image)
+    keep_ids: set[str] = set()
     removed: list[str] = []
     try:
-        r = await _get("/images/json", filters=json.dumps({"reference": [IMAGE_REPO]}))
+        for ref in list(keep_tags):
+            info = await _image(ref)
+            if info and info.get("Id"):
+                keep_ids.add(info["Id"])
+                if not keep_image:
+                    labels = (info.get("Config") or {}).get("Labels") or {}
+                    ver = labels.get(version_label) or labels.get(OCI_VERSION_LABEL)
+                    if ver:
+                        keep_tags.add(f"{repo}:{ver}")
+                        keep_tags.add(f"{repo}:{ver}-src")
+        if active_container:
+            if active_container.get("ImageID"):
+                keep_ids.add(active_container["ImageID"])
+            c_img = active_container.get("Image") or ""
+            if c_img.startswith(f"{repo}:"):
+                keep_tags.add(c_img)
+            c_labels = active_container.get("Labels") or {}
+            ver = c_labels.get(version_label) or c_labels.get(OCI_VERSION_LABEL)
+            if ver:
+                keep_tags.add(f"{repo}:{ver}")
+                keep_tags.add(f"{repo}:{ver}-src")
+
+        r = await _get("/images/json", filters=json.dumps({"reference": [repo]}))
         if r.status_code != 200:
             return removed
         for img in r.json() or []:
-            for tag in img.get("RepoTags") or []:
-                if not tag or tag in keep_tags or not tag.startswith(f"{IMAGE_REPO}:"):
+            img_id = img.get("Id") or ""
+            tags = [t for t in (img.get("RepoTags") or []) if t and t.startswith(f"{repo}:")]
+            if not keep_image and img_id in keep_ids:
+                # Startup sweep: keep all version tags currently pointing to the active image ID.
+                continue
+            for tag in tags:
+                if tag in keep_tags:
                     continue
                 dr = await _delete(f"/images/{tag}")
                 if dr.status_code in (200, 204):
                     removed.append(tag)
+            if img_id and img_id not in keep_ids and not any(t in keep_tags for t in tags):
+                dr = await _delete(f"/images/{img_id}")
+                if dr.status_code in (200, 204) and not tags:
+                    removed.append(img_id[:19])
         if removed:
-            logger.info("strata_old_images_pruned", removed=removed, kept=keep_image)
+            logger.info(
+                "repo_old_images_pruned", repo=repo, removed=removed, kept=sorted(keep_tags)
+            )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("strata_old_images_prune_failed", error=str(exc)[:300])
+        logger.warning("repo_old_images_prune_failed", repo=repo, error=str(exc)[:300])
     return removed
+
+
+async def _prune_old_images(keep_image: str | None = None) -> list[str]:
+    """Remove older ``ai-workspace/strata:<tag>`` images after a successful upgrade."""
+    container = await strata_manager._find_container()
+    return await prune_repo_images(
+        IMAGE_REPO, keep_image=keep_image, active_container=container, version_label=LABEL_VERSION
+    )
 
 
 async def _finish(image: str, then: str) -> None:
@@ -819,6 +1227,7 @@ async def _finish(image: str, then: str) -> None:
         await _remove(builder["Id"])
     _clear_job_error()
     await _prune_old_images(image)
+    await prune_build_artifacts(prune_regular_cache=True)
     logger.info("strata_image_applied", image=image, then=then)
     await refresh_catalog()
 
@@ -850,28 +1259,60 @@ def watch() -> None:
 
 
 async def resume() -> None:
-    """At startup: a build started before the restart is watched again."""
+    """At startup: watch an unfinished build, or sweep leftover old images/cache."""
     try:
         if await _by_role("builder"):
             watch()
+        else:
+            await _prune_old_images()
+            await prune_build_artifacts(prune_regular_cache=False)
     except Exception as exc:  # noqa: BLE001
         logger.warning("strata_build_resume_failed", error=str(exc)[:200])
 
 
-async def start_update() -> dict:
-    """Build the newest release and put the server on it."""
+async def start_update(
+    *,
+    from_source: bool = False,
+    prefer_prebuilt: bool = False,
+    archs: str | None = None,
+) -> dict:
+    """Build or pull the newest release and put the server on it."""
     latest = await latest_release(force=True)
     if latest.get("error"):
         raise StrataError(latest["error"])
     container = await strata_manager._find_container()
     if container is None:
         raise StrataError(strata_manager.NOT_INSTALLED)
+    if from_source:
+        target = latest.get("version")
+        if not target:
+            raise StrataError("Не удалось определить последнюю версию Strata в GitHub")
+        return await start_build(
+            version=target,
+            commit=latest.get("commit") or "",
+            then="apply",
+            method="source",
+            archs=archs,
+        )
+    current = await server_version(container)
+    if prefer_prebuilt:
+        pub = latest.get("published_version")
+        if not pub:
+            raise StrataError(
+                NO_IMAGE_YET.format(version=latest["version"], flavor=latest.get("flavor") or "")
+            )
+        if current and version_tuple(current.get("version")) >= version_tuple(pub):
+            raise StrataError(
+                f"Последний готовый образ в GHCR ({pub}) уже установлен; "
+                f"для {latest.get('version')} готового образа в GHCR пока нет"
+            )
+        commit = latest.get("image_commit") or "" if pub == latest.get("image_version") else ""
+        return await start_build(version=pub, commit=commit, then="apply", method="pull")
     target = latest.get("image_version")
     if not target:
         raise StrataError(
             NO_IMAGE_YET.format(version=latest["version"], flavor=latest.get("flavor") or "")
         )
-    current = await server_version(container)
     if current and version_tuple(current.get("version")) >= version_tuple(target):
         if version_tuple(target) < version_tuple(latest["version"]):
             raise StrataError(
@@ -886,18 +1327,30 @@ async def start_update() -> dict:
     )
 
 
-async def install_server() -> dict:
-    """From scratch: the image (build the newest release if there is none) and the container."""
+async def install_server(*, from_source: bool = False, archs: str | None = None) -> dict:
+    """From scratch: the image (pulled, feed-assembled, or source-compiled) and its container."""
     if await strata_manager._find_container():
         raise StrataError("Strata уже установлена")
-    existing = await _image(f"{IMAGE_REPO}:{CURRENT_TAG}")
-    if existing:
-        await create_server(f"{IMAGE_REPO}:{CURRENT_TAG}")
-        await refresh_catalog()
-        return {"built": True}
+    if not from_source:
+        existing = await _image(f"{IMAGE_REPO}:{CURRENT_TAG}")
+        if existing:
+            await create_server(f"{IMAGE_REPO}:{CURRENT_TAG}")
+            await refresh_catalog()
+            return {"built": True}
     latest = await latest_release(force=True)
     if latest.get("error"):
         raise StrataError(latest["error"])
+    if from_source:
+        target = latest.get("version")
+        if not target:
+            raise StrataError("Не удалось определить последнюю версию Strata в GitHub")
+        return await start_build(
+            version=target,
+            commit=latest.get("commit") or "",
+            then="create",
+            method="source",
+            archs=archs,
+        )
     target = latest.get("image_version")
     if not target:
         raise StrataError(
@@ -923,6 +1376,35 @@ def _memory(host: dict, memory: int) -> dict:
     return out
 
 
+def _extra_bind_from_self(me: dict | None = None) -> str | None:
+    """Return host:container bind spec for /mnt/scratch-nvme when mounted on backend."""
+    target = "/mnt/scratch-nvme"
+    for m in (me or {}).get("Mounts") or []:
+        if m.get("Destination") == target and m.get("Source"):
+            return f"{m['Source']}:{target}"
+    if os.path.isdir(target):
+        return f"{target}:{target}"
+    return None
+
+
+def _ensure_extra_bind(host: dict, extra_bind: str | None) -> dict:
+    if not extra_bind:
+        return host
+    target = extra_bind.split(":", 1)[1]
+    has_mount = any(
+        (m.get("Target") == target) for m in (host.get("Mounts") or []) if isinstance(m, dict)
+    )
+    binds = list(host.get("Binds") or [])
+    has_bind = any(
+        isinstance(b, str) and len(b.split(":")) >= 2 and b.split(":")[1] == target for b in binds
+    )
+    if has_mount or has_bind:
+        return host
+    out = dict(host)
+    out["Binds"] = [*binds, extra_bind]
+    return out
+
+
 async def _spec_from(info: dict, *, image: str, memory: int) -> dict:
     cfg = info.get("Config") or {}
     old_image = await _image(info.get("Image") or "") or {}
@@ -943,6 +1425,11 @@ async def _spec_from(info: dict, *, image: str, memory: int) -> dict:
     }
     env = _user_env(cfg.get("Env") or [], (old_image.get("Config") or {}).get("Env") or [])
     host = _memory(info.get("HostConfig") or {}, memory)
+    try:
+        extra_bind = _extra_bind_from_self(await _self())
+    except StrataError:
+        extra_bind = _extra_bind_from_self(None)
+    host = _ensure_extra_bind(host, extra_bind)
     host["ShmSize"] = max(int(host.get("ShmSize") or 0), SHM_BYTES)
     return {
         "Image": image,
@@ -1046,8 +1533,9 @@ async def create_server(image: str) -> None:
         "PORT=8080",
         f"API_KEY={key}",
     ]
+    extra_bind = _extra_bind_from_self(me)
     host = {
-        "Binds": [f"{volume}:/data"],
+        "Binds": [f"{volume}:/data", *([extra_bind] if extra_bind else [])],
         "Runtime": "nvidia",
         "Ulimits": [{"Name": "memlock", "Soft": -1, "Hard": -1}],
         "ShmSize": SHM_BYTES,
@@ -1131,6 +1619,21 @@ async def run_installer(vid: str, env_file: str) -> None:
     hc = info.get("HostConfig") or {}
     nets = list(((info.get("NetworkSettings") or {}).get("Networks") or {}).keys())
     name = info["Name"].lstrip("/").rsplit("-", 1)[0] + "-installer"
+    try:
+        extra_bind = _extra_bind_from_self(await _self())
+    except StrataError:
+        extra_bind = _extra_bind_from_self(None)
+    installer_host = _ensure_extra_bind(
+        {
+            "Binds": hc.get("Binds"),
+            "Mounts": hc.get("Mounts"),
+            # setup reads the card (nvidia-smi) to size the run config.
+            "Runtime": hc.get("Runtime"),
+            "DeviceRequests": hc.get("DeviceRequests"),
+            "NetworkMode": nets[0] if nets else "bridge",
+        },
+        extra_bind,
+    )
     spec = {
         "Image": cfg.get("Image"),
         "Env": [
@@ -1144,14 +1647,7 @@ async def run_installer(vid: str, env_file: str) -> None:
         "Labels": {LABEL_ROLE: "installer", LABEL_VARIANT: vid},
         "Entrypoint": SERVER_ENTRYPOINT,
         "Cmd": [ENTRYPOINT_SCRIPT],
-        "HostConfig": {
-            "Binds": hc.get("Binds"),
-            "Mounts": hc.get("Mounts"),
-            # setup reads the card (nvidia-smi) to size the run config.
-            "Runtime": hc.get("Runtime"),
-            "DeviceRequests": hc.get("DeviceRequests"),
-            "NetworkMode": nets[0] if nets else "bridge",
-        },
+        "HostConfig": installer_host,
     }
     created = _ok(
         await _post("/containers/create", json_body=spec, name=name), "create installer"
@@ -1254,6 +1750,7 @@ async def uninstall(*, wipe_models: bool) -> dict:
         d = await _delete(f"/images/{img['Id']}", force="true")
         if d.status_code == 200:
             removed_images += img.get("RepoTags") or [img["Id"][:19]]
+    await prune_build_artifacts(prune_regular_cache=True)
     freed = 0.0
     if wipe_models:
         root = strata_manager.data_dir()
@@ -1272,6 +1769,13 @@ async def uninstall(*, wipe_models: bool) -> dict:
                 raise StrataError(f"Нет прав на удаление {path}") from exc
         for name in _DATA_FILES:
             (root / name).unlink(missing_ok=True)
+        extra_strata = strata_manager.extra_strata_data_dir()
+        if extra_strata.is_dir():
+            freed += strata_manager._dir_size_gb(extra_strata) or 0.0
+            try:
+                shutil.rmtree(extra_strata)
+            except OSError:
+                pass
     try:
         strata_manager.set_switch_revision(None)
         strata_manager.set_switch_tasks({})

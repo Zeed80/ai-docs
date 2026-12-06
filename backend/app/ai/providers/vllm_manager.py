@@ -104,51 +104,76 @@ def _detect_format(filename: str) -> str:
     return "unknown"
 
 
+def _extra_vllm_dir() -> Path:
+    from app.ai.storage_disks import extra_mount_root
+
+    return extra_mount_root() / "vllm"
+
+
+def _extra_llamacpp_dir() -> Path:
+    from app.ai.storage_disks import extra_mount_root
+
+    return extra_mount_root() / "llamacpp"
+
+
 def list_local_models() -> list[dict]:
     """List models available for vLLM: native vLLM models + shared GGUF from llama.cpp."""
+    from app.ai.storage_disks import is_extra_disk_mounted
+
     _VLLM_MODELS_DIR.mkdir(parents=True, exist_ok=True)
     cfg = load_vllm_config()
     active = cfg.get("model", "")
     models = []
+    extra_mounted = is_extra_disk_mounted(_VLLM_MODELS_DIR)
 
     # Native vLLM models (Safetensors / AWQ / GPTQ directories)
-    for entry in sorted(_VLLM_MODELS_DIR.iterdir()):
-        if entry.is_dir():
-            total = sum(f.stat().st_size for f in entry.rglob("*") if f.is_file())
-            formats: set[str] = set()
-            for f in entry.rglob("*.safetensors"):
-                formats.add(_detect_format(f.name))
-            fmt = next(iter(formats), "safetensors")
-            models.append(
-                {
-                    "name": entry.name,
-                    "path": str(entry),
-                    "size_bytes": total,
-                    "size_human": _human_size(total),
-                    "format": fmt,
-                    "source": "vllm",
-                    "active": str(entry) == active or entry.name in active,
-                }
-            )
+    vllm_roots: list[tuple[Path, str]] = [(_VLLM_MODELS_DIR, "primary")]
+    if extra_mounted and _extra_vllm_dir().is_dir():
+        vllm_roots.append((_extra_vllm_dir(), "extra"))
+    for base_dir, disk_id in vllm_roots:
+        for entry in sorted(base_dir.iterdir()):
+            if entry.is_dir():
+                total = sum(f.stat().st_size for f in entry.rglob("*") if f.is_file())
+                formats: set[str] = set()
+                for f in entry.rglob("*.safetensors"):
+                    formats.add(_detect_format(f.name))
+                fmt = next(iter(formats), "safetensors")
+                models.append(
+                    {
+                        "name": entry.name,
+                        "path": str(entry),
+                        "size_bytes": total,
+                        "size_human": _human_size(total),
+                        "format": fmt,
+                        "source": "vllm",
+                        "storage_disk": disk_id,
+                        "active": str(entry) == active or entry.name in active,
+                    }
+                )
 
     # Shared GGUF models from llama.cpp volume (vLLM ≥0.6 GGUF support)
-    if _LLAMACPP_MODELS_DIR.exists():
-        for f in sorted(_LLAMACPP_MODELS_DIR.rglob("*.gguf")):
-            if f.name.startswith("mmproj"):
-                continue  # skip vision projector files
-            size = f.stat().st_size
-            models.append(
-                {
-                    "name": f.name,
-                    "path": str(f),
-                    "size_bytes": size,
-                    "size_human": _human_size(size),
-                    "format": "gguf",
-                    "source": "llamacpp-shared",
-                    "active": str(f) == active or f.name in active,
-                    "note": "Shared from llama.cpp — requires vLLM ≥0.6 and --quantization gguf",
-                }
-            )
+    gguf_roots: list[tuple[Path, str]] = [(_LLAMACPP_MODELS_DIR, "primary")]
+    if extra_mounted and _extra_llamacpp_dir().is_dir():
+        gguf_roots.append((_extra_llamacpp_dir(), "extra"))
+    for gguf_dir, disk_id in gguf_roots:
+        if gguf_dir.exists():
+            for f in sorted(gguf_dir.rglob("*.gguf")):
+                if f.name.startswith("mmproj"):
+                    continue  # skip vision projector files
+                size = f.stat().st_size
+                models.append(
+                    {
+                        "name": f.name,
+                        "path": str(f),
+                        "size_bytes": size,
+                        "size_human": _human_size(size),
+                        "format": "gguf",
+                        "source": "llamacpp-shared",
+                        "storage_disk": disk_id,
+                        "active": str(f) == active or f.name in active,
+                        "note": "Shared from llama.cpp — requires vLLM ≥0.6 and --quantization gguf",
+                    }
+                )
 
     return models
 
@@ -674,8 +699,18 @@ async def start_download(
     filename: str,
     source: str = "huggingface",
     url: str | None = None,
+    *,
+    storage: str = "primary",
 ) -> str:
     """Start a background download. Returns download_id."""
+    if storage == "extra":
+        from app.ai.storage_disks import require_extra_disk
+
+        require_extra_disk(_VLLM_MODELS_DIR)
+        base_dir = _extra_vllm_dir()
+    else:
+        base_dir = _VLLM_MODELS_DIR
+
     did = _download_id()
     _downloads[did] = {
         "download_id": did,
@@ -686,10 +721,11 @@ async def start_download(
         "total_bytes": 0,
         "progress_pct": 0.0,
         "error": None,
+        "storage": storage,
     }
 
     # Determine local path — for whole-repo downloads, use repo name as dir
-    model_dir = _VLLM_MODELS_DIR / re.sub(r"[^\w\-.]", "_", repo_id.split("/")[-1])
+    model_dir = base_dir / re.sub(r"[^\w\-.]", "_", repo_id.split("/")[-1])
     dest = model_dir / filename
 
     # Resolve download URL

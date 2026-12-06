@@ -36,7 +36,7 @@ FRAME = "===AIW-SCRIPT-RESULT==="
 LABEL = "aiw.script-run"
 DEFAULT_TIMEOUT = 60
 MAX_TIMEOUT = 600
-MAX_FILES_BYTES = 20 * 1024 * 1024
+MAX_FILES_BYTES = 256 * 1024 * 1024
 
 
 def _settings() -> dict[str, Any]:
@@ -200,11 +200,11 @@ class Supervisor:
         host_config = api.create_host_config(
             network_mode="none",
             read_only=True,
-            tmpfs={"/tmp": "rw,noexec,nosuid,size=512m"},
-            mem_limit="1g",
-            memswap_limit="1g",
-            nano_cpus=1_000_000_000,
-            pids_limit=64,
+            tmpfs={"/tmp": "rw,noexec,nosuid,size=1g"},
+            mem_limit="2g",
+            memswap_limit="2g",
+            nano_cpus=2_000_000_000,
+            pids_limit=128,
             cap_drop=["ALL"],
             security_opt=["no-new-privileges"],
             runtime=_settings()["oci_runtime"],

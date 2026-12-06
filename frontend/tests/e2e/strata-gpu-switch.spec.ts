@@ -391,6 +391,11 @@ test("idle unload is saved and the LAN key is shown on request", async ({
     parallel: 1,
     conversation_cache_mib: 4096,
     ram_reserve_gb: 0,
+    prompt_cache_spread: true,
+    agent_cache_optimize: true,
+    qwen4_effort: "high",
+    qwen4_mtp_mode: "auto",
+    qwen4_loop: false,
   });
 
   await expect(page.getByText("http://192.168.1.246:8090/v1")).toBeVisible();
