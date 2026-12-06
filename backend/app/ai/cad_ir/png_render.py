@@ -231,9 +231,14 @@ _TEXT_FONTS = (
 )
 
 
-def draw_text_entities(canvas, entities: list[Entity]) -> int:
-    """Stamp TextEntity labels onto a rasterized canvas. Returns how many
-    were drawn.
+def draw_text_entities(
+    canvas,
+    entities: list[Entity],
+    *,
+    scale: float | None = None,
+) -> int:
+    """Stamp TextEntity, DimensionEntity (arrows + labels), and AnnotationEntity
+    labels onto a rasterized canvas. Returns how many labels were drawn.
 
     Deliberately absent from ``rasterize_entities``: that canvas is what the
     coverage verifier scores, and text there arrives as original pixels
@@ -244,10 +249,69 @@ def draw_text_entities(canvas, entities: list[Entity]) -> int:
     OpenCV's Hershey fonts have no Cyrillic, so this goes through PIL with a
     real TrueType face; without one it draws nothing rather than mojibake.
     """
+    import cv2
     import numpy as np
 
-    texts = [e for e in entities if isinstance(e, TextEntity) and (e.text or "").strip()]
-    if not texts:
+    from app.ai.cad_ir.annotations import annotation_text
+    from app.ai.cad_ir.dim_render import dimension_arrows, dimension_label
+
+    # First draw filled ГОСТ arrowheads for DimensionEntity + leaders for AnnotationEntity
+    # (only when draw_text=True so coverage verification in rasterize_entities is unaffected).
+    for entity in entities:
+        if isinstance(entity, DimensionEntity):
+            for tri in dimension_arrows(entity, scale):
+                pts = np.array([[int(round(x)), int(round(y))] for x, y in tri], dtype=np.int32)
+                cv2.fillPoly(canvas, [pts], 0, cv2.LINE_AA)
+        elif isinstance(entity, AnnotationEntity) and entity.leader is not None:
+            cv2.line(
+                canvas,
+                (int(round(entity.position.x)), int(round(entity.position.y))),
+                (int(round(entity.leader.x)), int(round(entity.leader.y))),
+                0,
+                1,
+                cv2.LINE_AA,
+            )
+
+    label_items: list[tuple[float, float, str, float, float, str]] = []
+    for entity in entities:
+        if isinstance(entity, TextEntity) and (entity.text or "").strip():
+            label_items.append(
+                (
+                    float(entity.position.x),
+                    float(entity.position.y),
+                    entity.text,
+                    float(entity.height),
+                    float(entity.rotation),
+                    getattr(entity, "anchor", "start"),
+                )
+            )
+        elif isinstance(entity, DimensionEntity):
+            lbl = dimension_label(entity)
+            if lbl:
+                mx = 0.5 * (entity.p1.x + entity.p2.x)
+                my = 0.5 * (entity.p1.y + entity.p2.y)
+                is_vert = abs(entity.p2.y - entity.p1.y) > abs(entity.p2.x - entity.p1.x)
+                if is_vert:
+                    label_items.append((mx - 4.0, my, lbl, 12.0, -90.0, "middle"))
+                else:
+                    label_items.append((mx, my - 4.0, lbl, 12.0, 0.0, "middle"))
+        elif isinstance(entity, AnnotationEntity):
+            lbl = entity.text or annotation_text(
+                entity.kind, entity.value, entity.symbol, entity.datum_refs
+            )
+            if lbl:
+                label_items.append(
+                    (
+                        float(entity.position.x),
+                        float(entity.position.y),
+                        lbl,
+                        max(10.0, float(entity.height)),
+                        0.0,
+                        "start",
+                    )
+                )
+
+    if not label_items:
         return 0
     try:
         from PIL import Image, ImageDraw, ImageFont
@@ -261,38 +325,30 @@ def draw_text_entities(canvas, entities: list[Entity]) -> int:
     image = Image.fromarray(canvas)
     draw = ImageDraw.Draw(image)
     drawn = 0
-    for entity in texts:
-        size = max(6, int(round(entity.height)))
+    for px, py, text, height, rotation, anchor in label_items:
+        size = max(6, int(round(height)))
         try:
             font = ImageFont.truetype(path, size)
         except OSError:
             return drawn
-        # TextEntity.position is the baseline start ("start", where the OCR
-        # path puts it: box left, box bottom) or the baseline centre
-        # ("middle", dimension labels); PIL anchors at the top.
-        x, y = float(entity.position.x), float(entity.position.y) - size
-        middle = getattr(entity, "anchor", "start") == "middle"
-        if abs(entity.rotation) < 1.0:
+        x, y = px, py - size
+        middle = anchor == "middle"
+        if abs(rotation) < 1.0:
             if middle:
-                x -= draw.textlength(entity.text, font=font) / 2.0
-            draw.text((x, y), entity.text, fill=0, font=font)
+                x -= draw.textlength(text, font=font) / 2.0
+            draw.text((x, y), text, fill=0, font=font)
         else:
-            # Rotated labels (vertical dimension text) are drawn on their own
-            # tile and pasted, since PIL cannot rotate text in place. The tile
-            # turns about the anchor point itself, so the label stays where it
-            # was placed. PIL turns counter-clockwise, the IR clockwise — the
-            # old code passed the angle as is and turned text the wrong way.
-            box = draw.textbbox((0, 0), entity.text, font=font)
+            box = draw.textbbox((0, 0), text, font=font)
             side = 2 * max(box[2] - box[0], box[3] - box[1]) + 8
             centre = side // 2
             tile = Image.new("L", (side, side), 255)
             ImageDraw.Draw(tile).text(
-                (centre, centre), entity.text, fill=0, font=font, anchor="ms" if middle else "ls"
+                (centre, centre), text, fill=0, font=font, anchor="ms" if middle else "ls"
             )
-            tile = tile.rotate(-entity.rotation, center=(centre, centre), fillcolor=255)
+            tile = tile.rotate(-rotation, center=(centre, centre), fillcolor=255)
             image.paste(
                 Image.eval(tile, lambda v: v),
-                (int(round(entity.position.x)) - centre, int(round(entity.position.y)) - centre),
+                (int(round(px)) - centre, int(round(py)) - centre),
                 Image.eval(tile, lambda v: 255 - v),
             )
         drawn += 1
@@ -328,7 +384,7 @@ def render_ir_to_png(
         else None,
     )
     if draw_text:
-        draw_text_entities(canvas, ir.entities)
+        draw_text_entities(canvas, ir.entities, scale=ir.scale)
     if keep_raster is not None:
         canvas[np.asarray(keep_raster).astype(bool)] = 0
     ok, buf = cv2.imencode(".png", canvas)

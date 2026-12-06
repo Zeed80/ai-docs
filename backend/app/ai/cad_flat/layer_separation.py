@@ -23,15 +23,19 @@ from app.ai.cad_ir.schema import (
 )
 
 
-def _iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+def _overlaps_existing(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> bool:
     ix0, iy0 = max(a[0], b[0]), max(a[1], b[1])
     ix1, iy1 = min(a[2], b[2]), min(a[3], b[3])
     if ix1 <= ix0 or iy1 <= iy0:
-        return 0.0
+        return False
     inter = (ix1 - ix0) * (iy1 - iy0)
     area_a = max(1e-6, (a[2] - a[0]) * (a[3] - a[1]))
     area_b = max(1e-6, (b[2] - b[0]) * (b[3] - b[1]))
-    return inter / max(1e-6, area_a + area_b - inter)
+    if inter / min(area_a, area_b) >= 0.38:
+        return True
+    return (inter / max(1e-6, area_a + area_b - inter)) >= 0.22
 
 
 def detect_raster_text_regions(
@@ -62,9 +66,10 @@ def detect_raster_text_regions(
 
     count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(no_lines, 8)
     glyph_mask = np.zeros((h, w), dtype=np.uint8)
+    glyph_boxes: list[tuple[int, int, int, int]] = []
     for idx in range(1, count):
         bx, by, bw, bh, area = (int(v) for v in stats[idx])
-        if not (7 <= bh <= 72 and 2 <= bw <= 80):
+        if not (7 <= bh <= 52 and 2 <= bw <= 60):
             continue
         if area < 10 or area > 0.85 * bw * bh:
             continue
@@ -72,12 +77,13 @@ def detect_raster_text_regions(
         if not (0.12 <= aspect <= 4.5):
             continue
         glyph_mask[by : by + bh, bx : bx + bw] = 255
+        glyph_boxes.append((bx, by, bw, bh))
 
     if not glyph_mask.any():
         return []
 
-    # Group horizontally adjacent glyphs into word/line bounding boxes.
-    grouped = cv2.dilate(glyph_mask, np.ones((3, 19), np.uint8))
+    # Group horizontally adjacent glyphs into single-line word/phrase bounding boxes.
+    grouped = cv2.dilate(glyph_mask, np.ones((3, 17), np.uint8))
     g_count, _g_labels, g_stats, _g_c = cv2.connectedComponentsWithStats(grouped, 8)
 
     existing_boxes: list[tuple[float, float, float, float]] = []
@@ -88,9 +94,15 @@ def detect_raster_text_regions(
         else:
             est_w = max(20.0, len(ent.text) * ent.height * 0.62)
             est_h = max(12.0, ent.height * 1.3)
-            cx = ent.position.x - (est_w * 0.5 if ent.anchor == "middle" else 0.0)
-            cy = ent.position.y - est_h * 0.85
-            existing_boxes.append((cx, cy, cx + est_w, cy + est_h))
+            if abs(ent.rotation) >= 45.0:
+                # Vertical (-90 deg) text runs vertically around position.y
+                cx0 = ent.position.x - est_h
+                cy0 = ent.position.y - (est_w * 0.5 if ent.anchor == "middle" else est_w)
+                existing_boxes.append((cx0, cy0, cx0 + est_h * 1.3, cy0 + est_w))
+            else:
+                cx = ent.position.x - (est_w * 0.5 if ent.anchor == "middle" else 0.0)
+                cy = ent.position.y - est_h * 0.85
+                existing_boxes.append((cx, cy, cx + est_w, cy + est_h))
 
     candidates: list[tuple[int, TextEntity]] = []
     for idx in range(1, g_count):
@@ -101,16 +113,28 @@ def detect_raster_text_regions(
         y0 = max(0, by)
         y1 = min(h, by + bh)
         rw, rh = x1 - x0, y1 - y0
-        if rw < 14 or rh < 8 or rh > 90 or rw > 0.65 * w:
+        if rw < 14 or rh < 8 or rh > 70 or rw > 0.65 * w:
             continue
-        # Require at least 2 glyph pixels density consistent with text (not solid fill / empty).
+        # Measure actual glyph heights inside this candidate box to reject merged
+        # multi-row/symbol blobs and prevent giant oversized text fonts.
+        inner_bhs = [
+            gbh
+            for gbx, gby, gbw, gbh in glyph_boxes
+            if gbx + gbw > x0 and gbx < x1 and gby + gbh > y0 and gby < y1
+        ]
+        if not inner_bhs:
+            continue
+        med_bh = float(np.median(inner_bhs))
+        if rh > max(28.0, 2.1 * med_bh):
+            continue
+        # Require ink density consistent with text (not solid fill / empty).
         density = float(no_lines[y0:y1, x0:x1].mean())
         if not (0.04 <= density <= 0.65):
             continue
         box = (float(x0), float(y0), float(x1), float(y1))
-        if any(_iou(box, eb) >= 0.25 for eb in existing_boxes):
+        if any(_overlaps_existing(box, eb) for eb in existing_boxes):
             continue
-        est_height = max(8.0, min(64.0, float(rh) * 0.82))
+        est_height = max(9.0, min(26.0, round(med_bh * 0.92, 1)))
         ent = TextEntity(
             position=Point(x=round(float(x0), 1), y=round(float(y1) - 0.15 * rh, 1)),
             text="?",
@@ -197,7 +221,7 @@ def erase_text_ink_from_raster(
     return buf.tobytes() if ok else cleaned_png
 
 
-def purge_vector_glyph_scribbles(ir: CadIR, *, max_scribble_span_px: float = 42.0) -> int:
+def purge_vector_glyph_scribbles(ir: CadIR, *, max_scribble_span_px: float = 52.0) -> int:
     """Remove short neural vector fragments strictly inside confirmed TextEntity regions.
 
     Unlimited-SVG often emits both ``<text>`` and overlapping short ``<path>``
@@ -240,6 +264,11 @@ def purge_vector_glyph_scribbles(ir: CadIR, *, max_scribble_span_px: float = 42.
                 purged += 1
                 continue
         elif isinstance(ent, Arc):
+            r = ent.radius
+            if _inside_any(ent.center.x - r, ent.center.y - r, ent.center.x + r, ent.center.y + r):
+                purged += 1
+                continue
+        elif getattr(ent, "type", None) == "circle" and getattr(ent, "radius", 99.0) <= 8.0:
             r = ent.radius
             if _inside_any(ent.center.x - r, ent.center.y - r, ent.center.x + r, ent.center.y + r):
                 purged += 1

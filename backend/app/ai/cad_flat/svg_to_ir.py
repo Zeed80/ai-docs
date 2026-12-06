@@ -129,6 +129,9 @@ def _parse_style(elem: ET.Element) -> dict[str, str]:
         "fill-opacity",
         "display",
         "visibility",
+        "marker-start",
+        "marker-end",
+        "marker-mid",
     ):
         if attr in elem.attrib:
             out[attr] = elem.attrib[attr].strip()
@@ -144,7 +147,20 @@ class _InheritableState:
     fill: str = "#000"
     font_size: float = 12.0
     text_anchor: str = "start"
+    marker_start: str = ""
+    marker_end: str = ""
     group_ids: list[str] = field(default_factory=list)
+
+
+def _marker_kind(raw: str) -> str | None:
+    val = (raw or "").strip().lower()
+    if not val or val == "none" or "url(" not in val:
+        return None
+    if "section" in val:
+        return "section_arrow"
+    if "flow" in val:
+        return "flow_arrow"
+    return "dim_arrow"
 
 
 def _derive_state(parent: _InheritableState, elem: ET.Element) -> _InheritableState:
@@ -166,6 +182,8 @@ def _derive_state(parent: _InheritableState, elem: ET.Element) -> _InheritableSt
         if "font-size" in style
         else parent.font_size,
         text_anchor=style.get("text-anchor", parent.text_anchor),
+        marker_start=style.get("marker-start", parent.marker_start),
+        marker_end=style.get("marker-end", parent.marker_end),
         group_ids=gids,
     )
 
@@ -575,6 +593,16 @@ def svg_to_cad_ir(
         ):
             return
 
+        ev: list[str] = []
+        mk_start = _marker_kind(state.marker_start)
+        mk_end = _marker_kind(state.marker_end)
+        if mk_start and not closed:
+            ev.append(f"marker_start:{mk_start}")
+        if mk_end and not closed:
+            ev.append(f"marker_end:{mk_end}")
+        if mk_start == "section_arrow" or mk_end == "section_arrow":
+            width_class = "thin"
+
         if len(pts_px) == 2 and not closed:
             entities.append(
                 Segment(
@@ -584,6 +612,7 @@ def svg_to_cad_ir(
                     width_class=width_class,
                     origin="neural",
                     assurance="inferred",
+                    evidence=ev,
                 )
             )
             return
@@ -596,6 +625,7 @@ def svg_to_cad_ir(
                 width_class=width_class,
                 origin="neural",
                 assurance="inferred",
+                evidence=ev,
             )
         )
 
@@ -633,6 +663,21 @@ def svg_to_cad_ir(
                 if target is not None:
                     ux = _parse_float(elem.attrib.get("x"), 0.0)
                     uy = _parse_float(elem.attrib.get("y"), 0.0)
+                    # Unlimited-SVG occasionally defines <defs> symbols around viewBox vy
+                    # while also placing <use y="..."> in viewBox coordinates, which would
+                    # double-shift y off-canvas. Detect and subtract vy when needed.
+                    if vy > 10.0 and uy > 10.0:
+                        sample_ys: list[float] = []
+                        for sub in target.iter():
+                            for attr in ("y", "y1", "y2", "cy"):
+                                if attr in sub.attrib:
+                                    sample_ys.append(_parse_float(sub.attrib.get(attr)))
+                        if (
+                            sample_ys
+                            and min(sample_ys) >= vy * 0.75
+                            and (uy + min(sample_ys)) > vy + vh
+                        ):
+                            uy -= vy
                     use_state = _InheritableState(
                         matrix=_mul_matrix(state.matrix, (1.0, 0.0, 0.0, 1.0, ux, uy)),
                         stroke=state.stroke,
@@ -641,6 +686,8 @@ def svg_to_cad_ir(
                         fill=state.fill,
                         font_size=state.font_size,
                         text_anchor=state.text_anchor,
+                        marker_start=state.marker_start,
+                        marker_end=state.marker_end,
                         group_ids=list(state.group_ids),
                     )
                     _walk(target, use_state, depth + 1)

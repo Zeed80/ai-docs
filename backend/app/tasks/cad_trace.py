@@ -3977,11 +3977,35 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             _dec = _cv2.imdecode(_np.frombuffer(content, dtype=_np.uint8), _cv2.IMREAD_COLOR)
             _cleaned = (_clean_sheet_for_svg(_dec) if _dec is not None else content) or content
 
-            # Targeted VLM text pass inside a single precision GPU session:
-            # avoids per-crop GPU thrashing and restores the resident chat model once.
+            # Single precision GPU session for the Main Technical Model ("Инженер-Конструктор"):
+            # 1) whole-sheet engineering passport (sheet_class, stamp fields, critical labels),
+            # 2) batch VLM crop OCR + stamp cleansing,
+            # 3) deterministic geometry refinement + Engineer-Constructor coordination,
+            # 4) 2x zoomed recovery on missed zones,
+            # 5) side-by-side constructor audit on the complete rendered 2D sheet.
             vlm_text_count = 0
             text_source = "unlimited_svg"
             vlm_text_error: str | None = None
+            refine_stats: dict[str, int] = {}
+            zone_stats: dict[str, int] = {}
+            blueprint_dict: dict[str, Any] = {}
+            audit_dict: dict[str, Any] = {}
+            _img_h, _img_w = (_dec.shape[0], _dec.shape[1]) if _dec is not None else (1000, 1400)
+            _flat_thin_px = 1 if max(_img_w, _img_h) < 2000 else 2
+            _flat_thick_px = 2 if max(_img_w, _img_h) < 2000 else 3
+
+            from app.ai.cad_flat.engineer_constructor import (
+                SheetBlueprint,
+                audit_redrawn_sheet,
+                cleanse_and_populate_title_block,
+                read_sheet_blueprint,
+                recover_missed_zones_and_labels,
+            )
+            from app.ai.cad_flat.geometric_coordinator import coordinate_engineering_geometry
+            from app.ai.cad_flat.geometry_refine import refine_geometry_against_raster
+            from app.ai.cad_ir.png_render import render_ir_to_png
+
+            blueprint = SheetBlueprint()
             try:
                 from app.ai.cad_flat.layer_separation import detect_raster_text_regions
                 from app.ai.cad_flat.text_refine import refine_flat_texts_with_vlm
@@ -3993,24 +4017,89 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     flat_result.ir.entities.extend(raster_candidates)
 
                 await _record(
-                    "flat_svg.text",
+                    "flat_svg.blueprint",
                     "started",
-                    "Уточнение кириллических надписей и заголовков по вырезам (VLM)",
+                    "Инженер-конструктор (основная техническая модель): анализ листа, надписей и согласование 2D-геометрии",
                     {"raster_text_candidates": len(raster_candidates)},
                 )
                 async with precision_task_session(
-                    _AITask.DRAWING_ANALYSIS_VLM, reason="flat_svg.text"
+                    _AITask.DRAWING_ANALYSIS_VLM, reason="flat_svg.engineer"
                 ):
+                    blueprint = await read_sheet_blueprint(_cleaned)
+                    blueprint_dict = blueprint.as_dict()
                     vlm_text_count = await refine_flat_texts_with_vlm(flat_result.ir, _cleaned)
-                if vlm_text_count > 0:
-                    text_source = "unlimited_svg+vlm_crops"
+                    if vlm_text_count > 0:
+                        text_source = "unlimited_svg+vlm_engineer"
+
+                    # Run deterministic geometry refinement + Engineer-Constructor coordination
+                    _ref = refine_geometry_against_raster(
+                        flat_result.ir, _cleaned, sheet_class=blueprint.sheet_class
+                    )
+                    stamp_cleaned = cleanse_and_populate_title_block(flat_result.ir, blueprint)
+                    refine_stats = {
+                        "vertices_snapped": _ref.vertices_snapped,
+                        "added_segments": _ref.added_segments,
+                        "added_circles": _ref.added_circles,
+                        "purged_scribbles": _ref.purged_scribbles,
+                        "dash_lines": _ref.dash_lines,
+                        "snapped_junctions": _ref.snapped_junctions,
+                        "hatch_lines": _ref.hatch_lines,
+                        "dim_lines": _ref.dim_lines,
+                        "blocks_defined": _ref.blocks_defined,
+                        "symmetric_steps": _ref.symmetric_steps,
+                        "shoulders_coordinated": _ref.shoulders_coordinated,
+                        "dimensions_promoted": _ref.dimensions_promoted,
+                        "extension_lines_trimmed": _ref.extension_lines_trimmed,
+                        "arrows_emitted": _ref.arrows_emitted,
+                        "collinear_pipes_bridged": _ref.collinear_pipes_bridged,
+                        "circles_regularized": _ref.circles_regularized,
+                        "stamp_cleaned": stamp_cleaned,
+                    }
+
+                    # 2x zoomed recovery on large missed ink clusters + critical label check
+                    zone_stats = await recover_missed_zones_and_labels(
+                        flat_result.ir, _cleaned, blueprint
+                    )
+                    if zone_stats.get("zone_entities_added", 0) > 0:
+                        coord2 = coordinate_engineering_geometry(
+                            flat_result.ir, _cleaned, sheet_class=blueprint.sheet_class
+                        )
+                        refine_stats["dimensions_promoted"] += coord2.dimensions_promoted
+                        refine_stats["arrows_emitted"] += coord2.arrows_emitted
+                        refine_stats["collinear_pipes_bridged"] += coord2.collinear_pipes_bridged
+
+                    # Visual constructor audit comparing source vs complete redrawn 2D PNG
+                    preview_png = render_ir_to_png(
+                        flat_result.ir,
+                        keep_raster=None,
+                        thin_px=_flat_thin_px,
+                        thick_px=_flat_thick_px,
+                        draw_text=True,
+                    )
+                    audit_dict = await audit_redrawn_sheet(_cleaned, preview_png, blueprint)
+
                 await _record(
-                    "flat_svg.text",
+                    "flat_svg.blueprint",
                     "completed",
-                    f"Уточнено надписей через VLM: {vlm_text_count}",
-                    {"vlm_texts": vlm_text_count},
+                    (
+                        f"Инженер-конструктор: класс {blueprint.sheet_class}, уточнено надписей {vlm_text_count}, "
+                        f"размеров {refine_stats.get('dimensions_promoted', 0)}, "
+                        f"стрелок {refine_stats.get('arrows_emitted', 0)}, "
+                        f"симметричных ступеней {refine_stats.get('symmetric_steps', 0)}"
+                        + (
+                            f", оценка {audit_dict['quality_score']}/10"
+                            if audit_dict.get("quality_score")
+                            else ""
+                        )
+                    ),
+                    {
+                        "blueprint": blueprint_dict,
+                        "vlm_texts": vlm_text_count,
+                        "zones": zone_stats,
+                        "audit": audit_dict,
+                    },
                 )
-            except Exception as exc:  # noqa: BLE001 — keep Unlimited-SVG text on VLM failure
+            except Exception as exc:  # noqa: BLE001 — fallback to deterministic refinement
                 vlm_text_error = f"{type(exc).__name__}: {str(exc)[:200]}"
                 logger.warning(
                     "cad_flat_vlm_text_failed",
@@ -4018,36 +4107,38 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     error=vlm_text_error,
                 )
                 await _record(
-                    "flat_svg.text",
+                    "flat_svg.blueprint",
                     "warning",
-                    f"VLM-уточнение надписей пропущено: {vlm_text_error}",
+                    f"Инженер-конструктор (VLM) пропущен: {vlm_text_error}",
                     {"error": vlm_text_error},
                 )
-
-            # Pixel-accurate orthogonal centerline snapping + single-centerline recovery
-            # of missed details on uncovered non-text ink.
-            refine_stats: dict[str, int] = {}
-            try:
-                from app.ai.cad_flat.geometry_refine import refine_geometry_against_raster
-
-                _ref = refine_geometry_against_raster(flat_result.ir, _cleaned)
-                refine_stats = {
-                    "vertices_snapped": _ref.vertices_snapped,
-                    "added_segments": _ref.added_segments,
-                    "added_circles": _ref.added_circles,
-                    "purged_scribbles": _ref.purged_scribbles,
-                    "dash_lines": _ref.dash_lines,
-                    "snapped_junctions": _ref.snapped_junctions,
-                    "hatch_lines": _ref.hatch_lines,
-                    "dim_lines": _ref.dim_lines,
-                    "blocks_defined": _ref.blocks_defined,
-                }
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "cad_flat_geometry_refine_failed",
-                    generation_id=generation_id,
-                    error=str(exc)[:200],
-                )
+                if not refine_stats:
+                    try:
+                        _ref = refine_geometry_against_raster(flat_result.ir, _cleaned)
+                        refine_stats = {
+                            "vertices_snapped": _ref.vertices_snapped,
+                            "added_segments": _ref.added_segments,
+                            "added_circles": _ref.added_circles,
+                            "purged_scribbles": _ref.purged_scribbles,
+                            "dash_lines": _ref.dash_lines,
+                            "snapped_junctions": _ref.snapped_junctions,
+                            "hatch_lines": _ref.hatch_lines,
+                            "dim_lines": _ref.dim_lines,
+                            "blocks_defined": _ref.blocks_defined,
+                            "symmetric_steps": _ref.symmetric_steps,
+                            "shoulders_coordinated": _ref.shoulders_coordinated,
+                            "dimensions_promoted": _ref.dimensions_promoted,
+                            "extension_lines_trimmed": _ref.extension_lines_trimmed,
+                            "arrows_emitted": _ref.arrows_emitted,
+                            "collinear_pipes_bridged": _ref.collinear_pipes_bridged,
+                            "circles_regularized": _ref.circles_regularized,
+                        }
+                    except Exception as ref_exc:  # noqa: BLE001
+                        logger.warning(
+                            "cad_flat_geometry_refine_failed",
+                            generation_id=generation_id,
+                            error=str(ref_exc)[:200],
+                        )
 
             # Re-evaluate raster guard AFTER text + geometry refinement so coverage
             # metrics, drift, and unresolved_regions reflect the final 2D CadIR.
@@ -4061,31 +4152,38 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     error=str(exc)[:200],
                 )
 
-            flat_summary = {
-                **flat_result.summary_dict(),
-                "text_source": text_source,
-                "vlm_texts": vlm_text_count,
-                **({"vlm_text_error": vlm_text_error} if vlm_text_error else {}),
-                **refine_stats,
-            }
+            flat_summary = _json_sanitize(
+                {
+                    **flat_result.summary_dict(),
+                    "text_source": text_source,
+                    "vlm_texts": vlm_text_count,
+                    **({"vlm_text_error": vlm_text_error} if vlm_text_error else {}),
+                    **refine_stats,
+                    **zone_stats,
+                    **({"engineer_blueprint": blueprint_dict} if blueprint_dict else {}),
+                    **({"engineer_audit": audit_dict} if audit_dict else {}),
+                }
+            )
 
             async with factory() as db:
                 gen = await db.get(ImageGeneration, gen_uuid)
                 if gen is None:
                     return await _fail("Запись прогона не найдена")
-                gen.params = {
-                    **(gen.params or {}),
-                    "vectorize_method": "flat_svg",
-                    "flat_svg_report": flat_summary,
-                    "unlimited_raw_svg_path": raw_svg_path,
-                    "digitization_type": digitization_type.normalized,
-                    "cad_pipeline_manifest": pipeline_manifest,
-                    **(
-                        {"normalized_source_path": normalized_source_path}
-                        if normalized_source_path
-                        else {}
-                    ),
-                }
+                gen.params = _json_sanitize(
+                    {
+                        **(gen.params or {}),
+                        "vectorize_method": "flat_svg",
+                        "flat_svg_report": flat_summary,
+                        "unlimited_raw_svg_path": raw_svg_path,
+                        "digitization_type": digitization_type.normalized,
+                        "cad_pipeline_manifest": pipeline_manifest,
+                        **(
+                            {"normalized_source_path": normalized_source_path}
+                            if normalized_source_path
+                            else {}
+                        ),
+                    }
+                )
                 await cad_ir_store.save_revision(
                     db,
                     gen,
@@ -4093,8 +4191,9 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     origin="auto",
                     created_by=owner_sub,
                     keep_raster=None,
-                    thin_px=2,
-                    thick_px=4,
+                    thin_px=_flat_thin_px,
+                    thick_px=_flat_thick_px,
+                    draw_text=True,
                 )
                 gen.status = ImageGenStatus.done
                 job = await studio_queue.job_for_generation(db, gen_uuid)

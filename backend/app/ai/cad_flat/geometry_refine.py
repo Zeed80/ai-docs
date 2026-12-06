@@ -20,7 +20,9 @@ from app.ai.cad_ir.schema import (
     Arc,
     CadIR,
     Circle,
+    DimensionEntity,
     Entity,
+    HatchRegion,
     Point,
     Polyline,
     Segment,
@@ -39,6 +41,13 @@ class RefineReport:
     hatch_lines: int = 0
     dim_lines: int = 0
     blocks_defined: int = 0
+    symmetric_steps: int = 0
+    shoulders_coordinated: int = 0
+    dimensions_promoted: int = 0
+    extension_lines_trimmed: int = 0
+    arrows_emitted: int = 0
+    collinear_pipes_bridged: int = 0
+    circles_regularized: int = 0
 
 
 def _nearest_ink_point(
@@ -250,6 +259,30 @@ def _draw_existing_geometry_mask(ir: CadIR, w: int, h: int, thickness: int = 7) 
                 255,
                 thickness,
             )
+        elif isinstance(ent, HatchRegion) and len(ent.boundary) >= 3:
+            # Fill hatched section interiors (minus holes) so CV recovery never
+            # dumps crooked double-hatch segments on top of clean HatchRegions.
+            poly = np.array(
+                [[int(round(p.x)), int(round(p.y))] for p in ent.boundary],
+                dtype=np.int32,
+            )
+            cv2.fillPoly(mask, [poly], 255)
+            cv2.polylines(mask, [poly], True, 255, thickness)
+            for hole in ent.holes:
+                if len(hole) >= 3:
+                    hpoly = np.array(
+                        [[int(round(p.x)), int(round(p.y))] for p in hole],
+                        dtype=np.int32,
+                    )
+                    cv2.fillPoly(mask, [hpoly], 0)
+        elif isinstance(ent, DimensionEntity):
+            cv2.line(
+                mask,
+                (int(round(ent.p1.x)), int(round(ent.p1.y))),
+                (int(round(ent.p2.x)), int(round(ent.p2.y))),
+                255,
+                thickness,
+            )
     return mask > 0
 
 
@@ -285,6 +318,7 @@ def refine_geometry_against_raster(
     min_segment_len_px: float = 6.0,
     max_added_segments: int = 900,
     max_added_circles: int = 250,
+    sheet_class: str = "auto",
 ) -> RefineReport:
     """Snap neural SVG vertices to actual source ink, purge glyph scribbles, recover
     clean linework on text-erased ink, consolidate topology/GOST line types, and promote
@@ -433,11 +467,16 @@ def refine_geometry_against_raster(
     # 4. Deterministic ESKD frame / ГОСТ 2.104 title-block / table grid snapping.
     reconstruct_sheet_structure(ir, linework_png)
 
-    # 5. Close T-/L-junctions, classify GOST 2.303 main/thin weights, and promote
-    #    hatch families, dimension lines, and repeated schematic symbol blocks.
+    # 5. Close T-/L-junctions, classify GOST 2.303 main/thin weights, promote
+    #    hatch families / dimension lines / blocks, and run deterministic
+    #    Engineer-Constructor geometric coordination.
     snapped_junctions = snap_endpoint_junctions(ir, tol_px=4.5)
     classify_line_weights(ir, ink_mask)
     sem = promote_dimensions_and_hatches(ir)
+
+    from app.ai.cad_flat.geometric_coordinator import coordinate_engineering_geometry
+
+    coord = coordinate_engineering_geometry(ir, linework_png, sheet_class=sheet_class)
 
     return RefineReport(
         vertices_snapped=snapped,
@@ -449,4 +488,11 @@ def refine_geometry_against_raster(
         hatch_lines=sem["hatch_lines"],
         dim_lines=sem["dim_lines"],
         blocks_defined=sem["blocks_defined"],
+        symmetric_steps=coord.symmetric_steps,
+        shoulders_coordinated=coord.shoulders_coordinated,
+        dimensions_promoted=coord.dimensions_promoted,
+        extension_lines_trimmed=coord.extension_lines_trimmed,
+        arrows_emitted=coord.arrows_emitted,
+        collinear_pipes_bridged=coord.collinear_pipes_bridged,
+        circles_regularized=coord.circles_regularized,
     )

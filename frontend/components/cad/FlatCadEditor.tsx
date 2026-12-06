@@ -809,8 +809,26 @@ export default function FlatCadEditor({
         tiled?: boolean;
         tiles_processed?: number;
         elapsed_s?: number;
+        dimensions_promoted?: number;
+        engineer_blueprint?: {
+          sheet_class?: string;
+          designation?: string;
+          title?: string;
+        };
+        engineer_audit?: {
+          quality_score?: number;
+          summary_ru?: string;
+        };
       }
     | null;
+  const layerColorByClass = useMemo(
+    () =>
+      Object.fromEntries(LAYER_META.map((l) => [l.id, l.color])) as Record<
+        IrLineClass,
+        string
+      >,
+    [],
+  );
 
   if (loading) {
     return (
@@ -1064,6 +1082,25 @@ export default function FlatCadEditor({
           onPointerUp={onCanvasPointerUp}
           onContextMenu={(e) => e.preventDefault()}
         >
+          <defs>
+            <pattern
+              id="flat-gost-hatch-45"
+              width="8"
+              height="8"
+              patternUnits="userSpaceOnUse"
+              patternTransform="rotate(45)"
+            >
+              <line
+                x1="0"
+                y1="0"
+                x2="0"
+                y2="8"
+                stroke="#c084fc"
+                strokeWidth="0.9"
+                strokeOpacity="0.85"
+              />
+            </pattern>
+          </defs>
           <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
             {/* Sheet paper background */}
             <rect
@@ -1126,6 +1163,8 @@ export default function FlatCadEditor({
                     flagged={false}
                     arrowLen={12 / Math.max(0.25, zoom)}
                     tool={tool === "select" ? "select" : "pan"}
+                    layerColor={layerColorByClass[entity.line_class]}
+                    hatchPatternId="flat-gost-hatch-45"
                     onClick={(_id, ev) => onEntityClick(entity, ev)}
                   />
                 </g>
@@ -1331,6 +1370,20 @@ export default function FlatCadEditor({
               Покрытие: {Math.round(flatReport.recall_4px * 100)}%
               {flatReport.tiled
                 ? ` (${flatReport.tiles_processed ?? 1} пл.)`
+                : ""}
+            </span>
+          )}
+          {flatReport?.engineer_blueprint?.title && (
+            <span
+              className="text-sky-300"
+              title={flatReport.engineer_audit?.summary_ru || undefined}
+            >
+              {flatReport.engineer_blueprint.designation
+                ? `${flatReport.engineer_blueprint.designation} — `
+                : ""}
+              {flatReport.engineer_blueprint.title}
+              {flatReport.engineer_audit?.quality_score
+                ? ` (${flatReport.engineer_audit.quality_score}/10)`
                 : ""}
             </span>
           )}

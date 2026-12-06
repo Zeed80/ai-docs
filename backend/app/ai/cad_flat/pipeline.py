@@ -60,18 +60,75 @@ class FlatSvgResult:
         }
 
 
-def _clean_sheet_for_svg(decoded_bgr: np.ndarray) -> bytes:
-    """Flatten uneven photo illumination (shadows/glare) into a clean white-background sheet.
+def _strip_checkerboard_background(decoded_bgr: np.ndarray) -> np.ndarray:
+    """Remove PNG transparency checkerboard grids (alternating ~180-240 gray & 255 white squares,
+    including JPEG-compressed tile corners ringing down to ~140).
 
-    Prevents Unlimited-SVG from wasting tokens on background gradients or light-glare ellipses.
-    Clean digital renders (already near-white background) pass through untouched.
+    Preserves anti-aliased edges adjacent to true dark ink (<122) while whitening
+    neutral-gray background tiles that otherwise pollute ink masks and Unlimited-SVG tokens.
     """
     gray = cv2.cvtColor(decoded_bgr, cv2.COLOR_BGR2GRAY)
+    p95 = float(np.percentile(gray, 95))
+    if p95 < 245.0:
+        return decoded_bgr
+
+    dark_ink = gray < 122
+    dark_frac = float(dark_ink.mean())
+    if dark_frac > 0.25:
+        return decoded_bgr
+
+    mid_band = (gray >= 175) & (gray <= 242)
+    mid_frac = float(mid_band.mean())
+    if mid_frac < 0.12:
+        return decoded_bgr
+
+    local_mean = cv2.blur(gray, (15, 15))
+    high_freq_frac = float((np.abs(gray.astype(np.int16) - local_mean.astype(np.int16)) > 8).mean())
+    if high_freq_frac < 0.25:
+        return decoded_bgr
+
+    hsv = cv2.cvtColor(decoded_bgr, cv2.COLOR_BGR2HSV)
+    low_sat = hsv[:, :, 1] < 28
+    near_ink = cv2.dilate(dark_ink.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    bg_grid = low_sat & (gray >= 134) & (~near_ink)
+    if not bg_grid.any():
+        return decoded_bgr
+
+    out = decoded_bgr.copy()
+    out[bg_grid] = (255, 255, 255)
+    # Remove isolated 1-6 px gray JPEG-ringing specks left at checkerboard corners.
+    out_gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
+    rem = (out_gray < 210).astype(np.uint8)
+    n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(rem, 8)
+    for cid in range(1, n_cc):
+        area = int(cc_stats[cid, cv2.CC_STAT_AREA])
+        if area <= 6:
+            bx, by, bw, bh = (
+                int(cc_stats[cid, cv2.CC_STAT_LEFT]),
+                int(cc_stats[cid, cv2.CC_STAT_TOP]),
+                int(cc_stats[cid, cv2.CC_STAT_WIDTH]),
+                int(cc_stats[cid, cv2.CC_STAT_HEIGHT]),
+            )
+            patch = out_gray[by : by + bh, bx : bx + bw]
+            mask_c = cc_labels[by : by + bh, bx : bx + bw] == cid
+            if float(patch[mask_c].min()) >= 115.0:
+                out[by : by + bh, bx : bx + bw][mask_c] = (255, 255, 255)
+    return out
+
+
+def _clean_sheet_for_svg(decoded_bgr: np.ndarray) -> bytes:
+    """Flatten uneven photo illumination (shadows/glare) and strip checkerboard grids.
+
+    Prevents Unlimited-SVG from wasting tokens on background gradients, transparency
+    checkerboards, or light-glare ellipses. Clean digital renders pass through untouched.
+    """
+    degridded = _strip_checkerboard_background(decoded_bgr)
+    gray = cv2.cvtColor(degridded, cv2.COLOR_BGR2GRAY)
     # Check if background has uneven lighting / gray cast (90th percentile < 245 or spread > 20)
     p50 = float(np.percentile(gray, 50))
     p95 = float(np.percentile(gray, 95))
     if p50 >= 245.0 and (p95 - p50) <= 8.0:
-        ok, buf = cv2.imencode(".png", decoded_bgr)
+        ok, buf = cv2.imencode(".png", degridded)
         return buf.tobytes() if ok else b""
 
     # Estimate smooth background illumination with a large Gaussian blur

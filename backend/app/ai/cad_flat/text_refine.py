@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import base64
 import math
+import re
 
 import cv2
 import numpy as np
 import structlog
 
-from app.ai.cad_ir.schema import CadIR, SourceRegion, TextEntity
+from app.ai.cad_ir.schema import CadIR, DimensionEntity, Point, Segment, SourceRegion, TextEntity
 
 logger = structlog.get_logger()
 
@@ -28,6 +29,7 @@ _BATCH_OCR_PROMPT = (
     "На картинке — пронумерованные фрагменты (#1, #2, …) инженерного чертежа/схемы. "
     "В каждом фрагменте одна надпись или заголовок (кириллица/латиница/цифры/знаки ГОСТ: Ø, ±, °, №). "
     "Для КАЖДОГО номера выпиши ТОЧНЫЙ текст одной строкой ровно как на чертеже, без пояснений. "
+    "Не используй двойные кавычки внутри текста (заменяй на ″). "
     "Если текста нет или он неразборчив — верни null. "
     'Ответ — ОДНОЙ строкой JSON: {"items": [{"n": 1, "text": "..."}, ...]}'
 )
@@ -128,10 +130,16 @@ def _parse_batch_ocr_json(raw_text: str) -> dict[int, str]:
 def _estimate_text_bbox(ent: TextEntity, w: int, h: int) -> tuple[float, float, float, float]:
     est_w = max(24.0, len(ent.text) * ent.height * 0.62)
     est_h = max(14.0, ent.height * 1.35)
-    x0 = ent.position.x - (est_w * 0.5 if ent.anchor == "middle" else 0.0)
-    y0 = ent.position.y - est_h * 0.85
-    x1 = x0 + est_w
-    y1 = y0 + est_h
+    if abs(ent.rotation) >= 45.0:
+        x0 = ent.position.x - est_h
+        y0 = ent.position.y - (est_w * 0.5 if ent.anchor == "middle" else est_w)
+        x1 = x0 + est_h * 1.3
+        y1 = y0 + est_w
+    else:
+        x0 = ent.position.x - (est_w * 0.5 if ent.anchor == "middle" else 0.0)
+        y0 = ent.position.y - est_h * 0.85
+        x1 = x0 + est_w
+        y1 = y0 + est_h
     return (
         max(0.0, x0),
         max(0.0, y0),
@@ -140,14 +148,47 @@ def _estimate_text_bbox(ent: TextEntity, w: int, h: int) -> tuple[float, float, 
     )
 
 
+def _in_title_block(ent: TextEntity, ir: CadIR) -> bool:
+    tb = (ir.sheet.title_block or {}).get("region") if ir.sheet else None
+    if not isinstance(tb, dict):
+        return False
+    return (
+        float(tb.get("x0", 0.0)) - 4.0 <= ent.position.x <= float(tb.get("x1", 0.0)) + 4.0
+        and float(tb.get("y0", 0.0)) - 4.0 <= ent.position.y <= float(tb.get("y1", 0.0)) + 4.0
+    )
+
+
+def _vertical_barrier_between(
+    v_segs: list[tuple[float, float, float]],
+    x_left: float,
+    x_right: float,
+    y_lo: float,
+    y_hi: float,
+) -> bool:
+    for sx, sy0, sy1 in v_segs:
+        if x_left - 4.0 <= sx <= x_right + 4.0 and sy1 >= y_lo and sy0 <= y_hi:
+            return True
+    return False
+
+
 def merge_split_text_lines(ir: CadIR) -> int:
-    """Merge horizontal TextEntity fragments on the same baseline (e.g. split across tile seams)."""
+    """Merge horizontal TextEntity fragments on the same baseline (e.g. split across tile seams).
+
+    Never merges across vertical table/stamp borders or inside the title-block region.
+    """
     w = ir.source.image_width
     h = ir.source.image_height
     texts = [e for e in ir.entities if isinstance(e, TextEntity)]
     non_texts = [e for e in ir.entities if not isinstance(e, TextEntity)]
     if len(texts) < 2:
         return 0
+
+    v_segs: list[tuple[float, float, float]] = []
+    for e in non_texts:
+        if isinstance(e, Segment) and abs(e.p2.x - e.p1.x) <= 2.5:
+            y0, y1 = min(e.p1.y, e.p2.y), max(e.p1.y, e.p2.y)
+            if y1 - y0 >= 14.0:
+                v_segs.append((0.5 * (e.p1.x + e.p2.x), y0, y1))
 
     # Only merge near-horizontal labels (|rotation| <= 12 deg)
     horiz = [t for t in texts if abs(t.rotation) <= 12.0]
@@ -161,6 +202,9 @@ def merge_split_text_lines(ir: CadIR) -> int:
             merged.append(cand)
             continue
         prev = merged[-1]
+        if _in_title_block(prev, ir) or _in_title_block(cand, ir):
+            merged.append(cand)
+            continue
         same_line = abs(cand.position.y - prev.position.y) <= max(prev.height, cand.height) * 0.55
         similar_size = 0.6 <= (cand.height / max(1.0, prev.height)) <= 1.65
         prev_box = _estimate_text_bbox(prev, w, h)
@@ -171,10 +215,18 @@ def merge_split_text_lines(ir: CadIR) -> int:
         looks_like_phrase = (len(prev.text) >= 4 or len(cand.text) >= 4) and not (
             prev.text.isdigit() and cand.text.isdigit()
         )
+        has_barrier = _vertical_barrier_between(
+            v_segs,
+            prev_box[2],
+            cand_box[0],
+            min(prev_box[1], cand_box[1]),
+            max(prev_box[3], cand_box[3]),
+        )
         if (
             same_line
             and similar_size
             and looks_like_phrase
+            and not has_barrier
             and -prev.height * 2.0 <= gap <= max_gap
         ):
             combined_text = prev.text
@@ -222,12 +274,52 @@ def merge_split_text_lines(ir: CadIR) -> int:
     return merges
 
 
+def _norm_text(s: str) -> str:
+    return re.sub(r"[\s⌀Øø]", "", (s or "").lower().replace(",", "."))
+
+
+def resolve_text_collisions(ir: CadIR) -> int:
+    """Drop near-coincident duplicate TextEntities and nudge non-duplicate collisions apart."""
+    texts = [e for e in ir.entities if isinstance(e, TextEntity)]
+    if len(texts) < 2:
+        return 0
+    drop_ids: set[str] = set()
+    resolved = 0
+    for i, a in enumerate(texts):
+        if a.id in drop_ids:
+            continue
+        na = _norm_text(a.text)
+        for b in texts[i + 1 :]:
+            if b.id in drop_ids:
+                continue
+            if abs(a.rotation - b.rotation) > 18.0:
+                continue
+            dist = math.hypot(a.position.x - b.position.x, a.position.y - b.position.y)
+            nb = _norm_text(b.text)
+            if dist <= 10.0:
+                if na and nb and (na in nb or nb in na):
+                    loser = a if len(a.text) < len(b.text) else b
+                    drop_ids.add(loser.id)
+                    resolved += 1
+                else:
+                    # Nudge second label perpendicular to baseline so neither overlaps
+                    offset = max(10.0, min(a.height, b.height) * 1.25)
+                    if abs(b.rotation) >= 45.0:
+                        b.position = Point(x=round(b.position.x + offset, 1), y=b.position.y)
+                    else:
+                        b.position = Point(x=b.position.x, y=round(b.position.y + offset, 1))
+                    resolved += 1
+    if drop_ids:
+        ir.entities = [e for e in ir.entities if e.id not in drop_ids]
+    return resolved
+
+
 async def refine_flat_texts_with_vlm(
     ir: CadIR,
     cleaned_image_bytes: bytes,
     *,
     max_crops: int = 160,
-    batch_size: int = 16,
+    batch_size: int = 12,
 ) -> int:
     """Re-read major Cyrillic/phrase labels on cropped source regions via local VLM.
 
@@ -271,8 +363,8 @@ async def refine_flat_texts_with_vlm(
         else:
             x0, y0, x1, y1 = box.x0, box.y0, box.x1, box.y1
 
-        pad_x = max(24, int(ent.height * 1.4))
-        pad_y = max(14, int(ent.height * 0.7))
+        pad_x = min(14, max(5, int(ent.height * 0.65)))
+        pad_y = min(6, max(3, int(ent.height * 0.30)))
         cx0 = max(0, int(math.floor(x0)) - pad_x)
         cy0 = max(0, int(math.floor(y0)) - pad_y)
         cx1 = min(w, int(math.ceil(x1)) + pad_x)
@@ -292,6 +384,14 @@ async def refine_flat_texts_with_vlm(
 
     if not prepared:
         return 0
+
+    # Build reference list of existing non-placeholder labels to reject duplicate raster candidates.
+    existing_non_placeholders = [
+        e
+        for e in ir.entities
+        if (isinstance(e, TextEntity) and "raster_text_candidate" not in (e.evidence or []))
+        or isinstance(e, DimensionEntity)
+    ]
 
     updated = 0
     drop_ids: set[str] = set()
@@ -317,6 +417,27 @@ async def refine_flat_texts_with_vlm(
             for idx, (ent, _crop) in enumerate(chunk, start=1):
                 new_text = parsed.get(idx)
                 is_placeholder = "raster_text_candidate" in (ent.evidence or [])
+                if new_text and is_placeholder:
+                    # Drop candidate if an existing label within 75 px already has matching text.
+                    norm_new = _norm_text(new_text)
+                    is_dup = False
+                    for other in existing_non_placeholders:
+                        if other.id == ent.id:
+                            continue
+                        if isinstance(other, DimensionEntity):
+                            ox = 0.5 * (other.p1.x + other.p2.x)
+                            oy = 0.5 * (other.p1.y + other.p2.y)
+                        else:
+                            ox, oy = other.position.x, other.position.y
+                        if math.hypot(ent.position.x - ox, ent.position.y - oy) > 75.0:
+                            continue
+                        norm_o = _norm_text(other.text)
+                        if norm_new and norm_o and (norm_new in norm_o or norm_o in norm_new):
+                            is_dup = True
+                            break
+                    if is_dup:
+                        drop_ids.add(ent.id)
+                        continue
                 if new_text and new_text != ent.text:
                     ent.text = new_text
                     ent.origin = "vlm"
@@ -325,6 +446,7 @@ async def refine_flat_texts_with_vlm(
                         ent.evidence = [
                             ev for ev in (ent.evidence or []) if ev != "raster_text_candidate"
                         ]
+                        existing_non_placeholders.append(ent)
                     updated += 1
                 elif is_placeholder and not new_text:
                     drop_ids.add(ent.id)
@@ -345,4 +467,5 @@ async def refine_flat_texts_with_vlm(
     if drop_ids:
         ir.entities = [e for e in ir.entities if e.id not in drop_ids]
 
+    resolve_text_collisions(ir)
     return updated

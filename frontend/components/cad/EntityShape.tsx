@@ -18,6 +18,8 @@ export default function EntityShape({
   arrowLen,
   tool,
   locked = false,
+  layerColor,
+  hatchPatternId,
 }: {
   e: IrEntity;
   selected: boolean;
@@ -26,6 +28,8 @@ export default function EntityShape({
   arrowLen: number;
   tool: Tool;
   locked?: boolean;
+  layerColor?: string;
+  hatchPatternId?: string;
 }) {
   const construction = e.construction === true;
   const stroke = selected
@@ -34,7 +38,7 @@ export default function EntityShape({
       ? "#f59e0b"
       : construction
         ? "#22d3ee" // A2: auxiliary geometry — faint cyan, canvas-only
-        : (ASSURANCE_STROKE[e.assurance] ?? "#a1a1aa");
+        : (layerColor ?? ASSURANCE_STROKE[e.assurance] ?? "#a1a1aa");
   const strokeWidth = e.width_class === "main" ? 2.5 : 1.5;
   const dash = construction
     ? "4 4"
@@ -101,7 +105,15 @@ export default function EntityShape({
     const d = loops
       .map((loop) => "M " + loop.map((p) => `${p.x} ${p.y}`).join(" L ") + " Z")
       .join(" ");
-    return <path d={d} {...common} fillOpacity={0.1} fillRule="evenodd" />;
+    return (
+      <path
+        d={d}
+        {...common}
+        fill={hatchPatternId ? `url(#${hatchPatternId})` : "none"}
+        fillOpacity={hatchPatternId ? 1 : 0.1}
+        fillRule="evenodd"
+      />
+    );
   }
   if (e.type === "polyline" && e.points) {
     const pts = e.points.map((p) => `${p.x},${p.y}`).join(" ");
@@ -186,6 +198,11 @@ export default function EntityShape({
   }
   if (e.type === "dimension" && e.p1 && e.p2) {
     const label = dimensionLabel(e);
+    const mx = (e.p1.x + e.p2.x) / 2;
+    const my = (e.p1.y + e.p2.y) / 2;
+    const isVert = Math.abs(e.p2.y - e.p1.y) > Math.abs(e.p2.x - e.p1.x);
+    const lx = isVert ? mx - 5 : mx;
+    const ly = isVert ? my : my - 4;
     return (
       <g {...common}>
         <line x1={e.p1.x} y1={e.p1.y} x2={e.p2.x} y2={e.p2.y} />
@@ -196,12 +213,13 @@ export default function EntityShape({
         )}
         {label && (
           <text
-            x={(e.p1.x + e.p2.x) / 2}
-            y={(e.p1.y + e.p2.y) / 2 - 4}
+            x={lx}
+            y={ly}
             fontSize={12}
             fill={stroke}
             stroke="none"
             textAnchor="middle"
+            transform={isVert ? `rotate(-90 ${lx} ${ly})` : undefined}
           >
             {label}
           </text>

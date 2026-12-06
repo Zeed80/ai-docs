@@ -112,6 +112,7 @@ async def save_revision(
     keep_raster: Any | None = None,
     thin_px: int | None = None,
     thick_px: int | None = None,
+    draw_text: bool | None = None,
     make_thumbnail: bool = True,
 ) -> CadIrRevision:
     """Persist a new IR revision and regenerate every derived artifact.
@@ -153,6 +154,9 @@ async def save_revision(
         keep_raster_path = _store_keep_raster(gen, keep_raster, base)
     thin_px = thin_px if thin_px is not None else int(params_in.get("render_thin_px") or 1)
     thick_px = thick_px if thick_px is not None else int(params_in.get("render_thick_px") or 2)
+    draw_text = (
+        draw_text if draw_text is not None else bool(params_in.get("render_draw_text", False))
+    )
 
     # Track what we've actually put in MinIO so a failure partway through
     # this function (a rendering bug, a malformed IR that slipped past
@@ -176,7 +180,16 @@ async def save_revision(
         # The primary preview must represent the same vector content as
         # SVG/DXF. Raster passthrough is kept only as diagnostic evidence;
         # painting it into PNG made incomplete DXFs look complete.
-        png = render_ir_to_png(ir, keep_raster=None, thin_px=thin_px, thick_px=thick_px)
+        png = render_ir_to_png(
+            ir,
+            keep_raster=None,
+            thin_px=thin_px,
+            thick_px=thick_px,
+            draw_text=draw_text,
+        )
+        canonical_png = (
+            png if (not draw_text and thin_px == 1 and thick_px == 2) else render_ir_to_png(ir)
+        )
         svg = render_ir_to_svg(ir)
         dxf = render_ir_to_dxf(ir)
         _tracked_upload(png, f"{base}.png", "image/png")
@@ -199,7 +212,7 @@ async def save_revision(
         summary=_summary(ir),
         ir_sha256=hashlib.sha256(ir_bytes).hexdigest(),
         artifact_hashes={
-            "png": hashlib.sha256(png).hexdigest(),
+            "png": hashlib.sha256(canonical_png).hexdigest(),
             "svg": hashlib.sha256(svg).hexdigest(),
             "dxf": hashlib.sha256(dxf).hexdigest(),
         },
@@ -229,6 +242,7 @@ async def save_revision(
             "keep_raster_path": keep_raster_path,
             "render_thin_px": thin_px,
             "render_thick_px": thick_px,
+            "render_draw_text": draw_text,
             "svg_path": f"{base}.svg",
             "dxf_path": f"{base}.dxf",
             "scale": ir.scale,

@@ -49,11 +49,19 @@ def render_ir_to_svg(ir: CadIR) -> bytes:
     we control every byte anyway)."""
     w = ir.source.image_width
     h = ir.source.image_height
+    has_hatch = any(isinstance(e, HatchRegion) for e in ir.entities)
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" '
         f'width="{w}" height="{h}" fill="none" stroke="currentColor" '
         f'stroke-linecap="round" stroke-linejoin="round">'
     ]
+    if has_hatch:
+        parts.append(
+            '<defs><pattern id="gost-hatch-45" width="8" height="8" '
+            'patternUnits="userSpaceOnUse" patternTransform="rotate(45)">'
+            '<line x1="0" y1="0" x2="0" y2="8" stroke="currentColor" stroke-width="0.9"/>'
+            "</pattern></defs>"
+        )
     for e in ir.entities:
         if getattr(e, "construction", False):
             continue  # A2: auxiliary geometry is canvas-only, not in the export
@@ -77,7 +85,7 @@ def render_ir_to_svg(ir: CadIR) -> bytes:
             # <polygon> can't represent holes; a <path> with fill-rule
             # ="evenodd" and one "M...Z" subpath per loop (outer + holes)
             # renders holes as actual gaps, not painted-over.
-            fill = ' fill-opacity="0.15" fill="currentColor" fill-rule="evenodd"'
+            fill = ' fill="url(#gost-hatch-45)" fill-rule="evenodd"'
             loops = [e.boundary, *e.holes]
             d = " ".join(
                 "M " + " L ".join(f"{_fmt(p.x)} {_fmt(p.y)}" for p in loop) + " Z" for loop in loops
@@ -98,12 +106,23 @@ def render_ir_to_svg(ir: CadIR) -> bytes:
         elif isinstance(e, DimensionEntity):
             mx, my = (e.p1.x + e.p2.x) / 2, (e.p1.y + e.p2.y) / 2
             label_text = dimension_label(e)
-            label = (
-                f'<text x="{_fmt(mx)}" y="{_fmt(my - 4)}" font-size="12" '
-                f'fill="currentColor" stroke="none" text-anchor="middle">{html.escape(label_text)}</text>'
-                if label_text
-                else ""
-            )
+            is_vert = abs(e.p2.y - e.p1.y) > abs(e.p2.x - e.p1.x)
+            if label_text and is_vert:
+                lx, ly = mx - 5.0, my
+                label = (
+                    f'<text x="{_fmt(lx)}" y="{_fmt(ly)}" font-size="12" '
+                    f'fill="currentColor" stroke="none" text-anchor="middle" '
+                    f'transform="rotate(-90 {_fmt(lx)} {_fmt(ly)})">'
+                    f"{html.escape(label_text)}</text>"
+                )
+            elif label_text:
+                label = (
+                    f'<text x="{_fmt(mx)}" y="{_fmt(my - 4)}" font-size="12" '
+                    f'fill="currentColor" stroke="none" text-anchor="middle">'
+                    f"{html.escape(label_text)}</text>"
+                )
+            else:
+                label = ""
             arrows = "".join(
                 '<polygon points="'
                 + " ".join(f"{_fmt(x)},{_fmt(y)}" for x, y in tri)

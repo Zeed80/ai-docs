@@ -44,7 +44,8 @@ def should_use_tiling(decoded_gray: np.ndarray) -> bool:
     """Detect large/dense sheets (e.g. P&ID / GRS schemes with >150 small labels)
     where a single 2048px Unlimited-SVG pass overflows its 30k token budget."""
     h, w = decoded_gray.shape[:2]
-    if max(h, w) < 2200:
+    max_dim = max(h, w)
+    if max_dim < 1500:
         return False
     ink = (decoded_gray < 210).astype(np.uint8)
     num_labels, _, stats, _ = cv2.connectedComponentsWithStats(ink)
@@ -54,7 +55,9 @@ def should_use_tiling(decoded_gray: np.ndarray) -> bool:
         area = int(stats[lbl, cv2.CC_STAT_AREA])
         if 8 <= area <= 4000:
             meaningful += 1
-    return meaningful >= 220
+    if max_dim >= 2200:
+        return meaningful >= 220
+    return meaningful >= 260
 
 
 def compute_tile_grid(w: int, h: int, *, overlap_frac: float = 0.08) -> list[TileBox]:
