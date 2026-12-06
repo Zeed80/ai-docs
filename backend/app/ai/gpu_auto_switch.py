@@ -379,29 +379,61 @@ async def _wait_strata_ready_and_load(timeout_s: float = _STRATA_READY_TIMEOUT_S
             logger.debug("strata_preload_skipped", error=str(exc)[:160])
 
 
-def _strata_load_settings(vid: str) -> tuple[int, bool]:
+def _strata_load_settings(
+    vid: str,
+    *,
+    preferred_context: int | None = None,
+    preferred_vision: bool | None = None,
+) -> tuple[int, bool]:
+    """Choose safe (context, vision) for activating a Strata variant.
+
+    - When restoring the resident model (``preferred_context`` given), preserve
+      its exact context (e.g. 262144 for ``qwen4-35b-a3b``).
+    - When temporarily auto-switching to a precision CAD/OCR model (``preferred_context``
+      is None), cap context to <= 32768 so vision engines like ``strata-ling32``
+      never inherit a 256K chat context and run out of VRAM during ``cudaMalloc (picture rows)``.
+    """
     from app.ai.providers import strata_manager
 
     desired = strata_manager.read_desired()
     installed = strata_manager.installed_settings(vid)
     choices = strata_manager.context_choices(vid)
-    if installed["context"] in choices:
+
+    if preferred_context is not None and preferred_context in choices:
+        ctx = int(preferred_context)
+    elif installed["context"] in choices and int(installed["context"]) <= 32768:
         ctx = int(installed["context"])
-    elif desired["context"] in choices:
-        ctx = int(desired["context"])
+    elif 32768 in choices:
+        ctx = 32768
     elif choices:
-        ctx = int(choices[-1])
+        ctx = int(choices[0])
     else:
-        ctx = int(desired["context"] or strata_manager.DEFAULT_CONTEXT)
-    vis = bool(desired["vision"]) if installed["vision"] is None else bool(installed["vision"])
+        ctx = min(int(desired["context"] or strata_manager.DEFAULT_CONTEXT), 32768)
+
+    if preferred_vision is not None:
+        vis = bool(preferred_vision)
+    elif installed["vision"] is not None:
+        vis = bool(installed["vision"])
+    else:
+        vis = bool(desired["vision"])
     return ctx, vis
 
 
-async def _activate_strata_variant(vid: str, *, was_running: bool) -> None:
+async def _activate_strata_variant(
+    vid: str,
+    *,
+    was_running: bool,
+    preferred_context: int | None = None,
+    preferred_vision: bool | None = None,
+) -> None:
     """Write desired variant (without touching task_routing!) and start/restart Strata."""
     from app.ai.providers import strata_manager
 
-    ctx, vis = _strata_load_settings(vid)
+    ctx, vis = _strata_load_settings(
+        vid,
+        preferred_context=preferred_context,
+        preferred_vision=preferred_vision,
+    )
     plan = strata_manager.ram_plan(vid, ctx)
     setup = strata_manager.ram_setup_needed(vid, plan)
     strata_manager.write_desired(model=vid, context=ctx, vision=vis, reinstall=setup, ram=plan)
@@ -643,7 +675,12 @@ async def precision_gpu_session(
                         await _stop_container_if_running(vllm_svc)
 
                     prev_id = str(prev_desired["id"])
-                    await _activate_strata_variant(prev_id, was_running=(prov == "strata"))
+                    await _activate_strata_variant(
+                        prev_id,
+                        was_running=(prov == "strata"),
+                        preferred_context=prev_desired.get("context"),
+                        preferred_vision=prev_desired.get("vision"),
+                    )
                     if slot_saved and slot_saved[0] == "strata":
                         slot_restored = await _strata_slot_action("restore", slot_saved[1])
                 else:

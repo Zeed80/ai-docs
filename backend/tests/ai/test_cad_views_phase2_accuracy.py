@@ -190,3 +190,29 @@ def test_extrude_reprojection_supports_xy_scales_and_arc_flange():
     assert rp["ok"] is True
     assert rp["body_supported"] >= 0.85
     assert rp["sheet_explained"] >= 0.80
+
+
+def test_json_sanitize_handles_numpy_scalars():
+    import json
+
+    import numpy as np
+
+    from app.tasks.cad_trace import _json_sanitize
+
+    payload = {
+        "ok": np.bool_(True),
+        "flipped": np.bool_(False),
+        "score": np.float64(0.95),
+        "count": np.int64(4),
+        "arr": np.array([1.0, 2.0]),
+        "nested": [{"flag": np.bool_(True), "pair": (np.int32(3), np.float32(1.5))}],
+    }
+    clean = _json_sanitize(payload)
+    encoded = json.dumps(clean)
+    decoded = json.loads(encoded)
+    assert decoded["ok"] is True
+    assert decoded["flipped"] is False
+    assert decoded["score"] == 0.95
+    assert decoded["count"] == 4
+    assert decoded["arr"] == [1.0, 2.0]
+    assert decoded["nested"] == [{"flag": True, "pair": [3, 1.5]}]

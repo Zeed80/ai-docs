@@ -628,29 +628,31 @@ async def _rebuild_from_spec(
                 "generation_id": generation_id,
                 "correction_event_id": correction_event_id,
             }
-        gen.params = {
-            **(gen.params or {}),
-            "spec": spec,
-            "cad_reading": {
+        gen.params = _json_sanitize(
+            {
+                **(gen.params or {}),
                 "spec": spec,
-                "unresolved": list(spec.get("unresolved") or []),
-                "assumptions": [item.as_dict() for item in assumptions],
+                "cad_reading": {
+                    "spec": spec,
+                    "unresolved": list(spec.get("unresolved") or []),
+                    "assumptions": [item.as_dict() for item in assumptions],
+                    "dimension_graph": dimension_graph,
+                    "source": reading_source
+                    or ("human_correction" if params.get("spec_corrected") else "stored_read"),
+                },
+                "spec_dimension_check": dim_check,
                 "dimension_graph": dimension_graph,
-                "source": reading_source
-                or ("human_correction" if params.get("spec_corrected") else "stored_read"),
-            },
-            "spec_dimension_check": dim_check,
-            "dimension_graph": dimension_graph,
-            "spec_assumptions": [item.as_dict() for item in assumptions],
-            "solid_input": solid_result.get("kernel_input"),
-            "solid_3d": solid_result,
-            "rebuilt_from_spec": True,
-            **(
-                {"engineering_model_graph": engineering_graph_ref}
-                if engineering_graph_ref is not None
-                else {}
-            ),
-        }
+                "spec_assumptions": [item.as_dict() for item in assumptions],
+                "solid_input": solid_result.get("kernel_input"),
+                "solid_3d": solid_result,
+                "rebuilt_from_spec": True,
+                **(
+                    {"engineering_model_graph": engineering_graph_ref}
+                    if engineering_graph_ref is not None
+                    else {}
+                ),
+            }
+        )
         # A rebuild is a new REVISION, never an overwrite: the reader's own
         # attempt and the corrected one are both part of the record.
         cad_revision = await cad_ir_store.save_revision(
@@ -2781,17 +2783,38 @@ async def _store_domain_reading(
         await db.commit()
 
 
+def _json_sanitize(value: Any) -> Any:
+    """Recursively convert NumPy scalars/arrays (e.g. ``np.bool_``) to plain JSON types.
+
+    In NumPy 2.x, ``np.bool_`` prints its type name as ``bool`` and triggers
+    ``TypeError: Object of type bool is not JSON serializable`` when SQLAlchemy
+    writes a dict into a ``JSON`` column.
+    """
+    import numpy as np
+
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, dict):
+        return {str(k): _json_sanitize(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_sanitize(v) for v in value]
+    return value
+
+
 async def _store_views_result(factory, gen_uuid, result: dict, *, done: bool = True) -> None:
     """Метод `views`: тело и отчёт — в параметры прогона; ``done`` — прогон
     завершён (иначе дальше идёт пересборка общим путём спека)."""
     from app.db.models import ImageGeneration, ImageGenStatus
     from app.services import studio_queue
 
+    clean_result = _json_sanitize(result)
     async with factory() as db:
         gen = await db.get(ImageGeneration, gen_uuid)
         if gen is None:
             return
-        gen.params = {**(gen.params or {}), **result}
+        gen.params = _json_sanitize({**(gen.params or {}), **clean_result})
         if done:
             gen.status = ImageGenStatus.done
             gen.error = None
@@ -3813,7 +3836,10 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
         # "trace" is the auxiliary pixel path below: it is kept for classes the
         # spec drafter cannot express yet and as a verification surface, not as
         # the way to reach an exact ЕСКД redraw.
-        if vectorize_method == "spec" and digitization_type.normalized == "mechanical_assembly":
+        if (
+            vectorize_method in ("spec", "views")
+            and digitization_type.normalized == "mechanical_assembly"
+        ):
             # Сборка (план, X5/Ф6): по сборочному чертежу 3D сборки не
             # восстановить, но состав — позиции и их строки спецификации —
             # читается. Раньше такой прогон отказывал целиком.
@@ -4095,105 +4121,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
 
         if vectorize_method == "flat_svg":
             return await _execute_flat_svg()
-        if vectorize_method == "views":
-            from app.ai.gpu_auto_switch import precision_task_session
-            from app.ai.gpu_runtime import GpuRuntimeUnavailable
-            from app.ai.router import AIConfidentialityPolicyError, AIGpuBusyError
-            from app.ai.schemas import AITask as _AITask
-            from app.ai.task_routing import get_routing_for as _get_routing_for
-
-            _views_task = (
-                _AITask.CAD_SPEC_READ
-                if _get_routing_for(_AITask.CAD_SPEC_READ).primary
-                else _AITask.DRAWING_ANALYSIS_VLM
-            )
-            try:
-                async with precision_task_session(_views_task, reason="cad_views"):
-                    views_result = await _run_views_method(
-                        content, generation_id, owner_sub, _record
-                    )
-            except (
-                GpuRuntimeUnavailable,
-                AIGpuBusyError,
-                AIConfidentialityPolicyError,
-            ) as exc:
-                logger.warning(
-                    "cad_views_model_unavailable", generation_id=generation_id, error=str(exc)[:240]
-                )
-                return await _fail(f"Метод «по видам»: модель чтения чертежа недоступна — {exc}")
-            except Exception as exc:  # noqa: BLE001 — новый метод не валит прогон молча
-                logger.exception("cad_views_failed", generation_id=generation_id)
-                return await _fail(f"Метод «по видам»: {type(exc).__name__}: {str(exc)[:200]}")
-
-            # Auto-fallback to 2D drafting when `auto` mode discovers a 2D scheme
-            # and no 3D solid could be built.
-            if (
-                not (views_result.get("solid_3d") or {}).get("built")
-                and digitization_type.normalized == "auto"
-                and (views_result.get("views_reading") or {}).get("sheet_kind") == "scheme"
-            ):
-                await _record(
-                    "pipeline.route",
-                    "completed",
-                    "Обнаружена 2D-схема (sheet_kind=scheme) — переключено на плоскую 2D-векторизацию",
-                    {"from_method": "views", "to_method": "flat_svg"},
-                )
-                return await _execute_flat_svg()
-
-            views_spec = views_result.pop("views_spec", None)
-            solid = views_result["solid_3d"]
-            rebuild = bool(solid.get("built") and views_spec)
-            if not solid.get("built"):
-                views_result["digitization_status"] = "blocked"
-            await _store_views_result(factory, gen_uuid, views_result, done=not rebuild)
-            if rebuild:
-                # Через общий путь спека: граф модели, лист по ЕСКД из тела,
-                # 3D-редактор. Отказ — остаётся прямое тело метода.
-                async with factory() as db:
-                    gen_row = await db.get(ImageGeneration, gen_uuid)
-                    if gen_row is not None:
-                        gen_row.params = {
-                            **(gen_row.params or {}),
-                            "spec": views_spec,
-                            "spec_source": "views",
-                        }
-                        await db.commit()
-                try:
-                    rebuilt = await _rebuild_from_spec(
-                        generation_id, revision_origin="auto", reading_source="views"
-                    )
-                except Exception as exc:  # noqa: BLE001 — запасное тело уже сохранено
-                    logger.exception("cad_views_rebuild_failed", generation_id=generation_id)
-                    rebuilt = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
-                if rebuilt.get("ok"):
-                    await _record(
-                        "views.spec",
-                        "completed",
-                        "Тело метода «по видам» собрано общим путём спека: граф модели, "
-                        "лист по ЕСКД из тела",
-                        {"entities": rebuilt.get("entities")},
-                    )
-                else:
-                    await _record(
-                        "views.spec",
-                        "warning",
-                        "Общий путь спека не собрал тело метода — оставлено прямое тело: "
-                        + str(rebuilt.get("error") or "")[:300],
-                        {},
-                    )
-
-            if rebuild:
-                # Прогон и задание очереди завершаются после пересборки в
-                # любом её исходе (при отказе — прямым телом метода).
-                await _store_views_result(factory, gen_uuid, {}, done=True)
-            message = (
-                "Метод «по видам»: тело построено — проверьте по листу"
-                if solid.get("built")
-                else f"Метод «по видам»: тело не построено — {solid.get('error')}"
-            )
-            await _record("pipeline", "completed", message, {"terminal": True})
-            return {"views": solid.get("built", False)}
-        if vectorize_method == "spec" and domain_reader is not None:
+        if vectorize_method in ("spec", "views") and domain_reader is not None:
             # Строительные и схемы (план, X5/Ф7): у них не B-Rep, а модель
             # здания или системы (EMG). Ридеры `construction_reader` и
             # `system_reader` были, но в /cad не подключены — прогон отказывал.
@@ -4271,6 +4199,106 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             )
             await _record("pipeline", "completed", summary, {"terminal": True})
             return {"domain_model": domain_reader[0]}
+        if vectorize_method == "views":
+            from app.ai.gpu_auto_switch import precision_task_session
+            from app.ai.gpu_runtime import GpuRuntimeUnavailable
+            from app.ai.router import AIConfidentialityPolicyError, AIGpuBusyError
+            from app.ai.schemas import AITask as _AITask
+            from app.ai.task_routing import get_routing_for as _get_routing_for
+
+            _views_task = (
+                _AITask.CAD_SPEC_READ
+                if _get_routing_for(_AITask.CAD_SPEC_READ).primary
+                else _AITask.DRAWING_ANALYSIS_VLM
+            )
+            try:
+                async with precision_task_session(_views_task, reason="cad_views"):
+                    views_result = await _run_views_method(
+                        content, generation_id, owner_sub, _record
+                    )
+            except (
+                GpuRuntimeUnavailable,
+                AIGpuBusyError,
+                AIConfidentialityPolicyError,
+            ) as exc:
+                logger.warning(
+                    "cad_views_model_unavailable", generation_id=generation_id, error=str(exc)[:240]
+                )
+                return await _fail(f"Метод «по видам»: модель чтения чертежа недоступна — {exc}")
+            except Exception as exc:  # noqa: BLE001 — новый метод не валит прогон молча
+                logger.exception("cad_views_failed", generation_id=generation_id)
+                return await _fail(f"Метод «по видам»: {type(exc).__name__}: {str(exc)[:200]}")
+
+            # Auto-fallback to 2D drafting when `auto` mode discovers a 2D scheme
+            # and no 3D solid could be built.
+            if (
+                not (views_result.get("solid_3d") or {}).get("built")
+                and digitization_type.normalized == "auto"
+                and (views_result.get("views_reading") or {}).get("sheet_kind") == "scheme"
+            ):
+                await _record(
+                    "pipeline.route",
+                    "completed",
+                    "Обнаружена 2D-схема (sheet_kind=scheme) — переключено на плоскую 2D-векторизацию",
+                    {"from_method": "views", "to_method": "flat_svg"},
+                )
+                return await _execute_flat_svg()
+
+            views_spec = views_result.pop("views_spec", None)
+            solid = views_result["solid_3d"]
+            rebuild = bool(solid.get("built") and views_spec)
+            if not solid.get("built"):
+                views_result["digitization_status"] = "blocked"
+            await _store_views_result(factory, gen_uuid, views_result, done=not rebuild)
+            if rebuild:
+                # Через общий путь спека: граф модели, лист по ЕСКД из тела,
+                # 3D-редактор. Отказ — остаётся прямое тело метода.
+                async with factory() as db:
+                    gen_row = await db.get(ImageGeneration, gen_uuid)
+                    if gen_row is not None:
+                        gen_row.params = _json_sanitize(
+                            {
+                                **(gen_row.params or {}),
+                                "spec": views_spec,
+                                "spec_source": "views",
+                            }
+                        )
+                        await db.commit()
+                try:
+                    rebuilt = await _rebuild_from_spec(
+                        generation_id, revision_origin="auto", reading_source="views"
+                    )
+                except Exception as exc:  # noqa: BLE001 — запасное тело уже сохранено
+                    logger.exception("cad_views_rebuild_failed", generation_id=generation_id)
+                    rebuilt = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+                if rebuilt.get("ok"):
+                    await _record(
+                        "views.spec",
+                        "completed",
+                        "Тело метода «по видам» собрано общим путём спека: граф модели, "
+                        "лист по ЕСКД из тела",
+                        {"entities": rebuilt.get("entities")},
+                    )
+                else:
+                    await _record(
+                        "views.spec",
+                        "warning",
+                        "Общий путь спека не собрал тело метода — оставлено прямое тело: "
+                        + str(rebuilt.get("error") or "")[:300],
+                        {},
+                    )
+
+            if rebuild:
+                # Прогон и задание очереди завершаются после пересборки в
+                # любом её исходе (при отказе — прямым телом метода).
+                await _store_views_result(factory, gen_uuid, {}, done=True)
+            message = (
+                "Метод «по видам»: тело построено — проверьте по листу"
+                if solid.get("built")
+                else f"Метод «по видам»: тело не построено — {solid.get('error')}"
+            )
+            await _record("pipeline", "completed", message, {"terminal": True})
+            return {"views": solid.get("built", False)}
         if vectorize_method in ("spec", "graph", "text_spec"):
             if vectorize_method == "spec" and not digitization_type.spec_redraw_supported:
                 return await _fail(

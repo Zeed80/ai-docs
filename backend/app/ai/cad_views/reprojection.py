@@ -282,14 +282,14 @@ def _evaluate_revolve(gray: Any, result: Any, *, render_overlay: bool = True) ->
     body_supported, sheet_explained, overlay_png, red_boxes, orange_boxes = _score_and_overlay(
         crop, sheet_main, body_mask, tol_px, render_overlay=render_overlay, offset=(cx0, cy0)
     )
-    ok = body_supported >= 0.72 and sheet_explained >= 0.50
+    ok = bool(body_supported >= 0.72 and sheet_explained >= 0.50)
     return {
         "ok": ok,
         "status": "passed" if ok else "mismatch",
-        "body_supported": round(body_supported, 3),
-        "sheet_explained": round(sheet_explained, 3),
-        "flipped": flipped,
-        "vertical": vertical,
+        "body_supported": round(float(body_supported), 3),
+        "sheet_explained": round(float(sheet_explained), 3),
+        "flipped": bool(flipped),
+        "vertical": bool(vertical),
         "red_boxes": red_boxes,
         "orange_boxes": orange_boxes,
         "overlay_png": overlay_png,
@@ -389,12 +389,12 @@ def _evaluate_extrude(gray: Any, result: Any, *, render_overlay: bool = True) ->
     body_supported, sheet_explained, overlay_png, red_boxes, orange_boxes = _score_and_overlay(
         crop, sheet_main, body_mask, tol_px, render_overlay=render_overlay, offset=(cx0, cy0)
     )
-    ok = body_supported >= 0.70 and sheet_explained >= 0.50
+    ok = bool(body_supported >= 0.70 and sheet_explained >= 0.50)
     return {
         "ok": ok,
         "status": "passed" if ok else "mismatch",
-        "body_supported": round(body_supported, 3),
-        "sheet_explained": round(sheet_explained, 3),
+        "body_supported": round(float(body_supported), 3),
+        "sheet_explained": round(float(sheet_explained), 3),
         "red_boxes": red_boxes,
         "orange_boxes": orange_boxes,
         "overlay_png": overlay_png,
@@ -478,12 +478,12 @@ def _evaluate_prismatic(gray: Any, result: Any, *, render_overlay: bool = True) 
     body_supported, sheet_explained, overlay_png, red_boxes, orange_boxes = _score_and_overlay(
         crop, sheet_main, body_mask, tol_px, render_overlay=render_overlay, offset=(cx0, cy0)
     )
-    ok = body_supported >= 0.65 and sheet_explained >= 0.45
+    ok = bool(body_supported >= 0.65 and sheet_explained >= 0.45)
     return {
         "ok": ok,
         "status": "passed" if ok else "mismatch",
-        "body_supported": round(body_supported, 3),
-        "sheet_explained": round(sheet_explained, 3),
+        "body_supported": round(float(body_supported), 3),
+        "sheet_explained": round(float(sheet_explained), 3),
         "red_boxes": red_boxes,
         "orange_boxes": orange_boxes,
         "overlay_png": overlay_png,

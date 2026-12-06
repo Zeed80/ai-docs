@@ -2179,7 +2179,7 @@ async def read_labels(gray: Any, *, router: Any = None, confidential: bool = Tru
 
         router = ai_router
     image = Image.fromarray(gray)
-    image.thumbnail((2400, 2400))
+    image.thumbnail((1600, 1600))
     answer = await _ask(
         LABELS_PROMPT,
         image,
@@ -2321,7 +2321,7 @@ async def read_region_labels(
             image = image.resize(
                 (int(image.size[0] * factor), int(image.size[1] * factor)), Image.LANCZOS
             )
-        image.thumbnail((1800, 1800))
+        image.thumbnail((1536, 1536))
         answer = await _ask(
             LABELS_VIEW_PROMPT,
             image,
@@ -2610,7 +2610,7 @@ async def verify_missing_labels(
     else:
         crop = gray
     image = Image.fromarray(crop)
-    image.thumbnail((2200, 2200))
+    image.thumbnail((1536, 1536))
     listed = ", ".join(f"«{m}»" for m in missing[:12])
     prompt = (
         f"При проверке чертежа эти надписи не нашлись на построенной детали: {listed}. "

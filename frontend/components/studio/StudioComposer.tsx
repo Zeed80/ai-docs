@@ -55,10 +55,8 @@ type StudioComposerPrefs = {
   operation?: Operation;
   techMode?: boolean;
   mode?: "image" | "tech" | "vector";
-  vectorScale?: string;
   vectorSheetFormat?: "" | "A4" | "A3" | "A2" | "A1" | "A0";
-  vectorMethod?: "flat_svg" | "views" | "spec" | "trace";
-  readPasses?: number;
+  vectorMethod?: "flat_svg" | "views";
   digitizationType?: DigitizationType;
   vectorDescription?: string;
   vectorLandscape?: boolean;
@@ -148,38 +146,14 @@ export default function StudioComposer({
   const [techView, setTechView] = useState<TechDrawView>(
     prefs.techView ?? "front",
   );
-  // Vector (digitize) mode: optional manual scale + blank-sheet drafting.
-  const [vectorScale, setVectorScale] = useState(prefs.vectorScale ?? "");
+  // Vector (digitize) mode: sheet format + single unified 3D ("views") or 2D ("flat_svg").
   const [vectorSheetFormat, setVectorSheetFormat] = useState<
     "" | "A4" | "A3" | "A2" | "A1" | "A0"
   >(prefs.vectorSheetFormat ?? "");
-  // Digitizing a sheet has exactly two methods now. "spec" (default) reads the
-  // source image into a structured spec and REDRAWS clean geometry from it —
-  // the only path whose output is CAD-correct by construction. "trace" is the
-  // auxiliary pixel path, kept for classes the drafter cannot yet express.
-  // Drafting from a free-text ТЗ is not a digitizing method and lives in its
-  // own section below (it needs no source sheet).
-  // Restored from localStorage, so it can hold a method this build no longer
-  // offers: "graph" was removed from the UI on 2026-07-25, but anyone who had
-  // it selected kept sending it — the select rendered blank while the state
-  // still said "graph", and the run spent 8 minutes in the coordinate reader
-  // before failing closed. Anything not currently on offer falls back to the
-  // production default.
-  const [vectorMethod, setVectorMethod] = useState<
-    "flat_svg" | "views" | "spec" | "trace"
-  >(
-    prefs.vectorMethod === "trace" ||
-      prefs.vectorMethod === "spec" ||
-      prefs.vectorMethod === "views" ||
-      prefs.vectorMethod === "flat_svg"
-      ? prefs.vectorMethod
-      : "flat_svg",
-  );
-  // How many times the reader looks at the sheet before the answers are
-  // intersected: it is inconsistent rather than merely inaccurate, so one read
-  // is a bet. More passes cost proportionally more GPU, hence a user choice.
-  const [readPasses, setReadPasses] = useState<number>(
-    typeof prefs.readPasses === "number" ? prefs.readPasses : 3,
+  // Migrate any legacy saved method ("spec", "trace", "graph") into the single
+  // unified 3D mode ("views"); keep explicit "flat_svg" for 2D mode.
+  const [vectorMethod, setVectorMethod] = useState<"flat_svg" | "views">(
+    prefs.vectorMethod === "flat_svg" ? "flat_svg" : "views",
   );
   const [digitizationType, setDigitizationType] = useState<DigitizationType>(
     DIGITIZATION_TYPE_OPTIONS.some(
@@ -293,10 +267,8 @@ export default function StudioComposer({
           operation,
           techMode,
           mode,
-          vectorScale,
           vectorSheetFormat,
           vectorMethod,
-          readPasses,
           digitizationType,
           vectorDescription,
           vectorLandscape,
@@ -330,10 +302,8 @@ export default function StudioComposer({
     operation,
     techMode,
     mode,
-    vectorScale,
     vectorSheetFormat,
     vectorMethod,
-    readPasses,
     digitizationType,
     vectorDescription,
     vectorLandscape,
@@ -652,28 +622,15 @@ export default function StudioComposer({
         digitizationType;
       (input.params as Record<string, unknown>).digitization_profile =
         profileForDigitizationType(digitizationType);
-      const s = Number(vectorScale.replace(",", "."));
-      // The "spec" method auto-picks a ГОСТ 2.302 scale from the sheet +
-      // orientation, so a manual scale is ignored there (but the sheet is used).
-      if (method === "trace" && Number.isFinite(s) && s > 0) {
-        (input.params as Record<string, unknown>).scale_mm_per_px = s;
-      } else if (vectorSheetFormat) {
+      if (vectorSheetFormat) {
         (input.params as Record<string, unknown>).sheet_format =
           vectorSheetFormat;
-        if (method !== "trace") {
-          (input.params as Record<string, unknown>).sheet_orientation =
-            vectorLandscape ? "landscape" : "portrait";
-        }
+        (input.params as Record<string, unknown>).sheet_orientation =
+          vectorLandscape ? "landscape" : "portrait";
       }
       if (vlmEnrich) {
         (input.params as Record<string, unknown>).vlm_dimensions = true;
         (input.params as Record<string, unknown>).vlm_lines = true;
-      }
-      // Reading a sheet several times and intersecting the answers is what
-      // separates a confirmed dimension from a lucky one; it only applies when
-      // a sheet is actually being read.
-      if (method === "spec") {
-        (input.params as Record<string, unknown>).read_passes = readPasses;
       }
       if (sourceFile) {
         input.source_image_paths = [await uploadSource(sourceFile, "source")];
@@ -1323,8 +1280,7 @@ export default function StudioComposer({
           )}
           <p className="text-[11px] text-zinc-400">{t("vector_cleanup_tip")}</p>
 
-          {/* Method: understanding→redraw (default) vs auxiliary pixel trace.
-              Only meaningful with a source sheet attached. */}
+          {/* Unified digitization mode: 3D model ("views") or flat 2D drawing ("flat_svg"). */}
           {(sourceFile || sourceGenerationId) && (
             <label className="block">
               <span className="text-xs text-zinc-400">
@@ -1333,114 +1289,61 @@ export default function StudioComposer({
               <select
                 value={vectorMethod}
                 onChange={(e) =>
-                  setVectorMethod(
-                    e.target.value as "flat_svg" | "views" | "spec" | "trace",
-                  )
+                  setVectorMethod(e.target.value as "flat_svg" | "views")
                 }
                 className="mt-1 w-full rounded bg-zinc-900 border border-white/10 p-2 text-sm text-zinc-200"
               >
-                <option value="flat_svg">{t("method_flat_svg")}</option>
                 <option value="views">{t("method_views")}</option>
-                <option value="spec">{t("method_spec")}</option>
-                <option value="trace">{t("method_trace")}</option>
+                <option value="flat_svg">{t("method_flat_svg")}</option>
               </select>
             </label>
           )}
 
-          {/* Reading the sheet once is a bet on a stochastic model; reading it
-              several times and intersecting turns disagreement into a review
-              item instead of a silently wrong number. */}
-          {(sourceFile || sourceGenerationId) && vectorMethod === "spec" && (
-            <div className="grid gap-2 sm:grid-cols-2">
-              <label className="block">
-                <span className="text-xs text-zinc-400">
-                  {t("digitization_type")}
-                </span>
-                <select
-                  value={digitizationType}
-                  onChange={(e) =>
-                    setDigitizationType(e.target.value as DigitizationType)
-                  }
-                  className="mt-1 w-full rounded bg-zinc-900 border border-white/10 p-2 text-sm text-zinc-200"
-                >
-                  {DIGITIZATION_TYPE_OPTIONS.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {t(option.labelKey)}
-                    </option>
-                  ))}
-                </select>
-                <p className="mt-1 text-[11px] text-zinc-400">
-                  {t("digitization_type_hint")}
-                </p>
-              </label>
-              <label className="block">
-                <span className="text-xs text-zinc-400">
-                  {t("read_passes_label")}
-                </span>
-                <select
-                  value={readPasses}
-                  onChange={(e) => setReadPasses(Number(e.target.value))}
-                  className="mt-1 w-full rounded bg-zinc-900 border border-white/10 p-2 text-sm text-zinc-200"
-                >
-                  <option value={1}>{t("read_passes_one")}</option>
-                  <option value={2}>{t("read_passes_two")}</option>
-                  <option value={3}>{t("read_passes_three")}</option>
-                </select>
-                <p className="mt-1 text-[11px] text-zinc-400">
-                  {t("read_passes_hint")}
-                </p>
-              </label>
-            </div>
-          )}
-
-          <div className="grid gap-2 sm:grid-cols-2">
+          {(sourceFile || sourceGenerationId) && vectorMethod === "views" && (
             <label className="block">
               <span className="text-xs text-zinc-400">
-                {t("vector_scale_label")}
-              </span>
-              <input
-                value={vectorMethod !== "trace" ? "" : vectorScale}
-                disabled={vectorMethod !== "trace"}
-                onChange={(e) => setVectorScale(e.target.value)}
-                placeholder={
-                  vectorMethod !== "trace"
-                    ? t("vector_scale_auto")
-                    : t("vector_scale_placeholder")
-                }
-                className="mt-1 w-full rounded bg-zinc-900 border border-white/10 p-2 text-sm text-zinc-200 disabled:opacity-50"
-              />
-            </label>
-            <label className="block">
-              <span className="text-xs text-zinc-400">
-                {t("vector_sheet_format_label")}
+                {t("digitization_type")}
               </span>
               <select
-                value={vectorSheetFormat}
-                disabled={
-                  vectorMethod === "trace" && Boolean(vectorScale.trim())
-                }
+                value={digitizationType}
                 onChange={(e) =>
-                  setVectorSheetFormat(
-                    e.target.value as "" | "A4" | "A3" | "A2" | "A1" | "A0",
-                  )
+                  setDigitizationType(e.target.value as DigitizationType)
                 }
-                className="mt-1 w-full rounded bg-zinc-900 border border-white/10 p-2 text-sm text-zinc-200 disabled:opacity-50"
+                className="mt-1 w-full rounded bg-zinc-900 border border-white/10 p-2 text-sm text-zinc-200"
               >
-                <option value="">{t("vector_sheet_format_unknown")}</option>
-                {(["A4", "A3", "A2", "A1", "A0"] as const).map((format) => (
-                  <option key={format} value={format}>
-                    {format}
+                {DIGITIZATION_TYPE_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {t(option.labelKey)}
                   </option>
                 ))}
               </select>
+              <p className="mt-1 text-[11px] text-zinc-400">
+                {t("digitization_type_hint")}
+              </p>
             </label>
-          </div>
-
-          {vectorMethod === "spec" && (sourceFile || sourceGenerationId) && (
-            <p className="rounded border border-sky-400/20 bg-sky-950/20 px-3 py-2 text-[11px] text-sky-100">
-              {t("vector_spec_hint")}
-            </p>
           )}
+
+          <label className="block">
+            <span className="text-xs text-zinc-400">
+              {t("vector_sheet_format_label")}
+            </span>
+            <select
+              value={vectorSheetFormat}
+              onChange={(e) =>
+                setVectorSheetFormat(
+                  e.target.value as "" | "A4" | "A3" | "A2" | "A1" | "A0",
+                )
+              }
+              className="mt-1 w-full rounded bg-zinc-900 border border-white/10 p-2 text-sm text-zinc-200"
+            >
+              <option value="">{t("vector_sheet_format_unknown")}</option>
+              {(["A4", "A3", "A2", "A1", "A0"] as const).map((format) => (
+                <option key={format} value={format}>
+                  {format}
+                </option>
+              ))}
+            </select>
+          </label>
 
           {/* Drafting from a free-text ТЗ — a separate workflow, not
               digitizing: it needs no source sheet and proves nothing about

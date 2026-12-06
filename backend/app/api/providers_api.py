@@ -2609,6 +2609,10 @@ def _slot_affected(slot: str) -> list[str]:
     if slot == "cad_spec_read":
         return [
             AITask.CAD_SPEC_READ.value,
+            AITask.CAD_TEXT_OCR.value,
+            AITask.CAD_SPEC_DRAFT.value,
+            AITask.DRAWING_ANALYSIS.value,
+            AITask.DRAWING_ANALYSIS_VLM.value,
             AITask.CAD_DRAWING_GRAPH_READ.value,
             AITask.CAD_DRAWING_GRAPH_LAYOUT.value,
             AITask.CAD_DRAWING_GRAPH_FRAGMENT_READ.value,
@@ -3009,6 +3013,10 @@ def _apply_slot_assignment(slot: str, model_key: str, registry) -> None:
             cad_tail = list(cad_route.fallback_chain) if cad_route else []
             for cad_task in (
                 AITask.CAD_SPEC_READ,
+                AITask.CAD_TEXT_OCR,
+                AITask.CAD_SPEC_DRAFT,
+                AITask.DRAWING_ANALYSIS,
+                AITask.DRAWING_ANALYSIS_VLM,
                 AITask.CAD_DRAWING_GRAPH_READ,
                 AITask.CAD_DRAWING_GRAPH_LAYOUT,
                 AITask.CAD_DRAWING_GRAPH_FRAGMENT_READ,

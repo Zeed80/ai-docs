@@ -126,7 +126,7 @@ def test_intra_strata_switch_saves_and_restores_slot_even_on_exception(monkeypat
         log.append(("slot", action, filename))
         return True
 
-    async def _activate(vid: str, *, was_running: bool) -> None:
+    async def _activate(vid: str, *, was_running: bool, **_kwargs) -> None:
         log.append(("activate", vid, was_running))
         state["desired_id"] = vid
         state["served"] = "ling-3.2-air" if "ling" in vid else "qwen4-35b-a3b"
@@ -199,7 +199,7 @@ def test_cross_engine_strata_to_ollama_and_back(monkeypatch):
         log.append(f"slot_{action}")
         return True
 
-    async def _activate(vid: str, *, was_running: bool) -> None:
+    async def _activate(vid: str, *, was_running: bool, **_kwargs) -> None:
         log.append(f"activate:{vid}:was_running={was_running}")
         state["owner"] = gpu_runtime.STRATA
         state["desired_id"] = vid
@@ -335,3 +335,50 @@ def test_precision_auto_switch_covers_all_cad_tasks_and_nested_task_session(monk
 
     asyncio.run(_run())
     assert calls == ["outer:False", "inner:False"]
+
+
+def test_strata_load_settings_caps_temp_context_and_preserves_restore(monkeypatch):
+    from app.ai.providers import strata_manager
+
+    monkeypatch.setattr(
+        strata_manager,
+        "installed_settings",
+        lambda vid: {
+            "ling-3.2-air-SQ-96": {"context": 32768, "vision": True},
+            "qwen4-35b-a3b-Q4_K_M": {"context": 262144, "vision": True},
+        }.get(vid, {"context": None, "vision": None}),
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "context_choices",
+        lambda vid: (8192, 32768, 65536, 131072, 262144),
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "read_desired",
+        lambda: {"id": "qwen4-35b-a3b-Q4_K_M", "context": 262144, "vision": True},
+    )
+
+    # Temporary precision switch must NOT inherit 262144 from qwen4-35b-a3b.
+    ctx, vision = gpu_auto_switch._strata_load_settings("ling-3.2-air-SQ-96")
+    assert ctx == 32768
+    assert vision is True
+
+    # Even if installed_settings returned None, temporary switch caps at 32768.
+    monkeypatch.setattr(
+        strata_manager,
+        "installed_settings",
+        lambda vid: {"context": None, "vision": None},
+    )
+    ctx2, vision2 = gpu_auto_switch._strata_load_settings("ling-3.2-air-SQ-96")
+    assert ctx2 == 32768
+    assert vision2 is True
+
+    # Restore explicitly passing preferred_context=262144 preserves the main model's full context.
+    ctx_restore, vision_restore = gpu_auto_switch._strata_load_settings(
+        "qwen4-35b-a3b-Q4_K_M",
+        preferred_context=262144,
+        preferred_vision=True,
+    )
+    assert ctx_restore == 262144
+    assert vision_restore is True

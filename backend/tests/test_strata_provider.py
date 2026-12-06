@@ -431,7 +431,7 @@ def test_slotless_tasks_move_to_strata_and_come_back(monkeypatch):
 
     strata = strata_api.STRATA_MODEL_KEY
     chains = {
-        AITask.CAD_DRAWING_GRAPH_READ: ["apex_ollama", "q9_ollama"],
+        AITask.CODE_GENERATION: ["apex_ollama", "q9_ollama"],
         AITask.EMBEDDING: ["emb_ollama"],
         AITask.STRUCTURED_EXTRACTION: ["q9_ollama"],
     }
@@ -481,16 +481,16 @@ def test_slotless_tasks_move_to_strata_and_come_back(monkeypatch):
 
     plan = {p.slot: p for p in strata_api._task_plan(vision=True)}
     # Slot-covered (structured_extraction) and vector tasks are not listed.
-    assert set(plan) == {"task:cad_drawing_graph_read"}
-    assert plan["task:cad_drawing_graph_read"].move
+    assert set(plan) == {"task:code_generation"}
+    assert plan["task:code_generation"].move
 
-    saved = asyncio.run(strata_api._move_tasks(Db(), ["cad_drawing_graph_read"]))
-    assert chains[AITask.CAD_DRAWING_GRAPH_READ] == [strata, "apex_ollama", "q9_ollama"]
+    saved = asyncio.run(strata_api._move_tasks(Db(), ["code_generation"]))
+    assert chains[AITask.CODE_GENERATION] == [strata, "apex_ollama", "q9_ollama"]
     saved_tasks.update(saved)
 
     restored = asyncio.run(strata_api._restore_tasks(Db()))
-    assert restored == ["task:cad_drawing_graph_read"]
-    assert chains[AITask.CAD_DRAWING_GRAPH_READ] == ["apex_ollama", "q9_ollama"]
+    assert restored == ["task:code_generation"]
+    assert chains[AITask.CODE_GENERATION] == ["apex_ollama", "q9_ollama"]
     assert saved_tasks == {}
 
 

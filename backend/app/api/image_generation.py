@@ -2291,7 +2291,7 @@ async def resolve_disputed_label(
     from app.ai.cad_views.to_spec import views_to_spec
     from app.services.cad_kernel import CadKernelError, compile_candidate
     from app.storage import download_file, upload_file
-    from app.tasks.cad_trace import _gray_sheet, _rebuild_from_spec
+    from app.tasks.cad_trace import _gray_sheet, _json_sanitize, _rebuild_from_spec
 
     gen = await db.get(ImageGeneration, generation_id)
     if not _owns(gen, user):
@@ -2426,13 +2426,14 @@ async def resolve_disputed_label(
     }
     views_spec = views_to_spec(result, merged, source_box=result.profile.get("source_box"))
 
-    params["views_reading"] = report
-    params["views_cache"] = updated_cache
-    params["solid_3d"] = solid_3d
+    params["views_reading"] = _json_sanitize(report)
+    params["views_cache"] = _json_sanitize(updated_cache)
+    params["solid_3d"] = _json_sanitize(solid_3d)
     if views_spec:
-        params["spec"] = views_spec
-        params["spec_corrected"] = views_spec
-    gen.params = params
+        clean_spec = _json_sanitize(views_spec)
+        params["spec"] = clean_spec
+        params["spec_corrected"] = clean_spec
+    gen.params = _json_sanitize(params)
     await db.commit()
 
     rebuilt_ok = False

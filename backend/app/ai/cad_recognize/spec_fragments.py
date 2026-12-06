@@ -1328,22 +1328,48 @@ async def _ask(
         from app.ai.gpu_runtime import GpuRuntimeUnavailable
         from app.ai.router import AIConfidentialityPolicyError, AIGpuBusyError
 
-        logger.warning("cad_fragment_failed", error=str(exc)[:200])
-        await record_cad_process_event(
-            "reader.fragment.question",
-            "failed",
-            question,
-            {
-                "model": seeing_model,
-                "duration_ms": round((time.monotonic() - started) * 1000),
-                "error": f"{type(exc).__name__}: {exc}"[:400],
-                "timeout_seconds": timeout_seconds,
-            },
-        )
-        # Never mask hard runtime/model availability errors as an empty drawing.
-        if isinstance(exc, (GpuRuntimeUnavailable, AIGpuBusyError, AIConfidentialityPolicyError)):
-            raise
-        return {}
+        err_low = str(exc).lower()
+        is_cuda_oom = "out of memory" in err_low or "cudamalloc" in err_low
+        if is_cuda_oom and max(getattr(image, "size", (0, 0))) > 1152:
+            # Retry once with a compact image to avoid VRAM exhaustion on vision rows.
+            logger.warning("cad_fragment_oom_retry_downscaled", error=str(exc)[:180])
+            small = image.copy()
+            small.thumbnail((1152, 1152))
+            retry_req = request.model_copy(update={"images": [_encode(small)]})
+            try:
+                async with asyncio.timeout(timeout_seconds):
+                    response = await router.run(retry_req)
+            except Exception as retry_exc:  # noqa: BLE001
+                exc = retry_exc
+                err_low = str(exc).lower()
+                is_cuda_oom = "out of memory" in err_low or "cudamalloc" in err_low
+            else:
+                is_cuda_oom = False
+                exc = None  # type: ignore[assignment]
+
+        if exc is not None:
+            logger.warning("cad_fragment_failed", error=str(exc)[:200])
+            await record_cad_process_event(
+                "reader.fragment.question",
+                "failed",
+                question,
+                {
+                    "model": seeing_model,
+                    "duration_ms": round((time.monotonic() - started) * 1000),
+                    "error": f"{type(exc).__name__}: {exc}"[:400],
+                    "timeout_seconds": timeout_seconds,
+                },
+            )
+            # Never mask hard runtime/model availability or GPU OOM errors as an empty drawing.
+            if is_cuda_oom:
+                raise GpuRuntimeUnavailable(
+                    f"Недостаточно видеопамяти GPU (CUDA OOM) при чтении чертежа: {str(exc)[:200]}"
+                ) from exc
+            if isinstance(
+                exc, (GpuRuntimeUnavailable, AIGpuBusyError, AIConfidentialityPolicyError)
+            ):
+                raise
+            return {}
     if audit is not None:
         audit.append(
             {

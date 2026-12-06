@@ -65,20 +65,11 @@ export default function CadListPage() {
   const [digitizeSheetFormat, setDigitizeSheetFormat] = useState<
     "" | SheetFormat
   >("");
-  // Default = flat 2D mode (Unlimited-SVG -> CadIR) for schemes and flat drawings;
-  // 3D model generation is an explicit opt-in checkbox when applicable.
-  const [build3d, setBuild3d] = useState(false);
-  const [vectorizeMethod3d, setVectorizeMethod3d] = useState<
-    "views" | "spec" | "trace"
-  >("views");
+  // Single unified 3D mode ("views") and single 2D drawing mode ("flat_svg").
+  const [build3d, setBuild3d] = useState(true);
   const canBuild3d = supports3dDigitization(digitizationType);
-  const effectiveMethod: "flat_svg" | "views" | "spec" | "trace" =
-    build3d && canBuild3d ? vectorizeMethod3d : "flat_svg";
-  // How many times the sheet is read before the answers are intersected. The
-  // reader is not merely inaccurate, it is INCONSISTENT, so a single read is a
-  // bet; five reads turn that inconsistency into a stated disagreement. It
-  // costs proportionally more GPU time, which is why the number is the user's.
-  const [readPasses, setReadPasses] = useState(5);
+  const effectiveMethod: "flat_svg" | "views" =
+    build3d && canBuild3d ? "views" : "flat_svg";
   // Улучшение грубого листа перед чтением: начальное значение — из настроек
   // (Настройки → Данные); галочка решает для этого прогона. null — настройки
   // не загрузились, решение остаётся серверу.
@@ -190,15 +181,13 @@ export default function CadListPage() {
             source_filename: file.name,
             pdf_page: pdfPage,
             pdf_dpi: pdfDpi,
-            ...(effectiveMethod === "spec" ? { read_passes: readPasses } : {}),
-            ...((effectiveMethod === "spec" || effectiveMethod === "views") &&
-            upscaleRun !== null
+            ...(effectiveMethod === "views" && upscaleRun !== null
               ? { auto_upscale: upscaleRun }
               : {}),
             ...(digitizeSheetFormat
               ? { sheet_format: digitizeSheetFormat }
               : {}),
-            ...(effectiveMethod === "spec" &&
+            ...(effectiveMethod === "views" &&
             buildingPlan &&
             Number(storeyHeight) > 0
               ? { storey_height_mm: Number(storeyHeight) }
@@ -216,7 +205,6 @@ export default function CadListPage() {
       digitizeSheetFormat,
       pdfDpi,
       effectiveMethod,
-      readPasses,
       upscaleRun,
       buildingPlan,
       storeyHeight,
@@ -287,50 +275,20 @@ export default function CadListPage() {
               </button>
             </div>
           )}
-          {build3d && canBuild3d && (
-            <select
-              value={vectorizeMethod3d}
-              onChange={(e) =>
-                setVectorizeMethod3d(
-                  e.target.value as "views" | "spec" | "trace",
-                )
-              }
-              className="rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
-              title={t("vectorize_method")}
+          {effectiveMethod === "views" && upscaleRun !== null && (
+            <label
+              className="flex items-center gap-2 rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
+              title={t("upscale_run_hint")}
             >
-              <option value="views">{t("method_views")}</option>
-              <option value="spec">{t("method_spec")}</option>
-              <option value="trace">{t("method_trace")}</option>
-            </select>
+              <input
+                type="checkbox"
+                checked={upscaleRun}
+                onChange={(e) => setUpscaleRun(e.target.checked)}
+              />
+              {t("upscale_run")}
+            </label>
           )}
-          {effectiveMethod === "spec" && (
-            <select
-              value={readPasses}
-              onChange={(e) => setReadPasses(Number(e.target.value))}
-              className="rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
-              title={t("read_passes_hint")}
-            >
-              <option value={1}>{t("read_passes_one")}</option>
-              <option value={2}>{t("read_passes_two")}</option>
-              <option value={3}>{t("read_passes_three")}</option>
-              <option value={5}>{t("read_passes_five")}</option>
-            </select>
-          )}
-          {(effectiveMethod === "spec" || effectiveMethod === "views") &&
-            upscaleRun !== null && (
-              <label
-                className="flex items-center gap-2 rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
-                title={t("upscale_run_hint")}
-              >
-                <input
-                  type="checkbox"
-                  checked={upscaleRun}
-                  onChange={(e) => setUpscaleRun(e.target.checked)}
-                />
-                {t("upscale_run")}
-              </label>
-            )}
-          {effectiveMethod === "spec" && buildingPlan && (
+          {effectiveMethod === "views" && buildingPlan && (
             <label
               className="flex items-center gap-2 rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
               title={t("storey_height_hint")}

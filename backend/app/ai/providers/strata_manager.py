@@ -890,11 +890,13 @@ def installed_settings(vid: str) -> dict:
     cfg = _installed_config(vid)
     args = list(cfg.get("args") or [])
     context = None
-    if "--max-context" in args:
-        try:
-            context = int(args[args.index("--max-context") + 1])
-        except (ValueError, IndexError):
-            context = None
+    for flag in ("--max-context", "--ctx"):
+        if flag in args:
+            try:
+                context = int(args[args.index(flag) + 1])
+                break
+            except (ValueError, IndexError):
+                context = None
     vision = None
     if cfg:
         vision = bool(cfg.get("vision")) or "--vision" in args or _ds4_pack_has_vision(args)
