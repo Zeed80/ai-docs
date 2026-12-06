@@ -253,13 +253,24 @@ def _ink_rows(image: Any) -> Any:
         return dark
     height, width = gray.shape
     size = max(15, min(height, width) // 60) | 1
-    background = cv2.blur(cv2.dilate(gray, np.ones((size, size), np.uint8)), (size, size))
+    if height * width > 1_000_000:
+        small = cv2.resize(
+            gray, (max(1, width // 4), max(1, height // 4)), interpolation=cv2.INTER_AREA
+        )
+        s_size = max(5, (size // 4) | 1)
+        bg_small = cv2.blur(
+            cv2.dilate(small, np.ones((s_size, s_size), np.uint8)), (s_size, s_size)
+        )
+        background = cv2.resize(bg_small, (width, height), interpolation=cv2.INTER_LINEAR)
+    else:
+        background = cv2.blur(cv2.dilate(gray, np.ones((size, size), np.uint8)), (size, size))
     contrast = background.astype(np.int16) - gray.astype(np.int16)
     # Фон — максимум по окрестности, и на зашумлённом листе он выше истинного
     # на пару сигм: перепад отсчитывается от его медианы, а не от нуля. Без
     # этого шум σ18 давал ложные чернила, и верных замеров стало 90 % вместо 100.
-    level = float(np.median(contrast))
-    spread = float(np.median(np.abs(contrast - level)))
+    sample = contrast[::4, ::4] if contrast.size > 250_000 else contrast
+    level = float(np.median(sample))
+    spread = float(np.median(np.abs(sample - level)))
     step = max(_INK_CONTRAST_MIN, _INK_CONTRAST_NOISE * 1.4826 * spread)
     return dark | (contrast - level > step)
 

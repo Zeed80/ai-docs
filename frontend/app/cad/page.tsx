@@ -257,17 +257,35 @@ export default function CadListPage() {
             {t("open_studio")}
           </Link>
           {canBuild3d && (
-            <label
-              className="flex items-center gap-2 rounded border border-white/15 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-200 cursor-pointer select-none"
+            <div
+              className="inline-flex rounded border border-white/15 bg-zinc-950 p-0.5 text-xs"
+              role="group"
+              aria-label={t("vectorize_method")}
               title={t("build_3d_hint")}
             >
-              <input
-                type="checkbox"
-                checked={build3d}
-                onChange={(e) => setBuild3d(e.target.checked)}
-              />
-              {t("build_3d_checkbox")}
-            </label>
+              <button
+                type="button"
+                onClick={() => setBuild3d(false)}
+                className={`rounded px-2.5 py-1.5 transition ${
+                  !build3d
+                    ? "bg-sky-600 font-medium text-white"
+                    : "text-zinc-300 hover:bg-white/5"
+                }`}
+              >
+                {t("mode_2d_drawing")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setBuild3d(true)}
+                className={`rounded px-2.5 py-1.5 transition ${
+                  build3d
+                    ? "bg-emerald-600 font-medium text-white"
+                    : "text-zinc-300 hover:bg-white/5"
+                }`}
+              >
+                {t("mode_3d_model")}
+              </button>
+            </div>
           )}
           {build3d && canBuild3d && (
             <select
@@ -333,9 +351,19 @@ export default function CadListPage() {
           )}
           <select
             value={digitizationType}
-            onChange={(e) =>
-              setDigitizationType(e.target.value as DigitizationType)
-            }
+            onChange={(e) => {
+              const next = e.target.value as DigitizationType;
+              setDigitizationType(next);
+              if (
+                next === "rotation_body" ||
+                next === "arbitrary_mechanical_part" ||
+                next === "sheet_metal_part"
+              ) {
+                setBuild3d(true);
+              } else if (!supports3dDigitization(next)) {
+                setBuild3d(false);
+              }
+            }}
             className="rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
             title={t("digitization_type")}
           >

@@ -1,9 +1,10 @@
 "use client";
 
+import { useState } from "react";
 import { useTranslations } from "next-intl";
 
 import CadModelViewer from "@/components/studio/CadModelViewer";
-import { solidPreviewUrl } from "@/lib/studio-api";
+import { resolveDisputedLabel, solidPreviewUrl } from "@/lib/studio-api";
 
 /** Итог метода «по видам листа» (CAD_DIGITIZATION_AUDIT.md, раздел 9).
  *
@@ -44,15 +45,48 @@ export type ViewsReading = {
 export default function ViewsReadingPanel({
   reading,
   t,
+  generationId,
+  onResolved,
 }: {
   reading?: ViewsReading;
   t: (k: string, v?: Record<string, string | number>) => string;
+  generationId?: string;
+  onResolved?: () => void;
 }) {
+  const [busyLabel, setBusyLabel] = useState<string | null>(null);
+  const [editingLabel, setEditingLabel] = useState<string | null>(null);
+  const [draftValue, setDraftValue] = useState("");
+  const [resolveError, setResolveError] = useState<string | null>(null);
+
   if (!reading || reading.method !== "views") return null;
   const coverage = reading.coverage ?? {};
   const found = coverage.explained?.length ?? 0;
   const missing = coverage.missing ?? [];
   const reproj = reading.reprojection;
+
+  const handleResolve = async (
+    original: string,
+    action: "ignore" | "replace",
+    replacement?: string,
+  ) => {
+    if (!generationId) return;
+    setBusyLabel(original);
+    setResolveError(null);
+    try {
+      await resolveDisputedLabel(generationId, {
+        original,
+        action,
+        replacement: replacement ?? null,
+      });
+      setEditingLabel(null);
+      setDraftValue("");
+      onResolved?.();
+    } catch (err) {
+      setResolveError(String((err as Error)?.message || err));
+    } finally {
+      setBusyLabel(null);
+    }
+  };
   const baseText =
     reading.profile?.kind === "extrude"
       ? t("vector.views_base_extrude", {
@@ -108,9 +142,95 @@ export default function ViewsReadingPanel({
         </p>
       ) : null}
       {missing.length ? (
-        <p className="mt-1 break-words text-zinc-400">
-          {t("vector.views_missing", { list: missing.join(" · ") })}
-        </p>
+        <div className="mt-1.5 space-y-1.5">
+          <p className="break-words text-zinc-400">
+            {t("vector.views_missing", { list: missing.join(" · ") })}
+          </p>
+          {generationId ? (
+            <div className="flex flex-wrap gap-1.5">
+              {missing.map((label) => {
+                const isBusy = busyLabel === label;
+                const isEditing = editingLabel === label;
+                return (
+                  <div
+                    key={label}
+                    className="flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-200"
+                  >
+                    {isEditing ? (
+                      <>
+                        <input
+                          type="text"
+                          value={draftValue}
+                          onChange={(e) => setDraftValue(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && draftValue.trim()) {
+                              void handleResolve(label, "replace", draftValue.trim());
+                            } else if (e.key === "Escape") {
+                              setEditingLabel(null);
+                            }
+                          }}
+                          className="w-24 rounded border border-white/20 bg-zinc-900 px-1 py-0.5 text-[11px] text-zinc-100"
+                          autoFocus
+                        />
+                        <button
+                          type="button"
+                          disabled={isBusy || !draftValue.trim()}
+                          onClick={() =>
+                            void handleResolve(label, "replace", draftValue.trim())
+                          }
+                          className="rounded bg-emerald-600/80 px-1.5 py-0.5 text-[10px] text-white hover:bg-emerald-500 disabled:opacity-50"
+                        >
+                          {t("vector.views_disputed_save")}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => setEditingLabel(null)}
+                          className="text-zinc-400 hover:text-zinc-200"
+                        >
+                          {t("vector.views_disputed_cancel")}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <span className="font-mono">{label}</span>
+                        <button
+                          type="button"
+                          disabled={Boolean(busyLabel)}
+                          title={t("vector.views_disputed_edit")}
+                          onClick={() => {
+                            setEditingLabel(label);
+                            setDraftValue(label);
+                          }}
+                          className="rounded bg-white/10 px-1 text-[10px] text-zinc-200 hover:bg-white/20 disabled:opacity-40"
+                        >
+                          ✎
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(busyLabel)}
+                          title={t("vector.views_disputed_ignore")}
+                          onClick={() => void handleResolve(label, "ignore")}
+                          className="rounded bg-white/10 px-1 text-[10px] text-zinc-300 hover:bg-red-500/30 hover:text-red-200 disabled:opacity-40"
+                        >
+                          ×
+                        </button>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+          {busyLabel ? (
+            <p className="text-[11px] text-sky-300">
+              {t("vector.views_disputed_rebuilding")}
+            </p>
+          ) : null}
+          {resolveError ? (
+            <p className="text-[11px] text-red-300">{resolveError}</p>
+          ) : null}
+        </div>
       ) : null}
       {reading.notes?.length ? (
         <details className="mt-1 text-zinc-500">
@@ -137,10 +257,12 @@ export function ViewsResultView({
   generationId,
   reading,
   solid,
+  onChanged,
 }: {
   generationId: string;
   reading: ViewsReading;
   solid?: { built?: boolean; paths?: Record<string, string> };
+  onChanged?: () => void;
 }) {
   const t = useTranslations("studio");
   const hasOverlay = Boolean(
@@ -148,7 +270,12 @@ export function ViewsResultView({
   );
   return (
     <div className="flex flex-col gap-3 pb-24 sm:pb-0">
-      <ViewsReadingPanel reading={reading} t={t} />
+      <ViewsReadingPanel
+        reading={reading}
+        t={t}
+        generationId={generationId}
+        onResolved={onChanged}
+      />
       {hasOverlay ? (
         <section className="rounded border border-white/10 bg-zinc-950/60 p-3 text-xs">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">

@@ -71,6 +71,38 @@ def render_ir_to_dxf(ir: CadIR) -> bytes:
     def pt(x: float, y: float) -> tuple[float, float]:
         return (x * scale, (h - y) * scale)
 
+    # Export reusable CAD block definitions (e.g. schematic valves/nodes) into doc.blocks.
+    for block_def in ir.blocks or []:
+        bname = re.sub(r"[^A-Za-z0-9_\-]", "_", (block_def.name or "").strip())[:48]
+        if not bname or bname in doc.blocks:
+            continue
+        blk = doc.blocks.new(name=bname)
+        bx, by = block_def.base.x, block_def.base.y
+        for bent in block_def.entities or []:
+            blayer = LINE_CLASS_LAYERS.get(bent.line_class, "OBJECT")
+            battribs = {"layer": blayer, "lineweight": _LINEWEIGHT[bent.width_class]}
+            if isinstance(bent, Segment):
+                blk.add_line(
+                    ((bent.p1.x - bx) * scale, (by - bent.p1.y) * scale),
+                    ((bent.p2.x - bx) * scale, (by - bent.p2.y) * scale),
+                    dxfattribs=battribs,
+                )
+            elif isinstance(bent, Circle):
+                blk.add_circle(
+                    ((bent.center.x - bx) * scale, (by - bent.center.y) * scale),
+                    bent.radius * scale,
+                    dxfattribs=battribs,
+                )
+            elif isinstance(bent, Arc):
+                a0, a1 = sorted((bent.start_angle, bent.end_angle))
+                blk.add_arc(
+                    ((bent.center.x - bx) * scale, (by - bent.center.y) * scale),
+                    bent.radius * scale,
+                    start_angle=-a1,
+                    end_angle=-a0,
+                    dxfattribs=battribs,
+                )
+
     for entity in ir.entities:
         if getattr(entity, "construction", False):
             continue  # A2: auxiliary geometry never reaches the master CAD file

@@ -37,6 +37,27 @@ def _sections(
     return sections
 
 
+def _format_thread_designation(raw_text: str, value: float, pitch: float | None) -> str:
+    """Build a canonical GOST/ISO thread designation accepted by cad-kernel.
+
+    ``text.split()[0]`` turned spaced OCR strings like ``"M 24×1,5-6g"`` into
+    bare ``"M"``, which cad-kernel rejected.
+    """
+    import re
+
+    compact = re.sub(r"([MМ])\s+(\d)", r"\1\2", str(raw_text or "").strip())
+    compact = compact.replace("×", "x").replace("х", "x").replace("Х", "x").replace(",", ".")
+    m = re.search(
+        r"[MМ]\d+(?:\.\d+)?(?:x\d+(?:\.\d+)?)?(?:-[0-9A-Za-z]+)?",
+        compact,
+    )
+    if m:
+        return m.group(0).replace("М", "M")[:40]
+    if pitch:
+        return f"M{value:g}x{pitch:g}"
+    return f"M{value:g}"
+
+
 def _threads(
     outer: list[dict[str, Any]], bore: list[dict[str, Any]], label_texts: list[str]
 ) -> None:
@@ -44,9 +65,13 @@ def _threads(
     (наружном или расточке): одна надпись — одна резьба."""
     from app.ai.cad_views.labels import parse_label
 
+    seen_values: set[tuple[float, float | None]] = set()
     for text in label_texts:
         label = parse_label(text)
         if label.kind != "thread" or not label.value:
+            continue
+        key = (round(float(label.value), 3), round(float(label.pitch), 3) if label.pitch else None)
+        if key in seen_values:
             continue
         candidates = [
             (abs(section["diameter_mm"] - label.value), section, internal)
@@ -54,12 +79,20 @@ def _threads(
             for section in sections
             if not section.get("taper") and not section.get("thread")
         ]
-        candidates = [c for c in candidates if c[0] <= 0.12 * label.value]
+        # Allow slightly undersized measured thread steps (down to 15% below nominal)
+        # while keeping tight upper bound (+5%).
+        candidates = [
+            c
+            for c in candidates
+            if (label.value * 0.85 <= c[1]["diameter_mm"] <= label.value * 1.05)
+            or c[0] <= 0.12 * label.value
+        ]
         if not candidates:
             continue
         _gap, section, internal = min(candidates, key=lambda c: c[0])
+        designation = _format_thread_designation(text, float(label.value), label.pitch)
         thread: dict[str, Any] = {
-            "designation": text.split()[0][:40],
+            "designation": designation,
             "nominal_diameter_mm": label.value,
             "internal": internal,
         }
@@ -67,6 +100,7 @@ def _threads(
             thread["pitch_mm"] = label.pitch
         section["thread"] = thread
         section["diameter_mm"] = label.value
+        seen_values.add(key)
 
 
 def views_to_spec(
@@ -147,6 +181,39 @@ def views_to_spec(
                             "расточку от торца, эта не перенесена"
                         )
         _threads(body["outer"], body.get("bore") or [], label_texts)
+        chamfers = []
+        for ch in profile.get("chamfers") or []:
+            if not isinstance(ch, dict) or not ch.get("size_mm"):
+                continue
+            loc = ch.get("location")
+            if loc not in ("left_end", "right_end", "shoulder", "bore_mouth"):
+                continue
+            chamfers.append(
+                {
+                    "size_mm": float(ch["size_mm"]),
+                    "angle_deg": float(ch.get("angle_deg") or 45.0),
+                    "location": loc,
+                    "evidence": evidence,
+                }
+            )
+        if chamfers:
+            body["chamfers"] = chamfers
+        fillets = []
+        for fl in profile.get("fillets") or []:
+            if not isinstance(fl, dict) or not fl.get("radius_mm"):
+                continue
+            loc = fl.get("location") or "shoulder"
+            if loc not in ("shoulder", "left_end", "right_end", "bore"):
+                continue
+            fillets.append(
+                {
+                    "radius_mm": float(fl["radius_mm"]),
+                    "location": loc,
+                    "evidence": evidence,
+                }
+            )
+        if fillets:
+            body["fillets"] = fillets
         placed = []
         for feature in result.features or []:
             if feature.get("kind") not in ("hole", "pocket"):

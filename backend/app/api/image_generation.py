@@ -62,7 +62,7 @@ _ALLOWED_UPLOAD_TYPES = {
     "application/octet-stream",
 }
 _ALLOWED_UPLOAD_EXTS = {"png", "jpg", "jpeg", "webp", "pdf"}
-_MAX_SOURCE_BYTES = 50 * 1024 * 1024
+_MAX_SOURCE_BYTES = 500 * 1024 * 1024
 
 
 class CadCertificationRequest(BaseModel):
@@ -2263,6 +2263,196 @@ async def correct_vectorize_spec(
     }
 
 
+class ResolveDisputedLabelRequest(BaseModel):
+    original: str = Field(..., min_length=1, max_length=120)
+    action: Literal["ignore", "replace"]
+    replacement: str | None = Field(default=None, max_length=120)
+
+
+@router.post("/{generation_id}/resolve-disputed-label")
+async def resolve_disputed_label(
+    generation_id: uuid.UUID,
+    body: ResolveDisputedLabelRequest,
+    db: AsyncSession = Depends(get_db),
+    user: UserInfo | None = Depends(get_current_user),
+):
+    """1-click operator resolution for a disputed/missing label in a `views` run.
+
+    Updates the cached label list (ignore non-dimension or replace OCR typo) and
+    deterministically rebuilds the 3D solid, reprojection overlay, and ESKD sheet
+    on CPU without re-running GPU VLM reading.
+    """
+
+    import numpy as np
+
+    from app.ai.cad_ir.feature_tree import FeatureTreeCandidate
+    from app.ai.cad_views.pipeline import _apply_label_edits, choose_body
+    from app.ai.cad_views.reprojection import evaluate_reprojection
+    from app.ai.cad_views.to_spec import views_to_spec
+    from app.services.cad_kernel import CadKernelError, compile_candidate
+    from app.storage import download_file, upload_file
+    from app.tasks.cad_trace import _gray_sheet, _rebuild_from_spec
+
+    gen = await db.get(ImageGeneration, generation_id)
+    if not _owns(gen, user):
+        raise HTTPException(404, "Не найдено")
+    params = dict(gen.params or {})
+    cache = params.get("views_cache")
+    if not isinstance(cache, dict) or not cache.get("regions"):
+        raise HTTPException(400, "Нет сохранённого кэша чтения видов для быстрого пересчёта")
+
+    if body.action == "replace" and not (body.replacement or "").strip():
+        raise HTTPException(400, "Укажите исправленный текст надписи")
+
+    edit_map: dict[str, str | None] = {
+        body.original.strip(): None if body.action == "ignore" else (body.replacement or "").strip()
+    }
+    sheet_labels = _apply_label_edits(list(cache.get("sheet_labels") or []), edit_map)
+    region_labels: dict[int, list[str]] = {
+        int(k): _apply_label_edits(list(v or []), edit_map)
+        for k, v in (cache.get("region_labels") or {}).items()
+    }
+    merged: list[str] = list(sheet_labels)
+    seen = set(merged)
+    for texts in region_labels.values():
+        for t in texts:
+            if t not in seen:
+                seen.add(t)
+                merged.append(t)
+
+    source_path = params.get("normalized_source_path") or ((gen.source_image_paths or [None])[0])
+    if not source_path:
+        raise HTTPException(400, "Не найден исходный файл листа для пересборки")
+    raw_bytes = download_file(source_path)
+    gray = np.asarray(_gray_sheet(raw_bytes))
+
+    from app.ai.cad_views.sheet_reading import Region, SheetReading
+
+    regions = [
+        Region(
+            n=int(r["n"]),
+            role=str(r.get("role") or "view"),
+            name=r.get("name"),
+            part=r.get("part"),
+            box=tuple(int(v) for v in r["box"]),
+        )
+        for r in (cache.get("regions") or [])
+    ]
+    reading = SheetReading(
+        sheet_kind=str(cache.get("sheet_kind") or "part"),
+        main=cache.get("main"),
+        regions=regions,
+    )
+    direct_spans = [
+        tuple(float(v) for v in s) for s in (cache.get("direct_spans") or []) if len(s) == 3
+    ]
+
+    result = choose_body(
+        gray,
+        reading,
+        sheet_labels,
+        region_labels,
+        merged,
+        direct_spans=direct_spans or None,
+    )
+    if not result.ok or not result.candidate:
+        raise HTTPException(422, f"После правки надписи тело не собралось: {result.reason}")
+
+    candidate = FeatureTreeCandidate.model_validate(result.candidate["candidate"])
+    try:
+        artifacts = await compile_candidate(
+            candidate, confirm_assumptions=True, metadata={"source": "cad_views_human_fix"}
+        )
+    except CadKernelError as exc:
+        raise HTTPException(
+            422, f"CAD-ядро отклонило пересобранное тело: {str(exc)[:300]}"
+        ) from exc
+
+    owner_sub = gen.owner_sub or "shared"
+    prefix = f"image-gen/{owner_sub}/{generation_id}_views"
+    paths: dict[str, str] = {}
+    for suffix, ext, payload, ctype in (
+        ("step", "step", artifacts.step, "application/step"),
+        ("iges", "iges", artifacts.iges, "application/iges"),
+        ("stl", "stl", artifacts.stl, "model/stl"),
+    ):
+        if payload:
+            path = f"{prefix}.{ext}"
+            upload_file(payload, path, ctype)
+            paths[suffix] = path
+
+    reproj = evaluate_reprojection(gray, result)
+    overlay_png = reproj.pop("overlay_png", None)
+    if overlay_png:
+        overlay_path = f"{prefix}_overlay.png"
+        upload_file(overlay_png, overlay_path, "image/png")
+        paths["overlay"] = overlay_path
+        reproj["overlay_available"] = True
+
+    updated_cache = {
+        **cache,
+        "sheet_labels": sheet_labels,
+        "region_labels": {str(k): v for k, v in region_labels.items()},
+    }
+    report = {
+        "method": "views",
+        "ok": result.ok,
+        "reason": result.reason,
+        "profile": result.profile,
+        "features": result.features,
+        "scales": result.scales,
+        "notes": [
+            *(result.notes or []),
+            f"правка оператора: «{body.original}» → "
+            + ("исключено" if body.action == "ignore" else f"«{body.replacement}»"),
+        ],
+        "labels": merged,
+        "sheet_kind": reading.sheet_kind,
+        "coverage": result.coverage,
+        "reprojection": reproj,
+    }
+    kernel_report = artifacts.report or {}
+    solid_3d = {
+        "built": True,
+        "build_status": "built_verified" if reproj.get("ok") else "built_unverified",
+        "complete": True,
+        "method": "views",
+        "label": candidate.label,
+        "paths": paths,
+        "volume_mm3": kernel_report.get("volume_mm3"),
+        "bounds_mm": kernel_report.get("bounds_mm"),
+        "feature_tree": candidate.model_dump(mode="json"),
+        "blockers": [],
+    }
+    views_spec = views_to_spec(result, merged, source_box=result.profile.get("source_box"))
+
+    params["views_reading"] = report
+    params["views_cache"] = updated_cache
+    params["solid_3d"] = solid_3d
+    if views_spec:
+        params["spec"] = views_spec
+        params["spec_corrected"] = views_spec
+    gen.params = params
+    await db.commit()
+
+    rebuilt_ok = False
+    if views_spec:
+        try:
+            rebuilt = await _rebuild_from_spec(
+                str(generation_id), revision_origin="human", reading_source="views"
+            )
+            rebuilt_ok = bool(rebuilt.get("ok"))
+        except Exception:  # noqa: BLE001 — direct views solid is already saved
+            rebuilt_ok = False
+
+    return {
+        "ok": True,
+        "views_reading": report,
+        "solid_3d": solid_3d,
+        "rebuilt_from_spec": rebuilt_ok,
+    }
+
+
 @router.patch("/{generation_id}/cad-reading")
 async def patch_cad_reading(
     generation_id: uuid.UUID,
@@ -4032,8 +4222,8 @@ async def import_dxf(
     data = await file.read()
     if not data:
         raise HTTPException(400, "Пустой файл")
-    if len(data) > 50 * 1024 * 1024:
-        raise HTTPException(413, "Файл больше 50 МБ")
+    if len(data) > 500 * 1024 * 1024:
+        raise HTTPException(413, "Файл больше 500 МБ")
     try:
         ir = dxf_to_ir(data)
     except DxfImportError as exc:

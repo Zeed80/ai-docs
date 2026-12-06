@@ -1325,6 +1325,9 @@ async def _ask(
         async with asyncio.timeout(timeout_seconds):
             response = await router.run(request)
     except Exception as exc:  # noqa: BLE001 — one lost fragment, not the sheet
+        from app.ai.gpu_runtime import GpuRuntimeUnavailable
+        from app.ai.router import AIConfidentialityPolicyError, AIGpuBusyError
+
         logger.warning("cad_fragment_failed", error=str(exc)[:200])
         await record_cad_process_event(
             "reader.fragment.question",
@@ -1337,6 +1340,9 @@ async def _ask(
                 "timeout_seconds": timeout_seconds,
             },
         )
+        # Never mask hard runtime/model availability errors as an empty drawing.
+        if isinstance(exc, (GpuRuntimeUnavailable, AIGpuBusyError, AIConfidentialityPolicyError)):
+            raise
         return {}
     if audit is not None:
         audit.append(

@@ -414,6 +414,7 @@ export default function CadEditorPage() {
                       | { built?: boolean; paths?: Record<string, string> }
                       | undefined
                   }
+                  onChanged={load}
                 />
               ) : (
                 <CadWorkspace gen={gen} onChanged={load} />

@@ -1087,6 +1087,11 @@
       "views_refused": "Тело не построено: {reason}",
       "views_coverage": "Надписи листа на теле: {found} из {total}",
       "views_missing": "Нет на теле (пропущенный элемент или ошибка чтения): {list}",
+      "views_disputed_ignore": "Не размер (исключить и пересобрать)",
+      "views_disputed_edit": "Исправить опечатку и пересобрать",
+      "views_disputed_save": "Применить",
+      "views_disputed_cancel": "Отмена",
+      "views_disputed_rebuilding": "Пересборка 3D-модели и чертежа…",
       "views_features": "Элементов по видам: {count}",
       "views_notes": "Как читался лист"
     },
@@ -1168,7 +1173,14 @@
       "downloading": "Загрузка: {done}/{total}…",
       "installed_check": "установлено ✓",
       "download": "Скачать",
-      "not_in_catalog": "нет в каталоге"
+      "not_in_catalog": "нет в каталоге",
+      "disk_target": "Диск для скачивания:",
+      "disk_primary": "Основной NVMe",
+      "disk_extra": "Доп. NVMe",
+      "disk_free": "{gb} ГБ своб.",
+      "disk_unavailable": "не смонтирован",
+      "disk_badge_primary": "Основной",
+      "disk_badge_extra": "Доп. диск"
     },
     "mask": {
       "brush": "Кисть",
@@ -1237,6 +1249,8 @@
     "digitize_scan": "Оцифровать скан/фото",
     "vectorize_method": "Метод оцифровки",
     "method_flat_svg": "Плоский (2D: схемы и чертежи)",
+    "mode_2d_drawing": "2D чертёж",
+    "mode_3d_model": "3D-модель + чертёж",
     "build_3d_checkbox": "Создать 3D-модель",
     "build_3d_hint": "По умолчанию выполняется плоская 2D-векторизация (схемы и чертежи). Включите для сборки 3D-тела и перечерчивания по ЕСКД.",
     "method_trace": "Трассировка (вспомогательная)",

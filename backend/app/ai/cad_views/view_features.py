@@ -169,6 +169,7 @@ def side_view_features(
         cost = -match.mean() * known.sum() / len(xs_p)
         if cost < best[0]:
             best = (cost, shift)
+    match_ratio = -best[0] if best[0] < 0 else 0.0
     shift = best[1]
     v0, v1 = profile.x0 + shift, profile.x1 + shift
 
@@ -183,17 +184,28 @@ def side_view_features(
         return float(np.interp(x, xs, rs)) * radial_mm_per_px
 
     features: list[dict[str, Any]] = []
-    # Лыски: силуэт уже профиля на 0,2 мм и более, участок не короче 3 линий.
+    # Лыски: только если второй вид действительно совпал с главным профилем
+    # (иначе случайная область/разрез давала 8 ложных карманов на detal_126),
+    # и ширина лыски «поперёк» подтверждена надписью на листе (ЕСКД).
     tolerance = max(0.2, 2 * line * radial_mm_per_px)
     run: list[tuple[float, float]] = []
 
     def flush() -> None:
-        if len(run) * 1.0 < 3 * line:
+        if len(run) * 1.0 < 3 * line or match_ratio < 0.55:
             run.clear()
             return
         z0, z1 = run[0][0], run[-1][0]
-        width = snap(float(np.median([w for _z, w in run])), linear_labels or [])
+        raw_width = float(np.median([w for _z, w in run]))
+        snapped_w = snap(raw_width, linear_labels or [], share=0.08)
+        if linear_labels and abs(snapped_w - raw_width) <= 1e-9:
+            # No linear label explains this across-flats width — reject phantom flat.
+            run.clear()
+            return
+        width = snapped_w
         radius = max(outer_at(z) for z, _w in run)
+        if radius - width / 2 <= 0.15:
+            run.clear()
+            return
         for sign in (1.0, -1.0):
             features.append(
                 {
@@ -449,11 +461,14 @@ def _keyway_runs(
                 break
             # У уступа паз кончается (shaft-4: подпись «Ø25» поверх паза
             # склеивала дугу с двойной линией уступа). Уступ в профиле —
-            # скачок в один столбец; плавный подъём — погрешность профиля у
-            # канавки при уступе (shaft-6: 97→99,6 мм), дугу он не обрывает.
+            # скачок в один столбец; одиночный узкий выброс ≤ 2.5*line — это
+            # след секущей плоскости (Б-Б на z4-r4), его перешагиваем.
             here = float(np.interp(x, xs, rs))
             if abs(here - previous) > 0.5 * line or abs(here - level) > max(line, radius):
-                break
+                ahead_x = x + sign * max(2, int(round(2.5 * line)))
+                ahead = float(np.interp(ahead_x, xs, rs)) if 0 <= ahead_x < width else here
+                if abs(ahead - level) > max(line, radius):
+                    break
             previous = here
             # Дуга — основная линия: тонкие выносные размеров пересекают
             # полосу у концов паза и продлевали его.
@@ -474,9 +489,12 @@ def _keyway_runs(
         if b - a < 2 * radius or radius < 1.0 * line:
             continue
         # Паз — в одной ступени: наружный контур вдоль него постоянен
-        # (расточка разреза тянется через все ступени).
-        along = [float(np.interp(x, xs, rs)) for x in range(int(a), int(b) + 1)]
-        if max(along) - min(along) > 1.5 * line:
+        # (расточка разреза тянется через все ступени). Используем 10–90 перцентили,
+        # чтобы одиночный след секущей (Б-Б на z4-r4) не рвал проверку ступени.
+        along = sorted(float(np.interp(x, xs, rs)) for x in range(int(a), int(b) + 1))
+        lo_p = along[max(0, int(0.1 * len(along)))]
+        hi_p = along[min(len(along) - 1, int(0.9 * len(along)))]
+        if hi_p - lo_p > 1.5 * line:
             continue
         left, right = arc_end(a, radius, -1), arc_end(b, radius, 1)
         if left is None or right is None:

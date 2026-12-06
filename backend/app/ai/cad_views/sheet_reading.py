@@ -356,6 +356,7 @@ async def read_sheet(gray: Any, *, router: Any = None, confidential: bool = True
         confidential=confidential,
         num_predict=3000,
         schema=SCHEMA,
+        thinking=False,
         timeout_seconds=150.0,
     )
     return parse_reading(answer or {}, boxes)

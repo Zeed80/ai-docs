@@ -981,6 +981,28 @@ export default function FlatCadEditor({
                 />
                 Показать спорные зоны ({ir?.unresolved_regions.length ?? 0})
               </label>
+              {ir && (ir.unresolved_regions.length > 0 || ir.entities.some((e) => e.assurance === "inferred" || e.assurance === "observed")) && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => {
+                    const reviewOps: IrPatchOp[] = ir.entities
+                      .filter((e) => e.assurance === "inferred" || e.assurance === "observed")
+                      .map((e) => ({
+                        op: "update" as const,
+                        entity_id: e.id,
+                        entity: { assurance: "human_approved" as const },
+                      }));
+                    if (reviewOps.length > 0) {
+                      void applyOps(reviewOps);
+                    }
+                    setShowUnresolved(false);
+                  }}
+                  className="mt-2 w-full rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[11px] text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                >
+                  Подтвердить проверенные ({ir.entities.filter((e) => e.assurance === "inferred" || e.assurance === "observed").length})
+                </button>
+              )}
             </div>
           )}
         </div>

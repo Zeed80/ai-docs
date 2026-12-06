@@ -33,6 +33,12 @@ class RefineReport:
     vertices_snapped: int
     added_segments: int
     added_circles: int
+    purged_scribbles: int = 0
+    dash_lines: int = 0
+    snapped_junctions: int = 0
+    hatch_lines: int = 0
+    dim_lines: int = 0
+    blocks_defined: int = 0
 
 
 def _nearest_ink_point(
@@ -62,6 +68,52 @@ def _nearest_ink_point(
     return (float(gx[best]), float(gy[best]))
 
 
+def _orthogonal_centerline_coord(
+    ink_mask: np.ndarray,
+    *,
+    is_horizontal: bool,
+    fixed_coord: float,
+    span_a: float,
+    span_b: float,
+    max_radius: int = 5,
+) -> float | None:
+    """Find median ink centerline perpendicular to a horizontal/vertical segment.
+
+    Preserves strict 0°/90° orthogonality instead of tilting CAD lines by snapping
+    each endpoint independently to random crossing strokes.
+    """
+    h, w = ink_mask.shape[:2]
+    lo, hi = min(span_a, span_b), max(span_a, span_b)
+    if hi - lo < 4.0:
+        return None
+    n_samples = max(5, min(40, int((hi - lo) / 6.0)))
+    centers: list[float] = []
+    fc = int(round(fixed_coord))
+    for k in range(n_samples):
+        t = (k + 0.5) / n_samples
+        s = int(round(lo + t * (hi - lo)))
+        if is_horizontal:
+            if not (0 <= s < w):
+                continue
+            y0, y1 = max(0, fc - max_radius), min(h, fc + max_radius + 1)
+            ys = np.nonzero(ink_mask[y0:y1, s])[0]
+            if ys.size:
+                centers.append(float(y0 + np.mean(ys)))
+        else:
+            if not (0 <= s < h):
+                continue
+            x0, x1 = max(0, fc - max_radius), min(w, fc + max_radius + 1)
+            xs = np.nonzero(ink_mask[s, x0:x1])[0]
+            if xs.size:
+                centers.append(float(x0 + np.mean(xs)))
+    if len(centers) < max(3, int(0.4 * n_samples)):
+        return None
+    med = float(np.median(centers))
+    if abs(med - fixed_coord) > max_radius:
+        return None
+    return round(med, 1)
+
+
 def _snap_entities_to_ink(
     ir: CadIR,
     ink_mask: np.ndarray,
@@ -70,6 +122,43 @@ def _snap_entities_to_ink(
     snapped = 0
     for ent in ir.entities:
         if isinstance(ent, Segment):
+            dx = abs(ent.p2.x - ent.p1.x)
+            dy = abs(ent.p2.y - ent.p1.y)
+            length = math.hypot(dx, dy)
+            if length >= 12.0 and dy <= 2.0:
+                mid_y = 0.5 * (ent.p1.y + ent.p2.y)
+                new_y = _orthogonal_centerline_coord(
+                    ink_mask,
+                    is_horizontal=True,
+                    fixed_coord=mid_y,
+                    span_a=ent.p1.x,
+                    span_b=ent.p2.x,
+                    max_radius=max_radius,
+                )
+                if new_y is not None and (
+                    abs(new_y - ent.p1.y) > 0.25 or abs(new_y - ent.p2.y) > 0.25
+                ):
+                    ent.p1 = Point(x=ent.p1.x, y=new_y)
+                    ent.p2 = Point(x=ent.p2.x, y=new_y)
+                    snapped += 2
+                continue
+            if length >= 12.0 and dx <= 2.0:
+                mid_x = 0.5 * (ent.p1.x + ent.p2.x)
+                new_x = _orthogonal_centerline_coord(
+                    ink_mask,
+                    is_horizontal=False,
+                    fixed_coord=mid_x,
+                    span_a=ent.p1.y,
+                    span_b=ent.p2.y,
+                    max_radius=max_radius,
+                )
+                if new_x is not None and (
+                    abs(new_x - ent.p1.x) > 0.25 or abs(new_x - ent.p2.x) > 0.25
+                ):
+                    ent.p1 = Point(x=new_x, y=ent.p1.y)
+                    ent.p2 = Point(x=new_x, y=ent.p2.y)
+                    snapped += 2
+                continue
             p1 = _nearest_ink_point(ink_mask, ent.p1.x, ent.p1.y, max_radius)
             p2 = _nearest_ink_point(ink_mask, ent.p2.x, ent.p2.y, max_radius)
             if p1 is not None and math.hypot(p1[0] - ent.p1.x, p1[1] - ent.p1.y) > 0.5:
@@ -79,14 +168,48 @@ def _snap_entities_to_ink(
                 ent.p2 = Point(x=round(p2[0], 1), y=round(p2[1], 1))
                 snapped += 1
         elif isinstance(ent, Polyline):
-            new_pts: list[Point] = []
-            for p in ent.points:
+            new_pts: list[Point] = list(ent.points)
+            # Snap axis-aligned edges orthogonally first, then general vertices.
+            axis_snapped: set[int] = set()
+            for idx in range(len(new_pts) - 1):
+                a, b = new_pts[idx], new_pts[idx + 1]
+                dx, dy = abs(b.x - a.x), abs(b.y - a.y)
+                length = math.hypot(dx, dy)
+                if length >= 12.0 and dy <= 2.0:
+                    ny = _orthogonal_centerline_coord(
+                        ink_mask,
+                        is_horizontal=True,
+                        fixed_coord=0.5 * (a.y + b.y),
+                        span_a=a.x,
+                        span_b=b.x,
+                        max_radius=max_radius,
+                    )
+                    if ny is not None:
+                        new_pts[idx] = Point(x=a.x, y=ny)
+                        new_pts[idx + 1] = Point(x=b.x, y=ny)
+                        axis_snapped.update({idx, idx + 1})
+                        snapped += 1
+                elif length >= 12.0 and dx <= 2.0:
+                    nx = _orthogonal_centerline_coord(
+                        ink_mask,
+                        is_horizontal=False,
+                        fixed_coord=0.5 * (a.x + b.x),
+                        span_a=a.y,
+                        span_b=b.y,
+                        max_radius=max_radius,
+                    )
+                    if nx is not None:
+                        new_pts[idx] = Point(x=nx, y=a.y)
+                        new_pts[idx + 1] = Point(x=nx, y=b.y)
+                        axis_snapped.update({idx, idx + 1})
+                        snapped += 1
+            for idx, p in enumerate(new_pts):
+                if idx in axis_snapped:
+                    continue
                 np_pt = _nearest_ink_point(ink_mask, p.x, p.y, max_radius)
                 if np_pt is not None and math.hypot(np_pt[0] - p.x, np_pt[1] - p.y) > 0.5:
-                    new_pts.append(Point(x=round(np_pt[0], 1), y=round(np_pt[1], 1)))
+                    new_pts[idx] = Point(x=round(np_pt[0], 1), y=round(np_pt[1], 1))
                     snapped += 1
-                else:
-                    new_pts.append(p)
             ent.points = new_pts
     return snapped
 
@@ -163,11 +286,31 @@ def refine_geometry_against_raster(
     max_added_segments: int = 900,
     max_added_circles: int = 250,
 ) -> RefineReport:
-    """Snap neural SVG vertices to actual source ink and recover missing small details."""
-    arr = np.frombuffer(cleaned_image_bytes, dtype=np.uint8)
+    """Snap neural SVG vertices to actual source ink, purge glyph scribbles, recover
+    clean linework on text-erased ink, consolidate topology/GOST line types, and promote
+    sheet frame/title-block/hatch/dimension/block primitives."""
+    from app.ai.cad_flat.layer_separation import (
+        erase_text_ink_from_raster,
+        purge_vector_glyph_scribbles,
+    )
+    from app.ai.cad_flat.semantic_entities import (
+        classify_line_weights,
+        promote_dimensions_and_hatches,
+        snap_endpoint_junctions,
+    )
+    from app.ai.cad_flat.sheet_structure import reconstruct_sheet_structure
+    from app.ai.cad_recognize.topology import consolidate_entities
+
+    # 0. Purge short neural glyph scribbles overlapping confirmed TextEntity boxes,
+    #    and erase glyph ink from the working raster while preserving crossing lines.
+    purged_scribbles = purge_vector_glyph_scribbles(ir)
+    confirmed_texts = [e for e in ir.entities if isinstance(e, TextEntity)]
+    linework_png = erase_text_ink_from_raster(cleaned_image_bytes, confirmed_texts)
+
+    arr = np.frombuffer(linework_png, dtype=np.uint8)
     gray = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
     if gray is None:
-        return RefineReport(0, 0, 0)
+        return RefineReport(0, 0, 0, purged_scribbles=purged_scribbles)
     h, w = gray.shape[:2]
     ink_mask = gray < 205
 
@@ -217,53 +360,93 @@ def refine_geometry_against_raster(
         cv2.circle(dot_mask, (int(round(cx)), int(round(cy))), int(round(r)) + 2, 255, -1)
         added_circles += 1
 
-    # 2b. Subpixel line segments (flanges //, valves, short connectors) via LSD
+    # 2b. Single-centerline stroke recovery on uncovered ink: prefer the neural
+    # technical-vectorizer (single stroke centerlines), falling back to classical
+    # skeletonization (CvRecognizer). Unlike binary-mask LSD, neither emits double
+    # parallel border segments on opposite edges of the same stroke.
     rem_ink = missing_ink & (dot_mask == 0)
     if rem_ink.any():
-        # LSD expects dark lines on light background
-        lsd_input = np.where(rem_ink, np.uint8(0), np.uint8(255))
-        lsd = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
-        lines, _widths, _precs, _nfas = lsd.detect(lsd_input)
-        if lines is not None:
-            raw_segs: list[tuple[float, float, float, float, float]] = []
-            for row in lines:
-                x1, y1, x2, y2 = (float(v) for v in row[0])
-                length = math.hypot(x2 - x1, y2 - y1)
-                if length < min_segment_len_px:
-                    continue
-                raw_segs.append((length, x1, y1, x2, y2))
-            # Prefer longer segments first, deduplicate near-parallel overlapping edges
-            raw_segs.sort(key=lambda item: item[0], reverse=True)
-            kept: list[tuple[float, float, float, float]] = []
-            for length, x1, y1, x2, y2 in raw_segs:
+        rem_u8 = rem_ink.astype(np.uint8) * 255
+        recovered: list[Entity] = []
+        try:
+            from app.ai.cad_recognize.technical_vectorizer import TechnicalVectorizerRecognizer
+
+            tv_out = TechnicalVectorizerRecognizer().recognize(rem_u8)
+            if tv_out and tv_out.entities:
+                recovered = list(tv_out.entities)
+        except Exception:  # noqa: BLE001 — fall back to skeleton CV
+            recovered = []
+
+        if not recovered:
+            try:
+                from app.ai.cad_recognize.cv import CvRecognizer
+
+                cv_out = CvRecognizer().recognize(rem_u8)
+                if cv_out and cv_out.entities:
+                    recovered = list(cv_out.entities)
+            except Exception:  # noqa: BLE001
+                recovered = []
+
+        # Estimate stroke thickness at segment midpoint to classify main vs thin.
+        dist_ink = cv2.distanceTransform(ink_mask.astype(np.uint8), cv2.DIST_L2, 5)
+        for ent in recovered:
+            if isinstance(ent, Segment):
                 if added_segments >= max_added_segments:
                     break
-                mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
-                dup = False
-                for kx1, ky1, kx2, ky2 in kept:
-                    kmx, kmy = 0.5 * (kx1 + kx2), 0.5 * (ky1 + ky2)
-                    if math.hypot(mx - kmx, my - kmy) < 4.0:
-                        dup = True
-                        break
-                if dup:
+                length = math.hypot(ent.p2.x - ent.p1.x, ent.p2.y - ent.p1.y)
+                if length < min_segment_len_px:
                     continue
-                kept.append((x1, y1, x2, y2))
+                mx = max(0, min(w - 1, int(round(0.5 * (ent.p1.x + ent.p2.x)))))
+                my = max(0, min(h - 1, int(round(0.5 * (ent.p1.y + ent.p2.y)))))
+                is_thick = float(dist_ink[my, mx]) >= 2.2
                 added_entities.append(
-                    Segment(
-                        p1=Point(x=round(x1, 1), y=round(y1, 1)),
-                        p2=Point(x=round(x2, 1), y=round(y2, 1)),
-                        line_class="thin",
-                        width_class="thin",
-                        confidence=0.88,
-                        origin="cv",
-                        assurance="constraint_validated",
+                    ent.model_copy(
+                        update={
+                            "p1": Point(x=round(ent.p1.x, 1), y=round(ent.p1.y, 1)),
+                            "p2": Point(x=round(ent.p2.x, 1), y=round(ent.p2.y, 1)),
+                            "line_class": "contour" if is_thick else "thin",
+                            "width_class": "main" if is_thick else "thin",
+                            "assurance": "constraint_validated",
+                        }
                     )
                 )
                 added_segments += 1
+            elif isinstance(ent, Circle):
+                if added_circles >= max_added_circles:
+                    break
+                added_entities.append(ent.model_copy(update={"assurance": "constraint_validated"}))
+                added_circles += 1
+            elif isinstance(ent, Arc):
+                if added_segments >= max_added_segments:
+                    break
+                added_entities.append(ent.model_copy(update={"assurance": "constraint_validated"}))
+                added_segments += 1
 
     ir.entities.extend(added_entities)
+
+    # 3. Global topology consolidation: canonical 0/45/90/135° straightening,
+    #    cross-tile collinear segment stitching, polygonal chain -> Circle/Arc
+    #    fitting, co-circular arc welding, and GOST 2.303 hidden/axis dash recognition.
+    consolidated, topo_stats = consolidate_entities(ir.entities)
+    ir.entities = consolidated
+
+    # 4. Deterministic ESKD frame / ГОСТ 2.104 title-block / table grid snapping.
+    reconstruct_sheet_structure(ir, linework_png)
+
+    # 5. Close T-/L-junctions, classify GOST 2.303 main/thin weights, and promote
+    #    hatch families, dimension lines, and repeated schematic symbol blocks.
+    snapped_junctions = snap_endpoint_junctions(ir, tol_px=4.5)
+    classify_line_weights(ir, ink_mask)
+    sem = promote_dimensions_and_hatches(ir)
+
     return RefineReport(
         vertices_snapped=snapped,
         added_segments=added_segments,
         added_circles=added_circles,
+        purged_scribbles=purged_scribbles,
+        dash_lines=int(topo_stats.get("dash_lines") or 0),
+        snapped_junctions=snapped_junctions,
+        hatch_lines=sem["hatch_lines"],
+        dim_lines=sem["dim_lines"],
+        blocks_defined=sem["blocks_defined"],
     )

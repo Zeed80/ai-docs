@@ -415,9 +415,14 @@ def nominal_revolve(
         return out
 
     new_outer = _overall_diameter(
-        _thread_ends(
-            _flatten_spikes(fix_points(outer, outer_diameters, True), outer_diameters),
-            threads or [],
+        _clean_shoulder_reliefs(
+            _thread_steps(
+                _flatten_spikes(fix_points(outer, outer_diameters, True), outer_diameters),
+                threads or [],
+                outer_diameters,
+            ),
+            outer_diameters,
+            labels,
         ),
         outer_diameters,
     )
@@ -491,53 +496,168 @@ def _overall_diameter(points: list[dict], diameters: list[float]) -> list[dict]:
     return out
 
 
-def _thread_ends(points: list[dict], threads: list[float]) -> list[dict]:
-    """Концевая площадка с надписью резьбы — резьба.
+def _thread_steps(
+    points: list[dict], threads: list[float], diameters: list[float] | None = None
+) -> list[dict]:
+    """Привязать концевые и промежуточные резьбовые ступени к номиналу M<d>.
 
-    Наружный Ø резьбы на листе меряется тоньше надписи: сплошная основная
-    линия у резьбы по наружному Ø, но скан и тонкая линия внутреннего Ø
-    сводят замер на 4–15 % вниз (p007: M20 — 18,8…19,3; z4-r4: M18 — 16,2 и
-    привязка к Ø15,7 проточки). Проточка под резьбу короткая и концом
-    детали не бывает, поэтому надпись резьбы у длинной концевой площадки
-    (≥ 3 % длины) важнее ближайшей. Только если замер не больше резьбы и
-    меньше её не более чем на 15 %."""
+    Наружный Ø резьбы на листе меряется тоньше надписи (4–15 % вниз из-за
+    тонкой линии внутреннего Ø и скана), причём резьба может быть как на торце
+    (M18×1,5 на z4-r4), так и на промежуточной ступени (M24×1,5 на z4-r4).
+    """
     if not threads or len(points) < 2:
         return points
     out = [dict(p) for p in points]
     total = max(p["z"] for p in out) - min(p["z"] for p in out)
+    if total <= 1e-6:
+        return out
+    whole_diams = {
+        round(d, 3) for d in (diameters or []) if d >= 10.0 and abs(d - round(d)) <= 1e-6
+    }
 
-    def end_segment(indices: list[int]) -> tuple[int, int] | None:
-        for i, j in zip(indices, indices[1:]):
-            a, b = out[i], out[j]
-            length = abs(b["z"] - a["z"])
-            if length <= 1e-6:
-                continue
-            if length < 0.03 * total:
-                # Фаска у торца — пропускается, дальше сама площадка.
-                continue
-            return i, j
-        return None
+    # Build contiguous flat plateau runs: (start_idx, end_idx, length, avg_d).
+    # Stop at any vertical shoulder (same z, different r) so adjacent steps
+    # like M24 (r~11.4) and Ø22 (r=11.0) never merge into one run.
+    runs: list[tuple[int, int, float, float]] = []
+    i = 0
+    while i < len(out) - 1:
+        a, b = out[i], out[i + 1]
+        if abs(b["z"] - a["z"]) > 1e-6 and abs(a["r"] - b["r"]) <= 0.04 * max(a["r"], b["r"], 1e-6):
+            j = i + 1
+            r_ref = 0.5 * (a["r"] + b["r"])
+            while (
+                j + 1 < len(out)
+                and abs(out[j + 1]["z"] - out[j]["z"]) > 1e-6
+                and abs(out[j + 1]["r"] - r_ref) <= 0.02 * max(r_ref, 1e-6)
+            ):
+                j += 1
+            seg_len = out[j]["z"] - out[i]["z"]
+            if seg_len >= 0.03 * total:
+                runs.append((i, j, seg_len, 2.0 * r_ref))
+            i = j
+        else:
+            i += 1
 
-    forward = list(range(len(out)))
-    for indices in (forward, forward[::-1]):
-        found = end_segment(indices)
-        if found is None:
-            continue
-        i, j = found
-        a, b = out[i], out[j]
-        if abs(a["r"] - b["r"]) > 0.06 * max(a["r"], b["r"], 1e-6):
-            continue
-        measured = a["r"] + b["r"]
-        # Целый Ø — номинал ступени («Ø22» на конце z4-r4), его не трогать;
-        # дробный — Ø дна проточки (Ø15,7) или не привязанный замер.
-        if abs(a["r"] - b["r"]) <= 1e-6 and abs(measured - round(measured)) <= 1e-6:
-            continue
-        fitting = [t for t in threads if measured - 1e-6 <= t <= 1.15 * measured]
-        if not fitting:
-            continue
-        nominal = min(fitting) / 2.0
-        a["r"] = b["r"] = round(nominal, 4)
+    if not runs:
+        return out
+
+    used_runs: set[int] = set()
+    # First pass: end segments (highest confidence for end threads like M18).
+    end_indices = {0, len(runs) - 1}
+    for t_nom in sorted(set(threads)):
+        best_idx: int | None = None
+        best_err = float("inf")
+        for r_idx, (si, ei, _slen, meas_d) in enumerate(runs):
+            if r_idx in used_runs:
+                continue
+            # Do not overwrite a plateau already snapped to a distinct whole Ø
+            # unless this is an end segment whose measured diameter is undersized.
+            already_whole = (
+                abs(out[si]["r"] - out[ei]["r"]) <= 1e-6
+                and round(meas_d, 3) in whole_diams
+                and abs(meas_d - t_nom) > 0.5
+            )
+            if already_whole:
+                # An intermediate step snapped to e.g. Ø25 when M24 is present
+                # may still be the M24 step if no other step matches M24.
+                if r_idx in end_indices:
+                    continue
+                if not (0.94 * t_nom <= meas_d <= 1.05 * t_nom):
+                    continue
+            if not (0.85 * t_nom <= meas_d <= 1.05 * t_nom):
+                continue
+            err = abs(meas_d - t_nom)
+            # Prefer end segments slightly when error is similar.
+            score = err - (0.3 if r_idx in end_indices else 0.0)
+            if score < best_err:
+                best_err = score
+                best_idx = r_idx
+        if best_idx is not None:
+            si, ei, _slen, _meas_d = runs[best_idx]
+            nom_r = round(t_nom / 2.0, 4)
+            for k in range(si, ei + 1):
+                out[k]["r"] = nom_r
+            used_runs.add(best_idx)
     return out
+
+
+def _thread_ends(points: list[dict], threads: list[float]) -> list[dict]:
+    """Compatibility wrapper around ``_thread_steps``."""
+    return _thread_steps(points, threads)
+
+
+def _clean_shoulder_reliefs(
+    points: list[dict], diameters: list[float], linear: list[float]
+) -> list[dict]:
+    """Square tiny silhouette jitter (<0.8 mm) and snap recessed shoulder grooves
+    (undercuts from detail views like Ø15.7, Ø24.5, Ø29.5, Ø21.7) to clean
+    cylindrical relief grooves without bogus sub-millimeter tapers."""
+    if len(points) < 4:
+        return points
+    out = [dict(p) for p in points]
+    fractional_diams = sorted({d for d in diameters if d > 2.0 and abs(d - round(d)) > 1e-6})
+    groove_widths = sorted({v for v in linear if 1.0 <= v <= 5.5})
+
+    # 1. Snap short recessed groove flats between two larger shoulders to fractional Ø.
+    i = 1
+    while i < len(out) - 2:
+        a, b = out[i], out[i + 1]
+        seg_len = b["z"] - a["z"]
+        if 0.8 <= seg_len <= 6.0 and abs(a["r"] - b["r"]) <= 0.05 * max(a["r"], b["r"], 1.0):
+            r_mid = 0.5 * (a["r"] + b["r"])
+            left_r = out[i - 1]["r"]
+            right_r = out[i + 2]["r"]
+            if r_mid < min(left_r, right_r) - 0.15:
+                # Match fractional detail-view Ø (e.g. Ø15.7, Ø24.5, Ø29.5, Ø21.7)
+                # that is strictly below the adjacent shoulders.
+                cand = [
+                    d
+                    for d in fractional_diams
+                    if d < 2.0 * min(left_r, right_r) - 0.1
+                    and abs(d - 2.0 * r_mid) <= max(2.8, 0.18 * d)
+                ]
+                if cand:
+                    best_d = min(cand, key=lambda d: abs(d - 2.0 * r_mid))
+                    nom_r = round(best_d / 2.0, 4)
+                    a["r"] = b["r"] = nom_r
+                    # Square tiny sloped walls (<0.8 mm) flanking the groove.
+                    if i >= 2 and 0.0 < a["z"] - out[i - 1]["z"] < 0.8:
+                        out[i - 1]["z"] = a["z"]
+                    if i + 2 < len(out) and 0.0 < out[i + 2]["z"] - b["z"] < 0.8:
+                        out[i + 2]["z"] = b["z"]
+                    # Snap groove width to nominal undercut width (e.g. 3 mm) if close.
+                    if groove_widths:
+                        gw = min(groove_widths, key=lambda w: abs(w - seg_len))
+                        if abs(gw - seg_len) <= 0.6 and b["z"] - gw > out[i - 1]["z"] - 1e-6:
+                            a["z"] = round(b["z"] - gw, 4)
+        i += 1
+
+    # 2. Collapse un-annotated sub-millimeter sloped transitions (<0.8 mm) at
+    # internal shoulders into clean vertical steps (keep end chamfers at index 0 / -2).
+    cleaned: list[dict] = [out[0]]
+    for idx in range(1, len(out) - 1):
+        prev = cleaned[-1]
+        cur = out[idx]
+        nxt = out[idx + 1]
+        dz = cur["z"] - prev["z"]
+        dr = abs(cur["r"] - prev["r"])
+        if 1e-6 < dz < 0.8 and dr > 0.1 and idx > 1 and idx < len(out) - 2:
+            # Make vertical step at the midpoint/end z instead of a noisy 0.18 mm ramp.
+            cleaned.append({"r": prev["r"], "z": cur["z"]})
+            cleaned.append(cur)
+        elif abs(cur["z"] - prev["z"]) <= 1e-6 and abs(cur["r"] - prev["r"]) <= 1e-6:
+            continue
+        elif (
+            abs(prev["r"] - cur["r"]) <= 1e-6
+            and abs(cur["r"] - nxt["r"]) <= 1e-6
+            and prev["z"] <= cur["z"] <= nxt["z"]
+        ):
+            # Collinear redundant point on a flat step.
+            continue
+        else:
+            cleaned.append(cur)
+    cleaned.append(out[-1])
+    return cleaned
 
 
 def _flatten_spikes(points: list[dict], diameters: list[float]) -> list[dict]:
@@ -641,40 +761,94 @@ def bridge_cross_holes(
     return outer, bore, bridged
 
 
-def chamfer_threaded_end(
-    outer: list[dict], chamfers: list[float], threads: list[float]
-) -> tuple[list[dict], str | None]:
-    """Фаска «c×45°» — у торца, где начинается резьба (вход резьбы по ГОСТ
-    всегда с фаской): «Опора» — 0,5×45° у M10×0,5. Без резьбы у торца фаска
-    не ставится наугад."""
-    if not chamfers or not threads or len(outer) < 2:
-        return outer, None
-    size = chamfers[0]
-    for side in ("left", "right"):
-        points = outer if side == "left" else list(reversed(outer))
-        end, nxt = points[0], points[1]
-        diameter = 2.0 * end["r"]
-        if not any(abs(diameter - t) <= 0.12 * t for t in threads):
-            continue
+def chamfer_ends(
+    outer: list[dict],
+    chamfers: list[float],
+    threads: list[float],
+    *,
+    end_chamfer_map: dict[str, float] | None = None,
+) -> tuple[list[dict], list[dict[str, float | str]], str | None]:
+    """Применить торцевые фаски «c×45°» к обоим торцам детали.
+
+    - Если передана пространственная привязка ``end_chamfer_map`` (``{"left": 1.6, "right": 3.0}``),
+      применяем каждый размер строго к своему торцу (и не переносим правую фаску на левый торец).
+    - Иначе, если фасок >= 2, меньшую ставим на меньший диаметр торца, большую — на второй.
+    - Если фаска одна и сторона неизвестна — применяем к торцу с резьбой.
+    Возвращает ``(new_outer, applied_chamfers, note)``.
+    """
+    if (not chamfers and not end_chamfer_map) or len(outer) < 2:
+        return outer, [], None
+
+    out = [dict(p) for p in outer]
+    left_r = float(out[0]["r"])
+    right_r = float(out[-1]["r"])
+    left_threaded = any(abs(2.0 * left_r - t) <= 0.12 * t for t in threads)
+    right_threaded = any(abs(2.0 * right_r - t) <= 0.12 * t for t in threads)
+
+    plan: list[tuple[str, float]] = []
+    if end_chamfer_map:
+        for side in ("left", "right"):
+            val = end_chamfer_map.get(side)
+            if val and float(val) > 0:
+                plan.append((side, round(float(val), 3)))
+    if not plan:
+        unique_c = sorted({round(float(c), 3) for c in chamfers if c > 0})
+        if not unique_c:
+            return outer, [], None
+        if len(unique_c) >= 2:
+            small, large = unique_c[0], unique_c[-1]
+            if left_r <= right_r:
+                plan = [("left", small), ("right", large)]
+            else:
+                plan = [("left", large), ("right", small)]
+        else:
+            size = unique_c[0]
+            if left_threaded:
+                plan.append(("left", size))
+            if right_threaded:
+                plan.append(("right", size))
+
+    applied: list[dict[str, float | str]] = []
+    notes: list[str] = []
+    for side, size in plan:
+        pts = out if side == "left" else list(reversed(out))
+        end, nxt = pts[0], pts[1]
         length = abs(nxt["z"] - end["z"])
-        if abs(nxt["r"] - end["r"]) > 0.02 * end["r"] or length <= 1.5 * size or end["r"] <= size:
+        if (
+            abs(nxt["r"] - end["r"]) > 0.02 * max(end["r"], 1e-6)
+            or length <= 1.5 * size
+            or end["r"] <= size
+        ):
             continue
         step = size if side == "left" else -size
         chamfered = [
             {"r": round(end["r"] - size, 4), "z": end["z"]},
             {"r": end["r"], "z": round(end["z"] + step, 4)},
-            *points[1:],
+            *pts[1:],
         ]
-        result = chamfered if side == "left" else list(reversed(chamfered))
-        return (
-            result,
-            f"фаска {size:g}×45° у {'левого' if side == 'left' else 'правого'} торца (вход резьбы)",
+        out = chamfered if side == "left" else list(reversed(chamfered))
+        applied.append(
+            {
+                "location": "left_end" if side == "left" else "right_end",
+                "size_mm": size,
+                "angle_deg": 45.0,
+            }
         )
-    return outer, None
+        notes.append(f"фаска {size:g}×45° у {'левого' if side == 'left' else 'правого'} торца")
+    return out, applied, ("; ".join(notes) if notes else None)
+
+
+def chamfer_threaded_end(
+    outer: list[dict], chamfers: list[float], threads: list[float]
+) -> tuple[list[dict], str | None]:
+    """Compatibility wrapper returning ``(outer, note)``."""
+    out, _applied, note = chamfer_ends(outer, chamfers, threads)
+    return out, note
 
 
 __all__ = [
     "bridge_cross_holes",
+    "chamfer_ends",
     "chamfer_threaded_end",
     "nominal_revolve",
     "nominal_round_holes",

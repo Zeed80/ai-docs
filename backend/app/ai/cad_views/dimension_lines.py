@@ -239,15 +239,21 @@ def stations_from_spans(
     matched: list[tuple[float, float, float]],
     tolerance: float,
     interpolate: bool = True,
+    primary_stations: list[float] | None = None,
+    priority_spans: list[tuple[float, float, float]] | None = None,
 ) -> dict[float, float]:
-    """{станция px: номинал мм} — от левого торца по размерам, привязанным к
-    парам станций. Конец размера дальше ``tolerance`` от станций — размер не
-    профиля (длина паза), он пропускается. Станции без размера — между
-    соседними известными пропорционально (``interpolate``); порядок вдоль оси обязан
-    сохраниться, иначе — пусто."""
+    """{станция px: номинал мм} — от левого и правого торцов по размерам,
+    привязанным к парам станций.
+
+    ``primary_stations`` — основные вертикальные уступы (предпочитаются при
+    привязке выносных линий, когда рядом с уступом есть узкая канавка/галтель).
+    ``priority_spans`` — напрямую прочитанные спаны (имеют приоритет при
+    распространении номиналов по графу станций).
+    """
     raw = sorted(set(stations))
     if len(raw) < 2:
         return {}
+    primary_set = set(primary_stations or [])
     # Точки одной станции (уступ замером — две близкие точки, край канавки
     # у уступа) — одна станция: иначе два размера к одному уступу ложились
     # на разные точки и разводили его (shaft-4: 19,86 → 15 при 20 → 20).
@@ -257,36 +263,69 @@ def stations_from_spans(
             groups[-1].append(x)
         else:
             groups.append([x])
-    points = [g[0] for g in groups]
-    member = {x: g[0] for g in groups for x in g}
+
+    # Representative of each cluster: prefer a primary shoulder vertex if present.
+    def _rep(group: list[float]) -> float:
+        prim = [x for x in group if x in primary_set]
+        return prim[0] if prim else group[0]
+
+    points = [_rep(g) for g in groups]
+    member = {x: _rep(g) for g in groups for x in g}
 
     def nearest(x: float) -> float | None:
+        if primary_set:
+            prim_candidates = [p for p in raw if p in primary_set and abs(p - x) <= tolerance]
+            if prim_candidates:
+                best_p = min(prim_candidates, key=lambda p: abs(p - x))
+                return member[best_p]
         best = min(raw, key=lambda p: abs(p - x))
         return member[best] if abs(best - x) <= tolerance else None
 
-    edges = []
+    priority_keys: set[tuple[float, float, float]] = set()
+    for a, b, value in priority_spans or []:
+        pa, pb = nearest(a), nearest(b)
+        if pa is not None and pb is not None and pa != pb:
+            priority_keys.add((min(pa, pb), max(pa, pb), round(float(value), 4)))
+
+    edges: list[tuple[float, float, float, bool]] = []
     for a, b, value in matched:
         pa, pb = nearest(a), nearest(b)
         if pa is None or pb is None or pa == pb:
             continue
-        edges.append((min(pa, pb), max(pa, pb), value))
+        key = (min(pa, pb), max(pa, pb), round(float(value), 4))
+        edges.append((key[0], key[1], float(value), key in priority_keys))
+
     known: dict[float, float] = {points[0]: 0.0}
+    # If an overall span connects both ends (points[0] -> points[-1]), seed the
+    # right datum immediately so chains referenced from the right face resolve
+    # even when intermediate steps are not connected from the left face.
+    overall_edges = [e for e in edges if e[0] == points[0] and e[1] == points[-1]]
+    if overall_edges:
+        # Prefer priority (directly read) overall span if present.
+        overall_edges.sort(key=lambda e: (not e[3], -e[2]))
+        known[points[-1]] = overall_edges[0][2]
+
     conflicts: set[tuple[float, float, float]] = set()
-    edges.sort(key=lambda e: -e[2])
+    # Propagate priority (direct) edges first, largest spans first, then heuristic edges.
+    edges.sort(key=lambda e: (not e[3], -e[2]))
     changed = True
     while changed:
         changed = False
-        for a, b, value in edges:
+        for a, b, value, _is_pri in edges:
             if a in known and b not in known:
                 known[b] = known[a] + value
                 changed = True
             elif b in known and a not in known:
                 known[a] = known[b] - value
                 changed = True
-            elif a in known and b in known and abs(known[b] - known[a] - value) > 0.01 * value:
+            elif (
+                a in known
+                and b in known
+                and abs(known[b] - known[a] - value) > max(0.01 * value, 0.15)
+            ):
                 conflicts.add((a, b, value))
     # Противоречащих размеров много — привязка по порядку длин неверна.
-    if len(known) < 2 or 3 * len(conflicts) > len(edges):
+    if len(known) < 2 or (edges and 3 * len(conflicts) > len(edges)):
         return {}
     fixed = sorted(known)
     if any(known[q] <= known[p] for p, q in zip(fixed, fixed[1:])):
@@ -527,6 +566,7 @@ async def read_span_labels(
         confidential=confidential,
         num_predict=1500,
         schema=SPAN_LABELS_SCHEMA,
+        thinking=False,
         timeout_seconds=120.0,
     )
     direct: list[tuple[float, float, float]] = []

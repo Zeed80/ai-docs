@@ -1087,6 +1087,11 @@
       "views_refused": "No body built: {reason}",
       "views_coverage": "Sheet labels found on the body: {found} of {total}",
       "views_missing": "Not on the body (missing feature or misread): {list}",
+      "views_disputed_ignore": "Not a dimension (ignore & rebuild)",
+      "views_disputed_edit": "Fix typo & rebuild",
+      "views_disputed_save": "Apply",
+      "views_disputed_cancel": "Cancel",
+      "views_disputed_rebuilding": "Rebuilding 3D model and sheet…",
       "views_features": "Features from views: {count}",
       "views_notes": "How the sheet was read"
     },
@@ -1168,7 +1173,14 @@
       "downloading": "Downloading: {done}/{total}…",
       "installed_check": "installed ✓",
       "download": "Download",
-      "not_in_catalog": "not in catalog"
+      "not_in_catalog": "not in catalog",
+      "disk_target": "Target disk:",
+      "disk_primary": "Primary NVMe",
+      "disk_extra": "Extra NVMe",
+      "disk_free": "{gb} GB free",
+      "disk_unavailable": "not mounted",
+      "disk_badge_primary": "Primary",
+      "disk_badge_extra": "Extra disk"
     },
     "mask": {
       "brush": "Brush",
@@ -1237,6 +1249,8 @@
     "digitize_scan": "Digitize scan/photo",
     "vectorize_method": "Digitization method",
     "method_flat_svg": "Flat 2D (schemes & drawings)",
+    "mode_2d_drawing": "2D Drawing",
+    "mode_3d_model": "3D Model + Drawing",
     "build_3d_checkbox": "Build 3D model",
     "build_3d_hint": "Flat 2D vectorization is used by default (schemes and drawings). Enable to reconstruct a 3D solid and redraw per ESKD.",
     "method_trace": "Tracing (auxiliary)",

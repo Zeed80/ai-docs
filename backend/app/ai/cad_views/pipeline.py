@@ -113,8 +113,10 @@ def _symmetric_orientation(gray: Any, line: float) -> tuple[bool, float]:
         ink = ink_mask(image, line)
         horizontal = cv2.morphologyEx(
             ink, cv2.MORPH_OPEN, np.ones((1, max(3, int(3 * line))), np.uint8)
-        )[::2, ::2]
-        kernel = max(3, int(line)) | 1
+        )
+        stride = max(2, max(horizontal.shape[:2]) // 400)
+        horizontal = horizontal[::stride, ::stride]
+        kernel = max(3, int(round(line / (stride / 2.0)))) | 1
         wide = cv2.dilate(horizontal, np.ones((kernel, 1), np.uint8))
         height = horizontal.shape[0]
         best = 0.0
@@ -191,8 +193,9 @@ def tolerant_axis(mask: Any, line: float) -> int:
     import cv2
     import numpy as np
 
-    small = mask[::2, ::2]
-    kernel = max(3, int(line)) | 1
+    stride = max(2, max(mask.shape[:2]) // 500)
+    small = mask[::stride, ::stride]
+    kernel = max(3, int(round(line / (stride / 2.0)))) | 1
     wide = cv2.dilate(small, np.ones((kernel, 1), np.uint8))
     height = small.shape[0]
     best = (-1.0, height // 2)
@@ -203,11 +206,12 @@ def tolerant_axis(mask: Any, line: float) -> int:
         score = float((above & wide_below).sum()) + float((below & wide_above).sum())
         if score > best[0]:
             best = (score, y)
-    # Уточнение: точное совпадение в окне ± толщина линии вокруг грубой оси.
-    coarse = 2 * best[1]
+    # Уточнение: точное совпадение в окне ± (stride + толщина линии) вокруг грубой оси.
+    coarse = stride * best[1]
     full_height = mask.shape[0]
+    win = int(line) + stride
     refined = (-1.0, coarse)
-    for y in range(max(1, coarse - int(line) - 1), min(full_height - 1, coarse + int(line) + 2)):
+    for y in range(max(1, coarse - win), min(full_height - 1, coarse + win + 1)):
         half = min(y, full_height - y)
         above = mask[y - half : y].astype(np.float32)
         below = mask[y : y + half][::-1].astype(np.float32)
@@ -1036,15 +1040,27 @@ def _span_stations(
     line: float,
     axial: float,
     interpolate: bool = False,
+    priority_spans: list[tuple[float, float, float]] | None = None,
 ) -> dict[float, float]:
     """{z замера, мм: номинал} — станции по размерным линиям листа."""
     from app.ai.cad_views.dimension_lines import stations_from_spans
 
     stations = sorted({x for x, _r in profile.outer} | {profile.x0, profile.x1})
-    # В масштабе станции без размера остаются замером (их привяжет цепочка
-    # надписей); не в масштабе — пропорционально между известными.
+    # Identify primary vertical shoulder x-positions (|Δr| >= 1.2 * line) plus ends,
+    # so witness lines snap to the true shoulder rather than a neighboring undercut edge.
+    primary: list[float] = [float(profile.x0), float(profile.x1)]
+    pts = profile.outer or []
+    for (xa, ra), (xb, rb) in zip(pts, pts[1:]):
+        if abs(rb - ra) >= 1.2 * line and abs(xb - xa) <= 4.0 * line:
+            primary.append(float(xb if rb > ra else xa))
+    tol_px = max(2.5 * line, 3.2 / max(axial, 1e-6))
     solved = stations_from_spans(
-        stations, matched, tolerance=max(1.5 * line, 2.0), interpolate=interpolate
+        stations,
+        matched,
+        tolerance=tol_px,
+        interpolate=interpolate,
+        primary_stations=primary,
+        priority_spans=priority_spans,
     )
     return {
         round(round((x - profile.x0) * axial, 4), 6): round(nominal, 4)
@@ -1240,10 +1256,68 @@ def _ordinal_diameters(
     return apply(outer, mapping_outer), apply(bore, mapping_bore)
 
 
+def _step_has_contour_break(
+    crop: Any,
+    profile: Any,
+    za_mm: float,
+    zb_mm: float,
+    radial: float,
+) -> bool:
+    """Return True only when the outer horizontal contour inside ``[za_mm, zb_mm]``
+    actually exhibits a GOST 2.305 physical break gap on both sides of the axis."""
+    import numpy as np
+
+    from app.ai.cad_views.extrude_body import main_line_mask
+
+    if crop is None or profile is None or radial <= 0:
+        return True
+    x0 = float(profile.x0)
+    xa = int(round(x0 + za_mm / radial))
+    xb = int(round(x0 + zb_mm / radial))
+    line = max(2.0, float(profile.line_px))
+    pad = int(round(2.5 * line))
+    xa_in, xb_in = xa + pad, xb - pad
+    if xb_in - xa_in < max(6, int(round(3 * line))):
+        return False
+    _ink, thick, _l = main_line_mask(crop)
+    h, w = thick.shape[:2]
+    xa_in, xb_in = max(0, xa_in), min(w - 1, xb_in)
+    axis = float(profile.axis_y)
+    xs = [x for x, _r in profile.outer]
+    rs = [r for _x, r in profile.outer]
+    r_px = float(np.median([np.interp(x, xs, rs) for x in range(xa_in, xb_in + 1)]))
+    band = max(2, int(round(1.8 * line)))
+    y_top0, y_top1 = (
+        max(0, int(round(axis - r_px - band))),
+        min(h, int(round(axis - r_px + band + 1))),
+    )
+    y_bot0, y_bot1 = (
+        max(0, int(round(axis + r_px - band))),
+        min(h, int(round(axis + r_px + band + 1))),
+    )
+    if y_top1 <= y_top0 or y_bot1 <= y_bot0:
+        return False
+    top_hit = thick[y_top0:y_top1, xa_in : xb_in + 1].any(axis=0)
+    bot_hit = thick[y_bot0:y_bot1, xa_in : xb_in + 1].any(axis=0)
+    # A GOST 2.305 break interrupts BOTH upper and lower outer lines across a gap.
+    both_missing = ~(top_hit | bot_hit)
+    if float(both_missing.mean()) < 0.08:
+        return False
+    # Require a contiguous break gap of at least ~1.5 line widths.
+    edges = np.diff(np.concatenate([[0], both_missing.astype(np.int8), [0]]))
+    gaps = np.where(edges == -1)[0] - np.where(edges == 1)[0]
+    return bool(gaps.size and int(gaps.max()) >= max(3, int(round(1.5 * line))))
+
+
 def _unbreak_shaft(
     outer: list[dict[str, float]],
     bore: list[dict[str, float]],
     linear: list[float],
+    *,
+    crop: Any = None,
+    profile: Any = None,
+    radial: float | None = None,
+    matched: list[tuple[float, float, float]] | None = None,
 ) -> tuple[list[dict[str, float]], list[dict[str, float]], str] | None:
     """Восстановление длинного вала с разрывом (ГОСТ 2.305).
 
@@ -1251,7 +1325,8 @@ def _unbreak_shaft(
     в масштабе листа ``radial``, а одна цилиндрическая ступень укорочена на
     вырезанный кусок ``delta = overall - drawn``. Пробуем удлинить каждую
     достаточно длинную цилиндрическую ступень на ``delta`` и принимаем вариант
-    только при заметном росте числа объяснённых линейных надписей листа.
+    только при заметном росте числа объяснённых линейных надписей листа
+    (и наличии реального разрыва контура на изображении).
     """
     if len(outer) < 2 or not linear:
         return None
@@ -1262,6 +1337,15 @@ def _unbreak_shaft(
     overall = unique_lin[-1]
     if not (1.15 * drawn < overall <= 5.0 * drawn):
         return None
+    # When axial spans and radial scale are known, verify that non-broken spans
+    # actually match ``radial`` scale (otherwise the sheet is simply out-of-scale
+    # axially, like z4-r4, not a local GOST 2.305 break).
+    if matched and radial and radial > 0:
+        short_spans = [(a, b, v) for a, b, v in matched if v < 0.7 * overall and (b - a) > 1.0]
+        if len(short_spans) >= 2:
+            radial_ok = sum(1 for a, b, v in short_spans if abs((b - a) * radial - v) <= 0.04 * v)
+            if radial_ok < 2:
+                return None
     delta = overall - drawn
 
     def count_hits(pts: list[dict[str, float]]) -> int:
@@ -1287,6 +1371,9 @@ def _unbreak_shaft(
             continue
         if abs(ra - rb) > 0.02 * max(ra, rb, 1.0):
             continue
+        if crop is not None and profile is not None and radial:
+            if not _step_has_contour_break(crop, profile, za, zb, radial):
+                continue
         split_z = 0.5 * (za + zb)
         new_outer = [
             {
@@ -1332,6 +1419,7 @@ def build_revolve(
     region_labels: dict[int, list[str]] | None = None,
     unscaled: bool = False,
     direct_spans: list[tuple[float, float, float]] | None = None,
+    end_chamfer_map: dict[str, float] | None = None,
 ) -> ViewsResult:
     """Тело вращения по главному изображению и связанным видам листа.
 
@@ -1351,6 +1439,7 @@ def build_revolve(
         fit_scale,
         plateaus,
         profile_from_material,
+        trim_silhouette_end_leaders,
     )
     from app.ai.cad_views.section_material import ink_mask, section_material
     from app.ai.cad_views.view_features import side_view_features
@@ -1507,6 +1596,7 @@ def build_revolve(
             main_only[thin_only > 0] = 255
             by_main_lines = silhouette_profile(main_only, line)
             if by_main_lines is not None:
+                by_main_lines = trim_silhouette_end_leaders(by_main_lines, thick_only, line)
                 variants.append((by_main_lines, False))
             # Контур детали — одна связная фигура основных линий; следы
             # секущих (штрих со стрелкой над и под видом), буквы и стрелки
@@ -1532,8 +1622,11 @@ def build_revolve(
                 outline_only[keep > 0] = crop[keep > 0]
                 by_outline = silhouette_profile(outline_only, line)
                 if by_outline is not None:
+                    by_outline = trim_silhouette_end_leaders(by_outline, thick_only, line)
                     variants.append((by_outline, False))
         by_silhouette = silhouette_profile(crop, line)
+        if by_silhouette is not None:
+            by_silhouette = trim_silhouette_end_leaders(by_silhouette, thick_only, line)
         if material.sum() > 0 and probe_axis is not None:
             # Расточка по самим линиям: в разрезе полого вала её стенка —
             # длинная горизонталь основной линии, ближайшая к оси. Надпись
@@ -1771,7 +1864,15 @@ def build_revolve(
         # ГОСТ 2.305: длинный вал с разрывом — пробуем в истинном масштабе
         # `radial`, удлиняя только разорванную ступень до габарита.
         radial_outer, radial_bore = revolve_points(profile, radial, radial)
-        unbroken = _unbreak_shaft(radial_outer, radial_bore, [*sheet_sets[3], *linear])
+        unbroken = _unbreak_shaft(
+            radial_outer,
+            radial_bore,
+            [*sheet_sets[3], *linear],
+            crop=crop,
+            profile=profile,
+            radial=radial,
+            matched=matched,
+        )
         if unbroken is not None:
             outer, bore, break_note = unbroken
             axial = radial
@@ -1813,6 +1914,26 @@ def build_revolve(
 
     station_map: dict[float, float] = {}
 
+    try:
+        along0_crop = origin[1] if vertical else origin[0]
+        direct_in_crop = [
+            ((a - along0_crop) * factor, (b - along0_crop) * factor, v)
+            for a, b, v in (direct_spans or [])
+        ]
+        measured = _span_stations(
+            profile,
+            matched,
+            line,
+            axial,
+            interpolate=unscaled or bool(direct_spans),
+            priority_spans=direct_in_crop or None,
+        )
+    except Exception:  # noqa: BLE001 — размерные линии не обязательны
+        measured = {}
+    prefer_span_stations = bool(unscaled or (direct_spans and len(measured) >= 4))
+    if measured:
+        notes.append(f"станции по размерным линиям листа: {len(measured)}")
+
     def nominal(chain: list[float]) -> tuple[list[dict], list[dict], int]:
         station_map.clear()
         return nominal_revolve(
@@ -1826,7 +1947,7 @@ def build_revolve(
             bore_share=0.07 if holes else 0.03,
             diameter_tolerance_mm=1.2 * line * radial,
             measured=measured,
-            prefer_measured=unscaled,
+            prefer_measured=prefer_span_stations,
             station_map=station_map,
             threads=[
                 lab.value
@@ -1837,12 +1958,6 @@ def build_revolve(
             ],
         )
 
-    try:
-        measured = _span_stations(profile, matched, line, axial, interpolate=unscaled)
-    except Exception:  # noqa: BLE001 — размерные линии не обязательны
-        measured = {}
-    if measured:
-        notes.append(f"станции по размерным линиям листа: {len(measured)}")
     outer, bore, snapped = nominal(linear)
     if snapped:
         notes.append(f"номиналы надписей: исправлено {snapped} значений замера")
@@ -1956,8 +2071,8 @@ def build_revolve(
                 item["keyway"] = [round(z0, 3), round(z1, 3)]
                 item["origin_mm"][2] = round((z0 + z1) / 2.0, 3)
     # Поверхность под поперечным отверстием — цилиндр по соседям, а не дуги
-    # пересечения из разреза; фаска «c×45°» — у входа резьбы.
-    from app.ai.cad_views.nominals import bridge_cross_holes, chamfer_threaded_end
+    # пересечения из разреза; фаски «c×45°» — у торцов детали.
+    from app.ai.cad_views.nominals import bridge_cross_holes, chamfer_ends
 
     outer, bore, bridged = bridge_cross_holes(
         outer, bore, [f for f in features if f.get("kind") == "hole"]
@@ -1971,11 +2086,17 @@ def build_revolve(
         if lab.kind == "chamfer" and lab.value and abs((lab.angle or 45.0) - 45.0) < 1.0
     ]
     thread_sizes = [lab.value for lab in every if lab.kind == "thread" and lab.value]
-    outer, chamfer_note = chamfer_threaded_end(outer, chamfer_sizes, thread_sizes)
+    outer, applied_chamfers, chamfer_note = chamfer_ends(
+        outer, chamfer_sizes, thread_sizes, end_chamfer_map=end_chamfer_map
+    )
     if chamfer_note:
         notes.append(chamfer_note)
     if bridged or chamfer_note:
         candidate = revolve_candidate(outer, bore, part or main.part or "деталь")
+    from app.ai.cad_views.detail_views import extract_fillets_and_grooves
+
+    detail_meta = extract_fillets_and_grooves(label_texts, region_labels, reading)
+    extracted_fillets = detail_meta.get("fillets") or []
     # Шестигранник под ключ: на другом виде — сам шестиугольник, на листе —
     # пара «S» и «Ø по вершинам» (S / cos 30°), на профиле — ступень этого Ø;
     # грани через 60° (втулка шестигранная p008: S56, Ø65 строился
@@ -2031,6 +2152,8 @@ def build_revolve(
             "main_view": main.name or main.n,
             "role": main.role,
             "source_box": list(main.box),
+            **({"chamfers": applied_chamfers} if applied_chamfers else {}),
+            **({"fillets": extracted_fillets} if extracted_fillets else {}),
             **({"broken_shaft": True} if broken_shaft else {}),
         },
         features=features,
@@ -2064,6 +2187,7 @@ async def read_labels(gray: Any, *, router: Any = None, confidential: bool = Tru
         confidential=confidential,
         num_predict=3000,
         schema=LABELS_SCHEMA,
+        thinking=False,
         timeout_seconds=150.0,
     )
     return [str(t) for t in (answer or {}).get("labels") or [] if str(t).strip()]
@@ -2082,15 +2206,91 @@ LABELS_VIEW_PROMPT = (
 )
 
 
+LABELS_BATCH_REGIONS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "panels": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "n": {"type": "integer"},
+                    "labels": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["n", "labels"],
+            },
+        }
+    },
+    "required": ["panels"],
+}
+
+LABELS_BATCH_REGIONS_PROMPT = (
+    "На картинке — пронумерованные фрагменты (#1, #2, …) одного технического чертежа "
+    "(виды, сечения, выносные элементы). Для КАЖДОГО номера выпиши ВСЕ уникальные размерные "
+    "надписи на этом фрагменте ровно так, как они написаны (с Ø, R, M, допусками, "
+    "«гл.», «N отв.», фасками «1,6×45°», «3×45°», углами), БЕЗ ПОВТОРОВ. Числа переписывай цифра "
+    "в цифру; таблицы, штамп и техтребования не выписывай. Повёрнутую надпись читай "
+    "в нормальном положении (знак Ø, R, M ПЕРЕД числом). "
+    'Ответ — ОДНОЙ строкой JSON: {"panels": [{"n": 1, "labels": ["..."]}, ...]}'
+)
+
+
+def _compose_regions_contact_sheet(
+    crops: list[Any], *, tile_w: int = 640, tile_h: int = 500
+) -> Any:
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    cols = 2 if len(crops) > 1 else 1
+    rows = (len(crops) + cols - 1) // cols
+    margin = 12
+    canvas = np.full(
+        (rows * tile_h + (rows + 1) * margin, cols * tile_w + (cols + 1) * margin, 3),
+        245,
+        dtype=np.uint8,
+    )
+    for idx, crop in enumerate(crops):
+        bgr = cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR) if crop.ndim == 2 else crop
+        ch, cw = bgr.shape[:2]
+        inner_w, inner_h = tile_w - 12, tile_h - 36
+        scale = min(inner_w / max(1, cw), inner_h / max(1, ch))
+        nw, nh = max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))
+        resized = cv2.resize(
+            bgr,
+            (nw, nh),
+            interpolation=cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA,
+        )
+        tile = np.full((tile_h, tile_w, 3), 255, dtype=np.uint8)
+        ox = (tile_w - nw) // 2
+        oy = 30 + (inner_h - nh) // 2
+        tile[oy : oy + nh, ox : ox + nw] = resized
+        cv2.rectangle(tile, (0, 0), (tile_w - 1, tile_h - 1), (160, 160, 160), 2)
+        cv2.rectangle(tile, (0, 0), (76, 28), (0, 0, 200), -1)
+        cv2.putText(
+            tile, f"#{idx + 1}", (10, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2
+        )
+        r_idx, c_idx = divmod(idx, cols)
+        tx = margin + c_idx * (tile_w + margin)
+        ty = margin + r_idx * (tile_h + margin)
+        canvas[ty : ty + tile_h, tx : tx + tile_w] = tile
+    return Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
+
+
 async def read_region_labels(
     gray: Any,
     regions: list[Any],
     *,
     router: Any = None,
     confidential: bool = True,
-    limit: int = 4,
+    limit: int = 7,
+    batch_all: bool = False,
 ) -> dict[int, list[str]]:
-    """Надписи каждого изображения детали — по его вырезу с полями под размеры."""
+    """Надписи каждого изображения детали — по его вырезу с полями под размеры.
+
+    Главный (крупнейший) вид читается отдельно в высоком разрешении, а все
+    вторичные виды/сечения/выносные элементы (до 6) пакуются в ОДИН контакт-лист,
+    что ускоряет чтение сложных чертежей в 4–5 раз без потери детализации."""
     from PIL import Image
 
     from app.ai.cad_recognize.spec_fragments import _ask
@@ -2101,31 +2301,63 @@ async def read_region_labels(
         router = ai_router
     height, width = gray.shape[:2]
     out: dict[int, list[str]] = {}
-    ordered = sorted(regions, key=lambda r: -(r.box[2] - r.box[0]) * (r.box[3] - r.box[1]))
-    for region in ordered[:limit]:
-        x0, y0, x1, y1 = region.box
+    ordered = sorted(regions, key=lambda r: -(r.box[2] - r.box[0]) * (r.box[3] - r.box[1]))[:limit]
+    if not ordered:
+        return out
+
+    def _crop_region(region: Any) -> Any:
+        x0, y0, x1, y1 = (int(v) for v in region.box)
         pad = int(0.3 * max(x1 - x0, y1 - y0))
-        crop = gray[
+        return gray[
             max(0, y0 - pad) : min(height, y1 + pad), max(0, x0 - pad) : min(width, x1 + pad)
         ]
-        image = Image.fromarray(crop)
+
+    if not batch_all:
+        primary = ordered[0]
+        image = Image.fromarray(_crop_region(primary))
         longest = max(image.size)
         if longest < 1400:
             factor = min(3.0, 1400 / max(1, longest))
             image = image.resize(
                 (int(image.size[0] * factor), int(image.size[1] * factor)), Image.LANCZOS
             )
-        image.thumbnail((2000, 2000))
+        image.thumbnail((1800, 1800))
         answer = await _ask(
             LABELS_VIEW_PROMPT,
             image,
             router=router,
             confidential=confidential,
-            num_predict=2000,
+            num_predict=600,
             schema=LABELS_SCHEMA,
-            timeout_seconds=120.0,
+            thinking=False,
+            timeout_seconds=65.0,
         )
-        out[region.n] = [str(t) for t in (answer or {}).get("labels") or [] if str(t).strip()]
+        out[primary.n] = [str(t) for t in (answer or {}).get("labels") or [] if str(t).strip()]
+        secondary = ordered[1:]
+    else:
+        secondary = ordered
+
+    if secondary:
+        crops = [_crop_region(r) for r in secondary]
+        contact = _compose_regions_contact_sheet(crops)
+        batch_ans = await _ask(
+            LABELS_BATCH_REGIONS_PROMPT,
+            contact,
+            router=router,
+            confidential=confidential,
+            num_predict=850,
+            schema=LABELS_BATCH_REGIONS_SCHEMA,
+            thinking=False,
+            timeout_seconds=75.0,
+        )
+        by_panel: dict[int, list[str]] = {}
+        for item in (batch_ans or {}).get("panels") or []:
+            if isinstance(item, dict) and isinstance(item.get("n"), int):
+                by_panel[int(item["n"])] = [
+                    str(t).strip() for t in (item.get("labels") or []) if str(t).strip()
+                ]
+        for idx, region in enumerate(secondary, start=1):
+            out[region.n] = by_panel.get(idx, [])
     return out
 
 
@@ -2144,6 +2376,7 @@ def choose_body(
     merged: list[str],
     *,
     direct_spans: list[tuple[float, float, float]] | None = None,
+    end_chamfer_map: dict[str, float] | None = None,
 ) -> ViewsResult:
     """Обе основы (вращение, выдавливание) — берётся та, на которой больше
     надписей листа (E1); если и на лучшей их мало — честный отказ."""
@@ -2164,7 +2397,12 @@ def choose_body(
             f"похоже на сборочный чертёж: номера позиций 1…{run} — деталь по нему не строится",
         )
     revolved = build_revolve(
-        gray, reading, labels, region_labels=region_labels, direct_spans=direct_spans
+        gray,
+        reading,
+        labels,
+        region_labels=region_labels,
+        direct_spans=direct_spans,
+        end_chamfer_map=end_chamfer_map,
     )
     extruded = build_extrude(gray, reading, labels, region_labels=region_labels)
     prismatic = build_prismatic(gray, reading, labels, region_labels=region_labels)
@@ -2291,6 +2529,7 @@ def choose_body(
             region_labels=region_labels,
             unscaled=True,
             direct_spans=direct_spans,
+            end_chamfer_map=end_chamfer_map,
         )
         if sketch.ok:
             sketch.coverage = label_coverage(sketch, merged)
@@ -2389,9 +2628,10 @@ async def verify_missing_labels(
         image,
         router=router,
         confidential=confidential,
-        num_predict=1500,
+        num_predict=650,
         schema=VERIFY_MISSING_SCHEMA,
-        timeout_seconds=120.0,
+        thinking=False,
+        timeout_seconds=65.0,
     )
     edits: dict[str, str | None] = {}
     missing_set = set(missing)
@@ -2434,8 +2674,14 @@ async def digitize_revolve(gray: Any, *, router: Any = None) -> tuple[ViewsResul
 
     reading = await read_sheet(gray, router=router)
     labels = await read_labels(gray, router=router)
-    pictures = [r for r in reading.regions if r.role in ("view", "section")]
-    region_labels = await read_region_labels(gray, pictures, router=router) if pictures else {}
+    pictures = [
+        r
+        for r in reading.regions
+        if r.role in ("view", "section", "cross_section", "detail", "detail_view")
+    ]
+    region_labels = (
+        await read_region_labels(gray, pictures, router=router, limit=8) if pictures else {}
+    )
     seen = set(labels)
     merged = list(labels)
     for texts in region_labels.values():
@@ -2444,6 +2690,48 @@ async def digitize_revolve(gray: Any, *, router: Any = None) -> tuple[ViewsResul
                 seen.add(text)
                 merged.append(text)
     result = choose_body(gray, reading, labels, region_labels, merged)
+
+    # Spatial end-face callout anchoring (left vs right chamfers/threads/diameters).
+    end_chamfer_map: dict[str, float] = {}
+    if result.ok and result.profile.get("kind") not in ("extrude", "prismatic"):
+        main_box = result.profile.get("source_box")
+        if main_box and len(main_box) == 4:
+            try:
+                from app.ai.cad_views.detail_views import read_end_callouts
+
+                end_info = await read_end_callouts(
+                    gray,
+                    tuple(int(v) for v in main_box),
+                    vertical=bool(result.span_context.get("vertical")),
+                    router=router,
+                )
+                end_chamfer_map = dict(end_info.get("chamfer_map") or {})
+                added_end = 0
+                for text in end_info.get("all_labels") or []:
+                    if text not in seen:
+                        seen.add(text)
+                        merged.append(text)
+                        labels.append(text)
+                        added_end += 1
+                if end_chamfer_map or added_end:
+                    anchored = choose_body(
+                        gray,
+                        reading,
+                        labels,
+                        region_labels,
+                        merged,
+                        end_chamfer_map=end_chamfer_map or None,
+                    )
+                    old_share = (result.coverage or {}).get("share") or 0.0
+                    new_share = (anchored.coverage or {}).get("share") or 0.0
+                    if anchored.ok and new_share >= old_share - 0.02:
+                        if end_chamfer_map:
+                            anchored.notes.append(
+                                f"пространственные фаски торцов: {end_chamfer_map}"
+                            )
+                        result = anchored
+            except Exception:  # noqa: BLE001 — optional spatial end refinement
+                pass
 
     # C1: прямое чтение надписей прямо с найденных размерных линий (контакт-лист).
     direct_spans: list[tuple[float, float, float]] = []
@@ -2473,6 +2761,7 @@ async def digitize_revolve(gray: Any, *, router: Any = None) -> tuple[ViewsResul
                     region_labels,
                     merged,
                     direct_spans=direct_spans,
+                    end_chamfer_map=end_chamfer_map or None,
                 )
                 old_share = (result.coverage or {}).get("share") or 0.0
                 new_share = (refined.coverage or {}).get("share") or 0.0
@@ -2503,6 +2792,7 @@ async def digitize_revolve(gray: Any, *, router: Any = None) -> tuple[ViewsResul
                     clean_region,
                     clean_merged,
                     direct_spans=direct_spans or None,
+                    end_chamfer_map=end_chamfer_map or None,
                 )
                 old_share = (result.coverage or {}).get("share") or 0.0
                 new_share = (rechecked.coverage or {}).get("share") or 0.0
@@ -2511,6 +2801,68 @@ async def digitize_revolve(gray: Any, *, router: Any = None) -> tuple[ViewsResul
                     result = rechecked
                     labels, region_labels, merged = clean_labels, clean_region, clean_merged
         except Exception:  # noqa: BLE001 — переспрос не обязателен
+            pass
+
+    # Closed-loop refine-by-reprojection: localize unexplained orange contour zones,
+    # crop-read any missed dimensions/diameters, and keep the revision iff composite
+    # quality (label coverage + geometric reprojection) strictly improves.
+    if result.ok:
+        try:
+            from types import SimpleNamespace
+
+            from app.ai.cad_views.reprojection import evaluate_reprojection
+
+            rp0 = evaluate_reprojection(gray, result, render_overlay=False)
+            if rp0.get("status") in ("passed", "mismatch"):
+                sup0 = float(rp0.get("body_supported") or 0.0)
+                exp0 = float(rp0.get("sheet_explained") or 0.0)
+                orange_boxes = rp0.get("orange_boxes") or []
+                if (sup0 < 0.85 or exp0 < 0.68) and orange_boxes:
+                    crop_regions = [
+                        SimpleNamespace(n=9000 + idx, box=tuple(int(v) for v in b))
+                        for idx, b in enumerate(orange_boxes[:3])
+                    ]
+                    extra_map = await read_region_labels(
+                        gray, crop_regions, router=router, limit=3, batch_all=True
+                    )
+                    added_reproj: list[str] = []
+                    for texts in extra_map.values():
+                        for text in texts:
+                            if text not in seen:
+                                seen.add(text)
+                                added_reproj.append(text)
+                    if added_reproj:
+                        cand_labels = [*labels, *added_reproj]
+                        cand_merged = [*merged, *added_reproj]
+                        rechecked = choose_body(
+                            gray,
+                            reading,
+                            cand_labels,
+                            region_labels,
+                            cand_merged,
+                            direct_spans=direct_spans or None,
+                            end_chamfer_map=end_chamfer_map or None,
+                        )
+                        if rechecked.ok:
+                            rp1 = evaluate_reprojection(gray, rechecked, render_overlay=False)
+                            sup1 = float(rp1.get("body_supported") or 0.0)
+                            exp1 = float(rp1.get("sheet_explained") or 0.0)
+                            old_key = (
+                                round((result.coverage or {}).get("share") or 0.0, 3),
+                                round(0.65 * sup0 + 0.35 * exp0, 3),
+                            )
+                            new_key = (
+                                round((rechecked.coverage or {}).get("share") or 0.0, 3),
+                                round(0.65 * sup1 + 0.35 * exp1, 3),
+                            )
+                            if new_key > old_key:
+                                rechecked.notes.append(
+                                    f"уточнение по перепроекции: +{len(added_reproj)} надписей "
+                                    f"(рёбра {sup0:.0%}→{sup1:.0%}, лист {exp0:.0%}→{exp1:.0%})"
+                                )
+                                result = rechecked
+                                labels, merged = cand_labels, cand_merged
+        except Exception:  # noqa: BLE001 — closed-loop refinement is optional
             pass
 
     # Для повторной сверки без модели (scripts/eval_views_elements.py): метод

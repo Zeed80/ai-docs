@@ -793,6 +793,30 @@ export function solidPreviewUrl(
   return `${BASE}/${id}/solid-preview?kind=${encodeURIComponent(kind)}`;
 }
 
+export async function resolveDisputedLabel(
+  id: string,
+  payload: {
+    original: string;
+    action: "ignore" | "replace";
+    replacement?: string | null;
+  },
+): Promise<{
+  ok: boolean;
+  rebuilt_from_spec?: boolean;
+}> {
+  const res = await fetch(`${BASE}/${id}/resolve-disputed-label`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err?.detail || `HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
 // Ф3.1/3.2: per-face tessellation (content-stable face keys) for the
 // interactive viewer's raycasting — see infra/cad-kernel/server.py's
 // _topology_mesh for the exact shape.

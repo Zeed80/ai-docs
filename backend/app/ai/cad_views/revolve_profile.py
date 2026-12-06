@@ -124,23 +124,111 @@ def _end_face(
     ink: Any, axis_y: int, x: int, r_out: float, r_in: float, line: float, side: int
 ) -> int:
     """Торец за краем материала: самая дальняя вертикаль, перекрывающая
-    стенку по высоте, не дальше 6 толщин линии (край кольца с фаской в маску
-    материала не попадает — «Опора пружин»: 30 px, длина 26,8 вместо 29)."""
-
-    top = int(axis_y - r_out + 0.3 * line)
-    bottom = int(axis_y - max(r_in, 0.0) - 0.3 * line)
-    if bottom - top < 2:
+    стенку по высоте симметрично относительно оси, не дальше 6 толщин линии."""
+    height, width = ink.shape[:2]
+    top_u = int(axis_y - r_out + 0.3 * line)
+    bot_u = int(axis_y - max(r_in, 0.0) - 0.3 * line)
+    top_l = int(axis_y + max(r_in, 0.0) + 0.3 * line)
+    bot_l = int(axis_y + r_out - 0.3 * line)
+    if bot_u - top_u < 2:
         return x
     best = x
     reach = int(6 * line)
     for dx in range(1, reach + 1):
         col = x + side * dx
-        if not 0 <= col < ink.shape[1]:
+        if not 0 <= col < width:
             break
-        window = ink[top:bottom, max(0, col - 1) : col + 2].any(axis=1)
-        if window.mean() >= 0.8:
+        u0, u1 = max(0, top_u), min(height, bot_u)
+        l0, l1 = max(0, top_l), min(height, bot_l)
+        if u1 - u0 < 2:
+            break
+        upper_ok = ink[u0:u1, max(0, col - 1) : col + 2].any(axis=1).mean() >= 0.8
+        lower_ok = l1 - l0 >= 2 and ink[l0:l1, max(0, col - 1) : col + 2].any(axis=1).mean() >= 0.65
+        if upper_ok and lower_ok:
             best = col
     return best
+
+
+def trim_silhouette_end_leaders(profile: HalfProfile, thick_mask: Any, line: float) -> HalfProfile:
+    """Trim false low-radius tails at x0/x1 caused by external dimension/roughness leaders.
+
+    On shaft drawings, an external diameter/roughness leader (e.g. ``Ø22 Ra 1,6`` or
+    chamfer callout) protruding beyond the true vertical end face creates a short,
+    narrow symmetric horizontal pair at a much smaller radius than the end step.
+    If the outermost tail drops sharply (``r_end < 0.75 * r_plateau``) and lacks a
+    thick vertical end wall while an inner shoulder column has a continuous thick
+    vertical end face across the axis, clip cleanly to that true end face.
+    """
+    import numpy as np
+
+    if not profile.outer or len(profile.outer) < 3 or thick_mask is None:
+        return profile
+    thick = np.asarray(thick_mask) > 0
+    height, width = thick.shape[:2]
+    axis = int(round(profile.axis_y))
+    span = float(profile.x1 - profile.x0)
+    if span < 12.0 * line:
+        return profile
+
+    max_tail = max(10.0 * line, 0.12 * span)
+
+    def _has_thick_end_wall(col_f: float, radius: float) -> bool:
+        col = int(round(col_f))
+        if not (0 <= col < width) or radius < 1.5 * line:
+            return False
+        y0 = max(0, int(round(axis - radius + 0.4 * line)))
+        y1 = min(height, int(round(axis + radius - 0.4 * line)))
+        if y1 - y0 < max(4, int(round(2.0 * line))):
+            return False
+        c0, c1 = (
+            max(0, col - max(1, int(round(0.6 * line)))),
+            min(width, col + max(1, int(round(0.6 * line))) + 1),
+        )
+        return float(thick[y0:y1, c0:c1].any(axis=1).mean()) >= 0.55
+
+    def _find_trim(from_right: bool) -> float | None:
+        pts = list(reversed(profile.outer)) if from_right else list(profile.outer)
+        x_edge, r_edge = pts[0]
+        # Walk inward within max_tail looking for a much taller plateau with a thick vertical wall.
+        for idx in range(1, len(pts)):
+            xk, rk = pts[idx]
+            dist = abs(xk - x_edge)
+            if dist > max_tail:
+                break
+            if rk >= max(r_edge / 0.75, r_edge + 2.0 * line):
+                # Check if the outer tip itself is NOT a real thick vertical end face,
+                # whereas this inner shoulder IS a thick vertical end face.
+                if not _has_thick_end_wall(x_edge, r_edge) and _has_thick_end_wall(xk, rk):
+                    return float(xk)
+        return None
+
+    new_lo = _find_trim(from_right=False)
+    new_hi = _find_trim(from_right=True)
+    lo = new_lo if new_lo is not None else float(profile.x0)
+    hi = new_hi if new_hi is not None else float(profile.x1)
+    if (lo == float(profile.x0) and hi == float(profile.x1)) or hi - lo < 6.0 * line:
+        return profile
+
+    def _clip_pts(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        if not points:
+            return points
+        px = [p[0] for p in points]
+        pr = [p[1] for p in points]
+        inside = [(x, r) for x, r in points if lo < x < hi]
+        return [
+            (lo, float(np.interp(lo, px, pr))),
+            *inside,
+            (hi, float(np.interp(hi, px, pr))),
+        ]
+
+    return HalfProfile(
+        axis_y=profile.axis_y,
+        line_px=profile.line_px,
+        x0=int(round(lo)),
+        x1=int(round(hi)),
+        outer=_clip_pts(profile.outer),
+        inner=_clip_pts(profile.inner) if profile.inner else [],
+    )
 
 
 def profile_from_material(

@@ -2837,10 +2837,30 @@ async def _run_views_method(
         "sheet_kind": reading.sheet_kind,
         "coverage": result.coverage,
     }
+    views_cache = {
+        "sheet_kind": reading.sheet_kind,
+        "main": reading.main,
+        "regions": [
+            {
+                "n": r.n,
+                "role": r.role,
+                "name": r.name,
+                "part": r.part,
+                "box": list(r.box),
+            }
+            for r in (reading.regions or [])
+        ],
+        "sheet_labels": list(getattr(reading, "sheet_labels", None) or labels),
+        "region_labels": {
+            str(k): list(v) for k, v in (getattr(reading, "region_labels", None) or {}).items()
+        },
+        "direct_spans": [list(s) for s in (getattr(reading, "direct_spans", None) or [])],
+    }
     if not result.ok:
         await record("views.body", "failed", result.reason, {})
         return {
             "views_reading": report,
+            "views_cache": views_cache,
             "solid_3d": {
                 "built": False,
                 "build_status": "blocked",
@@ -2910,6 +2930,7 @@ async def _run_views_method(
         )
         return {
             "views_reading": report,
+            "views_cache": views_cache,
             "solid_3d": {
                 "built": False,
                 "build_status": "blocked",
@@ -2968,6 +2989,7 @@ async def _run_views_method(
     views_spec = views_to_spec(result, labels, source_box=result.profile.get("source_box"))
     return {
         "views_reading": report,
+        "views_cache": views_cache,
         **({"views_spec": views_spec} if views_spec else {}),
         "solid_3d": {
             "built": True,
@@ -3873,10 +3895,31 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             )
             return {"assembly": assembly}
         domain_reader = _DOMAIN_READERS.get(digitization_type.normalized)
-        if vectorize_method == "flat_svg":
+        # Non-3D schematic types (P&ID, electrical, hydraulic) requested with
+        # `views` cannot form a 3D solid: route them cleanly to flat 2D drafting
+        # instead of failing with "rotation body not found".
+        if vectorize_method == "views" and digitization_type.normalized in (
+            "electrical_scheme",
+            "hydraulic_scheme",
+            "pid_scheme",
+        ):
+            await _record(
+                "pipeline.route",
+                "completed",
+                f"Тип «{digitization_type.normalized}» является 2D-схемой — переключено на плоскую 2D-векторизацию",
+                {"from_method": vectorize_method, "to_method": "flat_svg"},
+            )
+            vectorize_method = "flat_svg"
+
+        async def _execute_flat_svg() -> dict:
             import asyncio as _asyncio
 
             from app.ai.cad_flat import run_flat_svg_pipeline
+            from app.ai.cad_flat.pipeline import _clean_sheet_for_svg
+            from app.ai.cad_flat.raster_guard import apply_raster_guard
+            from app.ai.cad_ir.svg_render import render_ir_to_svg
+            from app.ai.gpu_auto_switch import precision_task_session
+            from app.ai.schemas import AITask as _AITask
             from app.config import settings as _flat_settings
             from app.services import cad_ir_store
 
@@ -3905,26 +3948,34 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             import cv2 as _cv2
             import numpy as _np
 
-            from app.ai.cad_flat.pipeline import _clean_sheet_for_svg
-
             _dec = _cv2.imdecode(_np.frombuffer(content, dtype=_np.uint8), _cv2.IMREAD_COLOR)
             _cleaned = (_clean_sheet_for_svg(_dec) if _dec is not None else content) or content
 
-            # Targeted VLM text pass: keeps exact Unlimited-SVG positions,
-            # merges split lines across tile seams, and transcribes major
-            # Cyrillic/GOST labels from clean crops via local VLM.
+            # Targeted VLM text pass inside a single precision GPU session:
+            # avoids per-crop GPU thrashing and restores the resident chat model once.
             vlm_text_count = 0
             text_source = "unlimited_svg"
+            vlm_text_error: str | None = None
             try:
+                from app.ai.cad_flat.layer_separation import detect_raster_text_regions
                 from app.ai.cad_flat.text_refine import refine_flat_texts_with_vlm
+                from app.ai.cad_ir.schema import TextEntity as _TextEntity
+
+                existing_texts = [e for e in flat_result.ir.entities if isinstance(e, _TextEntity)]
+                raster_candidates = detect_raster_text_regions(_cleaned, existing_texts)
+                if raster_candidates:
+                    flat_result.ir.entities.extend(raster_candidates)
 
                 await _record(
                     "flat_svg.text",
                     "started",
                     "Уточнение кириллических надписей и заголовков по вырезам (VLM)",
-                    {},
+                    {"raster_text_candidates": len(raster_candidates)},
                 )
-                vlm_text_count = await refine_flat_texts_with_vlm(flat_result.ir, _cleaned)
+                async with precision_task_session(
+                    _AITask.DRAWING_ANALYSIS_VLM, reason="flat_svg.text"
+                ):
+                    vlm_text_count = await refine_flat_texts_with_vlm(flat_result.ir, _cleaned)
                 if vlm_text_count > 0:
                     text_source = "unlimited_svg+vlm_crops"
                 await _record(
@@ -3934,14 +3985,21 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     {"vlm_texts": vlm_text_count},
                 )
             except Exception as exc:  # noqa: BLE001 — keep Unlimited-SVG text on VLM failure
+                vlm_text_error = f"{type(exc).__name__}: {str(exc)[:200]}"
                 logger.warning(
                     "cad_flat_vlm_text_failed",
                     generation_id=generation_id,
-                    error=str(exc)[:200],
+                    error=vlm_text_error,
+                )
+                await _record(
+                    "flat_svg.text",
+                    "warning",
+                    f"VLM-уточнение надписей пропущено: {vlm_text_error}",
+                    {"error": vlm_text_error},
                 )
 
-            # Pixel-accurate vertex snapping + recovery of small missed details
-            # (flanges, valves, weld dots) on uncovered non-text ink.
+            # Pixel-accurate orthogonal centerline snapping + single-centerline recovery
+            # of missed details on uncovered non-text ink.
             refine_stats: dict[str, int] = {}
             try:
                 from app.ai.cad_flat.geometry_refine import refine_geometry_against_raster
@@ -3951,6 +4009,12 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     "vertices_snapped": _ref.vertices_snapped,
                     "added_segments": _ref.added_segments,
                     "added_circles": _ref.added_circles,
+                    "purged_scribbles": _ref.purged_scribbles,
+                    "dash_lines": _ref.dash_lines,
+                    "snapped_junctions": _ref.snapped_junctions,
+                    "hatch_lines": _ref.hatch_lines,
+                    "dim_lines": _ref.dim_lines,
+                    "blocks_defined": _ref.blocks_defined,
                 }
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
@@ -3959,10 +4023,23 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     error=str(exc)[:200],
                 )
 
+            # Re-evaluate raster guard AFTER text + geometry refinement so coverage
+            # metrics, drift, and unresolved_regions reflect the final 2D CadIR.
+            try:
+                refined_svg = render_ir_to_svg(flat_result.ir)
+                flat_result.guard = apply_raster_guard(flat_result.ir, _cleaned, refined_svg)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "cad_flat_guard_recompute_failed",
+                    generation_id=generation_id,
+                    error=str(exc)[:200],
+                )
+
             flat_summary = {
                 **flat_result.summary_dict(),
                 "text_source": text_source,
                 "vlm_texts": vlm_text_count,
+                **({"vlm_text_error": vlm_text_error} if vlm_text_error else {}),
                 **refine_stats,
             }
 
@@ -4015,15 +4092,59 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 {"terminal": True},
             )
             return {"flat_svg": True, **flat_summary}
+
+        if vectorize_method == "flat_svg":
+            return await _execute_flat_svg()
         if vectorize_method == "views":
+            from app.ai.gpu_auto_switch import precision_task_session
+            from app.ai.gpu_runtime import GpuRuntimeUnavailable
+            from app.ai.router import AIConfidentialityPolicyError, AIGpuBusyError
+            from app.ai.schemas import AITask as _AITask
+            from app.ai.task_routing import get_routing_for as _get_routing_for
+
+            _views_task = (
+                _AITask.CAD_SPEC_READ
+                if _get_routing_for(_AITask.CAD_SPEC_READ).primary
+                else _AITask.DRAWING_ANALYSIS_VLM
+            )
             try:
-                views_result = await _run_views_method(content, generation_id, owner_sub, _record)
+                async with precision_task_session(_views_task, reason="cad_views"):
+                    views_result = await _run_views_method(
+                        content, generation_id, owner_sub, _record
+                    )
+            except (
+                GpuRuntimeUnavailable,
+                AIGpuBusyError,
+                AIConfidentialityPolicyError,
+            ) as exc:
+                logger.warning(
+                    "cad_views_model_unavailable", generation_id=generation_id, error=str(exc)[:240]
+                )
+                return await _fail(f"Метод «по видам»: модель чтения чертежа недоступна — {exc}")
             except Exception as exc:  # noqa: BLE001 — новый метод не валит прогон молча
                 logger.exception("cad_views_failed", generation_id=generation_id)
                 return await _fail(f"Метод «по видам»: {type(exc).__name__}: {str(exc)[:200]}")
+
+            # Auto-fallback to 2D drafting when `auto` mode discovers a 2D scheme
+            # and no 3D solid could be built.
+            if (
+                not (views_result.get("solid_3d") or {}).get("built")
+                and digitization_type.normalized == "auto"
+                and (views_result.get("views_reading") or {}).get("sheet_kind") == "scheme"
+            ):
+                await _record(
+                    "pipeline.route",
+                    "completed",
+                    "Обнаружена 2D-схема (sheet_kind=scheme) — переключено на плоскую 2D-векторизацию",
+                    {"from_method": "views", "to_method": "flat_svg"},
+                )
+                return await _execute_flat_svg()
+
             views_spec = views_result.pop("views_spec", None)
             solid = views_result["solid_3d"]
             rebuild = bool(solid.get("built") and views_spec)
+            if not solid.get("built"):
+                views_result["digitization_status"] = "blocked"
             await _store_views_result(factory, gen_uuid, views_result, done=not rebuild)
             if rebuild:
                 # Через общий путь спека: граф модели, лист по ЕСКД из тела,
@@ -4349,13 +4470,19 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                         "Начато многоэтапное чтение чертежа",
                         {"passes": passes, "timeout_seconds": _READER_TIMEOUT_SECONDS},
                     )
-                    async with asyncio.timeout(_READER_TIMEOUT_SECONDS):
-                        spec = await read_spec_best_effort(
-                            content,
-                            passes=passes,
-                            budget_seconds=_READER_BUDGET_SECONDS,
-                            digitization_type=digitization_type.normalized,
-                        )
+                    from app.ai.gpu_auto_switch import precision_task_session
+                    from app.ai.schemas import AITask as _SpecAITask
+
+                    async with precision_task_session(
+                        _SpecAITask.CAD_SPEC_READ, reason="cad_spec_read"
+                    ):
+                        async with asyncio.timeout(_READER_TIMEOUT_SECONDS):
+                            spec = await read_spec_best_effort(
+                                content,
+                                passes=passes,
+                                budget_seconds=_READER_BUDGET_SECONDS,
+                                digitization_type=digitization_type.normalized,
+                            )
                     await _record(
                         "reader",
                         "completed" if spec else "failed",
