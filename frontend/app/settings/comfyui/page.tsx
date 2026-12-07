@@ -5,6 +5,10 @@ import { useCallback, useEffect, useState } from "react";
 import ModelsSection from "@/components/studio/ModelsSection";
 import { getApiBaseUrl } from "@/lib/api-base";
 import { apiFetch, mutFetch } from "@/lib/auth";
+import {
+  AdminOnlyNotice,
+  useIsExplicitNonAdmin,
+} from "@/components/settings/settings-ui";
 
 const API = getApiBaseUrl();
 const ADMIN = `${API}/api/comfyui-admin`;
@@ -112,10 +116,17 @@ export default function ComfyUISettingsPage() {
     setMsg(`Узел ${baseUrl} зарегистрирован.`);
   }
 
+  const isNonAdmin = useIsExplicitNonAdmin();
   const online = status?.online;
 
+  if (isNonAdmin) {
+    return (
+      <AdminOnlyNotice description="Настройка узлов ComfyUI и моделей генерации изображений доступна администраторам." />
+    );
+  }
+
   return (
-    <div className="space-y-6 max-w-3xl">
+    <div className="space-y-6 max-w-3xl min-w-0">
       <section>
         <h2 className="text-lg font-semibold mb-1">
           ComfyUI — генерация изображений
@@ -244,7 +255,7 @@ export default function ComfyUISettingsPage() {
             value={cidr}
             onChange={(e) => setCidr(e.target.value)}
             placeholder="192.168.1.0/24 (для сети)"
-            className="px-2 py-1.5 rounded bg-background border border-border text-sm w-56"
+            className="px-2 py-1.5 rounded bg-background border border-border text-sm w-full sm:w-56 min-w-0"
           />
           <button
             disabled={!!busy}
@@ -259,9 +270,9 @@ export default function ComfyUISettingsPage() {
             {found.map((f) => (
               <li
                 key={f.base_url}
-                className="flex items-center justify-between rounded border border-border px-3 py-2 text-sm"
+                className="flex flex-wrap items-center justify-between gap-2 rounded border border-border px-3 py-2 text-sm min-w-0"
               >
-                <span>
+                <span className="min-w-0 break-all">
                   {f.base_url}
                   {f.devices?.[0]?.name ? ` · ${f.devices[0].name}` : ""}
                 </span>
@@ -286,7 +297,7 @@ export default function ComfyUISettingsPage() {
             value={manualUrl}
             onChange={(e) => setManualUrl(e.target.value)}
             placeholder="http://comfyui-host:8188"
-            className="px-2 py-1.5 rounded bg-background border border-border text-sm flex-1 min-w-56"
+            className="px-2 py-1.5 rounded bg-background border border-border text-sm w-full sm:flex-1 min-w-0"
           />
           <button
             disabled={!!busy || !manualUrl.trim()}

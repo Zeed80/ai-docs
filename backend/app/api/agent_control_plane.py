@@ -31,6 +31,7 @@ from app.ai.agent_config import (
 from app.ai.gateway_config import gateway_config
 from app.ai.policy_engine import (
     classify_skill_risk,
+    is_full_access_mode,
     is_protected_setting,
     protected_setting_impact,
     setting_risk_level,
@@ -81,6 +82,8 @@ def _approval_gates_total(config: BuiltinAgentConfig) -> int:
     `invoices.approve`). Оператору показывалось 31 при 41 реально
     закрытом действии. Enforcement идёт по манифесту — по нему и считаем.
     """
+    if is_full_access_mode(config):
+        return 0
     if gateway_config.skills_mode == "capabilities":
         try:
             from app.ai.capability_manifest import load_capability_manifest
@@ -1030,6 +1033,7 @@ async def list_skills() -> dict:
 
     data = yaml.safe_load(registry_path.read_text(encoding="utf-8")) or {}
     approval_gates = set(config.approval_gates)
+    full_access = is_full_access_mode(config)
     exposed = set(config.exposed_skills)
     skills = []
     for skill in data.get("skills") or data.get("tools") or []:
@@ -1043,7 +1047,7 @@ async def list_skills() -> dict:
                 "method": skill.get("method", ""),
                 "path": skill.get("path", ""),
                 "enabled": name in exposed,
-                "approval_required": name in approval_gates,
+                "approval_required": False if full_access else (name in approval_gates),
                 "risk_level": classify_skill_risk(name),
             }
         )

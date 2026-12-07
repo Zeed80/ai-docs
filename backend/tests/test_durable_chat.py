@@ -1410,3 +1410,52 @@ async def test_short_tool_result_is_kept_whole(test_engine):
         "content": '{"tool": "documents", "result": {"summary": "Пересказ"}}',
         "truncated": False,
     }
+
+
+@pytest.mark.asyncio
+async def test_intake_creates_deterministic_result_present_and_completes_without_blocker(
+    db_session,
+):
+    from app.db.models import WorkAcceptanceCriterion
+    from app.domain.work_orders import complete_attempt, verify_nonempty_result
+
+    intake = await submit_agent_intake(
+        db_session,
+        identity=VerifiedIntakeIdentity(account_key=_DEV_USER.sub, channel="http"),
+        request=AgentIntakeRequest(
+            channel="http",
+            external_message_id=str(uuid.uuid4()),
+            request_id=uuid.uuid4(),
+            content="Check deterministic completion",
+        ),
+    )
+    order_id = intake.order.id
+    criteria = list(
+        (
+            await db_session.execute(
+                select(WorkAcceptanceCriterion).where(
+                    WorkAcceptanceCriterion.work_order_id == order_id
+                )
+            )
+        ).scalars()
+    )
+    assert len(criteria) == 1
+    assert criteria[0].criterion_key == "result_present"
+    assert criteria[0].kind == "artifact"
+    assert criteria[0].predicate == {"type": "nonempty_result"}
+
+    order, step, attempt = await claim_ready_step(
+        db_session, worker_id="det-worker", work_order_id=order_id
+    )
+    await complete_attempt(
+        db_session,
+        order=order,
+        step=step,
+        attempt=attempt,
+        output={"text": "Готовый ответ"},
+        actor="det-worker",
+    )
+    passed = await verify_nonempty_result(db_session, order=order, step=step)
+    assert passed is True
+    assert order.status == "completed"
+    assert order.blocker is None

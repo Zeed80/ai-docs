@@ -257,6 +257,19 @@ skills:
   - tech.blank_spec_set
   - tech.calculate_cutting_params
   - tech.export_gost_forms
+  - tech.export_estd_package
+  - tech.list_equipment
+  - tech.match_equipment
+  - tech.search_tooling
+  - tech.calculate_allowances
+  - tech.generate_tp_from_bom
+  - tech.create_manual_tp
+  - tech.recalculate_tp_cost
+  - tech.extended_normcontrol
+  - tech.release_tp_batch
+  - tech.create_tooling_deficit_request
+  - tech.generate_cnc_programs
+  - tech.delete_process_plan
   - tech.generate_tp_from_drawing
   - tech.normcontrol_check
   - tech.normcontrol_resolve
@@ -268,6 +281,8 @@ skills:
   - workspace.invoice_pivot
   - workspace.sql_table
   approval_gates:
+  - tech.create_tooling_deficit_request
+  - tech.delete_process_plan
   - invoice.approve
   - invoice.reject
   - email.send

@@ -325,3 +325,48 @@ async def test_agent_schema_migration_round_trip(db_session):
         assert not inspect(sync_connection).get_table_names(schema=schema)
 
     await connection.run_sync(verify)
+
+
+@pytest.mark.asyncio
+async def test_danger_full_access_bypasses_capability_gates_but_keeps_viewer_403(
+    client, monkeypatch
+):
+    from app.api import capability_router
+    from app.auth.jwt import get_current_user
+    from app.main import app
+
+    monkeypatch.setattr(
+        capability_router,
+        "get_builtin_agent_config",
+        lambda: BuiltinAgentConfig(permission_mode="danger_full_access"),
+    )
+    proxy = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(capability_router, "_proxy", proxy)
+
+    allowed = await client.post(
+        "/api/agent/cap/invoices",
+        json={"action": "approve", "invoice_id": "00000000-0000-0000-0000-000000000001"},
+    )
+    assert allowed.status_code == 200, allowed.text
+    proxy.assert_awaited_once()
+
+    viewer = UserInfo(
+        sub="viewer",
+        email="v@test.invalid",
+        name="Viewer",
+        preferred_username="viewer",
+        roles=[UserRole.viewer],
+    )
+    old = app.dependency_overrides.copy()
+    app.dependency_overrides[get_current_user] = lambda: viewer
+    proxy.reset_mock()
+    try:
+        denied = await client.post(
+            "/api/agent/cap/invoices",
+            json={"action": "approve", "invoice_id": "00000000-0000-0000-0000-000000000001"},
+        )
+        assert denied.status_code == 403
+        proxy.assert_not_awaited()
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(old)

@@ -1287,6 +1287,22 @@ export function AssistantPanel() {
     return () => window.removeEventListener("aidocs:ask", handler);
   }, [sendAgentText]);
 
+  // Consume a pending prompt stashed by ResizableLayout on mobile when the user
+  // tapped «Спросить Свету» on another page before /assistant was mounted.
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem("aidocs:pending-ask");
+      if (!raw) return;
+      sessionStorage.removeItem("aidocs:pending-ask");
+      const parsed = JSON.parse(raw) as { text?: string };
+      if (parsed?.text) {
+        pendingAskRef.current = parsed.text.trim();
+      }
+    } catch {
+      /* ignore malformed storage */
+    }
+  }, []);
+
   useEffect(() => {
     if (isConnected && pendingAskRef.current) {
       const text = pendingAskRef.current;

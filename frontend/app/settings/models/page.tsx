@@ -19,6 +19,10 @@ import { InfraPanel } from "@/components/models/infra/InfraPanel";
 import { getApiBaseUrl } from "@/lib/api-base";
 import { useCurrentUser } from "@/lib/auth-context";
 import { hasRole } from "@/lib/rbac";
+import {
+  AdminOnlyNotice,
+  useIsExplicitNonAdmin,
+} from "@/components/settings/settings-ui";
 import type { AllStatus, ModelsTab as Tab } from "@/lib/models/types";
 
 const API = getApiBaseUrl();
@@ -37,7 +41,7 @@ const TAB_IDS = new Set(TABS.map((t) => t.id));
 
 function ModelsPageInner() {
   const currentUser = useCurrentUser();
-  const isAdmin = !!currentUser && hasRole(currentUser.roles, "admin");
+  const isNonAdmin = useIsExplicitNonAdmin();
   const router = useRouter();
   const params = useSearchParams();
   // Вкладка живёт в адресе: раньше на неё нельзя было дать ссылку, а «назад»
@@ -77,75 +81,63 @@ function ModelsPageInner() {
     return () => clearInterval(t);
   }, [loadStatus]);
 
-  // Каждый эндпоинт раздела требует роли admin, а гарда на странице не было:
-  // не-админ видел пустые списки и ошибки запросов вместо объяснения.
-  if (currentUser && !isAdmin) {
+  if (isNonAdmin) {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100">
-        <div className="mx-auto max-w-2xl px-4 py-16 text-center">
-          <h1 className="text-xl font-semibold text-slate-100">
-            Раздел доступен администраторам
-          </h1>
-          <p className="mt-2 text-sm text-slate-400">
-            Здесь настраиваются узлы провайдеров, ключи доступа и то, какая
-            модель отвечает за какую задачу. Если настройка нужна — попросите
-            администратора.
-          </p>
-        </div>
-      </div>
+      <AdminOnlyNotice
+        title="Раздел доступен администраторам"
+        description="Здесь настраиваются узлы провайдеров, ключи доступа и то, какая модель отвечает за какую задачу. Если настройка нужна — попросите администратора."
+      />
     );
   }
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
-      <div className="max-w-5xl mx-auto px-4 py-8 space-y-6">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-100">
-            Модели и провайдеры
-          </h1>
-          <p className="text-sm text-slate-400 mt-1">
-            Ollama, llama.cpp, vLLM и облачные провайдеры · библиотека,
-            маршрутизация задач, GPU-бюджет
-          </p>
-        </div>
+    <div className="max-w-5xl space-y-6">
+      <div>
+        <h2 className="text-xl font-semibold text-foreground">
+          Модели и провайдеры
+        </h2>
+        <p className="text-sm text-muted-foreground mt-1">
+          Ollama, llama.cpp, vLLM и облачные провайдеры · библиотека,
+          маршрутизация задач, GPU-бюджет
+        </p>
+      </div>
 
-        <div className="flex gap-1 border-b border-slate-700">
-          {TABS.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setTab(t.id)}
-              aria-current={tab === t.id ? "page" : undefined}
-              className={`px-4 py-2 text-sm font-medium transition-colors border-b-2 -mb-px ${
-                tab === t.id
-                  ? "border-blue-500 text-blue-400"
-                  : "border-transparent text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-          <div className="flex-1" />
+      <div className="flex flex-wrap gap-1 border-b border-slate-700">
+        {TABS.map((t) => (
           <button
+            key={t.id}
             type="button"
-            onClick={loadStatus}
-            className="px-3 py-2 text-xs text-slate-400 hover:text-slate-300 transition-colors"
-            title="Обновить состояние серверов"
-            aria-label="Обновить состояние серверов"
+            onClick={() => setTab(t.id)}
+            aria-current={tab === t.id ? "page" : undefined}
+            className={`px-4 py-2 text-sm font-medium transition-colors border-b-2 -mb-px ${
+              tab === t.id
+                ? "border-blue-500 text-blue-400"
+                : "border-transparent text-slate-400 hover:text-slate-200"
+            }`}
           >
-            {loading ? "..." : "↺"}
+            {t.label}
           </button>
-        </div>
+        ))}
+        <div className="flex-1" />
+        <button
+          type="button"
+          onClick={loadStatus}
+          className="px-3 py-2 text-xs text-slate-400 hover:text-slate-300 transition-colors"
+          title="Обновить состояние серверов"
+          aria-label="Обновить состояние серверов"
+        >
+          {loading ? "..." : "↺"}
+        </button>
+      </div>
 
-        <div>
-          {tab === "assignment" && <AssignmentBoard />}
-          {tab === "overview" && (
-            <InfraPanel status={status} onTabChange={setTab} />
-          )}
-          {tab === "library" && <LibraryPanel />}
-          {tab === "parameters" && <ParametersPanel />}
-          {tab === "gpu" && <GpuPanel status={status} />}
-        </div>
+      <div>
+        {tab === "assignment" && <AssignmentBoard />}
+        {tab === "overview" && (
+          <InfraPanel status={status} onTabChange={setTab} />
+        )}
+        {tab === "library" && <LibraryPanel />}
+        {tab === "parameters" && <ParametersPanel />}
+        {tab === "gpu" && <GpuPanel status={status} />}
       </div>
     </div>
   );

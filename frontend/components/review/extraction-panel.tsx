@@ -41,6 +41,19 @@ const FIELD_LABELS: Record<string, string> = {
   "buyer.inn": "ИНН покупателя",
   "buyer.kpp": "КПП покупателя",
   "buyer.address": "Адрес покупателя",
+  "drawing.part_name": "Наименование детали",
+  "drawing.designation": "Обозначение чертежа",
+  "drawing.material": "Материал",
+  "drawing.iso_group": "Группа ISO 513",
+  "drawing.mass_kg": "Масса",
+  "drawing.scale": "Масштаб",
+  "drawing.part_class": "Класс детали",
+  "drawing.blank_type": "Тип заготовки",
+  "drawing.dimensions": "Габаритные размеры",
+  "drawing.general_roughness": "Шероховатость / Твёрдость",
+  "drawing.surfaces_count": "Распознано поверхностей",
+  "drawing.key_surfaces": "Конструктивные элементы и резьбы",
+  "drawing.technical_requirements": "Технические требования",
 };
 
 const GROUPS: {
@@ -49,6 +62,37 @@ const GROUPS: {
   fields: string[];
   collapsible?: boolean;
 }[] = [
+  {
+    key: "drawing_title_block",
+    label: "Основная надпись (ГОСТ 2.104)",
+    fields: [
+      "drawing.part_name",
+      "drawing.designation",
+      "drawing.material",
+      "drawing.iso_group",
+      "drawing.mass_kg",
+      "drawing.scale",
+    ],
+  },
+  {
+    key: "drawing_geometry",
+    label: "Геометрия и заготовка",
+    fields: [
+      "drawing.part_class",
+      "drawing.blank_type",
+      "drawing.dimensions",
+      "drawing.general_roughness",
+    ],
+  },
+  {
+    key: "drawing_surfaces",
+    label: "Поверхности и техтребования",
+    fields: [
+      "drawing.surfaces_count",
+      "drawing.key_surfaces",
+      "drawing.technical_requirements",
+    ],
+  },
   {
     key: "main",
     label: "Основное",
@@ -219,8 +263,8 @@ function FieldRow({
           </button>
         </div>
       ) : (
-        <div className="flex items-center justify-between">
-          <span className="text-sm font-medium text-slate-100 break-words max-w-[200px]">
+        <div className="flex items-start justify-between gap-2">
+          <span className="text-sm font-medium text-slate-100 break-words min-w-0 flex-1">
             {field.human_corrected
               ? field.corrected_value
               : (field.field_value ?? "—")}
@@ -418,7 +462,7 @@ export function ExtractionPanel({
             value={userNotes}
             onChange={(e) => setUserNotes(e.target.value)}
             onBlur={() => onSaveNotes(userNotes)}
-            placeholder="Ваши заметки по этому счёту…"
+            placeholder="Ваши заметки по документу…"
             rows={3}
             disabled={disabled}
             className="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 resize-none placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-500 disabled:opacity-50"

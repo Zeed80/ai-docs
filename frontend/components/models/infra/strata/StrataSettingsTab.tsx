@@ -38,7 +38,6 @@ export function StrataSettingsTab({
   const [qwen4MtpMode, setQwen4MtpMode] = useState<"auto" | "on" | "off">(
     st.runtime.qwen4_mtp_mode ?? "auto",
   );
-  const [qwen4Loop, setQwen4Loop] = useState(st.runtime.qwen4_loop ?? false);
   const [busy, setBusy] = useState(false);
 
   // Keep form synchronized when model or server runtime changes.
@@ -52,7 +51,6 @@ export function StrataSettingsTab({
     setAgentCacheOpt(st.runtime.agent_cache_optimize ?? true);
     setQwen4Effort(st.runtime.qwen4_effort ?? "high");
     setQwen4MtpMode(st.runtime.qwen4_mtp_mode ?? "auto");
-    setQwen4Loop(st.runtime.qwen4_loop ?? false);
   }, [
     st.desired.id,
     st.runtime.idle_unload_s,
@@ -64,7 +62,6 @@ export function StrataSettingsTab({
     st.runtime.agent_cache_optimize,
     st.runtime.qwen4_effort,
     st.runtime.qwen4_mtp_mode,
-    st.runtime.qwen4_loop,
   ]);
 
   const supportsCache = st.conversation_cache_choices.length > 0;
@@ -80,8 +77,7 @@ export function StrataSettingsTab({
     promptCacheSpread !== (st.runtime.prompt_cache_spread ?? true) ||
     agentCacheOpt !== (st.runtime.agent_cache_optimize ?? true) ||
     qwen4Effort !== (st.runtime.qwen4_effort ?? "high") ||
-    qwen4MtpMode !== (st.runtime.qwen4_mtp_mode ?? "auto") ||
-    qwen4Loop !== (st.runtime.qwen4_loop ?? false);
+    qwen4MtpMode !== (st.runtime.qwen4_mtp_mode ?? "auto");
 
   const applyAll = async () => {
     setBusy(true);
@@ -95,7 +91,6 @@ export function StrataSettingsTab({
         agent_cache_optimize: agentCacheOpt,
         qwen4_effort: qwen4Effort,
         qwen4_mtp_mode: qwen4MtpMode,
-        qwen4_loop: qwen4Loop,
       };
       if (supportsCache) payload.conversation_cache_mib = cacheMib;
       const r = await strataRuntime(payload);
@@ -292,20 +287,18 @@ export function StrataSettingsTab({
               </select>
             </label>
           </div>
-          <label className="flex items-start gap-2 text-slate-300">
-            <input
-              type="checkbox"
-              className="mt-0.5"
-              checked={qwen4Loop}
-              onChange={(e) => setQwen4Loop(e.target.checked)}
-            />
-            <span>
-              Loop (2 прохода глубины)
-              <span className="block text-[11px] text-slate-500">
-                Повышает точность сложных ответов (~40% медленнее генерация; автоматически отключается при effort=off).
+          <div className="text-[11px] text-slate-400">
+            Режим <span className="text-indigo-300">Loop (2 прохода)</span> включается для всей модели рядом с контекстом и картинками на вкладке «Установленные».
+            {st.runtime.loop_active ? (
+              <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300">
+                активен
               </span>
-            </span>
-          </label>
+            ) : st.runtime.loop_file_present ? (
+              <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-blue-950 text-blue-300">
+                адаптер скачан (~147 МБ)
+              </span>
+            ) : null}
+          </div>
         </div>
       </div>
 

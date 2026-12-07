@@ -49,6 +49,9 @@ RuntimeProfile = Literal[
     "maya_ds4",
     "maya_mm3",
     "maya_pack",
+    "maya_ling",
+    "maya_qwen4",
+    "maya_qwen",
     "unknown",
 ]
 SetupPolicy = Literal["default", "disable_experimental_speed_projection", "unknown"]
@@ -304,12 +307,22 @@ def _check_identity(
     # placeholder identity and runtime="unknown". A later backend may promote
     # that same official family through its local curated profile. This is the
     # only permitted identity change; already supported families stay immutable.
-    profile_promotion = (
-        kind == "family"
-        and previous.runtime_profile == "unknown"
-        and incoming.runtime_profile != "unknown"
-        and previous.kind == "unknown"
-        and incoming.kind != "unknown"
+    profile_promotion = kind == "family" and (
+        (
+            previous.runtime_profile == "unknown"
+            and incoming.runtime_profile != "unknown"
+            and previous.kind == "unknown"
+            and incoming.kind != "unknown"
+        )
+        or (
+            previous.runtime_profile == "generic_shape"
+            and incoming.runtime_profile not in ("unknown", "generic_shape")
+        )
+        or (
+            previous.runtime_profile == "maya_pack"
+            and incoming.runtime_profile.startswith("maya_")
+            and incoming.runtime_profile != "maya_pack"
+        )
     )
     variant_promotion = (
         kind == "variant" and bool(promoted_families) and previous.family in promoted_families
@@ -391,9 +404,19 @@ def merge_catalogs(
     promoted_families = {
         f.id
         for f in old.families
-        if f.runtime_profile == "unknown"
-        and f.id in new_fams
-        and new_fams[f.id].runtime_profile != "unknown"
+        if f.id in new_fams
+        and (
+            (f.runtime_profile == "unknown" and new_fams[f.id].runtime_profile != "unknown")
+            or (
+                f.runtime_profile == "generic_shape"
+                and new_fams[f.id].runtime_profile not in ("unknown", "generic_shape")
+            )
+            or (
+                f.runtime_profile == "maya_pack"
+                and new_fams[f.id].runtime_profile.startswith("maya_")
+                and new_fams[f.id].runtime_profile != "maya_pack"
+            )
+        )
     }
     families, families_added, families_updated, families_retired = _merge_entries(
         old.families, new.families, _FAMILY_IDENTITY, "family"

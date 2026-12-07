@@ -2603,7 +2603,7 @@ function GraphPanel({
             целиком — общую картину (все узлы/связи, god nodes, кластеры)
             смотрите в{" "}
             <Link
-              href="/settings?tab=memory"
+              href="/settings/memory"
               className="text-blue-400 underline"
             >
               Настройки → Память → Графовая аналитика

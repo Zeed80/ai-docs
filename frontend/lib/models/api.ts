@@ -30,6 +30,14 @@ import type {
 
 const API = getApiBaseUrl();
 
+export const MODELS_UPDATED_EVENT = "aiw:models-updated";
+
+export function emitModelsUpdated(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(MODELS_UPDATED_EVENT));
+  }
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -96,34 +104,49 @@ export const listProviders = () =>
     "/api/providers",
   );
 
-export const createProvider = (body: {
+export const createProvider = async (body: {
   kind: string;
   name: string;
   base_url?: string | null;
+  enabled?: boolean;
+  is_local?: boolean;
   api_key?: string;
-}) =>
-  request<ProviderInstance>("/api/providers", {
+  extra?: Record<string, unknown>;
+}) => {
+  const res = await request<ProviderInstance>("/api/providers", {
     method: "POST",
     body: JSON.stringify(body),
   });
+  emitModelsUpdated();
+  return res;
+};
 
-export const updateProvider = (
+export const updateProvider = async (
   id: string,
   body: Partial<{
     name: string;
     base_url: string | null;
     enabled: boolean;
+    is_local: boolean;
     api_key: string;
     extra: Record<string, unknown>;
   }>,
-) =>
-  request<ProviderInstance>(`/api/providers/${id}`, {
+) => {
+  const res = await request<ProviderInstance>(`/api/providers/${id}`, {
     method: "PUT",
     body: JSON.stringify(body),
   });
+  emitModelsUpdated();
+  return res;
+};
 
-export const deleteProvider = (id: string) =>
-  request<{ ok: boolean }>(`/api/providers/${id}`, { method: "DELETE" });
+export const deleteProvider = async (id: string) => {
+  const res = await request<{ ok: boolean }>(`/api/providers/${id}`, {
+    method: "DELETE",
+  });
+  emitModelsUpdated();
+  return res;
+};
 
 export const testProvider = (id: string) =>
   request<{ ok: boolean; error?: string | null; model_count?: number }>(
@@ -131,11 +154,14 @@ export const testProvider = (id: string) =>
     { method: "POST" },
   );
 
-export const refreshProviderModels = (id: string) =>
-  request<{ added: string[]; count: number }>(
+export const refreshProviderModels = async (id: string) => {
+  const res = await request<{ added: string[]; count: number }>(
     `/api/providers/${id}/refresh-models`,
     { method: "POST" },
   );
+  emitModelsUpdated();
+  return res;
+};
 
 // ── Каталог и маршруты ───────────────────────────────────────────────────────
 
@@ -193,6 +219,20 @@ export const setSlotThinking = (
     body: JSON.stringify(body),
   });
 
+export const setSlotLoop = async (slot: string, enabled: boolean | null) => {
+  const res = await request<{
+    ok: boolean;
+    slot: string;
+    loop_enabled: boolean | null;
+    restart_required?: boolean;
+  }>(`/api/providers/slots/${encodeURIComponent(slot)}/loop`, {
+    method: "PATCH",
+    body: JSON.stringify({ enabled }),
+  });
+  emitModelsUpdated();
+  return res;
+};
+
 export const setSlotAllowCloud = (slot: string, allowed: boolean) =>
   request<{ ok: boolean; slot: string; cloud_allowed: boolean }>(
     `/api/providers/slots/${slot}/allow-cloud`,
@@ -239,6 +279,20 @@ export const setModelThinking = (
     body: JSON.stringify(body),
   });
 
+export const setModelLoop = async (modelKey: string, enabled: boolean) => {
+  const res = await request<{
+    ok: boolean;
+    model: string;
+    loop_enabled: boolean;
+    restart_required?: boolean;
+  }>(`/api/providers/models/${encodeURIComponent(modelKey)}/loop`, {
+    method: "PATCH",
+    body: JSON.stringify({ enabled }),
+  });
+  emitModelsUpdated();
+  return res;
+};
+
 /** Кандидаты для слота с вердиктом пригодности, посчитанным сервером. */
 export const listSlotCandidates = (slot: string) =>
   request<ModelCandidate[]>(`/api/providers/slots/${slot}/candidates`);
@@ -266,14 +320,17 @@ export const verifyModel = (modelKey: string) =>
 export const strataStatus = () =>
   request<StrataStatus>("/api/local-models/strata/status");
 
-export const strataRefreshCatalog = () =>
-  request<{
+export const strataRefreshCatalog = async () => {
+  const res = await request<{
     changed: boolean;
     added: number;
     updated: number;
     retired: number;
     status: StrataStatus["catalog"];
   }>("/api/local-models/strata/catalog/refresh", { method: "POST" });
+  emitModelsUpdated();
+  return res;
+};
 
 export const strataSlotPlan = () =>
   request<StrataSlotPlanItem[]>("/api/local-models/strata/slot-plan");
@@ -294,12 +351,13 @@ export const strataSwitch = (body: {
     body: JSON.stringify(body),
   });
 
-export const strataConfig = (body: {
+export const strataConfig = async (body: {
   model: string;
   context: number;
   vision: boolean;
-}) =>
-  request<{
+  loop?: boolean;
+}) => {
+  const res = await request<{
     ok: boolean;
     restarted: boolean;
     moved: string[];
@@ -308,12 +366,16 @@ export const strataConfig = (body: {
     method: "PUT",
     body: JSON.stringify(body),
   });
+  emitModelsUpdated();
+  return res;
+};
 
 /** Скачать модель рядом с работающей Strata (видеокарта остаётся у того, у кого была). */
 export const strataInstall = (body: {
   id: string;
   context?: number;
   vision?: boolean;
+  loop?: boolean;
   storage?: "primary" | "extra";
 }) =>
   request<{ ok: boolean; id: string; status: StrataStatus }>(

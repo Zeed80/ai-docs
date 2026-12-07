@@ -1508,7 +1508,9 @@ async def analyze_drawing_document(
     from app.domain.drawing_process_planner import (
         _estimate_rpm,
         _recommend_equipment_and_fixtures,
+        build_clarification_assessment,
         build_drawing_process_reports,
+        clean_extracted_material,
         read_drawing_with_vlm,
     )
     from app.domain.tool_selection import classify_iso_material
@@ -1535,6 +1537,12 @@ async def analyze_drawing_document(
 
     user_hint = body.get("user_hint") or payload.get("user_hint")
     web_fallback = bool(body.get("web_fallback", payload.get("web_fallback", True)))
+    material_override = body.get("material") or payload.get("material")
+    blank_type_override = body.get("blank_type") or payload.get("blank_type")
+    raw_batch = (
+        body.get("batch_size") if body.get("batch_size") is not None else payload.get("batch_size")
+    )
+    batch_size = int(raw_batch) if raw_batch is not None and str(raw_batch).strip() else None
 
     analysis, vlm_model = await read_drawing_with_vlm(
         file_bytes,
@@ -1542,15 +1550,43 @@ async def analyze_drawing_document(
         file_name=doc.file_name,
         user_hint=str(user_hint) if user_hint else None,
     )
-    iso = classify_iso_material(analysis.material, analysis.hardness_hrc)
+    if material_override and str(material_override).strip():
+        clean_mat, clean_conf, _ = clean_extracted_material(str(material_override))
+        if clean_mat:
+            analysis.material = clean_mat
+            analysis.material_confidence = clean_conf
+            analysis.unreadable_or_missing = [
+                f for f in analysis.unreadable_or_missing if f != "material"
+            ]
+    if blank_type_override and str(blank_type_override).strip():
+        analysis.blank_type = str(blank_type_override).strip()
 
-    # Load existing shop-floor equipment from DB if any
-    res_rows = (await db.execute(select(ManufacturingResource).limit(50))).scalars().all()
-    db_resources = [
-        {"id": str(r.id), "name": r.name, "resource_type": r.resource_type} for r in res_rows
-    ]
+    iso = classify_iso_material(analysis.material, analysis.hardness_hrc)
+    clarification = build_clarification_assessment(
+        analysis,
+        iso,
+        batch_size=batch_size,
+        blank_type_override=str(blank_type_override) if blank_type_override else None,
+    )
+    effective_blank = clarification["inferred_blank_type"]
+
+    # Load real enterprise machines, fixtures, and KIP with passports for accurate matching
+    res_rows = (
+        (
+            await db.execute(
+                select(ManufacturingResource)
+                .where(ManufacturingResource.status != "deleted")
+                .limit(100)
+            )
+        )
+        .scalars()
+        .all()
+    )
     route_card, fixtures_summary, advisories = _recommend_equipment_and_fixtures(
-        analysis, iso, db_resources
+        analysis,
+        iso,
+        list(res_rows),
+        blank_type=effective_blank,
     )
 
     # Select cutting tools for each recognized surface (cap at 8 surfaces for latency)
@@ -1575,60 +1611,63 @@ async def analyze_drawing_document(
     operation_card: list[dict] = []
     tool_warnings: list[str] = []
     tr_no = 1
-    for surf in surfaces_to_plan:
-        sel = await select_tools_for_surface(
-            {
-                "surface_type": surf.surface_type,
-                "workpiece_material": analysis.material or "Сталь 45",
-                "hardness_hrc": analysis.hardness_hrc,
-                "diameter_mm": surf.diameter_mm,
-                "depth_mm": surf.depth_mm,
-                "width_mm": surf.width_mm,
-                "length_mm": surf.length_mm,
-                "roughness_ra": surf.roughness_ra or analysis.general_roughness_ra,
-                "tolerance": surf.tolerance,
-                "thread_spec": surf.thread_spec,
-                "web_fallback": web_fallback,
-                "limit_per_stage": 3,
-            },
-            db=db,
-        )
-        for w in sel.get("warnings") or []:
-            if w not in tool_warnings:
-                tool_warnings.append(w)
-        for st in sel.get("stages") or []:
-            local = st.get("catalog_matches") or []
-            web = st.get("web_matches") or []
-            if local:
-                top = local[0]
-                cat_text = top["name"] + (
-                    f" ({top['part_number']})" if top.get("part_number") else ""
-                )
-                if top.get("warehouse_qty"):
-                    cat_text += f" [склад: {top['warehouse_qty']:g}]"
-                if top.get("price"):
-                    cat_text += f" · {top['price']:g} {top.get('currency') or 'RUB'}"
-                link = top.get("source_url") or ""
-            elif web:
-                cat_text = f"[Веб] {web[0]['title']}"
-                link = web[0]["url"]
-            else:
-                cat_text = "Требуется подбор у поставщика"
-                link = ""
-            rpm = _estimate_rpm(st.get("recommended_vc") or "", surf.diameter_mm)
-            operation_card.append(
+    # Only run cutting-tool regimes when material is known; if material is missing,
+    # avoid silently inventing Steel 45 regimes and ask the user via `clarify`.
+    if analysis.material:
+        for surf in surfaces_to_plan:
+            sel = await select_tools_for_surface(
                 {
-                    "transition": f"{tr_no:02d}. {st['stage_label']}",
-                    "surface": f"{surf.name}"
-                    + (f" ({surf.tolerance})" if surf.tolerance else "")
-                    + (f", Ra {surf.roughness_ra}" if surf.roughness_ra else ""),
-                    "tool": st["tool_label"],
-                    "catalog_or_web": cat_text,
-                    "regimes": f"Vc {st['recommended_vc']}; {rpm}",
-                    "link": link,
-                }
+                    "surface_type": surf.surface_type,
+                    "workpiece_material": analysis.material,
+                    "hardness_hrc": analysis.hardness_hrc,
+                    "diameter_mm": surf.diameter_mm,
+                    "depth_mm": surf.depth_mm,
+                    "width_mm": surf.width_mm,
+                    "length_mm": surf.length_mm,
+                    "roughness_ra": surf.roughness_ra or analysis.general_roughness_ra,
+                    "tolerance": surf.tolerance,
+                    "thread_spec": surf.thread_spec,
+                    "web_fallback": web_fallback,
+                    "limit_per_stage": 3,
+                },
+                db=db,
             )
-            tr_no += 1
+            for w in sel.get("warnings") or []:
+                if w not in tool_warnings:
+                    tool_warnings.append(w)
+            for st in sel.get("stages") or []:
+                local = st.get("catalog_matches") or []
+                web = st.get("web_matches") or []
+                if local:
+                    top = local[0]
+                    cat_text = top["name"] + (
+                        f" ({top['part_number']})" if top.get("part_number") else ""
+                    )
+                    if top.get("warehouse_qty"):
+                        cat_text += f" [склад: {top['warehouse_qty']:g}]"
+                    if top.get("price"):
+                        cat_text += f" · {top['price']:g} {top.get('currency') or 'RUB'}"
+                    link = top.get("source_url") or ""
+                elif web:
+                    cat_text = f"[Веб] {web[0]['title']}"
+                    link = web[0]["url"]
+                else:
+                    cat_text = "Требуется подбор у поставщика"
+                    link = ""
+                rpm = _estimate_rpm(st.get("recommended_vc") or "", surf.diameter_mm)
+                operation_card.append(
+                    {
+                        "transition": f"{tr_no:02d}. {st['stage_label']}",
+                        "surface": f"{surf.name}"
+                        + (f" ({surf.tolerance})" if surf.tolerance else "")
+                        + (f", Ra {surf.roughness_ra}" if surf.roughness_ra else ""),
+                        "tool": st["tool_label"],
+                        "catalog_or_web": cat_text,
+                        "regimes": f"Vc {st['recommended_vc']}; {rpm}",
+                        "link": link,
+                    }
+                )
+                tr_no += 1
 
     reports = build_drawing_process_reports(analysis, iso, route_card, operation_card)
     return {
@@ -1636,13 +1675,23 @@ async def analyze_drawing_document(
         "file_name": doc.file_name,
         "vlm_model": vlm_model,
         "drawing": analysis.model_dump(),
-        "iso_material": {
-            "group": iso.group,
-            "label": iso.label,
-            "substrate": iso.substrate,
-            "coatings": list(iso.coatings),
-            "notes": iso.notes,
-        },
+        "needs_clarification": clarification["needs_clarification"],
+        "missing_fields": clarification["missing_fields"],
+        "optional_clarifications": clarification["optional_clarifications"],
+        "clarification_questions": clarification["clarification_questions"],
+        "equipment_selection_status": clarification["equipment_selection_status"],
+        "inferred_blank_type": effective_blank,
+        "iso_material": (
+            {
+                "group": iso.group,
+                "label": iso.label,
+                "substrate": iso.substrate,
+                "coatings": list(iso.coatings),
+                "notes": iso.notes,
+            }
+            if analysis.material
+            else None
+        ),
         "route_card": route_card,
         "operation_card": operation_card,
         "fixtures_summary": fixtures_summary,
@@ -1672,6 +1721,19 @@ async def generate_tp_from_drawing(
 
     drawing = await db.get(Drawing, drawing_id)
     if not drawing:
+        # Helpful guidance if the agent mistakenly passed a chat attachment document_id
+        from app.db.models import Document
+
+        doc_match = await db.get(Document, drawing_id)
+        if doc_match is not None:
+            raise HTTPException(
+                422,
+                detail=(
+                    "Переданный UUID принадлежит вложению Document, а не оцифрованному CAD-чертежу (Drawing). "
+                    "Для файлов чертежей из чата используйте tech.analyze_drawing_document(document_id=...) "
+                    "и сохраняйте ТП через tech.create_manual_tp(document_id=..., custom_operations=...)."
+                ),
+            )
         raise HTTPException(404, detail="Drawing not found")
 
     title_block = drawing.title_block or {}
@@ -2120,18 +2182,26 @@ async def export_gost_forms(
         raise HTTPException(404, detail="ProcessPlan not found")
 
     forms = payload.get("forms", ["МК", "ОК"])
-    fmt = payload.get("format", "xlsx")
+    fmt = str(payload.get("format", "xlsx")).lower()
 
-    if fmt != "xlsx":
-        raise HTTPException(422, detail="Only xlsx format is supported currently")
+    if fmt not in {"xlsx", "pdf"}:
+        raise HTTPException(422, detail="Only xlsx and pdf formats are supported")
 
-    from app.services.gost_forms import GostFormRenderer
+    if fmt == "pdf":
+        from app.api.technology_capp import get_process_plan_studio
+        from app.services.gost_forms_pdf import render_estd_package_pdf
 
-    renderer = GostFormRenderer()
-    wb_bytes = renderer.render_full_package_xlsx(plan, list(plan.operations), forms=forms)
+        studio = await get_process_plan_studio(plan_id, db)
+        wb_bytes = render_estd_package_pdf(studio, forms=forms)
+        filename = f"TP_{plan.product_code or plan_id}_{plan.version}.pdf"
+        mime_type = "application/pdf"
+    else:
+        from app.services.gost_forms import GostFormRenderer
 
-    filename = f"TP_{plan.product_code or plan_id}_{plan.version}.xlsx"
-    mime_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        renderer = GostFormRenderer()
+        wb_bytes = renderer.render_full_package_xlsx(plan, list(plan.operations), forms=forms)
+        filename = f"TP_{plan.product_code or plan_id}_{plan.version}.xlsx"
+        mime_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
     from app.config import settings as _settings
 

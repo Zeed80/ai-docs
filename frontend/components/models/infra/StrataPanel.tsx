@@ -62,6 +62,7 @@ export function StrataPanel() {
   const [params, setParams] = useState<{
     context: number;
     vision: boolean;
+    loop: boolean;
   } | null>(null);
 
   const load = useCallback(async () => {
@@ -70,7 +71,12 @@ export function StrataPanel() {
       setSt(s);
       setLoadError(null);
       setParams(
-        (d) => d ?? { context: s.desired.context, vision: s.desired.vision },
+        (d) =>
+          d ?? {
+            context: s.desired.context,
+            vision: s.desired.vision,
+            loop: Boolean(s.desired.loop ?? s.runtime.qwen4_loop ?? false),
+          },
       );
       setTab((prev) => {
         if (prev) return prev;
@@ -89,11 +95,12 @@ export function StrataPanel() {
 
   const serverContext = st?.desired.context;
   const serverVision = st?.desired.vision;
+  const serverLoop = Boolean(st?.desired.loop ?? st?.runtime.qwen4_loop ?? false);
   const serverModel = st?.desired.id;
   useEffect(() => {
     if (serverContext === undefined || serverVision === undefined) return;
-    setParams({ context: serverContext, vision: serverVision });
-  }, [serverModel, serverContext, serverVision]);
+    setParams({ context: serverContext, vision: serverVision, loop: serverLoop });
+  }, [serverModel, serverContext, serverVision, serverLoop]);
 
   const active =
     st?.phase === "installing" ||
@@ -158,6 +165,7 @@ export function StrataPanel() {
         id: variant,
         context: params?.context,
         vision: params?.vision,
+        loop: params?.loop,
       });
       setSt(r.status);
       toast.ok(`Скачивание ${variant} продолжено`);
@@ -226,6 +234,9 @@ export function StrataPanel() {
               <EngineBadge engine={st.active_engine} />
               <span className="font-mono text-slate-200">{st.desired.id}</span>
               <span>· {ctxLabel(st.desired.context)}</span>
+              {st.desired.loop && (
+                <span className="text-indigo-300">· Loop</span>
+              )}
             </span>
           )}
         </div>

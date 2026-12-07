@@ -61,6 +61,7 @@ from app.api import (
     email_templates,
     engineering,
     engineering_graphs,
+    equipment,
     export,
     graph,
     handovers,
@@ -87,8 +88,10 @@ from app.api import (
     suppliers,
     tables,
     technology,
+    technology_capp,
     telegram,
     tool_catalog,
+    tooling,
     warehouse,
     web_search,
     work_orders,
@@ -600,8 +603,18 @@ def create_app() -> FastAPI:
     app.include_router(graph.router, prefix="/api/graph", tags=["graph"], dependencies=_auth)
     app.include_router(memory.router, prefix="/api/memory", tags=["memory"], dependencies=_auth)
     app.include_router(
+        technology_capp.router,
+        prefix="/api/technology",
+        tags=["technology-capp"],
+        dependencies=_auth,
+    )
+    app.include_router(
         technology.router, prefix="/api/technology", tags=["technology"], dependencies=_auth
     )
+    app.include_router(
+        equipment.router, prefix="/api/equipment", tags=["equipment"], dependencies=_auth
+    )
+    app.include_router(tooling.router, prefix="/api/tooling", tags=["tooling"], dependencies=_auth)
     app.include_router(
         engineering.router, prefix="/api/engineering", tags=["engineering"], dependencies=_auth
     )
@@ -713,16 +726,87 @@ def create_app() -> FastAPI:
 
     # ── Public mobile-app distribution (no auth) ──────────────────────────────
     # APK + version.json are served at /download; assetlinks.json for Android App Links.
-    # Traefik routes /download and /.well-known/assetlinks.json directly to the backend.
+    # Pure-ASGI outermost middleware bypasses all 5 BaseHTTPMiddleware wrappers for
+    # zero-overhead FileResponse/Range streaming and enforces the exact APK MIME type
+    # + Content-Disposition (prevents Android DownloadManager from renaming .apk -> .bin).
+    import mimetypes
+    from pathlib import Path as _Path
+
     from fastapi.responses import FileResponse, JSONResponse
-    from fastapi.staticfiles import StaticFiles
+    from starlette.responses import PlainTextResponse
+
+    mimetypes.add_type("application/vnd.android.package-archive", ".apk")
 
     _releases_dir = settings.releases_dir
     try:
         os.makedirs(_releases_dir, exist_ok=True)
     except OSError:
         pass
-    app.mount("/download", StaticFiles(directory=_releases_dir, check_dir=False), name="download")
+
+    class _PublicDownloadASGIMiddleware:
+        """Outermost pure-ASGI handler for /download/* (zero BaseHTTPMiddleware overhead)."""
+
+        def __init__(self, asgi_app, releases_dir: str) -> None:
+            self.app = asgi_app
+            self.root = _Path(releases_dir).resolve()
+
+        async def __call__(self, scope, receive, send) -> None:
+            if scope["type"] != "http":
+                await self.app(scope, receive, send)
+                return
+            path = scope.get("path") or ""
+            method = (scope.get("method") or "GET").upper()
+            if not path.startswith("/download/") or method not in ("GET", "HEAD"):
+                await self.app(scope, receive, send)
+                return
+
+            rel = path[len("/download/") :].lstrip("/")
+            if not rel:
+                resp = PlainTextResponse("Not Found", status_code=404)
+                await resp(scope, receive, send)
+                return
+
+            try:
+                target = (self.root / rel).resolve()
+                target.relative_to(self.root)
+            except (ValueError, OSError):
+                resp = PlainTextResponse("Not Found", status_code=404)
+                await resp(scope, receive, send)
+                return
+
+            if not target.is_file():
+                resp = PlainTextResponse("Not Found", status_code=404)
+                await resp(scope, receive, send)
+                return
+
+            name_lower = target.name.lower()
+            if name_lower.endswith(".apk"):
+                resp = FileResponse(
+                    target,
+                    media_type="application/vnd.android.package-archive",
+                    filename=target.name,
+                    headers={
+                        "Cache-Control": "no-cache",
+                        "X-Content-Type-Options": "nosniff",
+                    },
+                )
+            elif name_lower.endswith(".json"):
+                resp = FileResponse(
+                    target,
+                    media_type="application/json",
+                    headers={
+                        "Cache-Control": "no-store, max-age=0",
+                        "X-Content-Type-Options": "nosniff",
+                    },
+                )
+            else:
+                resp = FileResponse(
+                    target,
+                    headers={"X-Content-Type-Options": "nosniff"},
+                )
+            await resp(scope, receive, send)
+
+    app.add_middleware(_PublicDownloadASGIMiddleware, releases_dir=_releases_dir)
 
     @app.get("/.well-known/assetlinks.json", include_in_schema=False)
     async def assetlinks():  # noqa: ANN202

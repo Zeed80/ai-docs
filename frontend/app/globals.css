@@ -82,6 +82,14 @@ button:not(:disabled):active,
   }
 }
 
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 /* ── Native QR scanner overlay (GMS-free startScan) ──────────────────────────
    While scanning, the camera renders behind the WebView; make the page
    transparent and hide app content, leaving only the viewfinder + cancel. */

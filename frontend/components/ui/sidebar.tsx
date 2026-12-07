@@ -477,6 +477,36 @@ function Icon({ name }: { name: string }) {
         />
       </svg>
     ),
+    factory: (
+      <svg
+        className="w-4 h-4"
+        fill="none"
+        stroke="currentColor"
+        viewBox="0 0 24 24"
+      >
+        <path
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          strokeWidth={2}
+          d="M3 21h18M4 21V9l5 3V9l5 3V4h6v17M8 17h2m4 0h2"
+        />
+      </svg>
+    ),
+    wrench: (
+      <svg
+        className="w-4 h-4"
+        fill="none"
+        stroke="currentColor"
+        viewBox="0 0 24 24"
+      >
+        <path
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          strokeWidth={2}
+          d="M14.7 6.3a4 4 0 00-5.4 5.4l-5.6 5.6a2 2 0 102.8 2.8l5.6-5.6a4 4 0 005.4-5.4l-2.1 2.1-2.8-2.8 2.1-2.1z"
+        />
+      </svg>
+    ),
   };
   return <>{map[name] ?? null}</>;
 }

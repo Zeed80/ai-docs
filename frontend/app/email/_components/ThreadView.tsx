@@ -365,7 +365,7 @@ function MessageCard({
                     </span>
                   )}
                   <a
-                    href="/settings?tab=email&sub=rules"
+                    href="/settings/channels?tab=email&sub=rules"
                     className="ml-1.5 text-blue-600 hover:underline dark:text-blue-400"
                   >
                     {t("openRule")}

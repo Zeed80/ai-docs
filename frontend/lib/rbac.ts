@@ -53,6 +53,7 @@ export const ROLE_PERMISSIONS: Record<string, string[]> = {
 };
 
 export function hasPermission(roles: string[], permission: string): boolean {
+  if (!Array.isArray(roles)) return false;
   for (const role of roles) {
     const perms = ROLE_PERMISSIONS[role] ?? [];
     if (perms.includes("*") || perms.includes(permission)) return true;
@@ -61,6 +62,7 @@ export function hasPermission(roles: string[], permission: string): boolean {
 }
 
 export function hasRole(roles: string[], ...required: string[]): boolean {
+  if (!Array.isArray(roles)) return false;
   if (roles.includes("admin")) return true;
   return required.some((r) => roles.includes(r));
 }

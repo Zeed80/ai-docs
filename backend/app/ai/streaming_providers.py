@@ -196,6 +196,7 @@ async def _call_ollama_streaming(
 def _openai_compatible_provider_config(
     provider: str,
     config: BuiltinAgentConfig,
+    model_name: str | None = None,
 ) -> tuple[str, str, dict[str, str]]:
     mapping: dict[str, tuple[str, str, dict[str, str]]] = {
         "openrouter": (
@@ -252,7 +253,25 @@ def _openai_compatible_provider_config(
         from app.ai.provider_registry import select_instance
         from app.ai.schemas import ProviderKind
 
-        resolved = select_instance(ProviderKind.STRATA)
+        preferred = None
+        if model_name:
+            try:
+                from app.ai.model_registry import load_registry
+
+                reg = load_registry()
+                for cap in reg.models.values():
+                    if cap.provider == ProviderKind.STRATA and (
+                        cap.provider_model == model_name or cap.name == model_name
+                    ):
+                        preferred = cap.preferred_instance
+                        break
+            except Exception:
+                pass
+        resolved = select_instance(
+            ProviderKind.STRATA,
+            provider_model=model_name,
+            preferred_instance=preferred,
+        )
         return resolved.base_url.rstrip("/").removesuffix("/v1") + "/v1", resolved.api_key, {}
     # Any other provider kind registered in model_registry.yaml — resolve its
     # endpoint and (DB-stored or env) API key through the provider registry.
@@ -280,13 +299,13 @@ def _openai_compatible_provider_config(
 # providers/openai_compatible.py.
 
 
-def _provider_instance_extra(provider: str) -> dict[str, Any]:
+def _provider_instance_extra(provider: str, model_name: str | None = None) -> dict[str, Any]:
     """Return the provider node's UI-configured extra ({headers, body})."""
     try:
         from app.ai.provider_registry import select_instance
         from app.ai.schemas import ProviderKind
 
-        return select_instance(ProviderKind(provider)).extra or {}
+        return select_instance(ProviderKind(provider), provider_model=model_name).extra or {}
     except Exception:
         return {}
 
@@ -345,6 +364,7 @@ async def _call_openai_streaming(
     thinking_level: str | None = None,
     on_thinking: Callable[[str], Awaitable[None]] | None = None,
     max_tokens: int | None = None,
+    loop_override: bool | None = None,
 ) -> dict:
     """Stream an OpenAI-compatible SSE endpoint (OpenRouter, DeepSeek).
 
@@ -357,7 +377,9 @@ async def _call_openai_streaming(
     (Traefik default ~180 s) do not drop the connection during long think phases.
     """
     model = _get_agent_model(config, model_override=model_override)
-    base_url, api_key, extra = _openai_compatible_provider_config(provider, config)
+    base_url, api_key, extra = _openai_compatible_provider_config(
+        provider, config, model_name=model
+    )
 
     headers = {"Content-Type": "application/json", **extra}
     if api_key:
@@ -389,9 +411,43 @@ async def _call_openai_streaming(
         if _level:
             payload.update(_reasoning_params(provider, True, _level))
 
+    if provider == "strata":
+        try:
+            from app.ai import gpu_runtime
+            from app.ai.model_registry import load_registry
+            from app.ai.providers import strata_manager
+            from app.ai.schemas import ProviderKind
+
+            reg = load_registry()
+            cap = next(
+                (
+                    c
+                    for c in reg.models.values()
+                    if c.provider == ProviderKind.STRATA
+                    and (c.provider_model == model or c.name == model)
+                ),
+                None,
+            )
+            if cap is not None and cap.loop_supported:
+                slot_overrides = getattr(config, "slot_loop_overrides", None) or {}
+                eff_loop = loop_override
+                if eff_loop is None:
+                    eff_loop = slot_overrides.get("agent_worker")
+                if eff_loop is None:
+                    eff_loop = slot_overrides.get("agent_orchestrator")
+                if eff_loop is None:
+                    eff_loop = bool(cap.loop_enabled)
+                if gpu_runtime.is_embedded_strata(base_url):
+                    if strata_manager.loop_configured():
+                        payload["loop_passes"] = 2 if eff_loop else 1
+                elif eff_loop:
+                    payload["loop_passes"] = 2
+        except Exception:
+            pass
+
     # Per-provider extra headers / body params configured in the UI
     # (provider_instances.extra = {headers:{...}, body:{...}}).
-    inst_extra = _provider_instance_extra(provider)
+    inst_extra = _provider_instance_extra(provider, model_name=model)
     headers.update(inst_extra.get("headers") or {})
     payload.update(inst_extra.get("body") or {})
 

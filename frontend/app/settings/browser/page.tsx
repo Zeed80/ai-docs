@@ -14,6 +14,7 @@ import { getApiBaseUrl } from "@/lib/api-base";
 import { csrfHeaders } from "@/lib/auth";
 import { ProtectedRoute } from "@/components/auth/protected-route";
 import { BrowserIdentity } from "@/components/settings/browser-identity";
+import { AgentAccessTabs } from "@/components/settings/AgentAccessTabs";
 
 const API = getApiBaseUrl();
 const URL = `${API}/api/browser-secrets`;
@@ -121,6 +122,7 @@ function BrowserSecretsContent() {
 
   return (
     <div className="max-w-3xl space-y-6">
+      <AgentAccessTabs active="browser" />
       <div>
         <h2 className="text-lg font-semibold">Пароли для браузера</h2>
         <p className="mt-1 break-words text-sm text-muted-foreground">

@@ -633,7 +633,7 @@ export function EmailClient({ initialThreadId }: { initialThreadId?: string }) {
       <>
         {t("noMailboxes")}
         <br />
-        <a href="/settings?tab=email" className="text-blue-600 dark:text-blue-400 underline">
+        <a href="/settings/channels?tab=email" className="text-blue-600 dark:text-blue-400 underline">
           {t("configure")}
         </a>
       </>

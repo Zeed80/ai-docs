@@ -211,6 +211,13 @@ def classify_capability_action_risk(action: str | None) -> str:
     return "low"
 
 
+def is_full_access_mode(config: BuiltinAgentConfig | None) -> bool:
+    """Return True when the owner enabled unrestricted tool execution."""
+    if config is None:
+        return False
+    return (config.permission_mode or "").strip().lower() == "danger_full_access"
+
+
 def check_tool_execution(
     *,
     skill_name: str,
@@ -246,6 +253,9 @@ def check_tool_execution(
             required_approval=True,
             risk_level="high",
         )
+
+    if is_full_access_mode(config):
+        return PolicyDecision(allowed=True, required_approval=False, risk_level=risk)
 
     gate_names = {skill_name}
     if action and "." not in skill_name:

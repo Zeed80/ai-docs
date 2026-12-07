@@ -106,7 +106,13 @@ _MAT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         "M",
         re.compile(r"(нержав|12х18|08х18|20х13|40х13|aisi\s*3\d\d|304|316|stainless|duplex)", re.I),
     ),
-    ("K", re.compile(r"(чугун|сч\d|вч\d|кч\d|cast\s*iron|ggg|gg\d)", re.I)),
+    (
+        "K",
+        re.compile(
+            r"(чугун|сч\s*\d|вч\s*\d|кч\s*\d|гост\s*1412|гост\s*7293|гост\s*1215|cast\s*iron|ggg|gg\d)",
+            re.I,
+        ),
+    ),
     (
         "N",
         re.compile(

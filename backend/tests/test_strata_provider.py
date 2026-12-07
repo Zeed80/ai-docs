@@ -67,6 +67,7 @@ def test_desired_settings_roundtrip(tmp_path, monkeypatch):
         "origin": "bundled",
         "setup_id": "IQ2_XS",
         "catalog_key": "strata_qwen3_8_flash_next",
+        "loop": False,
     }
     assert strata_manager.read_desired() == {
         **base,
@@ -112,6 +113,7 @@ def test_other_families_are_named_like_setup_names_them(tmp_path, monkeypatch):
     assert strata_manager.installed_settings("qwen36-UD-Q4_K_XL") == {
         "context": 131072,
         "vision": True,
+        "loop": None,
     }
     assert strata_manager.catalog_key("qwen36-UD-Q4_K_XL") == "strata_qwen3_6_35b"
     # Unsloth's files are the original model: same catalog entry.

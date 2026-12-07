@@ -1178,7 +1178,7 @@ capabilities:
       поправок и активацию правил [GATE для approve/activate].
     path: /api/agent/cap/tech
     method: POST
-    gate_actions: [process_plan_approve, norm_estimate_approve, learning_rule_activate, bom_approve]
+    gate_actions: [process_plan_approve, norm_estimate_approve, learning_rule_activate, bom_approve, create_tooling_deficit_request, delete_process_plan]
     # Ф8.2: режимы резания реально посчитаны только для этих групп материалов
     # (app.ai.tp_generator._CUTTING_PARAMS) — за пределами этого списка
     # material_group_with_confidence() честно отказывается угадывать, а не
@@ -1208,7 +1208,12 @@ capabilities:
             generate_tp_from_drawing |
             analyze_surfaces | select_equipment_for_op | calculate_cutting_params |
             normcontrol_check | normcontrol_resolve | blank_spec_set |
-            surface_specs_list | export_gost_forms | operation_template_create
+            surface_specs_list | export_gost_forms | export_estd_package |
+            operation_template_create | list_equipment | match_equipment |
+            search_tooling | calculate_allowances | generate_tp_from_bom |
+            create_manual_tp | recalculate_tp_cost | extended_normcontrol |
+            release_tp_batch | create_tooling_deficit_request |
+            generate_cnc_programs | delete_process_plan
         entity_id:
           type: string
           description: "ID сущности (плана, нормы, BOM, ресурса, правила)"
@@ -1222,11 +1227,24 @@ capabilities:
           type: object
           description: >
             Данные для create/update/approve/correction.
-            analyze_drawing_document: document_id (обязателен — PNG/JPG/PDF чертежа), user_hint (опционально), web_fallback (по умолчанию true). Визуально читает чертёж через VLM и возвращает МК (ГОСТ 3.1118), ОК (ГОСТ 3.1702), оборудование, оснастку, КИП, инструмент + готовые route_card_report и operation_card_report для workspace.general.
-            generate_tp_from_drawing: drawing_id (обязателен), tp_type, batch_size.
+            analyze_drawing_document: document_id (обязателен — PNG/JPG/PDF чертежа), user_hint (опционально), material (уточнённый пользователем материал), blank_type (отливка/прокат/поковка), batch_size (партия), web_fallback (по умолчанию true). Автоматически разворачивает чертёж, читает штамп ГОСТ 2.104 крупным планом и возвращает МК, ОК, оборудование из парка, needs_clarification, missing_fields и clarification_questions (если needs_clarification=true — спроси пользователя через clarify, не выдумывай материал!).
+            generate_tp_from_drawing: drawing_id (ТОЛЬКО ID оцифрованного CAD-чертежа из /drawings, НЕ document_id из чата!), tp_type, batch_size.
             analyze_surfaces: drawing_id (обязателен).
             normcontrol_resolve: resolution (fixed | waived), resolved_by.
-            export_gost_forms: forms (по умолчанию ["МК","ОК"]), format ("xlsx").
+            export_gost_forms: forms (по умолчанию ["МК","ОК"]), format ("pdf" | "xlsx").
+            export_estd_package: entity_id (plan_id), body {forms: ["ТЛ","МК","ОК","КК","ВО","ВМ","КЭ","МСЛ"], format: "pdf"|"xlsx", save_document: true}.
+            generate_tp_from_bom: body {bom_id, is_welded: bool, batch_size: int, generate_child_part_plans: bool}.
+            create_manual_tp: body {product_name, product_code, document_id, plan_scope: "part"|"assembly"|"welded_assembly", material, blank_type, batch_size_default, auto_equip: true, custom_operations, template_preset: "shaft"|"housing_mill"|"sheet_bracket"}.
+            calculate_allowances: body {surface_type, nominal_mm, tolerance, roughness_ra, heat_treated}.
+            list_equipment: filters {resource_type: "machine"|"fixture"|"measuring_tool", q}.
+            match_equipment: body {operation_type, max_d_mm, max_l_mm, width_mm, required_taper}.
+            search_tooling: filters {availability_source: "in_stock"|"orderable", iso_group: "P"|"M"|"K"|"N"|"S"|"H", q}.
+            recalculate_tp_cost: entity_id (plan_id), body {batch_size}.
+            extended_normcontrol: entity_id (plan_id) — проверяет 100% разноску BOM, поверку КИП, кооперацию, дефицит инструмента.
+            release_tp_batch: entity_id (plan_id), body {batch_qty, order_code} — выпускает цеховой МСЛ с QR-кодом.
+            create_tooling_deficit_request [GATE]: body {process_plan_ids: [plan_id], tooling_item_ids: [id], batch_size, title}.
+            generate_cnc_programs: entity_id (plan_id), body {dialect: "auto"|"fanuc"|"siemens"|"haas"|"heidenhain"|"baltsystem", overwrite: bool} — автогенерация УП ЧПУ (G-code + таблица корректоров T01..Tn).
+            delete_process_plan [GATE]: entity_id (plan_id) — каскадное удаление техпроцесса (требует подтверждения владельца).
       required: [action]
 
   - name: engineering

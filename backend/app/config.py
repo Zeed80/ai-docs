@@ -149,7 +149,9 @@ class Settings(BaseSettings):
     # QR signs the phone in durably ("stays logged in"). Revoke anytime via
     # /api/admin/users/{sub}/revoke-sessions (bumps the per-user session epoch).
     # Default ≈ 10 years.
-    qr_login_session_ttl_minutes: int = 5_256_000
+    # Lifetime (minutes) of sessions minted by QR-login / device quick-login.
+    # Default 45 days (30-90 day production window); override via QR_LOGIN_SESSION_TTL_MINUTES.
+    qr_login_session_ttl_minutes: int = 64_800
 
     # Internal service-to-service key used by the AI orchestrator and capability proxy.
     # Must be set to the same value in all services that need to call the backend API.
@@ -226,6 +228,7 @@ class Settings(BaseSettings):
     # the strata_data volume (/data/Strata-data/models) for DeepSeek/GLM/MiniMax.
     maya_url: str = "http://maya:8080"
     maya_service_name: str = "maya"
+    maya_host_port: int = 8091
     maya_cuda_archs: str = "86"
 
     # ComfyUI (image generation / editing — drawings studio). On-prem only.

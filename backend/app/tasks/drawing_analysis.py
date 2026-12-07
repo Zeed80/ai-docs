@@ -366,8 +366,84 @@ async def _analyze_drawing_async(
                         features=len(rule_features),
                     )
                     extraction["features"] = rule_features
-            # If still nothing and text is available → LLM text fallback
-            if not extraction.get("features") and drawing_text:
+            # If VLM returned nothing meaningful or missed title_block material on raster/PDF,
+            # enrich via the 2-pass orientation-aware GOST title-block + sheet reader.
+            if fmt in (RASTER_FORMATS | {"pdf"}) and (
+                not extraction.get("features")
+                or not (extraction.get("title_block") or {}).get("material")
+            ):
+                try:
+                    from app.domain.drawing_process_planner import read_drawing_with_vlm
+
+                    v_analysis, _ = await read_drawing_with_vlm(
+                        file_bytes,
+                        mime_type="application/pdf" if fmt == "pdf" else f"image/{fmt}",
+                        file_name=drawing.filename,
+                    )
+                    tb_merged = dict(extraction.get("title_block") or {})
+                    if v_analysis.part_name and v_analysis.part_name != "Деталь по чертежу":
+                        tb_merged["title"] = v_analysis.part_name
+                    if v_analysis.designation:
+                        tb_merged["drawing_number"] = v_analysis.designation
+                    if v_analysis.material:
+                        tb_merged["material"] = v_analysis.material
+                    if v_analysis.mass_kg is not None:
+                        tb_merged["mass_kg"] = v_analysis.mass_kg
+                    if v_analysis.scale:
+                        tb_merged["scale"] = v_analysis.scale
+                    extraction["title_block"] = tb_merged
+                    if not extraction.get("features") and v_analysis.surfaces:
+                        extraction["features"] = [
+                            {
+                                "feature_type": "thread"
+                                if s.surface_type in {"thread_internal", "thread_external"}
+                                else (
+                                    "hole"
+                                    if "hole" in s.surface_type
+                                    or s.surface_type == "internal_cylinder"
+                                    else "surface"
+                                ),
+                                "name": s.name,
+                                "description": s.gdt_notes or s.thread_spec,
+                                "confidence": 0.85,
+                                "source_view": "full",
+                                "dimensions": (
+                                    [
+                                        {
+                                            "dim_type": "diameter",
+                                            "nominal": s.diameter_mm,
+                                            "unit": "mm",
+                                            "fit_system": s.tolerance,
+                                            "label": f"Ø{s.diameter_mm:g}",
+                                        }
+                                    ]
+                                    if s.diameter_mm is not None
+                                    else []
+                                ),
+                                "surfaces": (
+                                    [
+                                        {
+                                            "roughness_type": "Ra",
+                                            "value": s.roughness_ra,
+                                            "machining_required": True,
+                                        }
+                                    ]
+                                    if s.roughness_ra is not None
+                                    else []
+                                ),
+                            }
+                            for s in v_analysis.surfaces
+                        ]
+                except Exception as _v2_exc:
+                    logger.warning(
+                        "drawing_v2_enrichment_failed", drawing_id=drawing_id, error=str(_v2_exc)
+                    )
+            # If still nothing and text is available (non-generic filename) → LLM text fallback
+            if (
+                not extraction.get("features")
+                and drawing_text
+                and not drawing_text.startswith("Изображение чертежа:")
+            ):
                 logger.info("drawing_vlm_fallback_to_text", drawing_id=drawing_id)
                 extraction = await extract_drawing_features(
                     drawing_text=drawing_text,
@@ -739,17 +815,37 @@ def _create_drawing_from_doc_sync(
         from app.db.session import _get_session_factory
 
         async with _get_session_factory()() as db:
-            drawing = Drawing(
-                document_id=uuid.UUID(document_id),
-                filename=filename,
-                format=fmt,
-                is_confidential=True,
-                status=DrawingStatus.uploaded,
-                metadata_={"storage_path": storage_path, "from_document": True},
+            from sqlalchemy import select as _sa_select
+
+            doc_uuid = uuid.UUID(document_id)
+            existing = (
+                (
+                    await db.execute(
+                        _sa_select(Drawing)
+                        .where(Drawing.document_id == doc_uuid)
+                        .order_by(Drawing.created_at.desc())
+                    )
+                )
+                .scalars()
+                .first()
             )
-            db.add(drawing)
-            await db.commit()
-            await db.refresh(drawing)
+            if existing is not None:
+                drawing = existing
+                drawing.status = DrawingStatus.uploaded
+                await db.commit()
+                await db.refresh(drawing)
+            else:
+                drawing = Drawing(
+                    document_id=doc_uuid,
+                    filename=filename,
+                    format=fmt,
+                    is_confidential=True,
+                    status=DrawingStatus.uploaded,
+                    metadata_={"storage_path": storage_path, "from_document": True},
+                )
+                db.add(drawing)
+                await db.commit()
+                await db.refresh(drawing)
             try:
                 analyze_drawing.delay(str(drawing.id), None, False, 6, None)
                 logger.info(

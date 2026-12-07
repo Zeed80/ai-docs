@@ -4,6 +4,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getApiBaseUrl } from "@/lib/api-base";
 import { csrfHeaders } from "@/lib/auth";
 import { ProtectedRoute } from "@/components/auth/protected-route";
+import {
+  AdminOnlyNotice,
+  useIsExplicitNonAdmin,
+} from "@/components/settings/settings-ui";
 
 const API = getApiBaseUrl();
 
@@ -13,6 +17,11 @@ interface BuildStatus {
   version_code: number | null;
   apk_available: boolean;
   log_tail: string | null;
+  sha256?: string | null;
+  file_name?: string | null;
+  signed?: boolean;
+  min_sdk?: number | null;
+  changelog?: string | null;
 }
 
 const STATE_LABEL: Record<BuildStatus["state"], string> = {
@@ -23,7 +32,9 @@ const STATE_LABEL: Record<BuildStatus["state"], string> = {
 };
 
 function MobileAppContent() {
+  const isNonAdmin = useIsExplicitNonAdmin();
   const [status, setStatus] = useState<BuildStatus | null>(null);
+  const [changelog, setChangelog] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -67,7 +78,8 @@ function MobileAppContent() {
       const res = await fetch(`${API}/api/mobile-build/build`, {
         method: "POST",
         credentials: "include",
-        headers: csrfHeaders(),
+        headers: { "Content-Type": "application/json", ...csrfHeaders() },
+        body: JSON.stringify({ changelog: changelog.trim() || null }),
       });
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
@@ -83,10 +95,16 @@ function MobileAppContent() {
 
   const building = status?.state === "building";
 
+  if (isNonAdmin) {
+    return (
+      <AdminOnlyNotice description="Серверная сборка и публикация Android APK доступна администраторам." />
+    );
+  }
+
   return (
     <div className="max-w-3xl space-y-6">
       <div>
-        <h2 className="text-base font-semibold mb-1">Мобильное приложение</h2>
+        <h2 className="text-xl font-semibold mb-1">Сборка Android APK</h2>
         <p className="text-sm text-muted-foreground">
           Соберите Android-приложение AI-DOCS на сервере и раздайте по ссылке
           или QR-коду. Приложение само обновится у пользователей при новой
@@ -96,7 +114,7 @@ function MobileAppContent() {
 
       {/* Build */}
       <div className="rounded-lg border border-border p-4 space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="text-sm font-medium">Сборка</div>
             <div className="text-xs text-muted-foreground">
@@ -120,6 +138,48 @@ function MobileAppContent() {
                 : "Собрать / пересобрать"}
           </button>
         </div>
+
+        <label className="block text-xs text-muted-foreground">
+          Описание изменений (покажется пользователям в баннере обновления)
+          <input
+            type="text"
+            value={changelog}
+            onChange={(e) => setChangelog(e.target.value)}
+            placeholder="Например: добавлен сканер QR цеха и улучшена офлайн-очередь"
+            className="mt-1 w-full rounded-md border border-border bg-transparent px-3 py-1.5 text-sm text-foreground"
+          />
+        </label>
+
+        {status?.apk_available && (
+          <div className="rounded-md border border-border/80 bg-muted/30 p-3 text-xs space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                  status.signed
+                    ? "bg-emerald-900/40 text-emerald-300"
+                    : "bg-amber-900/40 text-amber-300"
+                }`}
+              >
+                {status.signed ? "✓ Манифест подписан ключом релиза" : "⚠ Манифест без подписи"}
+              </span>
+              {status.min_sdk && (
+                <span className="text-muted-foreground">
+                  minSdk: {status.min_sdk} (Android 9+)
+                </span>
+              )}
+            </div>
+            {status.sha256 && (
+              <div className="font-mono text-[11px] text-muted-foreground break-all">
+                SHA-256: {status.sha256}
+              </div>
+            )}
+            {status.changelog && (
+              <div className="text-muted-foreground">
+                Изменения: {status.changelog}
+              </div>
+            )}
+          </div>
+        )}
 
         {error && <p className="text-xs text-destructive">Ошибка: {error}</p>}
 

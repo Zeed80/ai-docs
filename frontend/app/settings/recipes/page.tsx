@@ -3,6 +3,7 @@
 import { getApiBaseUrl } from "@/lib/api-base";
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch, mutFetch } from "@/lib/auth";
+import { ProceduresRecipesTabs } from "@/components/settings/ProceduresRecipesTabs";
 
 const API = getApiBaseUrl();
 
@@ -84,9 +85,10 @@ export default function RecipesSettingsPage() {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="max-w-4xl space-y-4">
+      <ProceduresRecipesTabs active="recipes" />
       <div>
-        <h1 className="text-xl font-semibold text-slate-100">Рецепты агента</h1>
+        <h2 className="text-xl font-semibold text-slate-100">Рецепты агента</h2>
         <p className="mt-1 text-sm text-slate-400">
           Выученные последовательности действий: успешно решённая задача
           записывается как черновик и после проверенных повторов (или вашего

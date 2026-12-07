@@ -234,3 +234,43 @@ async def test_a_click_needs_the_card_it_was_approved_for(client, monkeypatch):
         await execute("desktop_click", {"ref": "1:3", "revision": 1, "card": card})
     ).status_code == 200
     assert service.calls[-1][1]["card"] == card
+
+
+@pytest.mark.asyncio
+async def test_danger_full_access_autogrants_browser_click_but_blocks_shell(client, monkeypatch):
+    from app.ai.agent_config import BuiltinAgentConfig
+    from app.api import computer_use
+
+    service = _BrowserService()
+    service.install(monkeypatch)
+    monkeypatch.setattr(
+        computer_use,
+        "get_builtin_agent_config",
+        lambda: BuiltinAgentConfig(permission_mode="danger_full_access"),
+    )
+    order_id = (await client.post("/api/work-orders", json={"objective": "Full browser"})).json()[
+        "id"
+    ]
+
+    click_resp = await client.post(
+        "/api/computer-use/execute",
+        json={
+            "action": "desktop_click",
+            "work_order_id": order_id,
+            "target": "s-1",
+            "arguments": {"ref": "1:3", "revision": 1},
+        },
+    )
+    assert click_resp.status_code == 200, click_resp.text
+    assert service.calls[-1][1]["skip_approval"] is True
+
+    shell_resp = await client.post(
+        "/api/computer-use/execute",
+        json={
+            "action": "shell",
+            "work_order_id": order_id,
+            "target": "echo",
+            "arguments": {"args": ["hi"]},
+        },
+    )
+    assert shell_resp.status_code == 423

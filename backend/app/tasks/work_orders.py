@@ -190,7 +190,7 @@ async def _notify_computer_use_needs_grant(
             ),
             entity_type="work_order",
             entity_id=order.id,
-            action_url=f"/work-orders/{order.id}",
+            action_url=f"/work-orders?id={order.id}",
             source_task="workorder.needs_computer_use_grant",
         )
     except Exception as exc:  # noqa: BLE001 - never break step-failure handling

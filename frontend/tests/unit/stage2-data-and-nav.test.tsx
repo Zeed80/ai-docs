@@ -28,6 +28,8 @@ describe("Stage 2C data normalizer and workspace presets", () => {
 
     expect(matchesWorkspacePreset("engineer", "cad")).toBe(true);
     expect(matchesWorkspacePreset("engineer", "engineering")).toBe(true);
+    expect(matchesWorkspacePreset("engineer", "equipment")).toBe(true);
+    expect(matchesWorkspacePreset("engineer", "tooling")).toBe(true);
     expect(matchesWorkspacePreset("engineer", "invoices")).toBe(false);
 
     expect(matchesWorkspacePreset("operator", "work_orders")).toBe(true);

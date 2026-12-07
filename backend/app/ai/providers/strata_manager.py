@@ -188,6 +188,18 @@ def family_supports_vision(family_id: str) -> bool:
     return True
 
 
+def family_supports_loop(family_id: str) -> bool:
+    """True when the Strata family supports 2-pass Loop mode (Qwen4-35B-A3B)."""
+    if family_id == "qwen4-35b-a3b":
+        return True
+    from app.ai.providers.strata_catalog_store import current_catalog
+
+    for fam in current_catalog().families:
+        if fam.id == family_id:
+            return bool((fam.capability or {}).get("loop_supported"))
+    return False
+
+
 def variant_supported(vid: str) -> bool:
     family = FAMILIES[QUANTS[vid]["family"]]
     return all(
@@ -243,7 +255,15 @@ SHAPE_RUNTIME_PROFILES = {
     "qwen4_shape",
     "generic_shape",
 }
-MAYA_RUNTIME_PROFILES = {"maya_glm", "maya_ds4", "maya_mm3", "maya_pack"}
+MAYA_RUNTIME_PROFILES = {
+    "maya_glm",
+    "maya_ds4",
+    "maya_mm3",
+    "maya_ling",
+    "maya_qwen4",
+    "maya_qwen",
+    "maya_pack",
+}
 _RUNTIME_CONTEXTS = {
     "hy4_shape": (8192, 32768, 65536, 131072),
     "inkling_shape": (8192, 32768, 65536, 131072, 262144),
@@ -253,8 +273,12 @@ _RUNTIME_CONTEXTS = {
     "maya_glm": (32768, 65536, 131072, 262144),
     "maya_ds4": (32768, 65536, 131072, 262144),
     "maya_mm3": (32768, 65536, 131072),
+    "maya_ling": (32768, 65536, 131072, 262144),
+    "maya_qwen4": (32768, 65536, 131072, 262144),
+    "maya_qwen": (32768, 65536, 131072, 262144),
     "maya_pack": (32768, 65536, 131072),
 }
+LOOP_ADAPTER_FILENAME = "Qwen4-35B-A3B-Loop.safetensors"
 QWEN4_GGUF_CONTEXTS = (8192, 32768, 65536, 131072, 262144, 524288, 1048576)
 QWEN4_EFFORT_CHOICES = ("off", "low", "high", "xhigh")
 QWEN4_MTP_CHOICES = ("auto", "on", "off")
@@ -301,7 +325,12 @@ def parallel_choices(vid: str) -> tuple[int, ...]:
     return PARALLEL_CHOICES
 
 
-def _parallel_for(vid: str, runtime: dict) -> int:
+def _parallel_for(vid: str, runtime: dict, *, loop: bool | None = None) -> int:
+    q = QUANTS.get(vid) or {}
+    fam = q.get("family", "")
+    loop_on = bool(runtime.get("qwen4_loop")) if loop is None else bool(loop)
+    if loop_on and family_supports_loop(fam):
+        return 1
     configured = int(runtime["parallel"])
     choices = parallel_choices(vid)
     return configured if configured in choices else choices[0]
@@ -571,12 +600,21 @@ def read_desired() -> dict:
         and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", model)
     )
     known = quant is not None
+    eff_family = quant["family"] if known else family
+    supports_loop = family_supports_loop(eff_family)
+    if not supports_loop:
+        loop_val = False
+    elif "QWEN4_LOOP" in values:
+        loop_val = values.get("QWEN4_LOOP", "off").lower() in ("on", "true", "1", "yes")
+    else:
+        loop_val = bool(read_runtime().get("qwen4_loop"))
     return {
         "id": vid,
-        "family": quant["family"] if known else family,
+        "family": eff_family,
         "model": quant["model"] if known else model,
         "context": context,
         "vision": values.get("VISION", "yes") != "no",
+        "loop": loop_val,
         "reinstall_pending": values.get("REINSTALL") == "1",
         # The container only downloads/sets up the quant and exits; it does
         # not serve and does not take the GPU from Ollama.
@@ -591,7 +629,14 @@ def read_desired() -> dict:
     }
 
 
-def _env_lines(vid: str, context: int, vision: bool, ram: dict | None) -> list[str]:
+def _env_lines(
+    vid: str,
+    context: int,
+    vision: bool,
+    ram: dict | None,
+    *,
+    loop: bool | None = None,
+) -> list[str]:
     if vid not in QUANTS:
         raise StrataError(f"Неизвестное квантование: {vid}")
     if not variant_supported(vid):
@@ -603,7 +648,7 @@ def _env_lines(vid: str, context: int, vision: bool, ram: dict | None) -> list[s
     q = QUANTS[vid]
     ram = ram or ram_plan(vid, context)
     runtime = read_runtime()
-    parallel = _parallel_for(vid, runtime)
+    parallel = _parallel_for(vid, runtime, loop=loop)
     lines = [
         "# Written by the AI workspace backend (strata_manager). Sourced by the",
         "# strata/maya container before launch.",
@@ -620,8 +665,9 @@ def _env_lines(vid: str, context: int, vision: bool, ram: dict | None) -> list[s
     ]
     if ram.get("resident_budget_gib"):
         lines.append(f"RESIDENT_BUDGET_GIB={ram['resident_budget_gib']}")
-    if q["family"] == "qwen4-35b-a3b":
-        lines.append(f"QWEN4_LOOP={'on' if runtime.get('qwen4_loop') else 'off'}")
+    if family_supports_loop(q["family"]):
+        eff_loop = bool(runtime.get("qwen4_loop")) if loop is None else bool(loop)
+        lines.append(f"QWEN4_LOOP={'on' if eff_loop else 'off'}")
         lines.append(f"QWEN4_MTP_MODE={runtime.get('qwen4_mtp_mode', 'auto')}")
     return lines
 
@@ -635,10 +681,11 @@ def write_desired(
     install_only: bool = False,
     family: str | None = None,
     ram: dict | None = None,
+    loop: bool | None = None,
 ) -> None:
     vid = resolve_variant(family, model)
     check_vram_fit(vid, context, vision=vision)
-    lines = _env_lines(vid, context, vision, ram)
+    lines = _env_lines(vid, context, vision, ram, loop=loop)
     if vid in installed_quants() and quant_storage_disk(vid) == "extra":
         lines.append(f"DATA_DIR={extra_strata_data_dir()}")
     if reinstall:
@@ -655,13 +702,20 @@ def write_desired(
     _publish_served(vid)
 
 
-def write_install_env(vid: str, context: int, vision: bool, *, storage: str = "primary") -> str:
+def write_install_env(
+    vid: str,
+    context: int,
+    vision: bool,
+    *,
+    storage: str = "primary",
+    loop: bool | None = None,
+) -> str:
     """The env file of a side download (strata_lifecycle's installer container).
 
     A separate file, so a download never changes what the server starts with.
     Returns its path inside the container.
     """
-    lines = [*_env_lines(vid, context, vision, None), "INSTALL_ONLY=1"]
+    lines = [*_env_lines(vid, context, vision, None, loop=loop), "INSTALL_ONLY=1"]
     if storage == "extra":
         lines.append(f"DATA_DIR={extra_strata_data_dir()}")
     _atomic_write(data_dir() / INSTALL_ENV_FILE_NAME, "\n".join(lines) + "\n")
@@ -898,9 +952,43 @@ def installed_settings(vid: str) -> dict:
             except (ValueError, IndexError):
                 context = None
     vision = None
+    loop = None
     if cfg:
         vision = bool(cfg.get("vision")) or "--vision" in args or _ds4_pack_has_vision(args)
-    return {"context": context, "vision": vision}
+        fam_id = (QUANTS.get(vid) or {}).get("family", "")
+        if family_supports_loop(fam_id):
+            loop = "--loop-adapter" in args or bool(cfg.get("qwen4_loop"))
+    return {"context": context, "vision": vision, "loop": loop}
+
+
+def loop_file_present() -> bool:
+    """True if Qwen4-35B-A3B-Loop.safetensors is downloaded on primary or extra disk."""
+    for mdir in _all_models_dirs():
+        candidate = mdir / "qwen4-35b-a3b" / LOOP_ADAPTER_FILENAME
+        try:
+            if candidate.is_file() and candidate.stat().st_size > 1_000_000:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def loop_configured(vid: str | None = None) -> bool:
+    """True if the active or given Qwen4 variant's run config has --loop-adapter wired."""
+    target = vid
+    if target is None:
+        desired = read_desired()
+        if not desired.get("known"):
+            return False
+        target = desired["id"]
+    q = QUANTS.get(target) or {}
+    if q.get("family") != "qwen4-35b-a3b":
+        return False
+    cfg = _installed_config(target)
+    if not cfg:
+        return False
+    args = [str(a) for a in (cfg.get("args") or [])]
+    return "--loop-adapter" in args or bool(cfg.get("qwen4_loop"))
 
 
 def read_runtime() -> dict:
@@ -987,7 +1075,10 @@ def write_runtime(
     if parallel is not None:
         _set_env_value("PARALLEL", str(parallel))
     if qwen4_loop is not None:
+        desired = read_desired()
+        vid = desired["id"] if desired["known"] else DEFAULT_QUANT
         _set_env_value("QWEN4_LOOP", "on" if runtime["qwen4_loop"] else "off")
+        _set_env_value("PARALLEL", str(_parallel_for(vid, runtime, loop=runtime["qwen4_loop"])))
     if qwen4_mtp_mode is not None:
         _set_env_value("QWEN4_MTP_MODE", str(runtime["qwen4_mtp_mode"]))
     return runtime
@@ -1755,6 +1846,7 @@ def _collect_disk_and_quants_sync(
                 "size_on_disk_gb": size_on_disk if is_installed else None,
                 "partial_on_disk_gb": partial_gb,
                 "supports_vision": vision_by_family.get(meta["family"], True),
+                "supports_loop": family_supports_loop(meta["family"]),
                 # Below setup's own figure the model runs in the low-RAM mode
                 # (slower: the GPU holds the hot experts, the rest is in RAM).
                 "low_ram_mode": bool(plan and plan["mode"] in ("resident", "mmap")),
@@ -1928,15 +2020,15 @@ async def _compute_status() -> dict:
     owner = gpu_runtime.current_owner()
     catalog = catalog_status()
     current_image = (server.get("current") or {}).get("image_id")
+    maya_image = (maya_server.get("current") or {}).get("image_id")
+    source_rev = str(catalog.get("source_revision") or "")
     catalog["stale"] = bool(
         catalog.get("last_error")
         or (
             current_image
-            and (
-                catalog.get("source") == "bundled"
-                or current_image not in str(catalog.get("source_revision"))
-            )
+            and (catalog.get("source") == "bundled" or current_image not in source_rev)
         )
+        or (maya_image and (catalog.get("source") == "bundled" or maya_image not in source_rev))
     )
     served_name_now = (h or {}).get("model") or (h or {}).get("loaded_model")
     expected_served = {served_name(desired["id"])} if desired["known"] else set()
@@ -1958,8 +2050,16 @@ async def _compute_status() -> dict:
     runtime_view = dict(runtime)
     if desired["known"]:
         runtime_view["parallel"] = _parallel_for(desired["id"], runtime)
+    runtime_view["loop_file_present"] = loop_file_present()
+    runtime_view["loop_active"] = bool(
+        runtime.get("qwen4_loop") and desired["known"] and loop_configured(desired["id"])
+    )
     contexts = context_choices(desired["id"]) if desired["known"] else CONTEXTS
-    parallels = parallel_choices(desired["id"]) if desired["known"] else PARALLEL_CHOICES
+    parallels = (
+        (1,)
+        if desired["known"] and desired.get("loop")
+        else (parallel_choices(desired["id"]) if desired["known"] else PARALLEL_CHOICES)
+    )
     cache_choices = (
         []
         if desired["known"] and not _supports_generic_strata_cache(desired["id"])
@@ -1996,6 +2096,7 @@ async def _compute_status() -> dict:
                 "catalog_key": v["catalog_key"],
                 "engine": v.get("engine", "strata"),
                 "supports_vision": family_supports_vision(k),
+                "supports_loop": family_supports_loop(k),
             }
             for k, v in FAMILIES.items()
         ],
@@ -2422,6 +2523,7 @@ async def install_strata(
     *,
     context: int | None = None,
     vision: bool | None = None,
+    loop: bool | None = None,
     storage: str = "primary",
 ) -> str:
     """Download and set up a variant without serving it, beside a running server."""
@@ -2461,7 +2563,7 @@ async def install_strata(
             raise StrataError(maya_lifecycle.NOT_INSTALLED)
         if not family_supports_vision(QUANTS[vid]["family"]):
             vision = False
-        env_file = write_install_env(vid, context, vision, storage=storage)
+        env_file = write_install_env(vid, context, vision, storage=storage, loop=loop)
         await maya_lifecycle.run_installer(vid, env_file)
         logger.info("maya_install_started", model=vid, storage=storage)
         return vid
@@ -2485,7 +2587,7 @@ async def install_strata(
         await validate_install_plan(dict(QUANTS[vid]))
     except StrataCatalogSourceError as exc:
         raise StrataError(str(exc)) from exc
-    env_file = write_install_env(vid, context, vision, storage=storage)
+    env_file = write_install_env(vid, context, vision, storage=storage, loop=loop)
     await strata_lifecycle.run_installer(vid, env_file)
     logger.info("strata_install_started", model=vid, storage=storage)
     return vid

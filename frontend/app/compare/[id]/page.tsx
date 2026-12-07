@@ -3,7 +3,7 @@
 import { getApiBaseUrl } from "@/lib/api-base";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { mutFetch } from "@/lib/auth";
+import { apiFetch, mutFetch } from "@/lib/auth";
 import { tz } from "@/lib/user-time";
 import { httpDetail, notifyError } from "@/components/ui/primitives/Toast";
 
@@ -76,7 +76,7 @@ export default function CompareDetailPage() {
   const [creatingDraft, setCreatingDraft] = useState(false);
 
   async function loadSession() {
-    const res = await mutFetch(`${API}/api/compare/${id}`);
+    const res = await apiFetch(`${API}/api/compare/${id}`);
     if (!res.ok) {
       router.push("/compare");
       return;
@@ -85,7 +85,7 @@ export default function CompareDetailPage() {
     setSession(data);
 
     if (data.status !== "draft") {
-      const sumRes = await mutFetch(`${API}/api/compare/${id}/summary`);
+      const sumRes = await apiFetch(`${API}/api/compare/${id}/summary`);
       if (sumRes.ok) setSummary(await sumRes.json());
     }
     setLoading(false);

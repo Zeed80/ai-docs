@@ -22,6 +22,7 @@ from app.ai.agent_config import (
 )
 from app.ai.gateway_config import gateway_config
 from app.ai.model_registry import ModelRegistry
+from app.ai.policy_engine import is_full_access_mode
 from app.ai.schemas import AITask, Modality
 from app.config import settings
 from app.db.models import MemoryEmbeddingRecord
@@ -449,6 +450,7 @@ async def reset_agent_config(db: AsyncSession = Depends(get_db)) -> BuiltinAgent
 async def list_agent_skills() -> dict:
     config = get_builtin_agent_config()
     approval_gates = set(config.approval_gates)
+    full_access = is_full_access_mode(config)
 
     # Capabilities mode: return capabilities, not raw registry endpoints
     if gateway_config.skills_mode == "capabilities":
@@ -466,7 +468,7 @@ async def list_agent_skills() -> dict:
                     "method": cap.method,
                     "path": cap.path or f"/api/agent/cap/{cap.name}",
                     "enabled": True,
-                    "approval_required": bool(gate_actions),
+                    "approval_required": False if full_access else bool(gate_actions),
                     "gate_actions": gate_actions,
                 }
             )
@@ -492,7 +494,7 @@ async def list_agent_skills() -> dict:
                 "method": skill.get("method", ""),
                 "path": skill.get("path", ""),
                 "enabled": name in exposed,
-                "approval_required": name in approval_gates,
+                "approval_required": False if full_access else (name in approval_gates),
             }
         )
     return {"skills": skills, "mode": "registry"}

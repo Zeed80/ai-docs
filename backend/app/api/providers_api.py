@@ -128,6 +128,7 @@ class ProviderInstanceCreate(BaseModel):
     enabled: bool = True
     is_local: bool | None = None
     api_key: str | None = None
+    extra: dict | None = None
 
     _check_api_key = field_validator("api_key")(_normalize_api_key)
 
@@ -136,6 +137,7 @@ class ProviderInstanceUpdate(BaseModel):
     name: str | None = None
     base_url: str | None = None
     enabled: bool | None = None
+    is_local: bool | None = None
     api_key: str | None = None  # "" clears the key; None leaves it unchanged
     extra: dict | None = None  # {headers: {...}, body: {...}}; replaces if provided
 
@@ -358,6 +360,7 @@ async def create_provider(
         enabled=payload.enabled,
         is_local=is_local,
         api_key_encrypted=encrypt(payload.api_key) if payload.api_key else None,
+        extra=payload.extra or None,
     )
     db.add(inst)
     await db.commit()
@@ -394,6 +397,8 @@ async def update_provider(
         )
     if payload.enabled is not None:
         inst.enabled = payload.enabled
+    if payload.is_local is not None:
+        inst.is_local = bool(payload.is_local)
     if payload.api_key is not None:
         # "" clears the stored key; non-empty replaces it.
         inst.api_key_encrypted = encrypt(payload.api_key) if payload.api_key else None
@@ -469,28 +474,45 @@ async def test_provider(instance_id: str, db: AsyncSession = Depends(get_db)) ->
     base = (inst.base_url or resolved.base_url or "").rstrip("/")
     api_key = decrypt(inst.api_key_encrypted) or resolved.api_key
 
+    from app.ai import gpu_runtime
+    from app.ai.providers.openai_compatible import openai_endpoint
+
+    extra_headers = (inst.extra or {}).get("headers") if isinstance(inst.extra, dict) else None
+    req_headers: dict[str, str] = {}
+    if api_key:
+        req_headers["Authorization"] = f"Bearer {api_key}"
+    if isinstance(extra_headers, dict):
+        req_headers.update({str(k): str(v) for k, v in extra_headers.items()})
+
     ok = False
     error: str | None = None
     model_count = 0
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
             if kind == ProviderKind.OLLAMA:
-                resp = await client.get(f"{base}/api/tags")
+                resp = await client.get(f"{base}/api/tags", headers=req_headers or None)
                 resp.raise_for_status()
                 model_count = len(resp.json().get("models", []))
             elif kind == ProviderKind.COMFYUI:
                 # ComfyUI exposes no /models; /system_stats confirms it's alive.
-                resp = await client.get(f"{base}/system_stats")
+                resp = await client.get(f"{base}/system_stats", headers=req_headers or None)
                 resp.raise_for_status()
             else:
-                headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-                url = base if base.endswith("/v1") else f"{base}/v1"
-                resp = await client.get(f"{url}/models", headers=headers)
+                resp = await client.get(
+                    openai_endpoint(base, "models"),
+                    headers=req_headers or None,
+                )
                 resp.raise_for_status()
                 model_count = len(resp.json().get("data", []))
         ok = True
     except Exception as exc:  # noqa: BLE001
-        error = str(exc)
+        if kind == ProviderKind.STRATA and gpu_runtime.is_embedded_strata(base):
+            error = (
+                "Встроенный сервер Strata/Maya сейчас не отвечает (возможно, остановлен или "
+                f"видеокарта отдана Ollama): {_http_error_text(exc)}"
+            )
+        else:
+            error = _http_error_text(exc)
 
     inst.last_check_at = datetime.now(UTC)
     inst.last_check_ok = ok
@@ -586,27 +608,177 @@ def _http_error_text(exc: Exception) -> str:
 
 @router.post("/{instance_id}/refresh-models", dependencies=_admin)
 async def refresh_models(instance_id: str, db: AsyncSession = Depends(get_db)) -> dict:
+    from app.ai import gpu_runtime
+    from app.ai.providers.openai_compatible import openai_endpoint
+    from app.ai.schemas import Modality, ModelCapability, ModelStatus
+
     inst = await _get_or_404(db, instance_id)
     kind = ProviderKind(inst.kind)
+    resolved = provider_registry.select_instance(kind)
+    base = (inst.base_url or resolved.base_url or "").rstrip("/")
+    api_key = decrypt(inst.api_key_encrypted) or resolved.api_key
+    extra_headers = (inst.extra or {}).get("headers") if isinstance(inst.extra, dict) else None
+    req_headers: dict[str, str] = {}
+    if api_key:
+        req_headers["Authorization"] = f"Bearer {api_key}"
+    if isinstance(extra_headers, dict):
+        req_headers.update({str(k): str(v) for k, v in extra_headers.items()})
+
+    # 1) Embedded Strata / Project Maya: refresh official catalog + capabilities from both images.
+    if kind == ProviderKind.STRATA and gpu_runtime.is_embedded_strata(base):
+        from app.ai.providers.strata_catalog_source import load_official_catalog
+        from app.ai.providers.strata_catalog_store import refresh_strata_catalog
+
+        try:
+            catalog, counts = await refresh_strata_catalog(db, load_official_catalog)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(502, f"Не удалось обновить каталог Strata/Maya: {exc}") from exc
+        keys = [f.catalog_key for f in catalog.families]
+        return {
+            "ok": True,
+            "added": keys,
+            "count": len(keys),
+            "counts": counts,
+            "source": catalog.source,
+            "source_revision": catalog.source_revision,
+        }
+
+    # 2) Ollama (local or remote node): enumerate /api/tags + enrich from /api/show.
+    if kind == ProviderKind.OLLAMA:
+        if not base:
+            raise HTTPException(400, "URL узла Ollama не задан")
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(f"{base}/api/tags", headers=req_headers or None)
+                resp.raise_for_status()
+                models_raw = resp.json().get("models", [])
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                502, f"Не удалось получить список моделей Ollama: {_http_error_text(exc)}"
+            ) from exc
+
+        registry = _registry()
+        added: list[str] = []
+        for item in models_raw:
+            pm = str(item.get("name") or "").strip()
+            if not pm:
+                continue
+            key = _synth_key(kind.value, pm)
+            real_caps = await _ollama_show_capabilities(base, pm, api_key=api_key)
+            if real_caps:
+                mods = {Modality.TEXT}
+                if "vision" in real_caps:
+                    mods.add(Modality.VISION)
+                if "tools" in real_caps:
+                    mods.add(Modality.TOOL_CALLING)
+                if "embedding" in real_caps:
+                    mods.add(Modality.EMBEDDING)
+                thinking = "thinking" in real_caps
+                cap_source = "verified"
+            else:
+                mods = {Modality(m) for m in _infer_modalities(pm)}
+                thinking = _infer_thinking(pm)
+                cap_source = "discovered"
+            cap = ModelCapability(
+                name=key,
+                provider=kind,
+                provider_model=pm,
+                status=ModelStatus.PRODUCTION,
+                modalities=mods,
+                supports_tool_calling=Modality.TOOL_CALLING in mods,
+                supports_structured_output=True,
+                local_only=bool(inst.is_local),
+                thinking_supported=thinking,
+                thinking_levels=_infer_thinking_levels(pm, kind.value),
+                capability_source=cap_source,
+                capabilities_unknown=False,
+            )
+            registry.add_model(key, cap, persist=True)
+            await model_runtime_store.persist_catalog_entry(
+                db,
+                model_key=key,
+                provider=kind.value,
+                provider_model=pm,
+                capability=cap.model_dump(mode="json", exclude={"name"}),
+                source="local_refresh",
+                verification_status=cap_source,
+            )
+            added.append(key)
+        await db.commit()
+        await model_runtime_store.hydrate_runtime_cache(db)
+        provider_registry._availability_cache.pop(base, None)
+        return {"ok": True, "added": added, "count": len(added)}
+
+    # 3) External Strata / vLLM / llama.cpp / LM Studio / OpenAI-compatible (API key optional).
     if kind in _LOCAL_KINDS:
-        # Local availability is discovered live by the router; nothing to persist.
-        return {"ok": True, "added": [], "note": "local models are discovered live"}
+        if not base:
+            raise HTTPException(400, f"URL провайдера {kind.value} не задан")
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(
+                    openai_endpoint(base, "models"),
+                    headers=req_headers or None,
+                )
+                resp.raise_for_status()
+                data = resp.json().get("data", [])
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                502, f"Не удалось получить список моделей {kind.value}: {_http_error_text(exc)}"
+            ) from exc
+
+        registry = _registry()
+        added = []
+        for item in data:
+            pm = str(item.get("id") or "").strip()
+            if not pm:
+                continue
+            key = _synth_key(kind.value, pm)
+            mods = {Modality(m) for m in _infer_modalities(pm)}
+            thinking = _infer_thinking(pm) or (kind == ProviderKind.STRATA)
+            loop_supported = kind == ProviderKind.STRATA and "qwen4" in pm.lower()
+            cap = ModelCapability(
+                name=key,
+                provider=kind,
+                provider_model=pm,
+                status=ModelStatus.PRODUCTION,
+                modalities=mods,
+                supports_tool_calling=Modality.TOOL_CALLING in mods,
+                supports_structured_output=True,
+                local_only=bool(inst.is_local),
+                thinking_supported=thinking,
+                thinking_levels=_infer_thinking_levels(pm, kind.value),
+                loop_supported=loop_supported,
+                loop_enabled=False,
+                capability_source="discovered",
+                capabilities_unknown=False,
+            )
+            registry.add_model(key, cap, persist=True)
+            await model_runtime_store.persist_catalog_entry(
+                db,
+                model_key=key,
+                provider=kind.value,
+                provider_model=pm,
+                capability=cap.model_dump(mode="json", exclude={"name"}),
+                source="provider_refresh",
+                verification_status="discovered",
+            )
+            added.append(key)
+        await db.commit()
+        await model_runtime_store.hydrate_runtime_cache(db)
+        provider_registry._availability_cache.pop(base, None)
+        return {"ok": True, "added": added, "count": len(added)}
 
     if inst.auth_mode == "oauth":
         return await _refresh_oauth_models(inst, kind, db)
 
-    resolved = provider_registry.select_instance(kind)
-    base = (inst.base_url or resolved.base_url or "").rstrip("/")
-    api_key = decrypt(inst.api_key_encrypted) or resolved.api_key
     if not api_key:
         raise HTTPException(400, "API key is not set for this provider")
-
-    from app.ai.providers.openai_compatible import openai_endpoint
 
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.get(
-                openai_endpoint(base, "models"), headers={"Authorization": f"Bearer {api_key}"}
+                openai_endpoint(base, "models"),
+                headers=req_headers or {"Authorization": f"Bearer {api_key}"},
             )
             resp.raise_for_status()
             data = resp.json().get("data", [])
@@ -628,11 +800,6 @@ async def refresh_models(instance_id: str, db: AsyncSession = Depends(get_db)) -
         if not provider_model:
             continue
         key = f"{kind.value}_{provider_model}".replace("/", "_").replace(":", "_").replace(".", "_")
-        # Раньше здесь каждой модели вслепую проставлялись
-        # supports_tool_calling=True и {TEXT, TOOL_CALLING} — независимо от
-        # провайдера и от того, что он на самом деле сообщил. Теперь метаданные
-        # берутся из ответа, а где их нет — возможности честно помечаются
-        # неподтверждёнными.
         cap = capability_from_listing(key, kind, item)
         cap = await _enrich_ollama_cloud_capability(kind, base, api_key, provider_model, cap)
         registry.add_model(key, cap, persist=True)
@@ -699,6 +866,8 @@ class CatalogModelOut(BaseModel):
     thinking_enabled: bool
     thinking_levels: list[str] = []
     thinking_level_default: str | None = None
+    loop_supported: bool = False
+    loop_enabled: bool = False
     preferred_instance: str | None
     quality_score: float
     speed_score: float
@@ -767,6 +936,8 @@ async def list_models(
                     cap.thinking_supported, cap.provider.value, cap.thinking_levels
                 ),
                 thinking_level_default=cap.thinking_level_default,
+                loop_supported=cap.loop_supported,
+                loop_enabled=cap.loop_enabled,
                 preferred_instance=_pin_display_name(cap.preferred_instance),
                 quality_score=cap.quality_score,
                 speed_score=cap.speed_score,
@@ -925,6 +1096,8 @@ class LiveModelOut(BaseModel):
     thinking_supported: bool
     thinking_enabled: bool
     thinking_levels: list[str] = []
+    loop_supported: bool = False
+    loop_enabled: bool = False
     loaded: bool  # actually present on a node right now
     node: str | None  # which node hosts it (local multi-node)
     # Node this model is pinned to, if any (None = the router picks). Lets the
@@ -972,6 +1145,8 @@ def _capability_facts(cap) -> dict:
         "cost_per_1k_input": cap.cost_per_1k_input,
         "cost_per_1k_output": cap.cost_per_1k_output,
         "notes": cap.notes,
+        "loop_supported": bool(getattr(cap, "loop_supported", False)),
+        "loop_enabled": bool(getattr(cap, "loop_enabled", False)),
     }
 
 
@@ -1292,8 +1467,10 @@ async def live_models(db: AsyncSession = Depends(get_db)) -> list[LiveModelOut]:
     # 1) Live local nodes.
     local_kinds = [
         ProviderKind.OLLAMA,
+        ProviderKind.STRATA,
         ProviderKind.VLLM,
         ProviderKind.LLAMACPP,
+        ProviderKind.LMSTUDIO,
         ProviderKind.OPENAI_COMPATIBLE,
     ]
     # Узлы опрашиваются параллельно. Последовательный обход упирался в таймаут
@@ -1368,8 +1545,9 @@ async def live_models(db: AsyncSession = Depends(get_db)) -> list[LiveModelOut]:
                         modalities={Modality(m) for m in mods},
                         supports_tool_calling="tool_calling" in mods,
                         supports_structured_output=True,
-                        local_only=True,
+                        local_only=bool(getattr(inst, "is_local", True)),
                         thinking_supported=thinking,
+                        loop_supported=(kind == ProviderKind.STRATA and "qwen4" in pm.lower()),
                         capability_source="discovered",
                         thinking_levels=levels,
                         thinking_levels_probed=levels_probed,
@@ -1453,8 +1631,9 @@ async def live_models(db: AsyncSession = Depends(get_db)) -> list[LiveModelOut]:
                         modalities={Modality(m) for m in mods},
                         supports_tool_calling="tool_calling" in mods,
                         supports_structured_output=True,
-                        local_only=True,
+                        local_only=bool(getattr(inst, "is_local", True)),
                         thinking_supported=thinking,
+                        loop_supported=(kind == ProviderKind.STRATA and "qwen4" in pm.lower()),
                         capability_source="discovered",
                         vram_gb_estimate=vram,
                         thinking_levels=_infer_thinking_levels(pm, kind.value),
@@ -1656,6 +1835,61 @@ async def set_model_thinking(
     return {"ok": True, "model": model_key, "thinking_enabled": payload.enabled}
 
 
+class LoopUpdate(BaseModel):
+    enabled: bool
+
+
+@router.patch("/models/{model_key}/loop", dependencies=_admin)
+async def set_model_loop(
+    model_key: str,
+    payload: LoopUpdate,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Toggle Strata 2-pass Loop default for a supported model."""
+    from app.ai.model_registry import set_capability_override
+    from app.db.models import ModelRuntimeOverride
+
+    registry = _registry()
+    if model_key not in registry.models:
+        raise HTTPException(404, f"Unknown model: {model_key}")
+    cap = registry.models[model_key]
+    if not cap.loop_supported:
+        raise HTTPException(400, f"Модель '{model_key}' не поддерживает технологию Strata Loop")
+
+    set_capability_override(model_key, loop_supported=True, loop_enabled=payload.enabled)
+    existing_row = await db.scalar(
+        select(ModelRuntimeOverride).where(ModelRuntimeOverride.model_key == model_key)
+    )
+    caps_blob = dict((existing_row.capabilities or {}) if existing_row else {})
+    caps_blob["loop_supported"] = True
+    caps_blob["loop_enabled"] = bool(payload.enabled)
+    await model_runtime_store.persist_model_override(
+        db,
+        model_key=model_key,
+        capabilities=caps_blob,
+    )
+    await db.commit()
+    await model_runtime_store.hydrate_runtime_cache(db)
+
+    restart_required = False
+    if model_key == "strata_qwen4_35b_a3b":
+        try:
+            from app.ai.providers import strata_manager
+
+            strata_manager.write_runtime(qwen4_loop=bool(payload.enabled))
+            strata_manager.apply_runtime_keys()
+            restart_required = bool(payload.enabled and not strata_manager.loop_configured())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("strata_loop_runtime_sync_failed", error=str(exc)[:200])
+
+    return {
+        "ok": True,
+        "model": model_key,
+        "loop_enabled": bool(payload.enabled),
+        "restart_required": restart_required,
+    }
+
+
 class PreferredInstanceUpdate(BaseModel):
     instance_name: str | None = None  # None/"" clears the pin
 
@@ -1746,6 +1980,11 @@ class SlotOut(BaseModel):
     thinking_levels: list[str] = []  # levels the SELECTED model supports (empty = none)
     thinking_level_override: str | None = None  # this slot's explicit level override
     thinking_level_effective: str | None = None  # resolved level actually in effect
+    # Strata 2-pass Loop state for the selected model in this slot.
+    loop_supported_by_model: bool = False
+    loop_model_default: bool = False
+    loop_override: bool | None = None
+    loop_effective: bool = False
     # Слот, без которого конвейер работает: его можно выключить целиком.
     optional: bool = False
     # Оператор выключил слот — стадия не выполняется, модель не выбирается.
@@ -2480,6 +2719,38 @@ def _slot_disabled(slot: str) -> bool:
         return False
 
 
+def _slot_loop_override(slot: str) -> bool | None:
+    """Current per-assignment Strata Loop override, or None."""
+    if slot in _SLOT_THINKING_TASKS:
+        from app.ai.schemas import AITask
+        from app.ai.task_routing import get_routing_for
+
+        try:
+            return get_routing_for(AITask(_SLOT_THINKING_TASKS[slot][0])).loop
+        except (ValueError, KeyError):
+            return None
+    from app.ai.agent_config import get_builtin_agent_config
+
+    cfg = get_builtin_agent_config()
+    overrides = getattr(cfg, "slot_loop_overrides", None) or {}
+    val = overrides.get(slot)
+    return bool(val) if val is not None else None
+
+
+def _slot_loop_state(slot: str, registry, model_key: str | None) -> dict[str, Any]:
+    cap = registry.models.get(model_key) if model_key else None
+    supported = bool(cap and cap.loop_supported)
+    model_default = bool(cap.loop_enabled) if supported and cap else False
+    override = _slot_loop_override(slot) if supported else None
+    effective = bool(override if override is not None else model_default) if supported else False
+    return {
+        "loop_supported_by_model": supported,
+        "loop_model_default": model_default,
+        "loop_override": override,
+        "loop_effective": effective,
+    }
+
+
 def _build_slot_out(
     slot: str,
     group: str,
@@ -2499,6 +2770,7 @@ def _build_slot_out(
     correctly and can show the opt-in toggle."""
     applied = _slot_current_model(slot, registry) if current_model is ... else current_model
     thinking = _slot_thinking_state(slot, registry, model)
+    loop_state = _slot_loop_state(slot, registry, model)
     cloud_allowed = bool(local_only) and slot in (
         cloud_slots if cloud_slots is not None else _cloud_allowed_slots()
     )
@@ -2518,6 +2790,7 @@ def _build_slot_out(
         optional=slot in _OPTIONAL_SLOTS,
         disabled=_slot_disabled(slot),
         **thinking,
+        **loop_state,
     )
 
 
@@ -4246,6 +4519,69 @@ async def set_slot_thinking(
         "slot": slot,
         "thinking_enabled": payload.enabled,
         "thinking_level": payload.level,
+    }
+
+
+class SlotLoopWrite(BaseModel):
+    enabled: bool | None = None
+
+
+@router.patch("/slots/{slot}/loop", dependencies=_admin)
+async def set_slot_loop(
+    slot: str,
+    payload: SlotLoopWrite,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Per-assignment Strata Loop toggle (None=model default, True/False=force)."""
+    meta = _slot_meta(slot)
+    if meta is None:
+        raise HTTPException(404, f"Unknown slot: {slot}")
+    if slot in _SLOT_THINKING_TASKS:
+        from app.ai.schemas import AITask
+        from app.ai.task_routing import get_routing_for, save_task_routing
+
+        for task_value in _SLOT_THINKING_TASKS[slot]:
+            task = AITask(task_value)
+            routing = get_routing_for(task)
+            save_task_routing(task, routing.model_copy(update={"loop": payload.enabled}))
+    else:
+        from app.ai.agent_config import (
+            BuiltinAgentConfigUpdate,
+            get_builtin_agent_config,
+            update_builtin_agent_config,
+        )
+
+        cfg = get_builtin_agent_config()
+        overrides = dict(getattr(cfg, "slot_loop_overrides", None) or {})
+        if payload.enabled is None:
+            overrides.pop(slot, None)
+        else:
+            overrides[slot] = bool(payload.enabled)
+        update_builtin_agent_config(BuiltinAgentConfigUpdate(slot_loop_overrides=overrides))
+
+    await _persist_slot_durable(db, slot)
+    await db.commit()
+    await model_runtime_store.hydrate_runtime_cache(db)
+
+    restart_required = False
+    registry = _registry()
+    current_model = _slot_current_model(slot, registry)
+    if payload.enabled is True and current_model == "strata_qwen4_35b_a3b":
+        try:
+            from app.ai.providers import strata_manager
+
+            if not strata_manager.read_runtime().get("qwen4_loop"):
+                strata_manager.write_runtime(qwen4_loop=True)
+                strata_manager.apply_runtime_keys()
+            restart_required = not strata_manager.loop_configured()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("strata_slot_loop_runtime_sync_failed", error=str(exc)[:200])
+
+    return {
+        "ok": True,
+        "slot": slot,
+        "loop_enabled": payload.enabled,
+        "restart_required": restart_required,
     }
 
 

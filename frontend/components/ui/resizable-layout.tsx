@@ -1,8 +1,60 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { BottomNav } from "@/components/mobile/BottomNav";
+import { NotificationBell } from "@/components/ui/notification-bell";
+import { useAgentName } from "@/lib/agent-name";
+import { isNative } from "@/lib/native-bridge";
+import { scanAndRouteQr } from "@/lib/mobile-qr-router";
+
+const ROUTE_TITLES: Array<[string, string]> = [
+  ["/technology/shop-floor", "Цех · Партия"],
+  ["/work-orders/browser", "Сессия браузера"],
+  ["/work-orders/chat-journal", "Журнал действий"],
+  ["/work-orders", "Поручения"],
+  ["/settings/interface", "Интерфейс и приложение"],
+  ["/settings/mobile-app", "Сборка Android APK"],
+  ["/settings/notifications", "Уведомления"],
+  ["/settings/models", "Модели ИИ"],
+  ["/settings", "Настройки"],
+  ["/mobile/share", "Загрузка файла"],
+  ["/inbox", "Входящие"],
+  ["/documents", "Документы"],
+  ["/approvals", "Согласования"],
+  ["/anomalies", "Аномалии"],
+  ["/invoices", "Счета"],
+  ["/handovers", "Передачи"],
+  ["/email", "Почта"],
+  ["/technology", "Технология"],
+  ["/equipment", "Оборудование"],
+  ["/tooling", "Оснастка"],
+  ["/catalogs", "Каталоги"],
+  ["/warehouse", "Склад"],
+  ["/procurement", "Закупки"],
+  ["/suppliers", "Поставщики"],
+  ["/compare", "Сравнение КП"],
+  ["/cases", "Дела"],
+  ["/payments", "Платежи"],
+  ["/calendar", "Календарь"],
+  ["/drawings", "Чертежи"],
+  ["/cad", "CAD-редактор"],
+  ["/studio", "Студия"],
+  ["/boms", "Спецификации"],
+  ["/search", "Поиск"],
+  ["/chat", "Сообщения"],
+  ["/quarantine", "Карантин"],
+  ["/admin", "Администрирование"],
+];
+
+function titleForPath(pathname: string | null, agentName: string): string {
+  if (!pathname || pathname === "/") return "Рабочий стол";
+  if (pathname.startsWith("/assistant")) return agentName;
+  for (const [prefix, label] of ROUTE_TITLES) {
+    if (pathname === prefix || pathname.startsWith(prefix + "/")) return label;
+  }
+  return "AI-DOCS";
+}
 
 const SIDEBAR_DEFAULT = 192; // w-48
 const CHAT_DEFAULT = 320; // w-80
@@ -121,6 +173,10 @@ export function ResizableLayout({
 }) {
   const viewportWidth = useViewportWidth();
   const pathname = usePathname();
+  const router = useRouter();
+  const agentName = useAgentName();
+  const [native, setNative] = useState(false);
+  const [online, setOnline] = useState(true);
   // Public / auth pages render full-screen without the app chrome.
   const isBare =
     !!pathname &&
@@ -130,6 +186,18 @@ export function ResizableLayout({
   useEffect(() => {
     setDrawerOpen(false);
   }, [pathname]);
+  useEffect(() => {
+    setNative(isNative());
+    setOnline(typeof navigator !== "undefined" ? navigator.onLine : true);
+    const onOnline = () => setOnline(true);
+    const onOffline = () => setOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
   const [sidebarWidth, setSidebarWidth] = usePersistentWidth(
     "layout:sidebarWidth",
     SIDEBAR_DEFAULT,
@@ -182,46 +250,127 @@ export function ResizableLayout({
     }
   }, [isStacked, safeSidebarWidth, setSidebarWidth, sidebarWidth]);
 
+  // Mobile bridge for «Спросить Свету» buttons on detail pages: when stacked,
+  // the desktop right-hand chat pane isn't mounted, so stash the prompt and
+  // open /assistant where AssistantPanel consumes it immediately.
+  useEffect(() => {
+    if (!isStacked || isBare) return;
+    if (pathname?.startsWith("/assistant")) return;
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<{ text?: string }>).detail;
+      if (!detail?.text) return;
+      try {
+        sessionStorage.setItem("aidocs:pending-ask", JSON.stringify(detail));
+      } catch {
+        /* ignore storage errors */
+      }
+      router.push("/assistant");
+    };
+    window.addEventListener("aidocs:ask", handler);
+    return () => window.removeEventListener("aidocs:ask", handler);
+  }, [isStacked, isBare, pathname, router]);
+
   if (isBare) {
     return <div className="min-h-screen">{children}</div>;
   }
 
   if (isStacked) {
+    const pageTitle = titleForPath(pathname, agentName);
     // Mobile / tablet / narrow window: single column with a top bar, the sidebar
     // as a slide-in drawer, and the bottom tab bar. The agent ("AI-DOCS") lives on
     // its own route (/assistant) — the desktop right-hand chat pane is omitted.
     return (
-      <div className="flex h-screen flex-col overflow-hidden">
+      <div className="flex h-[100dvh] flex-col overflow-hidden">
         {/* Top app bar */}
         <header
-          className="flex h-12 shrink-0 items-center gap-2 border-b border-slate-700 bg-slate-900 px-3"
+          className="shrink-0 border-b border-slate-700/80 bg-slate-900/95 backdrop-blur"
           style={{ paddingTop: "env(safe-area-inset-top)" }}
         >
-          <button
-            type="button"
-            aria-label="Меню"
-            onClick={() => setDrawerOpen(true)}
-            className="rounded p-1.5 text-slate-300 hover:bg-slate-700"
-          >
-            <svg
-              className="h-6 w-6"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
+          <div className="flex h-12 items-center gap-1 px-2">
+            <button
+              type="button"
+              aria-label="Меню"
+              onClick={() => setDrawerOpen(true)}
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white"
             >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={1.8}
-                d="M4 6h16M4 12h16M4 18h16"
-              />
-            </svg>
-          </button>
-          <span className="text-sm font-semibold text-slate-100">AI-DOCS</span>
+              <svg
+                className="h-5 w-5"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={1.9}
+                  d="M4 6h16M4 12h16M4 18h16"
+                />
+              </svg>
+            </button>
+
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <span className="truncate text-sm font-semibold text-slate-100">
+                {pageTitle}
+              </span>
+              {!online && (
+                <span className="shrink-0 rounded-full bg-amber-900/60 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                  Офлайн
+                </span>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-0.5">
+              {native && (
+                <button
+                  type="button"
+                  aria-label="Сканировать QR-код"
+                  title="Сканировать QR-код"
+                  onClick={() => void scanAndRouteQr(router)}
+                  className="flex h-10 w-10 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white"
+                >
+                  <svg
+                    className="h-5 w-5"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={1.8}
+                      d="M4 7V5a1 1 0 011-1h2M4 17v2a1 1 0 001 1h2M17 4h2a1 1 0 011 1v2M17 20h2a1 1 0 001-1v-2M8 8h3v3H8zM13 8h3v3h-3zM8 13h3v3H8zM14 14h2v2h-2z"
+                    />
+                  </svg>
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="Поиск"
+                title="Поиск"
+                onClick={() => router.push("/search")}
+                className="flex h-10 w-10 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white"
+              >
+                <svg
+                  className="h-5 w-5"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={1.8}
+                    d="M21 21l-4.35-4.35M11 18a7 7 0 100-14 7 7 0 000 14z"
+                  />
+                </svg>
+              </button>
+              <NotificationBell placement="down" />
+            </div>
+          </div>
         </header>
 
         {/* Content */}
-        <main className="min-h-0 flex-1 overflow-auto pb-[calc(4rem+env(safe-area-inset-bottom))]">
+        <main className="min-h-0 flex-1 overflow-auto pb-[calc(4.5rem+env(safe-area-inset-bottom))]">
           {children}
         </main>
 
@@ -232,7 +381,7 @@ export function ResizableLayout({
               className="absolute inset-0 bg-black/50"
               onClick={() => setDrawerOpen(false)}
             />
-            <div className="relative z-10 h-full w-72 max-w-[80vw] shadow-xl">
+            <div className="relative z-10 h-full w-72 max-w-[82vw] shadow-xl">
               {sidebar}
             </div>
           </div>

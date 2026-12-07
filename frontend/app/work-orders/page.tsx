@@ -260,7 +260,16 @@ export default function WorkOrdersPage() {
 
   const loadOrders = useCallback(async () => {
     const response = await api("/api/work-orders?limit=100");
-    if (response.ok) setOrders(unwrapList<WorkOrder>(await response.json()));
+    if (response.ok) {
+      const list = unwrapList<WorkOrder>(await response.json());
+      setOrders(list);
+      if (typeof window !== "undefined" && !selectedRef.current) {
+        const queryId = new URLSearchParams(window.location.search).get("id");
+        if (queryId && list.some((o) => o.id === queryId)) {
+          setSelected(queryId);
+        }
+      }
+    }
   }, []);
   const loadMetrics = useCallback(async () => {
     const response = await api("/api/work-orders/metrics");

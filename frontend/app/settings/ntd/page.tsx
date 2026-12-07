@@ -3,6 +3,7 @@
 import { getApiBaseUrl } from "@/lib/api-base";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { mutFetch } from "@/lib/auth";
 
 const API = getApiBaseUrl();
@@ -231,11 +232,19 @@ export default function NtdSettingsPage() {
 
   return (
     <div className="p-6 max-w-6xl mx-auto space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold">НТД</h1>
-        <p className="mt-1 text-sm text-slate-400">
-          SQL-база нормативных документов, пунктов и требований для нормоконтроля.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold">НТД</h1>
+          <p className="mt-1 text-sm text-slate-400">
+            SQL-база нормативных документов, пунктов и требований для нормоконтроля.
+          </p>
+        </div>
+        <Link
+          href="/settings/normalization"
+          className="rounded-md border border-border px-3 py-1.5 text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors"
+        >
+          Настройки проверки и нормализации →
+        </Link>
       </div>
 
       {message && (

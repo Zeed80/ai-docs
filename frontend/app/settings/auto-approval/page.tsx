@@ -5,6 +5,8 @@ import { useEffect, useState } from "react";
 import { mutFetch } from "@/lib/auth";
 import { tz } from "@/lib/user-time";
 import { httpDetail, notifyError } from "@/components/ui/primitives/Toast";
+import { AutoApprovalGeneralCards } from "@/components/settings/AutoApprovalGeneralCards";
+import { SettingsPageHeader } from "@/components/settings/settings-ui";
 
 const API = getApiBaseUrl();
 
@@ -134,13 +136,21 @@ export default function AutoApprovalSettingsPage() {
   }
 
   return (
-    <div className="max-w-4xl mx-auto">
-      <div className="flex items-center justify-between mb-4">
+    <div className="max-w-4xl space-y-6">
+      <SettingsPageHeader
+        title="Авто-утверждение документов"
+        subtitle="Все уровни автоматического утверждения счетов и документов на одном экране."
+      />
+
+      <AutoApprovalGeneralCards />
+
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
         <div>
-          <h1 className="text-xl font-bold">Правила авто-утверждения</h1>
+          <h3 className="text-lg font-semibold">
+            3. Индивидуальные правила авто-утверждения
+          </h3>
           <p className="text-xs text-muted-foreground mt-0.5">
-            Счета, соответствующие условиям, утверждаются автоматически без
-            ручной проверки
+            Точечные правила по конкретным поставщикам, типам документов и суммам
           </p>
         </div>
         <button

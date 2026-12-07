@@ -150,6 +150,10 @@ def classify_document(self, document_id: str, force: bool = False, priority: boo
                 _set_job_step(job, "extraction", "queued")
                 extract_invoice.apply_async(args=[document_id], queue=_gpu_queue)
                 db.commit()
+            elif doc_type == "drawing":
+                _set_job_step(job, "extraction", "queued")
+                db.commit()
+                extract_drawing_document.apply_async(args=[document_id], queue=_gpu_queue)
             elif doc_type in GENERIC_EXTRACTION_TYPES:
                 _set_job_step(job, "extraction", "queued")
                 db.commit()
@@ -267,23 +271,9 @@ def classify_document(self, document_id: str, force: bool = False, priority: boo
                 extract_invoice.apply_async(args=[document_id], queue=_gpu_queue)
                 db.commit()
             elif doc_type == "drawing":
-                try:
-                    from app.tasks.drawing_analysis import _create_drawing_from_doc_sync
-
-                    ext = (
-                        doc.file_name.rsplit(".", 1)[-1].lower() if "." in doc.file_name else "pdf"
-                    )
-                    _create_drawing_from_doc_sync(
-                        str(doc.id), doc.file_name, ext, doc.storage_path or ""
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "drawing_from_doc_failed", document_id=document_id, error=str(exc)
-                    )
-                doc.status = DocumentStatus.analyzed
-                _skip_remaining_steps(job, {"extraction", "sql_records", "memory_graph"})
-                _finish_job(job, "done")
+                _set_job_step(job, "extraction", "queued")
                 db.commit()
+                extract_drawing_document.apply_async(args=[document_id], queue=_gpu_queue)
             elif doc_type in GENERIC_EXTRACTION_TYPES:
                 _set_job_step(job, "extraction", "queued")
                 db.commit()
@@ -846,6 +836,509 @@ def extract_generic_fields(self, document_id: str) -> dict:
             "doc_type": doc_type,
             "field_count": len(triples),
             "overall_confidence": overall_confidence,
+        }
+
+
+_PART_CLASS_LABELS_RU: dict[str, str] = {
+    "rotational": "Тело вращения (вал / втулка / фланец)",
+    "prismatic": "Корпусная / призматическая деталь",
+    "sheet": "Листовая деталь",
+}
+
+_SURFACE_TO_FEATURE_TYPE: dict[str, str] = {
+    "hole": "hole",
+    "blind_hole": "hole",
+    "through_hole": "hole",
+    "thread_internal": "thread",
+    "thread_external": "thread",
+    "plane": "surface",
+    "pocket": "pocket",
+    "slot": "slot",
+    "groove": "groove",
+    "external_cylinder": "contour",
+    "internal_cylinder": "hole",
+    "chamfer": "chamfer",
+}
+
+
+def _build_drawing_extraction_fields(
+    analysis,
+    iso,
+    *,
+    blank_type: str | None = None,
+) -> list[tuple[str, str | None, float, str | None]]:
+    """Build (field_name, field_value, confidence, confidence_reason) tuples for ExtractionPanel."""
+    conf_map = {"high": 0.92, "medium": 0.78, "low": 0.45, "missing": 0.2}
+    base_conf = conf_map.get(getattr(analysis, "confidence", "medium"), 0.78)
+    mat_conf = conf_map.get(getattr(analysis, "material_confidence", "high"), base_conf)
+
+    fields: list[tuple[str, str | None, float, str | None]] = []
+
+    def _add(name: str, value: str | None, conf: float, reason: str | None = None) -> None:
+        fields.append((name, value, max(0.0, min(1.0, conf)), reason))
+
+    # 1. GOST 2.104 Title Block
+    _add(
+        "drawing.part_name",
+        analysis.part_name or None,
+        base_conf if analysis.part_name else 0.25,
+        None if analysis.part_name else "Наименование не распознано в штампе",
+    )
+    _add(
+        "drawing.designation",
+        analysis.designation or None,
+        0.92 if analysis.designation else 0.3,
+        None if analysis.designation else "Обозначение не распознано в штампе",
+    )
+    if analysis.material:
+        _add("drawing.material", analysis.material, mat_conf, None)
+        _add(
+            "drawing.iso_group",
+            f"ISO {iso.group} — {iso.label}",
+            mat_conf,
+            None,
+        )
+    else:
+        _add(
+            "drawing.material",
+            None,
+            0.2,
+            "Не распознан в штампе — укажите марку материала вручную",
+        )
+        _add(
+            "drawing.iso_group",
+            None,
+            0.2,
+            "Определяется после указания материала",
+        )
+
+    if analysis.mass_kg is not None:
+        _add("drawing.mass_kg", f"{analysis.mass_kg:g} кг", 0.9, None)
+    if analysis.scale:
+        _add("drawing.scale", str(analysis.scale), 0.9, None)
+
+    # 2. Geometry & Blank
+    pclass_raw = (analysis.part_class or "").lower()
+    _add(
+        "drawing.part_class",
+        _PART_CLASS_LABELS_RU.get(pclass_raw, analysis.part_class or "Деталь"),
+        base_conf,
+        None,
+    )
+    eff_blank = (
+        blank_type
+        or analysis.blank_type
+        or (
+            "отливка" if (analysis.material and iso.group == "K") else analysis.blank_recommendation
+        )
+    )
+    if eff_blank:
+        _add("drawing.blank_type", str(eff_blank), base_conf, None)
+
+    dim_parts: list[str] = []
+    if analysis.overall_diameter_mm:
+        dim_parts.append(f"Ø{analysis.overall_diameter_mm:g}")
+    if analysis.overall_length_mm:
+        dim_parts.append(f"L={analysis.overall_length_mm:g}")
+    if analysis.overall_width_mm:
+        dim_parts.append(f"B={analysis.overall_width_mm:g}")
+    if analysis.overall_height_mm:
+        dim_parts.append(f"H={analysis.overall_height_mm:g}")
+    if dim_parts:
+        _add("drawing.dimensions", " × ".join(dim_parts) + " мм", base_conf, None)
+
+    rough_parts: list[str] = []
+    if analysis.general_roughness_ra is not None:
+        rough_parts.append(f"Ra {analysis.general_roughness_ra:g}")
+    if analysis.hardness_hrc is not None:
+        rough_parts.append(f"{analysis.hardness_hrc:g} HRC")
+    if rough_parts:
+        _add("drawing.general_roughness", "; ".join(rough_parts), base_conf, None)
+
+    # 3. Surfaces & Technical Requirements
+    surfaces = analysis.surfaces or []
+    _add(
+        "drawing.surfaces_count",
+        str(len(surfaces)),
+        base_conf if surfaces else 0.3,
+        None if surfaces else "Поверхности не выделены — проверьте качество скана",
+    )
+    if surfaces:
+        surf_lines: list[str] = []
+        for s in surfaces[:12]:
+            bits = [s.name]
+            if s.thread_spec and s.thread_spec.lower() not in s.name.lower():
+                bits.append(s.thread_spec)
+            if s.tolerance and s.tolerance not in s.name:
+                bits.append(s.tolerance)
+            if s.roughness_ra is not None:
+                bits.append(f"Ra {s.roughness_ra:g}")
+            surf_lines.append(" ".join(bits))
+        if len(surfaces) > 12:
+            surf_lines.append(f"+ ещё {len(surfaces) - 12}")
+        _add("drawing.key_surfaces", "; ".join(surf_lines), base_conf, None)
+
+    if analysis.technical_requirements:
+        _add(
+            "drawing.technical_requirements",
+            "; ".join(str(t) for t in analysis.technical_requirements[:8]),
+            base_conf,
+            None,
+        )
+
+    return fields
+
+
+def _sync_drawing_record_from_analysis(
+    db: Session,
+    doc: Document,
+    analysis,
+    *,
+    fmt: str,
+) -> uuid.UUID:
+    """Upsert (deduplicate) the linked Drawing + DrawingFeature rows for a Document."""
+    from app.db.models import (
+        Drawing,
+        DrawingFeature,
+        DrawingStatus,
+        FeatureDimension,
+        FeatureSurface,
+    )
+    from app.tasks.drawing_analysis import (
+        _safe_dim_type,
+        _safe_feature_type,
+        _safe_roughness_type,
+    )
+
+    existing_rows = (
+        db.execute(
+            select(Drawing).where(Drawing.document_id == doc.id).order_by(Drawing.created_at.desc())
+        )
+        .scalars()
+        .all()
+    )
+    if existing_rows:
+        drawing = existing_rows[0]
+        # Clean up any duplicate empty Drawing rows created by prior failed retries
+        for dup in existing_rows[1:]:
+            db.delete(dup)
+    else:
+        drawing = Drawing(
+            document_id=doc.id,
+            filename=doc.file_name,
+            format=fmt,
+            is_confidential=True,
+            status=DrawingStatus.uploaded,
+            metadata_={"storage_path": doc.storage_path or "", "from_document": True},
+        )
+        db.add(drawing)
+        db.flush()
+
+    drawing.drawing_number = analysis.designation or drawing.drawing_number
+    drawing.part_class = analysis.part_class or drawing.part_class
+    drawing.drawing_type = "detail"
+    drawing.title_block = {
+        "title": analysis.part_name,
+        "drawing_number": analysis.designation,
+        "material": analysis.material,
+        "mass_kg": analysis.mass_kg,
+        "scale": analysis.scale,
+        "hardness_hrc": analysis.hardness_hrc,
+        "general_roughness_ra": analysis.general_roughness_ra,
+        "technical_requirements": list(analysis.technical_requirements or []),
+    }
+    drawing.status = DrawingStatus.analyzed if analysis.material else DrawingStatus.needs_review
+    drawing.metadata_ = {
+        **(drawing.metadata_ or {}),
+        "storage_path": doc.storage_path or "",
+        "from_document": True,
+        "orientation_applied": getattr(analysis, "orientation_applied", "0"),
+        "vlm_analysis": analysis.model_dump(),
+    }
+
+    # Replace extracted features cleanly
+    old_feats = (
+        db.execute(select(DrawingFeature).where(DrawingFeature.drawing_id == drawing.id))
+        .scalars()
+        .all()
+    )
+    for old_f in old_feats:
+        db.delete(old_f)
+    db.flush()
+
+    for idx, surf in enumerate((analysis.surfaces or [])[:60]):
+        ftype = _safe_feature_type(_SURFACE_TO_FEATURE_TYPE.get(surf.surface_type, "other"))
+        feat = DrawingFeature(
+            drawing_id=drawing.id,
+            feature_type=ftype,
+            name=surf.name or f"Поверхность {idx + 1}",
+            description=surf.gdt_notes or surf.thread_spec,
+            sort_order=idx,
+            confidence=0.88 if analysis.confidence == "high" else 0.75,
+            source_view="full",
+            ai_raw=surf.model_dump(),
+        )
+        db.add(feat)
+        db.flush()
+        if surf.diameter_mm is not None:
+            db.add(
+                FeatureDimension(
+                    feature_id=feat.id,
+                    dim_type=_safe_dim_type("diameter"),
+                    nominal=float(surf.diameter_mm),
+                    unit="mm",
+                    fit_system=surf.tolerance,
+                    label=f"Ø{surf.diameter_mm:g}"
+                    + (f" {surf.tolerance}" if surf.tolerance else ""),
+                )
+            )
+        if surf.length_mm is not None:
+            db.add(
+                FeatureDimension(
+                    feature_id=feat.id,
+                    dim_type=_safe_dim_type("linear"),
+                    nominal=float(surf.length_mm),
+                    unit="mm",
+                    label=f"L={surf.length_mm:g}",
+                )
+            )
+        if surf.roughness_ra is not None:
+            db.add(
+                FeatureSurface(
+                    feature_id=feat.id,
+                    roughness_type=_safe_roughness_type("Ra"),
+                    value=float(surf.roughness_ra),
+                    machining_required=True,
+                )
+            )
+
+    db.flush()
+    return drawing.id
+
+
+@celery_app.task(name="app.tasks.extraction.extract_drawing_document", bind=True, max_retries=2)
+def extract_drawing_document(self, document_id: str) -> dict:
+    """Extract GOST 2.104 title block + geometry fields for a drawing Document.
+
+    Populates DocumentExtraction + ExtractionField so /documents/[id]/review
+    displays editable drawing fields, and syncs the linked Drawing + DrawingFeature
+    rows without duplicates.
+    """
+    logger.info("extract_drawing_doc_start", document_id=document_id)
+    import time
+
+    with _get_sync_session() as db:
+        doc = db.get(Document, uuid.UUID(document_id))
+        if not doc:
+            return {"error": "Document not found"}
+        job = _get_or_create_processing_job(
+            db,
+            doc,
+            current_step="extraction",
+            celery_task_id=getattr(self.request, "id", None),
+        )
+        _set_job_step(job, "extraction", "running")
+        doc.status = DocumentStatus.extracting
+        db.commit()
+
+        file_bytes = _download_document(doc)
+        if not file_bytes:
+            error = "Не удалось загрузить файл чертежа из хранилища"
+            doc.status = DocumentStatus.needs_review
+            _set_job_step(job, "extraction", "failed", error=error)
+            _finish_job(job, "failed", error=error)
+            db.commit()
+            return {"error": error}
+
+        ext = doc.file_name.rsplit(".", 1)[-1].lower() if "." in (doc.file_name or "") else "pdf"
+        raster_or_pdf = ext in {"png", "jpg", "jpeg", "webp", "tif", "tiff", "bmp", "gif", "pdf"}
+
+        start_time = time.time()
+        try:
+            from app.domain.drawing_process_planner import (
+                DrawingVisionAnalysis,
+                ExtractedSurface,
+                build_clarification_assessment,
+                read_drawing_with_vlm,
+            )
+            from app.domain.tool_selection import classify_iso_material
+            from app.tasks.gpu_lock import gpu_single_flight
+
+            if raster_or_pdf:
+                with gpu_single_flight(f"extract_drawing:{document_id}"):
+                    _touch_job(db, job)
+                    analysis, vlm_model = _run_async(
+                        read_drawing_with_vlm(
+                            file_bytes,
+                            mime_type=doc.mime_type,
+                            file_name=doc.file_name,
+                        )
+                    )
+            else:
+                # Vector/3D CAD formats (DXF/DWG/STEP/IGES/SVG): run CAD drawing pipeline
+                from app.db.models import Drawing, DrawingFeature, DrawingStatus
+                from app.tasks.drawing_analysis import _analyze_drawing_async
+
+                existing = (
+                    db.execute(
+                        select(Drawing)
+                        .where(Drawing.document_id == doc.id)
+                        .order_by(Drawing.created_at.desc())
+                    )
+                    .scalars()
+                    .first()
+                )
+                if not existing:
+                    existing = Drawing(
+                        document_id=doc.id,
+                        filename=doc.file_name,
+                        format=ext,
+                        is_confidential=True,
+                        status=DrawingStatus.uploaded,
+                        metadata_={"storage_path": doc.storage_path or "", "from_document": True},
+                    )
+                    db.add(existing)
+                    db.commit()
+                    db.refresh(existing)
+                with gpu_single_flight(f"extract_drawing:{document_id}"):
+                    _touch_job(db, job)
+                    _run_async(_analyze_drawing_async(str(existing.id), None, False, 6, None))
+                db.refresh(existing)
+                tb = existing.title_block or {}
+                feats = (
+                    db.execute(
+                        select(DrawingFeature).where(DrawingFeature.drawing_id == existing.id)
+                    )
+                    .scalars()
+                    .all()
+                )
+                analysis = DrawingVisionAnalysis(
+                    part_name=str(tb.get("title") or doc.file_name),
+                    designation=tb.get("drawing_number") or existing.drawing_number,
+                    material=tb.get("material"),
+                    material_confidence="high" if tb.get("material") else "missing",
+                    mass_kg=tb.get("mass_kg"),
+                    scale=tb.get("scale"),
+                    part_class=existing.part_class or "prismatic",
+                    surfaces=[
+                        ExtractedSurface(name=f.name, surface_type="plane") for f in feats[:20]
+                    ],
+                    confidence="high" if tb.get("material") else "medium",
+                )
+                vlm_model = "cad+vlm"
+
+            processing_time_ms = int((time.time() - start_time) * 1000)
+        except Exception as exc:
+            logger.error("extract_drawing_doc_error", document_id=document_id, error=str(exc))
+            doc.status = DocumentStatus.needs_review
+            _set_job_step(job, "extraction", "failed", error=str(exc))
+            _finish_job(job, "failed", error=str(exc))
+            db.commit()
+            self.retry(countdown=30, exc=exc)
+            return {"error": str(exc)}
+
+        iso = classify_iso_material(analysis.material, analysis.hardness_hrc)
+        clarification = build_clarification_assessment(analysis, iso)
+        field_tuples = _build_drawing_extraction_fields(
+            analysis,
+            iso,
+            blank_type=clarification["inferred_blank_type"],
+        )
+
+        present_confs = [c for _, v, c, _ in field_tuples if v is not None and str(v).strip() != ""]
+        overall_confidence = sum(present_confs) / len(present_confs) if present_confs else 0.0
+        if not analysis.material:
+            overall_confidence = min(overall_confidence, 0.55)
+
+        structured_payload = {
+            "drawing": analysis.model_dump(),
+            "iso_material": (
+                {"group": iso.group, "label": iso.label} if analysis.material else None
+            ),
+            "needs_clarification": clarification["needs_clarification"],
+            "missing_fields": clarification["missing_fields"],
+        }
+
+        extraction = DocumentExtraction(
+            document_id=doc.id,
+            model_name=str(vlm_model),
+            raw_output=structured_payload,
+            structured_data=structured_payload,
+            overall_confidence=overall_confidence,
+            processing_time_ms=processing_time_ms,
+        )
+        db.add(extraction)
+        db.flush()
+
+        for fname, fval, fconf, freason in field_tuples:
+            db.add(
+                ExtractionField(
+                    extraction_id=extraction.id,
+                    field_name=fname,
+                    field_value=fval,
+                    confidence=fconf,
+                    confidence_reason=freason,
+                )
+            )
+
+        _set_job_step(job, "extraction", "done")
+
+        # Sync linked Drawing + DrawingFeature rows (only for raster/PDF; CAD already synced)
+        drawing_id: uuid.UUID | None = None
+        if raster_or_pdf:
+            try:
+                drawing_id = _sync_drawing_record_from_analysis(db, doc, analysis, fmt=ext)
+                _set_job_step(job, "sql_records", "done")
+            except Exception as sync_exc:
+                logger.warning(
+                    "drawing_sync_from_doc_failed", document_id=document_id, error=str(sync_exc)
+                )
+                _set_job_step(job, "sql_records", "failed", error=str(sync_exc))
+        else:
+            _set_job_step(job, "sql_records", "done")
+
+        # Update document metadata and status
+        _doc_meta = dict(doc.metadata_ or {})
+        if drawing_id is not None:
+            _doc_meta["drawing_id"] = str(drawing_id)
+        _doc_meta["drawing_passport"] = {
+            "part_name": analysis.part_name,
+            "designation": analysis.designation,
+            "material": analysis.material,
+            "mass_kg": analysis.mass_kg,
+            "scale": analysis.scale,
+            "surfaces_count": len(analysis.surfaces or []),
+        }
+        doc.metadata_ = _doc_meta
+        doc.status = DocumentStatus.needs_review
+        _set_job_step(job, "memory_graph", "skipped")
+        _finish_job(job, "done")
+        db.commit()
+
+        try:
+            from app.tasks.embedding import embed_document
+
+            embed_document.delay(document_id)
+        except Exception as _e:
+            logger.warning(
+                "embed_queue_failed_post_drawing", document_id=document_id, error=str(_e)
+            )
+
+        logger.info(
+            "extract_drawing_doc_done",
+            document_id=document_id,
+            drawing_id=str(drawing_id) if drawing_id else None,
+            field_count=len(field_tuples),
+            material=analysis.material,
+            surfaces=len(analysis.surfaces or []),
+        )
+        return {
+            "document_id": document_id,
+            "drawing_id": str(drawing_id) if drawing_id else None,
+            "doc_type": "drawing",
+            "field_count": len(field_tuples),
+            "overall_confidence": overall_confidence,
+            "material": analysis.material,
         }
 
 

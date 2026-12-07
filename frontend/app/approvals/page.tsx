@@ -93,6 +93,7 @@ function formatAmount(n: unknown) {
 export default function ApprovalsPage() {
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [comment, setComment] = useState("");
   const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(
     null,
@@ -113,7 +114,16 @@ export default function ApprovalsPage() {
       .then((data) => {
         const items: ApprovalItem[] = data.items ?? [];
         setApprovals(items);
-        if (items.length > 0 && !selectedId) setSelectedId(items[0].id);
+        const queryId =
+          typeof window !== "undefined"
+            ? new URLSearchParams(window.location.search).get("id")
+            : null;
+        if (queryId && items.some((i) => i.id === queryId)) {
+          setSelectedId(queryId);
+          setMobileDetailOpen(true);
+        } else if (items.length > 0 && !selectedId) {
+          setSelectedId(items[0].id);
+        }
         setCheckedIds((prev) => {
           const ids = new Set(items.map((i) => i.id));
           return new Set([...prev].filter((id) => ids.has(id)));
@@ -150,6 +160,7 @@ export default function ApprovalsPage() {
         setApprovals((prev) => {
           const next = prev.filter((a) => a.id !== id);
           setSelectedId(next[0]?.id ?? null);
+          if (next.length === 0) setMobileDetailOpen(false);
           return next;
         });
         setComment("");
@@ -340,9 +351,13 @@ export default function ApprovalsPage() {
           </div>
         </div>
       ) : (
-        <div className="flex-1 flex overflow-hidden">
-          {/* Left: list */}
-          <div className="w-72 border-r border-slate-700 overflow-y-auto shrink-0 flex flex-col">
+        <div className="flex-1 flex flex-col md:flex-row overflow-hidden">
+          {/* Left: list (full-width on mobile when detail is closed) */}
+          <div
+            className={`${
+              mobileDetailOpen ? "hidden md:flex" : "flex"
+            } w-full md:w-72 md:border-r border-slate-700 overflow-y-auto shrink-0 flex-col`}
+          >
             {/* Bulk toolbar */}
             <div className="px-3 py-2 border-b border-slate-700/50 flex items-center gap-2 shrink-0">
               <input
@@ -395,7 +410,10 @@ export default function ApprovalsPage() {
               return (
                 <div
                   key={a.id}
-                  onClick={() => setSelectedId(a.id)}
+                  onClick={() => {
+                    setSelectedId(a.id);
+                    setMobileDetailOpen(true);
+                  }}
                   className={`flex items-start gap-2 px-3 py-3 border-b border-slate-700/50 transition-colors cursor-pointer ${
                     a.id === selectedId
                       ? "bg-blue-900/30 border-l-2 border-l-blue-500"
@@ -449,10 +467,21 @@ export default function ApprovalsPage() {
             })}
           </div>
 
-          {/* Right: detail panel */}
+          {/* Right: detail panel (full-width on mobile when opened) */}
           {selected && (
-            <div className="flex-1 overflow-y-auto p-6">
-              <div className="max-w-2xl">
+            <div
+              className={`${
+                mobileDetailOpen ? "flex" : "hidden md:flex"
+              } flex-1 flex-col overflow-y-auto p-3 sm:p-4 md:p-6 min-w-0`}
+            >
+              <button
+                type="button"
+                onClick={() => setMobileDetailOpen(false)}
+                className="mb-3 inline-flex min-h-10 items-center gap-1.5 self-start rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 md:hidden"
+              >
+                ← К списку ({approvals.length})
+              </button>
+              <div className="max-w-2xl w-full">
                 <span
                   className={`text-xs px-2 py-1 rounded font-medium ${
                     ACTION_COLORS[selected.action_type] ?? ACTION_COLORS.default

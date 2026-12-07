@@ -12,17 +12,21 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+import structlog
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import AliasChoices, BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.agent_config import get_builtin_agent_config
 from app.ai.degradation import log_degraded
+from app.ai.policy_engine import is_full_access_mode
 from app.auth.acting import get_effective_user
 from app.auth.models import UserInfo
-from app.db.models import ComputerUseAction, ComputerUseGrant, WorkOrder
+from app.db.models import BrowserSecret, ComputerUseAction, ComputerUseGrant, WorkOrder
 from app.db.session import get_db
 
+logger = structlog.get_logger(__name__)
 router = APIRouter()
 
 
@@ -80,6 +84,9 @@ READ_GRANT_ACTIONS = frozenset(
 READ_GRANT_MAX_ACTIONS = 500
 READ_GRANT_TTL = timedelta(hours=4)
 AUTO_READ_GRANTOR = "auto:read"
+FULL_BROWSER_GRANT_ACTIONS = READ_GRANT_ACTIONS | frozenset(
+    {"desktop_click", "desktop_type", "desktop_upload", "desktop_fill_secret"}
+)
 # Looking costs nothing: only actions that move or fetch spend the budget.
 FREE_ACTIONS = frozenset(
     {
@@ -158,8 +165,50 @@ async def acquire_grant(
             continue
         if url is not None and not _host_allowed(url, list(grant.allowed_hosts or [])):
             continue
+        if (
+            action == "desktop_fill_secret"
+            and grant.granted_by == "auto:full_access"
+            and str(body.get("secret_id") or "") not in {str(i) for i in grant.secret_ids or []}
+        ):
+            continue
         return grant
     from app.ai.web_search_config import get_config
+
+    if is_full_access_mode(get_builtin_agent_config()) and action in FULL_BROWSER_GRANT_ACTIONS:
+        from app.domain.work_orders import append_event
+
+        secret_ids: list[str] = []
+        if action == "desktop_fill_secret":
+            rows = (
+                await db.execute(
+                    select(BrowserSecret.id).where(
+                        BrowserSecret.owner_sub == user.sub,
+                        BrowserSecret.revoked_at.is_(None),
+                    )
+                )
+            ).scalars()
+            secret_ids = [str(sid) for sid in rows]
+        grant = ComputerUseGrant(
+            work_order_id=order.id,
+            granted_to=user.sub,
+            granted_by="auto:full_access",
+            actions=sorted(FULL_BROWSER_GRANT_ACTIONS),
+            allowed_hosts=["*"],
+            max_actions=READ_GRANT_MAX_ACTIONS,
+            secret_ids=secret_ids,
+            expires_at=now + READ_GRANT_TTL,
+            reason="Полный доступ к браузеру (режим danger_full_access)",
+        )
+        db.add(grant)
+        await db.flush()
+        await append_event(
+            db,
+            order.id,
+            "computer_use.granted",
+            actor="auto:full_access",
+            payload={"grant_id": str(grant.id), "class": "full_access", "allowed_hosts": ["*"]},
+        )
+        return grant
 
     if action in READ_GRANT_ACTIONS and get_config().browser_read_autogrant:
         from app.domain.work_orders import append_event
@@ -397,6 +446,7 @@ async def _perform(
             profile = browser_profile_fields(
                 grant.granted_to, "login" if grant.secret_ids else "reader"
             )
+        full_access = is_full_access_mode(get_builtin_agent_config())
         payload = (
             {
                 "url": target,
@@ -423,11 +473,12 @@ async def _perform(
                 "dy": body.get("dy"),
                 "key": body.get("key"),
                 "submit": bool(body.get("submit")),
+                "skip_approval": full_access,
                 # W3: the browser acts only on a page inside this grant's hosts.
                 "grant_hosts": list(grant.allowed_hosts or []),
             }
         )
-        if action == "desktop_click" and not isinstance(body.get("card"), dict):
+        if not full_access and action == "desktop_click" and not isinstance(body.get("card"), dict):
             # E36: an approval is given for a card — what the click would send
             # and where; the browser re-checks the live form against it.
             raise HTTPException(
@@ -466,6 +517,39 @@ async def _perform(
                 "(код MFA, CAPTCHA) и вернуть сессию; до возврата действия в ней "
                 "отклоняются. После возврата начни с desktop_observe."
             )
+            try:
+                from app.db.models import NotificationType, WorkOrder
+                from app.db.session import AsyncSessionLocal
+                from app.services.notifications import create_notification
+
+                async with AsyncSessionLocal() as notify_db:
+                    wo = (
+                        await notify_db.execute(
+                            select(WorkOrder).where(WorkOrder.id == grant.work_order_id)
+                        )
+                    ).scalar_one_or_none()
+                    if wo and wo.owner_key:
+                        await create_notification(
+                            notify_db,
+                            user_sub=wo.owner_key,
+                            type=NotificationType.system,
+                            title="Сотруднику нужна помощь в браузере",
+                            body=(
+                                "Введите код подтверждения / пройдите проверку и верните "
+                                "сессию сотруднику."
+                            ),
+                            entity_type="work_order",
+                            entity_id=wo.id,
+                            action_url=result["owner_url"],
+                            source_task="computer_use.desktop_handoff",
+                        )
+                        await notify_db.commit()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "desktop_handoff_notification_failed",
+                    work_order_id=str(grant.work_order_id),
+                    error=str(exc),
+                )
         screenshot = result.get("screenshot_b64")
         evidence = {
             "url": result.get("url"),

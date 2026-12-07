@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 from pydantic import BaseModel
 
 from app.auth.jwt import require_role
@@ -56,6 +56,15 @@ class BuildStatus(BaseModel):
     version_code: int | None = None
     apk_available: bool = False
     log_tail: str | None = None
+    sha256: str | None = None
+    file_name: str | None = None
+    signed: bool = False
+    min_sdk: int | None = None
+    changelog: str | None = None
+
+
+class BuildRequest(BaseModel):
+    changelog: str | None = None
 
 
 def _find_run(client):
@@ -90,11 +99,19 @@ async def build_status(_user: UserInfo = Depends(require_role(UserRole.admin))) 
         version_code=cur.get("versionCode"),
         apk_available=apk,
         log_tail=log_tail,
+        sha256=cur.get("sha256"),
+        file_name=cur.get("fileName"),
+        signed=bool(cur.get("signature")),
+        min_sdk=cur.get("minSdk"),
+        changelog=cur.get("changelog"),
     )
 
 
 @router.post("/build", response_model=BuildStatus)
-async def start_build(_user: UserInfo = Depends(require_role(UserRole.admin))) -> BuildStatus:
+async def start_build(
+    body: BuildRequest | None = Body(default=None),
+    _user: UserInfo = Depends(require_role(UserRole.admin)),
+) -> BuildStatus:
     client = _docker_client()
 
     # Refuse if a build is already running; clear a finished one.
@@ -121,10 +138,14 @@ async def start_build(_user: UserInfo = Depends(require_role(UserRole.admin))) -
     next_code = int(cur.get("versionCode", 0)) + 1
     version_name = f"1.0.{next_code}"
 
+    env = {"VERSION_NAME": version_name, "VERSION_CODE": str(next_code)}
+    if body and body.changelog and body.changelog.strip():
+        env["CHANGELOG"] = body.changelog.strip()[:500]
+
     try:
         client.containers.run(
             _IMAGE,
-            environment={"VERSION_NAME": version_name, "VERSION_CODE": str(next_code)},
+            environment=env,
             volumes={
                 f"{PROJECT}_releases_data": {"bind": "/releases", "mode": "rw"},
                 f"{PROJECT}_apk_keystore": {"bind": "/keystore", "mode": "rw"},
@@ -141,4 +162,9 @@ async def start_build(_user: UserInfo = Depends(require_role(UserRole.admin))) -
         version_name=version_name,
         version_code=next_code,
         apk_available=(_RELEASES / "latest.apk").is_file(),
+        sha256=cur.get("sha256"),
+        file_name=cur.get("fileName"),
+        signed=bool(cur.get("signature")),
+        min_sdk=cur.get("minSdk"),
+        changelog=env.get("CHANGELOG") or cur.get("changelog"),
     )

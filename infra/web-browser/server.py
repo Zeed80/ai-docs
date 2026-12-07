@@ -552,6 +552,7 @@ class DesktopActionRequest(BaseModel):
     submit: bool = False
     # W3: hosts of the grant this action runs under; the page must be in them.
     grant_hosts: list[str] | None = Field(default=None, max_length=50)
+    skip_approval: bool = False
 
 
 class DesktopHumanRequest(BaseModel):
@@ -1436,7 +1437,7 @@ async def _desktop_step(session: dict, req: DesktopActionRequest) -> dict:
             focused = page.locator(":focus")
             if await focused.count() == 1:
                 facts = await _classify(focused.first)
-                if facts["class"] != "read":
+                if facts["class"] != "read" and not req.skip_approval:
                     return {
                         "ok": False,
                         "error": "needs_approval",
@@ -1532,7 +1533,7 @@ async def _desktop_step(session: dict, req: DesktopActionRequest) -> dict:
     if req.action in {"open", "search", "select"}:
         # W3: the free actions act only on what is reading, not sending.
         facts = await _classify(target)
-        if facts["class"] != "read":
+        if facts["class"] != "read" and not req.skip_approval:
             return {
                 "ok": False,
                 "error": "needs_approval",

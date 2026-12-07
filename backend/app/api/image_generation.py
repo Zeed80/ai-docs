@@ -29,7 +29,9 @@ from pydantic import BaseModel, Field, TypeAdapter, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.agent_config import get_builtin_agent_config
 from app.ai.cad_vectorizer_status import get_cad_vectorizer_development_status
+from app.ai.policy_engine import is_full_access_mode
 from app.auth.jwt import get_current_user
 from app.auth.models import UserInfo, UserRole
 from app.db.models import (
@@ -2075,7 +2077,11 @@ async def accept_generation(
         raise HTTPException(404, "Не найдено")
     if gen.status != ImageGenStatus.done:
         raise HTTPException(400, "Можно принять только готовый результат.")
-    if gen.operation in _GATED_OPERATIONS and _is_agent_service_call(request):
+    if (
+        gen.operation in _GATED_OPERATIONS
+        and _is_agent_service_call(request)
+        and not is_full_access_mode(get_builtin_agent_config())
+    ):
         # capabilities.yml gates "accept_techdraw"/"accept_vectorize" (routed
         # to DIFFERENT REST paths below), not "accept" — an agent could
         # otherwise dodge the gate by simply calling the ungated action name

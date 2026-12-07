@@ -6,6 +6,7 @@ import { ForwardModal } from "@/components/documents/forward-modal";
 import { ShareToChatModal } from "@/components/documents/share-to-chat-modal";
 import { PdfViewer } from "@/components/review/pdf-viewer";
 import { CommentThread } from "@/components/review/comment-thread";
+import { shareOut } from "@/lib/native-bridge";
 import { useTranslations } from "next-intl";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
@@ -72,6 +73,7 @@ export default function DocumentPage() {
   const [rejectReason, setRejectReason] = useState("");
   const [showForwardModal, setShowForwardModal] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
+  const [mobileTab, setMobileTab] = useState<"preview" | "meta">("preview");
   const [pendingHandover, setPendingHandover] = useState<HandoverItem | null>(
     null,
   );
@@ -181,18 +183,20 @@ export default function DocumentPage() {
   }
 
   return (
-    <div className="p-6 max-w-5xl mx-auto">
+    <div className="p-3 sm:p-4 md:p-6 max-w-5xl mx-auto">
       {/* Header */}
-      <div className="flex items-start justify-between mb-6">
-        <div>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between mb-4">
+        <div className="min-w-0">
           <button
             onClick={() => router.push("/inbox")}
-            className="text-sm text-slate-400 hover:text-slate-300 mb-2"
+            className="text-sm text-slate-400 hover:text-slate-300 mb-1.5 inline-flex items-center gap-1"
           >
-            &larr; Back to Inbox
+            &larr; Во входящие
           </button>
-          <h1 className="text-xl font-bold">{doc.file_name}</h1>
-          <div className="flex items-center gap-3 mt-1">
+          <h1 className="text-lg sm:text-xl font-bold break-words">
+            {doc.file_name}
+          </h1>
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3 mt-1">
             <span
               className={`px-2 py-0.5 text-xs font-medium rounded-full ${
                 doc.status === "needs_review"
@@ -207,22 +211,22 @@ export default function DocumentPage() {
               {tDoc(`status.${doc.status}`)}
             </span>
             {doc.doc_type && (
-              <span className="text-sm text-slate-400">
+              <span className="text-xs sm:text-sm text-slate-400">
                 {tDoc(`type.${doc.doc_type}`)}
               </span>
             )}
-            <span className="text-sm text-slate-400">
-              {(doc.file_size / 1024).toFixed(0)} KB
+            <span className="text-xs sm:text-sm text-slate-400">
+              {(doc.file_size / 1024).toFixed(0)} КБ
             </span>
           </div>
         </div>
 
         {/* Actions */}
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           {latestExtraction && (
             <button
               onClick={() => router.push(`/documents/${params.id}/review`)}
-              className="px-3 py-1.5 text-sm bg-blue-500 text-white rounded-md hover:bg-blue-600 font-medium"
+              className="min-h-9 px-3 py-1.5 text-xs sm:text-sm bg-blue-500 text-white rounded-md hover:bg-blue-600 font-medium"
             >
               {tActions("review") ?? "Проверить"}
             </button>
@@ -230,20 +234,20 @@ export default function DocumentPage() {
           <button
             onClick={handleApprove}
             disabled={saving || isDecided}
-            className="px-3 py-1.5 text-sm bg-green-500 text-white rounded-md hover:bg-green-600 disabled:opacity-50"
+            className="min-h-9 px-3 py-1.5 text-xs sm:text-sm bg-green-600 text-white rounded-md hover:bg-green-500 disabled:opacity-50"
           >
             {tActions("approve")}
           </button>
           <button
             onClick={() => setShowRejectDialog(true)}
             disabled={saving || isDecided}
-            className="px-3 py-1.5 text-sm bg-red-500 text-white rounded-md hover:bg-red-600 disabled:opacity-50"
+            className="min-h-9 px-3 py-1.5 text-xs sm:text-sm bg-red-600 text-white rounded-md hover:bg-red-500 disabled:opacity-50"
           >
             {tActions("reject")}
           </button>
           <button
             onClick={() => setShowForwardModal(true)}
-            className="px-3 py-1.5 text-sm bg-slate-600 text-slate-100 rounded-md hover:bg-slate-8000"
+            className="min-h-9 px-3 py-1.5 text-xs sm:text-sm bg-slate-700 text-slate-100 rounded-md hover:bg-slate-600"
           >
             Переслать →
           </button>
@@ -257,25 +261,65 @@ export default function DocumentPage() {
                 }),
               )
             }
-            className="px-3 py-1.5 text-sm bg-indigo-600 text-white rounded-md hover:bg-indigo-500 font-medium"
+            className="min-h-9 px-3 py-1.5 text-xs sm:text-sm bg-indigo-600 text-white rounded-md hover:bg-indigo-500 font-medium"
           >
             Спросить Свету
           </button>
           <button
             onClick={() => setShowShareModal(true)}
-            className="px-3 py-1.5 text-sm bg-slate-700 text-slate-200 rounded-md hover:bg-slate-600"
+            className="min-h-9 px-3 py-1.5 text-xs sm:text-sm bg-slate-700 text-slate-200 rounded-md hover:bg-slate-600"
           >
             В чат →
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              void shareOut({
+                title: doc.file_name,
+                url:
+                  typeof window !== "undefined" ? window.location.href : undefined,
+              })
+            }
+            className="min-h-9 px-3 py-1.5 text-xs sm:text-sm border border-slate-600 bg-slate-800 text-slate-200 rounded-md hover:bg-slate-700"
+          >
+            Поделиться
           </button>
         </div>
       </div>
 
-      <div
-        className="grid grid-cols-3 gap-6"
-        style={{ height: "calc(100vh - 180px)", minHeight: 600 }}
-      >
-        {/* PDF Viewer — fills the column height; resize the browser/zoom inside */}
-        <div className="col-span-2 h-full min-h-0">
+      {/* Mobile tab switcher */}
+      <div className="mb-3 grid grid-cols-2 gap-1 rounded-xl border border-slate-700 bg-slate-800/80 p-1 lg:hidden">
+        <button
+          type="button"
+          onClick={() => setMobileTab("preview")}
+          className={`min-h-10 rounded-lg text-xs font-medium transition-colors ${
+            mobileTab === "preview"
+              ? "bg-sky-600 text-white"
+              : "text-slate-300 hover:text-white"
+          }`}
+        >
+          Документ
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobileTab("meta")}
+          className={`min-h-10 rounded-lg text-xs font-medium transition-colors ${
+            mobileTab === "meta"
+              ? "bg-sky-600 text-white"
+              : "text-slate-300 hover:text-white"
+          }`}
+        >
+          Реквизиты и связи
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 lg:gap-6 lg:h-[calc(100vh-180px)] lg:min-h-[600px]">
+        {/* PDF Viewer */}
+        <div
+          className={`${
+            mobileTab === "preview" ? "block" : "hidden lg:block"
+          } lg:col-span-2 h-[calc(100dvh-16rem)] min-h-[420px] lg:h-full lg:min-h-0`}
+        >
           <PdfViewer
             documentId={doc.id}
             mimeType={doc.mime_type}
@@ -286,13 +330,17 @@ export default function DocumentPage() {
         </div>
 
         {/* Sidebar — metadata + extraction */}
-        <div className="space-y-4 h-full min-h-0 overflow-auto pr-1">
+        <div
+          className={`${
+            mobileTab === "meta" ? "block" : "hidden lg:block"
+          } space-y-4 lg:h-full lg:min-h-0 lg:overflow-auto lg:pr-1`}
+        >
           {/* Metadata */}
           <div className="bg-slate-900 border border-slate-700 rounded-lg p-4">
-            <h3 className="text-sm font-semibold mb-3">Metadata</h3>
+            <h3 className="text-sm font-semibold mb-3">Метаданные</h3>
             <dl className="space-y-2 text-sm">
               <div>
-                <dt className="text-slate-400">Hash</dt>
+                <dt className="text-slate-400">Хэш файла</dt>
                 <dd className="font-mono text-xs truncate">{doc.file_hash}</dd>
               </div>
               <div>
@@ -311,12 +359,12 @@ export default function DocumentPage() {
                 </dd>
               </div>
               <div>
-                <dt className="text-slate-400">Created</dt>
+                <dt className="text-slate-400">Создан</dt>
                 <dd>{new Date(doc.created_at).toLocaleString("ru-RU", { timeZone: tz() })}</dd>
               </div>
               {doc.doc_type_confidence != null && (
                 <div>
-                  <dt className="text-slate-400">Classification confidence</dt>
+                  <dt className="text-slate-400">Уверенность типа</dt>
                   <dd>{(doc.doc_type_confidence * 100).toFixed(0)}%</dd>
                 </div>
               )}

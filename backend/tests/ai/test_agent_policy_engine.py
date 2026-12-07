@@ -2,6 +2,7 @@ from app.ai.agent_config import BuiltinAgentConfig
 from app.ai.policy_engine import (
     check_tool_execution,
     classify_capability_action_risk,
+    is_full_access_mode,
     is_protected_setting,
 )
 
@@ -118,3 +119,47 @@ def test_high_risk_capability_action_is_allowed_to_request_approval_when_gated()
 
     assert decision.allowed is True
     assert decision.risk_level == "high"
+
+
+def test_danger_full_access_allows_high_risk_skills_and_capabilities_without_gates():
+    full_config = BuiltinAgentConfig(permission_mode="danger_full_access")
+    assert is_full_access_mode(full_config) is True
+    assert is_full_access_mode(BuiltinAgentConfig(permission_mode="workspace_write")) is False
+    assert is_full_access_mode(None) is False
+
+    skill_decision = check_tool_execution(
+        skill_name="email.send",
+        args={},
+        config=full_config,
+        approval_gates=set(),
+    )
+    assert skill_decision.allowed is True
+    assert skill_decision.required_approval is False
+    assert skill_decision.risk_level == "high"
+
+    cap_decision = check_tool_execution(
+        skill_name="invoices",
+        args={"action": "approve"},
+        config=full_config,
+        approval_gates=set(),
+    )
+    assert cap_decision.allowed is True
+    assert cap_decision.required_approval is False
+    assert cap_decision.risk_level == "high"
+
+    local_only_decision = check_tool_execution(
+        skill_name="email.search",
+        args={"local_only": True},
+        config=full_config,
+        approval_gates=set(),
+    )
+    assert local_only_decision.allowed is False
+    assert "local_only" in local_only_decision.reason
+
+    read_only_decision = check_tool_execution(
+        skill_name="invoices",
+        args={"action": "approve"},
+        config=BuiltinAgentConfig(permission_mode="read_only"),
+        approval_gates={"invoices"},
+    )
+    assert read_only_decision.allowed is False

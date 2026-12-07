@@ -45,13 +45,19 @@ class StrataSourceResult:
     warnings: list[str]
 
 
-def source_revision(server: dict[str, Any]) -> str:
+def source_revision(
+    server: dict[str, Any] | None, *, maya_server: dict[str, Any] | None = None
+) -> str:
+    payload: dict[str, Any] = {
+        "version": (server or {}).get("version"),
+        "commit": (server or {}).get("commit"),
+        "image_id": (server or {}).get("image_id"),
+    }
+    if maya_server:
+        payload["maya_version"] = maya_server.get("version")
+        payload["maya_image_id"] = maya_server.get("image_id")
     return json.dumps(
-        {
-            "version": server.get("version"),
-            "commit": server.get("commit"),
-            "image_id": server.get("image_id"),
-        },
+        payload,
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -155,12 +161,21 @@ _DEFAULT_CONTEXT_BY_RUNTIME = {
 }
 
 _MAYA_CATALOG_CODE = (
-    "import json, sys; sys.path.insert(0, '/opt/maya/tools'); sys.path.insert(0, '/opt/maya'); "
-    "import maya_quants as mq; "
-    "out = {'families': {}, 'quants': []}; "
-    "out['families'] = {f: {'model': mq.MODEL.get(f, f), 'shown': mq.SHOWN.get(f, f)} for f in mq.FAMILIES}; "
-    "out['quants'] = [{'family': f, 'key': k, 'tier': t, 'setup_id': sid} for f, k, t, sid in mq.QUANTS]; "
-    "print(json.dumps(out, ensure_ascii=False))"
+    "import json, sys\n"
+    "from pathlib import Path\n"
+    "sys.path.insert(0, '/opt/maya/tools')\n"
+    "sys.path.insert(0, '/opt/maya')\n"
+    "import maya_quants as mq\n"
+    "out = {'families': {}, 'quants': [], 'catalog': []}\n"
+    "out['families'] = {f: {'model': mq.MODEL.get(f, f), 'shown': mq.SHOWN.get(f, f)} for f in mq.FAMILIES}\n"
+    "out['quants'] = [{'family': f, 'key': k, 'tier': t, 'setup_id': sid} for f, k, t, sid in mq.QUANTS]\n"
+    "out['quants'] += [{'family': f, 'key': k, 'tier': t, 'setup_id': sid} for f, k, t, sid in getattr(mq, 'QWEN4_QUANTS', ())]\n"
+    "try:\n"
+    "    from serve import model_pull\n"
+    "    out['catalog'] = model_pull.catalog(Path('/opt/maya'))\n"
+    "except Exception:\n"
+    "    out['catalog'] = []\n"
+    "print(json.dumps(out, ensure_ascii=False, default=str))\n"
 )
 
 _MAYA_FAMILY_MAP = {
@@ -181,7 +196,35 @@ _MAYA_FAMILY_MAP = {
     ),
     "hy4": ("maya_hy4", "hy4-flash-", "maya_pack", "hy4-flash", "strata_maya_hy4_flash"),
     "ik2": ("maya_ik2", "inkling-2-", "maya_pack", "inkling-2-mini", "strata_maya_inkling2"),
+    "ling": ("maya_ling", "ling-3.2-air-", "maya_ling", "ling-3.2-air", "strata_maya_ling_3_2_air"),
+    "qwen4moe": (
+        "maya_qwen4",
+        "qwen4-",
+        "maya_qwen4",
+        "qwen4-35b-a3b",
+        "strata_maya_qwen4_35b_a3b",
+    ),
+    "qwen": (
+        "maya_qwen",
+        "cyber-frost-",
+        "maya_qwen",
+        "cyber-frost-3.8-ps",
+        "strata_maya_cyber_frost",
+    ),
 }
+
+_MAYA_DEFAULT_SIZES: dict[str, tuple[float, float]] = {
+    "glm": (96.0, 64.0),
+    "deepseek": (220.0, 96.0),
+    "minimax": (150.0, 64.0),
+    "hy4": (120.0, 64.0),
+    "ik2": (24.0, 24.0),
+    "ling": (46.0, 48.0),
+    "qwen4moe": (30.0, 32.0),
+    "qwen": (80.0, 64.0),
+}
+
+_MAYA_DEFAULT_VISION_FAMILIES = frozenset({"glm", "deepseek", "qwen"})
 
 
 def _infer_dynamic_strata_family(family_id: str, raw_family: dict) -> StrataFamily | None:
@@ -313,6 +356,55 @@ def parse_model_table(
                 )
         available = raw_family.get("available", True) is not False
         unavailable_reason = raw_family.get("unavailable_reason")
+        # Dynamically refresh capabilities & technologies (vision, context, Loop, thinking)
+        # from live upstream metadata while preserving operator defaults like loop_enabled.
+        raw_sizes = [s for s in (raw_family.get("sizes") or []) if isinstance(s, dict)]
+        updated_cap = dict(family.capability or {})
+        if family.runtime_profile != "unknown":
+            prev_fam = previous_families.get(family_id)
+            prev_cap = dict(prev_fam.capability or {}) if prev_fam else {}
+            mods = set(updated_cap.get("modalities") or ["text", "tool_calling"])
+            mods.add("text")
+            mods.add("tool_calling")
+            if raw_family.get("images") or any(s.get("images") for s in raw_sizes):
+                mods.add("vision")
+            max_ctx = int(updated_cap.get("max_context_tokens") or 65536)
+            loop_supported = bool(updated_cap.get("loop_supported") or family_id == "qwen4-35b-a3b")
+            for s in raw_sizes:
+                for sub in s.values():
+                    if not isinstance(sub, dict):
+                        continue
+                    if isinstance(sub.get("contexts"), list) and sub["contexts"]:
+                        try:
+                            max_ctx = max(max_ctx, *(int(c) for c in sub["contexts"]))
+                        except (TypeError, ValueError):
+                            pass
+                    if sub.get("context"):
+                        try:
+                            max_ctx = max(max_ctx, int(sub["context"]))
+                        except (TypeError, ValueError):
+                            pass
+                    if sub.get("loop_available") is True:
+                        loop_supported = True
+            updated_cap.setdefault("status", "production")
+            if updated_cap.get("status") == "candidate":
+                updated_cap["status"] = "production"
+            updated_cap["modalities"] = sorted(mods)
+            updated_cap["max_context_tokens"] = min(max_ctx, 1_048_576)
+            updated_cap["supports_structured_output"] = True
+            updated_cap["supports_tool_calling"] = True
+            updated_cap["thinking_supported"] = True
+            updated_cap.setdefault("thinking_enabled", True)
+            updated_cap.setdefault("thinking_levels", ["low", "medium", "high"])
+            updated_cap["local_only"] = True
+            updated_cap["capabilities_unknown"] = False
+            updated_cap["loop_supported"] = loop_supported
+            updated_cap["loop_enabled"] = bool(
+                prev_cap.get("loop_enabled", updated_cap.get("loop_enabled", False))
+            )
+            updated_cap.setdefault("vram_gb_estimate", 22.0)
+            updated_cap.setdefault("quality_score", 0.9)
+            updated_cap.setdefault("speed_score", 0.7)
         families.append(
             family.model_copy(
                 update={
@@ -323,6 +415,7 @@ def parse_model_table(
                     "available": available,
                     "unavailable_reason": unavailable_reason,
                     "feed": bool(raw_family.get("feed")),
+                    "capability": updated_cap,
                 }
             )
         )
@@ -483,98 +576,263 @@ async def _run_maya_python_json(code: str) -> dict | None:
                 pass
 
 
-def merge_maya_discovery(catalog: StrataCatalogV1, maya_payload: dict | None) -> StrataCatalogV1:
-    """Merge dynamically discovered Project Maya quants from tools/maya_quants.py."""
-    if not isinstance(maya_payload, dict) or not maya_payload.get("quants"):
+def merge_maya_discovery(
+    catalog: StrataCatalogV1,
+    maya_payload: dict | None,
+    *,
+    previous: StrataCatalogV1 | None = None,
+) -> StrataCatalogV1:
+    """Merge dynamically discovered Project Maya families & quants from model_pull + maya_quants."""
+    if not isinstance(maya_payload, dict):
         return catalog
+    raw_catalog = [r for r in (maya_payload.get("catalog") or []) if isinstance(r, dict)]
+    raw_quants = [r for r in (maya_payload.get("quants") or []) if isinstance(r, dict)]
+    if not raw_catalog and not raw_quants:
+        return catalog
+
     families = list(catalog.families)
     variants = list(catalog.variants)
-    seen_families = {f.id for f in families}
-    seen_setup_ids = {v.setup_id.lower() for v in variants}
-    seen_variant_ids = {v.id.lower() for v in variants}
-    for row in maya_payload.get("quants") or []:
-        if not isinstance(row, dict):
+    family_idx = {f.id: i for i, f in enumerate(families)}
+    variant_by_setup = {v.setup_id.lower(): i for i, v in enumerate(variants)}
+    variant_by_id = {v.id.lower(): i for i, v in enumerate(variants)}
+    variant_pairs = {(v.family, v.model.lower()) for v in variants}
+    if previous is not None:
+        variant_pairs.update((v.family, v.model.lower()) for v in previous.variants)
+
+    # Index official catalog entries (real download sizes + notes) by setup_id.
+    cat_by_id: dict[str, dict[str, Any]] = {}
+    for item in raw_catalog:
+        cid = str(item.get("id") or "").strip()
+        if cid:
+            cat_by_id[cid.lower()] = item
+
+    # Combine model_pull.catalog entries with maya_quants entries (deduplicated by setup_id).
+    entries: list[dict[str, Any]] = []
+    seen_entry_ids: set[str] = set()
+    for item in raw_catalog:
+        cid = str(item.get("id") or "").strip()
+        mfam = str(item.get("family") or "").strip().lower()
+        if not cid or mfam not in _MAYA_FAMILY_MAP or cid.lower() in seen_entry_ids:
             continue
+        seen_entry_ids.add(cid.lower())
+        name = str(item.get("name") or cid)
+        tier = name.split("·", 1)[1].strip() if "·" in name else cid
+        entries.append(
+            {
+                "family": mfam,
+                "setup_id": cid,
+                "tier": tier,
+                "name": name,
+                "size_gb": item.get("size_gb"),
+                "note": str(item.get("note") or ""),
+                "by": str(item.get("by") or "Maya"),
+            }
+        )
+    for row in raw_quants:
         mfam = str(row.get("family") or "").strip().lower()
         setup_id = str(row.get("setup_id") or "").strip()
         tier = str(row.get("tier") or "").strip()
-        if not setup_id or mfam not in _MAYA_FAMILY_MAP:
+        if not setup_id or mfam not in _MAYA_FAMILY_MAP or setup_id.lower() in seen_entry_ids:
             continue
+        seen_entry_ids.add(setup_id.lower())
+        cmeta = cat_by_id.get(setup_id.lower()) or {}
+        entries.append(
+            {
+                "family": mfam,
+                "setup_id": setup_id,
+                "tier": tier or setup_id,
+                "name": str(cmeta.get("name") or tier or setup_id),
+                "size_gb": cmeta.get("size_gb"),
+                "note": str(cmeta.get("note") or ""),
+                "by": str(cmeta.get("by") or "Maya"),
+            }
+        )
+
+    # Track vision capability per Maya family from upstream notes.
+    family_has_vision: dict[str, bool] = {}
+    for entry in entries:
+        mfam = entry["family"]
+        note_l = entry["note"].lower()
+        if "reads pictures" in note_l or "vision" in note_l:
+            family_has_vision[mfam] = True
+
+    for entry in entries:
+        mfam = entry["family"]
+        setup_id = entry["setup_id"]
+        tier = entry["tier"]
+        note = entry["note"]
         fam_id, tag, profile, served, cat_key = _MAYA_FAMILY_MAP[mfam]
-        if fam_id not in seen_families:
-            fmeta = (maya_payload.get("families") or {}).get(mfam) or {}
-            families.append(
-                StrataFamily(
-                    id=fam_id,
-                    title=str(fmeta.get("shown") or fmeta.get("model") or fam_id),
-                    about=f"Динамически обнаружено в Project Maya ({mfam})",
-                    tag=tag,
-                    engine="maya",
-                    kind="maya",
-                    catalog_key=cat_key,
-                    served_name=served,
-                    runtime_profile=profile,  # type: ignore[arg-type]
-                    setup_policy="default",
-                    disk_layout="maya_shared",
-                    upstream_present=True,
-                    origin="official",
-                    available=True,
-                    capability={
-                        "status": "candidate",
-                        "modalities": ["text", "tool_calling"],
-                        "max_context_tokens": 131072,
-                        "supports_structured_output": True,
-                        "supports_tool_calling": True,
-                        "thinking_supported": True,
-                        "thinking_enabled": True,
-                        "local_only": True,
-                        "vram_gb_estimate": 22.0,
-                        "quality_score": 0.9,
-                        "speed_score": 0.5,
-                    },
-                )
-            )
-            seen_families.add(fam_id)
-        if setup_id.lower() in seen_setup_ids or setup_id.lower() in seen_variant_ids:
-            continue
-        model_slug = tier.lower().replace(" ", "-") if tier else setup_id
-        variants.append(
-            StrataVariant(
-                id=setup_id,
-                setup_id=setup_id,
-                family=fam_id,
-                model=model_slug,
-                label=f"{tier or setup_id} — динамический квант Project Maya",
-                download_gb=120.0,
-                experts_gb=None,
-                ram_gb=64,
-                default_context=131072,
+        supports_vision = mfam in _MAYA_DEFAULT_VISION_FAMILIES or family_has_vision.get(
+            mfam, False
+        )
+        modalities = (
+            ["text", "vision", "tool_calling"] if supports_vision else ["text", "tool_calling"]
+        )
+        fmeta = (maya_payload.get("families") or {}).get(mfam) or {}
+        if fam_id not in family_idx:
+            title = str(fmeta.get("shown") or fmeta.get("model") or fam_id)
+            if "Project Maya" not in title:
+                title = f"{title} (Project Maya)"
+            new_fam = StrataFamily(
+                id=fam_id,
+                title=title,
+                about=f"Официальное семейство Project Maya ({mfam})",
+                tag=tag,
                 engine="maya",
-                format="gguf",
+                kind="maya",
+                catalog_key=cat_key,
+                served_name=served,
+                runtime_profile=profile,  # type: ignore[arg-type]
+                setup_policy="default",
+                disk_layout="maya_shared",
                 upstream_present=True,
                 origin="official",
                 available=True,
+                capability={
+                    "status": "production",
+                    "modalities": modalities,
+                    "max_context_tokens": 131072,
+                    "supports_structured_output": True,
+                    "supports_tool_calling": True,
+                    "thinking_supported": True,
+                    "thinking_enabled": True,
+                    "thinking_levels": ["low", "medium", "high"],
+                    "local_only": True,
+                    "capabilities_unknown": False,
+                    "vram_gb_estimate": 22.0,
+                    "quality_score": 0.92,
+                    "speed_score": 0.55,
+                },
             )
+            family_idx[fam_id] = len(families)
+            families.append(new_fam)
+        else:
+            idx = family_idx[fam_id]
+            existing_fam = families[idx]
+            cap = dict(existing_fam.capability or {})
+            mods = set(cap.get("modalities") or modalities)
+            mods.update({"text", "tool_calling"})
+            if supports_vision:
+                mods.add("vision")
+            cap["modalities"] = sorted(mods)
+            cap["status"] = "production"
+            cap["supports_structured_output"] = True
+            cap["supports_tool_calling"] = True
+            cap["thinking_supported"] = True
+            cap.setdefault("thinking_enabled", True)
+            cap.setdefault("thinking_levels", ["low", "medium", "high"])
+            cap["local_only"] = True
+            cap["capabilities_unknown"] = False
+            families[idx] = existing_fam.model_copy(
+                update={"upstream_present": True, "available": True, "capability": cap}
+            )
+
+        default_dl, default_ram = _MAYA_DEFAULT_SIZES.get(mfam, (100.0, 64.0))
+        raw_size = entry.get("size_gb")
+        dl_gb = (
+            float(raw_size)
+            if isinstance(raw_size, (int, float)) and float(raw_size) > 0
+            else default_dl
         )
-        seen_setup_ids.add(setup_id.lower())
-        seen_variant_ids.add(setup_id.lower())
+        ram_gb = min(default_ram, max(16.0, round(dl_gb * 0.65, 1)))
+
+        existing_v_idx = variant_by_setup.get(setup_id.lower())
+        if existing_v_idx is None:
+            existing_v_idx = variant_by_id.get(setup_id.lower())
+        if existing_v_idx is not None:
+            # Update real download_gb and availability on existing Maya variant.
+            old_v = variants[existing_v_idx]
+            updates: dict[str, Any] = {"upstream_present": True, "available": True}
+            if isinstance(raw_size, (int, float)) and float(raw_size) > 0:
+                updates["download_gb"] = float(raw_size)
+            variants[existing_v_idx] = old_v.model_copy(update=updates)
+            continue
+
+        import re
+
+        slug_src = setup_id.removeprefix(tag) if tag and setup_id.startswith(tag) else tier
+        model_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", slug_src).strip("-") or setup_id
+        if (fam_id, model_slug.lower()) in variant_pairs:
+            model_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", setup_id).strip("-")
+        if (fam_id, model_slug.lower()) in variant_pairs:
+            continue
+        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "-", setup_id).strip("-")
+        if not safe_id or safe_id.lower() in variant_by_id:
+            continue
+        label_extra = f" · {note}" if note else f" ({entry['by']})"
+        new_v = StrataVariant(
+            id=safe_id,
+            setup_id=setup_id,
+            family=fam_id,
+            model=model_slug,
+            label=f"{tier or setup_id}{label_extra}"[:500],
+            download_gb=dl_gb,
+            experts_gb=None,
+            ram_gb=ram_gb,
+            default_context=131072,
+            engine="maya",
+            format="gguf",
+            upstream_present=True,
+            origin="official",
+            available=True,
+        )
+        variant_by_setup[setup_id.lower()] = len(variants)
+        variant_by_id[safe_id.lower()] = len(variants)
+        variant_pairs.add((fam_id, model_slug.lower()))
+        variants.append(new_v)
     return catalog.model_copy(update={"families": families, "variants": variants})
 
 
 async def load_official_catalog() -> StrataSourceResult:
-    payload, server = await _run_python_json(_MCP_CATALOG)
-    result = parse_model_table(
-        payload,
-        previous=current_catalog(),
-        revision=source_revision(server),
-    )
+    from app.ai.providers import maya_lifecycle
+
+    warnings: list[str] = []
+    strata_err: Exception | None = None
+    strata_payload: dict | None = None
+    strata_server: dict | None = None
+    try:
+        strata_payload, strata_server = await _run_python_json(_MCP_CATALOG)
+    except Exception as exc:  # noqa: BLE001
+        strata_err = exc
+        warnings.append(f"Strata недоступна при чтении каталога: {str(exc)[:200]}")
+
+    maya_server: dict | None = None
+    try:
+        maya_server = await maya_lifecycle.server_version()
+    except Exception:  # noqa: BLE001
+        maya_server = None
     maya_payload = await _run_maya_python_json(_MAYA_CATALOG_CODE)
-    if maya_payload:
-        result = StrataSourceResult(
-            catalog=merge_maya_discovery(result.catalog, maya_payload),
-            warnings=result.warnings,
+
+    if strata_payload is None and maya_payload is None:
+        if isinstance(strata_err, StrataCatalogSourceError):
+            raise strata_err
+        raise StrataCatalogSourceError(
+            str(strata_err)
+            if strata_err
+            else "Не найдены установленные образы Strata или Project Maya"
         )
-    return result
+
+    revision = source_revision(strata_server, maya_server=maya_server)
+    if strata_payload is not None:
+        result = parse_model_table(
+            strata_payload,
+            previous=current_catalog(),
+            revision=revision,
+        )
+        warnings.extend(result.warnings)
+        catalog = result.catalog
+    else:
+        catalog = current_catalog().model_copy(
+            update={
+                "source": "official_mcp",
+                "source_revision": revision,
+                "fetched_at": datetime.now(UTC),
+            }
+        )
+
+    if maya_payload:
+        catalog = merge_maya_discovery(catalog, maya_payload, previous=current_catalog())
+    return StrataSourceResult(catalog=catalog, warnings=warnings)
 
 
 async def refresh_catalog_best_effort() -> None:

@@ -1,9 +1,11 @@
 """Pydantic schemas for manufacturing technology skills."""
 
+import json
 import uuid
 from datetime import datetime
+from typing import Any
 
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 
 class ManufacturingResourceCreate(BaseModel):
@@ -88,6 +90,25 @@ class OperationCreate(BaseModel):
     metadata_: dict | None = Field(
         None, validation_alias=AliasChoices("metadata_", "metadata"), serialization_alias="metadata"
     )
+
+    @field_validator("cutting_parameters", mode="before")
+    @classmethod
+    def _coerce_cutting_parameters(cls, value: Any) -> dict | None:
+        if value is None or isinstance(value, dict):
+            return value
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            if text.startswith("{"):
+                try:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except json.JSONDecodeError:
+                    pass
+            return {"summary": text}
+        return value
 
 
 class OperationOut(OperationCreate):

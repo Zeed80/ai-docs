@@ -3,6 +3,7 @@
 import { getApiBaseUrl } from "@/lib/api-base";
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch, mutFetch } from "@/lib/auth";
+import { ProceduresRecipesTabs } from "@/components/settings/ProceduresRecipesTabs";
 
 const API = getApiBaseUrl();
 
@@ -109,9 +110,10 @@ export default function ProceduresSettingsPage() {
   const waiting = rows.filter((r) => r.status === "proposed").length;
 
   return (
-    <div className="space-y-4">
+    <div className="max-w-4xl space-y-4">
+      <ProceduresRecipesTabs active="procedures" />
       <div>
-        <h1 className="text-xl font-semibold text-slate-100">Процедуры агента</h1>
+        <h2 className="text-xl font-semibold text-slate-100">Процедуры агента</h2>
         <p className="mt-1 text-sm text-slate-400">
           Порядок работы, который агент читает перед задачей по теме. Встроенные процедуры
           меняются вместе с программой; здесь — те, что агент предложил сам (после вашего

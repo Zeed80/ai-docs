@@ -1,16 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import {
-  isNative,
-  registerForPush,
-  getServerConfig,
-  clearServerConfig,
-  checkForUpdate,
-  installUpdate,
-  getAppVersion,
-} from "@/lib/native-bridge";
-import AppLockSettings from "@/components/mobile/AppLockSettings";
+import Link from "next/link";
+import { isNative, registerForPush } from "@/lib/native-bridge";
 import { getApiBaseUrl } from "@/lib/api-base";
 import { apiFetch, mutFetch } from "@/lib/auth";
 
@@ -59,12 +51,6 @@ export default function NotificationsSettingsPage() {
   const [native, setNative] = useState(false);
   const [devices, setDevices] = useState<DeviceOut[]>([]);
   const [registering, setRegistering] = useState(false);
-  const [serverUrl, setServerUrl] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState<string | null>(null);
-  const [updateState, setUpdateState] = useState<
-    "idle" | "checking" | "latest" | "available" | "installing"
-  >("idle");
-  const [updateVersion, setUpdateVersion] = useState<string | null>(null);
 
   // Когда уведомлять — отдельно от того, о чём. Часы местные: сервер может
   // стоять в другом поясе, и «не беспокоить с 22 до 8» означало чужую ночь.
@@ -164,43 +150,7 @@ export default function NotificationsSettingsPage() {
       .catch(() => {});
     setNative(isNative());
     void loadDevices();
-    void getServerConfig().then(setServerUrl);
-    void getAppVersion().then((v) => v?.version && setAppVersion(v.version));
   }, []);
-
-  async function checkUpdates() {
-    setUpdateState("checking");
-    try {
-      const u = await checkForUpdate();
-      if (u.available) {
-        setUpdateVersion(u.versionName ?? null);
-        setUpdateState("available");
-      } else {
-        setUpdateState("latest");
-      }
-    } catch {
-      setUpdateState("idle");
-    }
-  }
-
-  async function applyUpdate() {
-    setUpdateState("installing");
-    try {
-      await installUpdate();
-    } finally {
-      setUpdateState("available");
-    }
-  }
-
-  async function changeServer() {
-    if (
-      !confirm(
-        "Сменить сервер? Приложение сбросит текущую сессию, push-настройки и вернётся к экрану ввода нового адреса.",
-      )
-    )
-      return;
-    await clearServerConfig();
-  }
 
   async function enablePush() {
     setRegistering(true);
@@ -411,93 +361,34 @@ export default function NotificationsSettingsPage() {
         )}
       </div>
 
-      {/* ── Mobile app ──────────────────────────────────────────────────── */}
-      <h2 className="text-base font-semibold mt-10 mb-1">
-        Мобильное приложение
-      </h2>
-      <p className="text-sm text-muted-foreground mb-4">
-        Установите приложение «AI-DOCS» на Android, чтобы получать
-        push-уведомления, снимать документы камерой и принимать файлы из других
-        приложений.
-      </p>
-
-      <div className="border border-border rounded-lg p-4 space-y-4">
-        <a
-          href="/get-app"
-          className="inline-flex items-center gap-2 text-sm font-medium text-primary hover:underline"
-        >
-          Открыть страницу установки (QR-код) →
-        </a>
-
+      {/* ── Mobile push registration & link ──────────────────────────────── */}
+      <div className="mt-8 rounded-lg border border-border p-4 space-y-3">
         {native && (
-          <>
-            <div className="flex items-center justify-between border-t border-border pt-4">
-              <div className="min-w-0">
-                <div className="text-sm font-medium">Сервер</div>
-                <div className="truncate text-xs text-muted-foreground">
-                  {serverUrl ?? "не задан"}
-                </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-sm font-medium">Push на этом устройстве</div>
+              <div className="text-xs text-muted-foreground">
+                Зарегистрировано устройств: {devices.length}
               </div>
-              <button
-                onClick={changeServer}
-                className="shrink-0 rounded-md border border-border px-3 py-1.5 text-sm font-medium hover:bg-muted/40"
-              >
-                Сменить
-              </button>
             </div>
-
-            <div className="flex items-center justify-between border-t border-border pt-4">
-              <div>
-                <div className="text-sm font-medium">
-                  Push на этом устройстве
-                </div>
-                <div className="text-xs text-muted-foreground">
-                  Зарегистрировано устройств: {devices.length}
-                </div>
-              </div>
-              <button
-                onClick={enablePush}
-                disabled={registering}
-                className="px-3 py-1.5 text-sm font-medium bg-primary text-primary-foreground rounded-md hover:bg-primary/90 disabled:opacity-60"
-              >
-                {registering ? "Включаю…" : "Включить push"}
-              </button>
-            </div>
-
-            <AppLockSettings />
-
-            <div className="flex items-center justify-between border-t border-border pt-4">
-              <div className="min-w-0">
-                <div className="text-sm font-medium">Обновления</div>
-                <div className="truncate text-xs text-muted-foreground">
-                  {appVersion
-                    ? `Текущая версия: ${appVersion}`
-                    : "Версия неизвестна"}
-                  {updateState === "latest" && " · установлена последняя"}
-                  {updateState === "available" &&
-                    ` · доступна ${updateVersion ?? "новая"}`}
-                </div>
-              </div>
-              {updateState === "available" || updateState === "installing" ? (
-                <button
-                  onClick={applyUpdate}
-                  disabled={updateState === "installing"}
-                  className="shrink-0 rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground disabled:opacity-60"
-                >
-                  {updateState === "installing" ? "Загрузка…" : "Обновить"}
-                </button>
-              ) : (
-                <button
-                  onClick={checkUpdates}
-                  disabled={updateState === "checking"}
-                  className="shrink-0 rounded-md border border-border px-3 py-1.5 text-sm font-medium hover:bg-muted/40 disabled:opacity-60"
-                >
-                  {updateState === "checking" ? "Проверяю…" : "Проверить"}
-                </button>
-              )}
-            </div>
-          </>
+            <button
+              onClick={enablePush}
+              disabled={registering}
+              className="px-3 py-1.5 text-sm font-medium bg-primary text-primary-foreground rounded-md hover:bg-primary/90 disabled:opacity-60"
+            >
+              {registering ? "Включаю…" : "Включить push"}
+            </button>
+          </div>
         )}
+        <p className="text-xs text-muted-foreground">
+          Установка Android-приложения (QR-код), смена сервера и обновления →{" "}
+          <Link
+            href="/settings/interface"
+            className="text-primary hover:underline font-medium"
+          >
+            Интерфейс и приложение
+          </Link>
+        </p>
       </div>
     </div>
   );

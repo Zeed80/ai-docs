@@ -61,7 +61,7 @@ test("a password is stored without coming back and revoked after a confirmation"
   await expect(page.getByText("Паролей пока нет.")).toBeVisible();
 
   await page.getByLabel("Название").fill("Кабинет поставщика");
-  await page.getByLabel("Сайт").fill("https://portal.example.ru");
+  await page.getByLabel("Сайт", { exact: true }).fill("https://portal.example.ru");
   await page.getByLabel("Пароль", { exact: true }).fill("s3cret");
   await page.getByRole("button", { name: "Сохранить", exact: true }).click();
   await expect(page.getByText("Кабинет поставщика")).toBeVisible();

@@ -83,6 +83,20 @@ def _thinking_params(request: AIRequest, provider_kind: str) -> dict[str, Any]:
     return thinking_request_params(provider_kind, request.thinking, request.thinking_level)
 
 
+def _loop_params(request: AIRequest, provider_kind: str, base_url: str) -> dict[str, Any]:
+    """Strata 2-pass Loop request param (``loop_passes``) when supported and safe."""
+    if provider_kind != "strata" or request.loop is None:
+        return {}
+    from app.ai import gpu_runtime
+    from app.ai.providers import strata_manager
+
+    if gpu_runtime.is_embedded_strata(base_url):
+        if not strata_manager.loop_configured():
+            return {}
+        return {"loop_passes": 2 if request.loop else 1}
+    return {"loop_passes": 2} if request.loop else {}
+
+
 from app.ai.output_format import (
     FormatMechanism,
     contract_of,
@@ -260,6 +274,7 @@ class OpenAICompatibleProvider(AIProvider):
                 request, default_temperature=0.2, provider_kind=self.config.kind.value
             ),
             **_thinking_params(request, self.config.kind.value),
+            **_loop_params(request, self.config.kind.value, self.config.base_url),
             **_response_format(request),
         }
         if request.tools:
@@ -383,6 +398,7 @@ class OpenAICompatibleProvider(AIProvider):
                 request, default_temperature=0.0, provider_kind=self.config.kind.value
             ),
             **_thinking_params(request, self.config.kind.value),
+            **_loop_params(request, self.config.kind.value, self.config.base_url),
             **_response_format(request),
         }
         from app.domain.work_budget_usage import (

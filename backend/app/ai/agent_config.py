@@ -73,6 +73,8 @@ class BuiltinAgentConfig(BaseModel):
     # on it.
     main_model: str | None = None
     main_model_slots: list[str] | None = None
+    # Per-slot Strata 2-pass Loop overrides for agent slots (agent_orchestrator, agent_worker, etc.)
+    slot_loop_overrides: dict[str, bool] = Field(default_factory=dict)
     # LLM provider: ollama, vllm, lmstudio, openai-compatible or supported cloud provider.
     provider: str = "ollama"
     # Ordered fallback chain tried when primary provider fails
@@ -180,6 +182,7 @@ class BuiltinAgentConfigUpdate(BaseModel):
     cloud_allowed_slots: list[str] | None = None
     main_model: str | None = None
     main_model_slots: list[str] | None = None
+    slot_loop_overrides: dict[str, bool] | None = None
     provider: str | None = None
     fallback_providers: list[str] | None = None
     prompt_cache_enabled: bool | None = None

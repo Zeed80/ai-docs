@@ -236,7 +236,7 @@ async def _notify_exploratory_progress(db: AsyncSession, order: WorkOrder, targe
         body=body,
         entity_type="work_order",
         entity_id=order.id,
-        action_url=f"/work-orders/{order.id}",
+        action_url=f"/work-orders?id={order.id}",
         source_task="workorder.progress",
     )
 

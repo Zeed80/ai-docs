@@ -31,7 +31,11 @@ interface Notification {
 // endpoint doesn't even return today would add API surface for no benefit.
 type FeedbackAction = "accepted" | "dismissed" | "snoozed";
 
-export function NotificationBell() {
+export function NotificationBell({
+  placement = "up",
+}: {
+  placement?: "up" | "down";
+} = {}) {
   const router = useRouter();
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
@@ -190,10 +194,15 @@ export function NotificationBell() {
       <button
         onClick={toggle}
         title="Уведомления"
-        className="relative p-1 rounded hover:bg-slate-700 text-slate-400 hover:text-slate-200 transition-colors"
+        aria-label="Уведомления"
+        className={
+          placement === "down"
+            ? "relative flex h-10 w-10 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
+            : "relative p-1 rounded hover:bg-slate-700 text-slate-400 hover:text-slate-200 transition-colors"
+        }
       >
         <svg
-          className="w-4 h-4"
+          className={placement === "down" ? "w-5 h-5" : "w-4 h-4"}
           fill="none"
           stroke="currentColor"
           viewBox="0 0 24 24"
@@ -206,14 +215,20 @@ export function NotificationBell() {
           />
         </svg>
         {count > 0 && (
-          <span className="absolute -top-0.5 -right-0.5 text-[9px] font-bold bg-red-500 text-white rounded-full w-3.5 h-3.5 flex items-center justify-center leading-none">
+          <span className="absolute top-1 right-1 text-[9px] font-bold bg-red-500 text-white rounded-full min-w-[14px] h-3.5 px-0.5 flex items-center justify-center leading-none">
             {count > 9 ? "9+" : count}
           </span>
         )}
       </button>
 
       {open && (
-        <div className="absolute bottom-full right-0 mb-2 w-80 bg-popover border border-border rounded-lg shadow-xl z-50 flex flex-col max-h-[70vh]">
+        <div
+          className={
+            placement === "down"
+              ? "fixed inset-x-2 top-[calc(3.25rem+env(safe-area-inset-top))] sm:absolute sm:inset-x-auto sm:top-full sm:right-0 sm:mt-2 sm:w-80 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl z-50 flex flex-col max-h-[75dvh]"
+              : "absolute bottom-full right-0 mb-2 w-80 bg-popover border border-border rounded-lg shadow-xl z-50 flex flex-col max-h-[70vh]"
+          }
+        >
           <div className="flex items-center justify-between px-3 py-2 border-b border-border">
             <span className="text-xs font-semibold">Уведомления</span>
             {count > 0 && (

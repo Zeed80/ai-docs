@@ -4,7 +4,7 @@ import { getApiBaseUrl } from "@/lib/api-base";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { mutFetch } from "@/lib/auth";
+import { apiFetch, mutFetch } from "@/lib/auth";
 
 const API = getApiBaseUrl();
 
@@ -106,9 +106,7 @@ export default function SuppliersPage() {
         const data = await resp.json();
         setSuppliers(data.results ?? []);
       } else {
-        const resp = await fetch(`${API}/api/suppliers?role=supplier`, {
-          credentials: "include",
-        });
+        const resp = await apiFetch(`${API}/api/suppliers?role=supplier`);
         const data = await resp.json();
         setSuppliers(data.items ?? data ?? []);
       }

@@ -53,6 +53,7 @@ export default function ReviewPage() {
   const [ntdFindings, setNtdFindings] = useState<NTDFinding[]>([]);
   const [toast, setToast] = useState<string | null>(null);
   const [showHelp, setShowHelp] = useState(false);
+  const [mobilePane, setMobilePane] = useState<"pdf" | "fields">("fields");
   const [heatmapEnabled, setHeatmapEnabled] = useState(true);
   const [streak, setStreak] = useState<ReviewQueue>(getQueue());
   const [priceCheck, setPriceCheck] = useState<{
@@ -536,17 +537,17 @@ export default function ReviewPage() {
         : null;
 
   return (
-    <div className="flex flex-col h-screen bg-slate-950 text-slate-100">
+    <div className="flex flex-col h-full min-h-[calc(100dvh-7.5rem)] lg:h-screen bg-slate-950 text-slate-100">
       {/* Top bar */}
-      <div className="flex items-center justify-between px-4 py-2 border-b border-slate-800 bg-slate-900">
-        <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2 border-b border-slate-800 bg-slate-900">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
           <button
             onClick={() => router.push(`/documents/${documentId}`)}
-            className="text-sm text-slate-400 hover:text-slate-200"
+            className="shrink-0 text-sm text-slate-400 hover:text-slate-200"
           >
             &larr; Назад
           </button>
-          <h1 className="text-sm font-semibold truncate max-w-md text-slate-100">
+          <h1 className="text-sm font-semibold truncate max-w-[160px] sm:max-w-md text-slate-100">
             {doc.file_name}
           </h1>
           <span
@@ -700,7 +701,10 @@ export default function ReviewPage() {
                   {low.map((f, i) => (
                     <button
                       key={f.field}
-                      onClick={() => setActiveField(f.field)}
+                      onClick={() => {
+                        setActiveField(f.field);
+                        setMobilePane("fields");
+                      }}
                       className="underline decoration-dotted hover:text-amber-100"
                       title="Перейти к полю"
                     >
@@ -730,10 +734,40 @@ export default function ReviewPage() {
         );
       })()}
 
+      {/* Mobile pane switcher */}
+      <div className="grid grid-cols-2 gap-1 border-b border-slate-800 bg-slate-900 p-2 lg:hidden">
+        <button
+          type="button"
+          onClick={() => setMobilePane("pdf")}
+          className={`min-h-10 rounded-lg text-xs font-medium transition-colors ${
+            mobilePane === "pdf"
+              ? "bg-sky-600 text-white"
+              : "bg-slate-800 text-slate-300"
+          }`}
+        >
+          Скан / PDF
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePane("fields")}
+          className={`min-h-10 rounded-lg text-xs font-medium transition-colors ${
+            mobilePane === "fields"
+              ? "bg-sky-600 text-white"
+              : "bg-slate-800 text-slate-300"
+          }`}
+        >
+          Поля и решение
+        </button>
+      </div>
+
       {/* Split view */}
-      <div className="flex-1 flex overflow-hidden">
+      <div className="flex-1 flex flex-col lg:flex-row overflow-hidden min-h-0">
         {/* Left: PDF */}
-        <div className="flex-1 p-3">
+        <div
+          className={`${
+            mobilePane === "pdf" ? "flex flex-col" : "hidden lg:flex lg:flex-col"
+          } flex-1 p-2 sm:p-3 min-h-[420px] min-w-0`}
+        >
           <PdfViewer
             documentId={documentId}
             mimeType={doc.mime_type}
@@ -744,7 +778,11 @@ export default function ReviewPage() {
         </div>
 
         {/* Right: Fields + Actions */}
-        <div className="w-96 border-l border-slate-800 flex flex-col p-3 gap-3 overflow-auto bg-slate-950">
+        <div
+          className={`${
+            mobilePane === "fields" ? "flex" : "hidden lg:flex"
+          } w-full lg:w-96 lg:border-l border-slate-800 flex-col p-3 gap-3 overflow-auto bg-slate-950`}
+        >
           <ReviewActions
             status={doc.status}
             onApprove={handleApprove}

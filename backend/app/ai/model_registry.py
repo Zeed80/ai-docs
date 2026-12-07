@@ -83,6 +83,8 @@ def set_capability_override(
     supports_structured_output: bool | None = None,
     supports_tool_calling: bool | None = None,
     supports_multi_image: bool | None = None,
+    loop_supported: bool | None = None,
+    loop_enabled: bool | None = None,
     checked_at: str | None = None,
 ) -> None:
     """Записать результат пробы. ``None`` — «не определяли», а не «не умеет».
@@ -103,6 +105,10 @@ def set_capability_override(
             current["supports_tool_calling"] = bool(supports_tool_calling)
         if supports_multi_image is not None:
             current["supports_multi_image"] = bool(supports_multi_image)
+        if loop_supported is not None:
+            current["loop_supported"] = bool(loop_supported)
+        if loop_enabled is not None:
+            current["loop_enabled"] = bool(loop_enabled)
         if checked_at is not None:
             current["checked_at"] = checked_at
         overrides[model_key] = current
@@ -318,10 +324,12 @@ class ModelRegistry:
             if key not in models:
                 continue
             update: dict[str, Any] = {}
+            probe_touched = False
             declared = override.get("modalities")
             if isinstance(declared, list) and declared:
                 known = {item.value for item in Modality}
                 update["modalities"] = {Modality(m) for m in declared if m in known}
+                probe_touched = True
             for field in (
                 "supports_structured_output",
                 "supports_tool_calling",
@@ -329,12 +337,17 @@ class ModelRegistry:
             ):
                 if isinstance(override.get(field), bool):
                     update[field] = override[field]
+                    probe_touched = True
+            for field in ("loop_supported", "loop_enabled"):
+                if isinstance(override.get(field), bool):
+                    update[field] = override[field]
             if update:
-                checked = override.get("checked_at")
-                update["capability_source"] = "verified"
-                update["capabilities_unknown"] = False
-                if checked:
-                    update["notes"] = f"Возможности проверены пробным запросом {checked}."
+                if probe_touched:
+                    checked = override.get("checked_at")
+                    update["capability_source"] = "verified"
+                    update["capabilities_unknown"] = False
+                    if isinstance(checked, str) and checked:
+                        update["notes"] = f"Возможности проверены пробным запросом {checked}."
                 models[key] = models[key].model_copy(update=update)
         # Apply per-model node pins from the UI.
         for key, inst in _load_preferred_instances().items():

@@ -1,23 +1,16 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { getApiBaseUrl, getWebSocketBaseUrl } from "@/lib/api-base";
 import { apiFetch } from "@/lib/auth";
 import { tz } from "@/lib/user-time";
 
 const API = getApiBaseUrl();
 
-/**
- * Ф7.1 — one feed of things waiting for a person.
- *
- * Mail used to live on a separate screen the mobile app did not even link to,
- * so checking "нужно ли от меня что-то" meant visiting two places. The merge
- * happens server-side (/api/inbox): only the server can order three sources by
- * time and apply personal-mailbox visibility while doing it.
- */
 interface FeedItem {
   id: string;
-  kind: "email" | "document" | "anomaly";
+  kind: "approval" | "work_order" | "handover" | "email" | "document" | "anomaly";
   title: string;
   subtitle: string | null;
   at: string | null;
@@ -27,14 +20,22 @@ interface FeedItem {
   badge: string | null;
 }
 
+const ALL_KINDS = "approval,work_order,handover,email,document,anomaly";
+
 const KIND_FILTERS = [
   { key: "all", label: "Всё" },
+  { key: "approval", label: "Решения" },
+  { key: "work_order", label: "Поручения" },
+  { key: "handover", label: "Передачи" },
   { key: "email", label: "Письма" },
   { key: "document", label: "Документы" },
   { key: "anomaly", label: "Аномалии" },
 ] as const;
 
 const KIND_ICON: Record<FeedItem["kind"], string> = {
+  approval: "✓",
+  work_order: "⚡",
+  handover: "↪",
   email: "✉",
   document: "📄",
   anomaly: "⚠",
@@ -48,7 +49,11 @@ function relTime(iso: string | null): string {
   if (minutes < 60) return `${minutes} мин`;
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours} ч`;
-  return new Date(iso).toLocaleDateString("ru-RU", { timeZone: tz(), day: "numeric", month: "short" });
+  return new Date(iso).toLocaleDateString("ru-RU", {
+    timeZone: tz(),
+    day: "numeric",
+    month: "short",
+  });
 }
 
 export default function InboxPage() {
@@ -59,7 +64,7 @@ export default function InboxPage() {
   const [loading, setLoading] = useState(true);
 
   const load = useCallback(() => {
-    const kinds = kind === "all" ? "email,document,anomaly" : kind;
+    const kinds = kind === "all" ? ALL_KINDS : kind;
     setLoading(true);
     apiFetch(`${API}/api/inbox?kinds=${kinds}&limit=80`)
       .then((r) => (r.ok ? r.json() : { items: [], counts: {} }))
@@ -73,7 +78,6 @@ export default function InboxPage() {
 
   useEffect(load, [load]);
 
-  // Keyboard navigation stays what it was on the desktop: j/k/Enter.
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (
@@ -92,8 +96,6 @@ export default function InboxPage() {
     return () => window.removeEventListener("keydown", onKey);
   }, [items, selectedIndex]);
 
-  // Live updates, coalesced: a busy shared mailbox otherwise reloads the feed
-  // on every single event.
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     const ws = new WebSocket(`${getWebSocketBaseUrl()}/api/notifications/ws`);
@@ -106,41 +108,56 @@ export default function InboxPage() {
   }, [load]);
 
   return (
-    <div className="p-4 md:p-6">
-      <div className="mb-4 flex flex-wrap items-center gap-2">
-        <h1 className="mr-2 text-xl font-bold md:text-2xl">Входящие</h1>
+    <div className="p-3 sm:p-4 md:p-6">
+      <div className="mb-3 flex items-center justify-between gap-2">
+        <h1 className="text-xl font-bold md:text-2xl">Входящие</h1>
+        <button
+          type="button"
+          onClick={load}
+          disabled={loading}
+          aria-label="Обновить ленту"
+          className="flex min-h-10 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+        >
+          <span className={loading ? "animate-spin" : ""}>↻</span>
+          <span className="hidden sm:inline">Обновить</span>
+        </button>
+      </div>
+
+      <div className="mb-4 flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
         {KIND_FILTERS.map((f) => {
-          const n = f.key === "all"
-            ? Object.values(counts).reduce((a, b) => a + b, 0)
-            : counts[f.key] ?? 0;
+          const n =
+            f.key === "all"
+              ? Object.values(counts).reduce((a, b) => a + b, 0)
+              : counts[f.key] ?? 0;
           return (
             <button
               key={f.key}
+              type="button"
               onClick={() => setKind(f.key)}
-              className={`rounded-md px-3 py-1.5 text-sm transition-colors ${
+              className={`min-h-9 shrink-0 rounded-lg px-3 py-1.5 text-xs sm:text-sm font-medium transition-colors ${
                 kind === f.key
-                  ? "bg-blue-500 text-white"
-                  : "border border-slate-600 bg-slate-700 text-slate-300 hover:bg-slate-600"
+                  ? "bg-sky-600 text-white"
+                  : "border border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700"
               }`}
             >
               {f.label}
-              {n > 0 && <span className="ml-1.5 opacity-70">{n}</span>}
+              {n > 0 && <span className="ml-1.5 opacity-80">{n}</span>}
             </button>
           );
         })}
       </div>
 
       {loading && items.length === 0 ? (
-        <p className="py-10 text-center text-sm text-slate-400">…</p>
+        <p className="py-10 text-center text-sm text-slate-400">Загрузка…</p>
       ) : items.length === 0 ? (
         <p className="py-10 text-center text-sm text-slate-400">
           Ничего не ждёт вашего внимания.
         </p>
       ) : (
-        <ul className="divide-y divide-slate-800 overflow-hidden rounded-lg border border-slate-700">
+        <ul className="divide-y divide-slate-800 overflow-hidden rounded-xl border border-slate-700 bg-slate-900/40">
           {items.map((item, i) => (
             <li key={`${item.kind}:${item.id}`}>
-              <a
+              <Link
                 href={item.url}
                 onMouseEnter={() => setSelectedIndex(i)}
                 className={`flex items-start gap-3 px-3 py-3 transition-colors md:px-4 ${
@@ -148,13 +165,17 @@ export default function InboxPage() {
                 }`}
               >
                 <span
-                  className={`mt-0.5 text-base ${
+                  className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-sm ${
                     item.kind === "anomaly" && item.severity === "critical"
-                      ? "text-red-400"
-                      : "text-slate-400"
+                      ? "bg-red-950/60 text-red-400"
+                      : item.kind === "approval"
+                        ? "bg-emerald-950/60 text-emerald-400"
+                        : item.kind === "work_order"
+                          ? "bg-amber-950/60 text-amber-400"
+                          : "bg-slate-800 text-slate-300"
                   }`}
                 >
-                  {KIND_ICON[item.kind]}
+                  {KIND_ICON[item.kind] ?? "•"}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span
@@ -170,7 +191,7 @@ export default function InboxPage() {
                     </span>
                   )}
                   {item.badge && (
-                    <span className="mt-1 inline-block rounded bg-slate-700 px-1.5 py-0.5 text-[10px] text-slate-300">
+                    <span className="mt-1 inline-block rounded bg-slate-800 border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-300">
                       {item.badge}
                     </span>
                   )}
@@ -178,7 +199,7 @@ export default function InboxPage() {
                 <span className="shrink-0 text-[11px] text-slate-400">
                   {relTime(item.at)}
                 </span>
-              </a>
+              </Link>
             </li>
           ))}
         </ul>

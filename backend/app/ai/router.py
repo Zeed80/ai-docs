@@ -528,6 +528,15 @@ class AIRouter:
                     eff_level = model_levels[0]  # clamp: defensive against stale overrides
             if request.thinking_level != eff_level:
                 request = request.model_copy(update={"thinking_level": eff_level})
+            eff_loop: bool | None = None
+            if model.loop_supported:
+                eff_loop = request.loop
+                if eff_loop is None:
+                    eff_loop = routing.loop
+                if eff_loop is None:
+                    eff_loop = bool(model.loop_enabled)
+            if request.loop is not eff_loop:
+                request = request.model_copy(update={"loop": eff_loop})
             logical_call_no = None
             if budget_context is not None:
                 # This check deliberately precedes server startup/client creation.

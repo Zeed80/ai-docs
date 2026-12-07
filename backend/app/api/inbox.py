@@ -29,7 +29,7 @@ logger = structlog.get_logger()
 
 class InboxItem(BaseModel):
     id: str
-    kind: str  # "approval" | "email" | "document" | "anomaly"
+    kind: str  # "approval" | "work_order" | "handover" | "email" | "document" | "anomaly"
     title: str
     subtitle: str | None = None
     at: datetime | None = None
@@ -59,7 +59,7 @@ class InboxFeed(BaseModel):
 
 @router.get("", response_model=InboxFeed)
 async def inbox_feed(
-    kinds: str = Query("approval,email,document,anomaly"),
+    kinds: str = Query("approval,work_order,handover,email,document,anomaly"),
     limit: int = Query(60, le=200),
     user: UserInfo = Depends(get_effective_user),
     db: AsyncSession = Depends(get_db),
@@ -71,12 +71,21 @@ async def inbox_feed(
         Document,
         DocumentStatus,
         EmailThread,
+        Handover,
+        WorkOrder,
     )
     from app.domain.email_access import mailbox_filter
 
     wanted = {k.strip() for k in kinds.split(",") if k.strip()}
     items: list[InboxItem] = []
-    counts = {"approval": 0, "email": 0, "document": 0, "anomaly": 0}
+    counts = {
+        "approval": 0,
+        "work_order": 0,
+        "handover": 0,
+        "email": 0,
+        "document": 0,
+        "anomaly": 0,
+    }
 
     if "approval" in wanted:
         # Самое срочное из всего, что ждёт человека, жило на отдельной
@@ -118,6 +127,76 @@ async def inbox_feed(
                     unread=True,
                     severity="critical" if ctx.get("irreversible") else None,
                     badge="ждёт решения",
+                )
+            )
+
+    if "work_order" in wanted:
+        wo_rows = (
+            (
+                await db.execute(
+                    select(WorkOrder)
+                    .where(
+                        WorkOrder.owner_key == user.sub,
+                        WorkOrder.status.in_(("blocked", "waiting_approval", "waiting_input")),
+                    )
+                    .order_by(WorkOrder.updated_at.desc())
+                    .limit(limit)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        counts["work_order"] = len(wo_rows)
+        wo_badge = {
+            "waiting_approval": "ждёт решения",
+            "waiting_input": "нужны данные",
+            "blocked": "остановлено",
+        }
+        for wo in wo_rows:
+            blocker_msg = None
+            if isinstance(wo.blocker, dict):
+                blocker_msg = str(wo.blocker.get("message") or wo.blocker.get("code") or "") or None
+            items.append(
+                InboxItem(
+                    id=str(wo.id),
+                    kind="work_order",
+                    title=(wo.objective or "Поручение")[:140],
+                    subtitle=blocker_msg,
+                    at=wo.updated_at or wo.created_at,
+                    url=f"/work-orders?id={wo.id}",
+                    unread=True,
+                    badge=wo_badge.get(wo.status, "поручение"),
+                )
+            )
+
+    if "handover" in wanted:
+        handovers = (
+            (
+                await db.execute(
+                    select(Handover)
+                    .where(
+                        Handover.to_user == user.sub,
+                        Handover.status == "pending",
+                    )
+                    .order_by(Handover.created_at.desc())
+                    .limit(limit)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        counts["handover"] = len(handovers)
+        for ho in handovers:
+            items.append(
+                InboxItem(
+                    id=str(ho.id),
+                    kind="handover",
+                    title=ho.comment or f"Передача ({ho.entity_type})",
+                    subtitle=f"От: {ho.from_user}" if getattr(ho, "from_user", None) else None,
+                    at=ho.created_at,
+                    url="/handovers",
+                    unread=True,
+                    badge="передача",
                 )
             )
 
@@ -223,7 +302,7 @@ async def inbox_feed(
         critical = item.kind == "anomaly" and (item.severity or "") == "critical"
         # Решение, которого ждёт агент, блокирует его работу — оно идёт выше
         # непрочитанного письма и рядом с критической аномалией.
-        waiting = item.kind == "approval"
+        waiting = item.kind in ("approval", "work_order")
         rank = 0 if critical else (1 if waiting else 2)
         return (rank, -(item.at.timestamp() if item.at else 0))
 

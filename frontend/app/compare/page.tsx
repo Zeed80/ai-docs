@@ -3,7 +3,7 @@
 import { getApiBaseUrl } from "@/lib/api-base";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { mutFetch } from "@/lib/auth";
+import { apiFetch, mutFetch } from "@/lib/auth";
 import { tz } from "@/lib/user-time";
 import { httpDetail, notifyError } from "@/components/ui/primitives/Toast";
 
@@ -76,7 +76,7 @@ export default function ComparePage() {
   async function loadSessions() {
     setLoading(true);
     try {
-      const res = await fetch(`${API}/api/compare`);
+      const res = await apiFetch(`${API}/api/compare`);
       if (res.ok) setSessions(await res.json());
     } finally {
       setLoading(false);
@@ -84,7 +84,7 @@ export default function ComparePage() {
   }
 
   async function loadInvoices() {
-    const res = await fetch(`${API}/api/invoices?limit=100`);
+    const res = await apiFetch(`${API}/api/invoices?limit=100`);
     if (res.ok) {
       const data = await res.json();
       setInvoices(data.items ?? data ?? []);

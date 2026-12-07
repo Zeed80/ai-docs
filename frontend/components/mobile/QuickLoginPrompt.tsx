@@ -56,7 +56,7 @@ export function QuickLoginPrompt() {
   function goToSettings() {
     localStorage.setItem(DISMISS_KEY, "1");
     setShow(false);
-    router.push("/settings/notifications");
+    router.push("/settings/interface");
   }
 
   if (!show) return null;

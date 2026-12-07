@@ -96,6 +96,17 @@ jobs:
           MOBILE_MANIFEST_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -1)
+          APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner | sort -V | tail -1)
+          "$APKSIGNER" sign \
+            --ks "$MOBILE_MANIFEST_KEYSTORE" \
+            --ks-pass "pass:$MOBILE_MANIFEST_KEYSTORE_PASSWORD" \
+            --ks-key-alias "$MOBILE_MANIFEST_KEY_ALIAS" \
+            --key-pass "pass:${MOBILE_MANIFEST_KEY_PASSWORD:-$MOBILE_MANIFEST_KEYSTORE_PASSWORD}" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            "$APK"
+          "$APKSIGNER" verify -v "$APK" | head -n 10
           mkdir -p ../dist/release
           scripts/make-release-manifest.sh "$APK" \
             "${{ steps.ver.outputs.name }}" "${{ steps.ver.outputs.code }}" \

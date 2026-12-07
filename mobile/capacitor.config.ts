@@ -22,6 +22,14 @@ import type { CapacitorConfig } from "@capacitor/cli";
  * builds get working native features; a bare `npx cap build` stays in mode 1.
  */
 const SERVER_URL = process.env.CAP_SERVER_URL?.trim() || undefined;
+const SERVER_HOST = (() => {
+  if (!SERVER_URL) return null;
+  try {
+    return new URL(SERVER_URL).hostname;
+  } catch {
+    return null;
+  }
+})();
 
 const config: CapacitorConfig = {
   appId: "ru.aidocs.app",
@@ -30,7 +38,7 @@ const config: CapacitorConfig = {
   webDir: "public",
   server: {
     androidScheme: "https",
-    allowNavigation: ["*"],
+    allowNavigation: SERVER_HOST ? [SERVER_HOST, "localhost"] : ["*"],
     // When set, the live site loads as the Capacitor server → native bridge is
     // injected → camera/biometrics/push work.
     ...(SERVER_URL ? { url: SERVER_URL } : {}),

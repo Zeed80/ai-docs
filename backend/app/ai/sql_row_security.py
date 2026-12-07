@@ -91,6 +91,15 @@ RULES: dict[str, str] = {
     "manufacturing_norm_estimates": "aiw_rls_process_plan(process_plan_id)",
     "normcontrol_checks": "aiw_rls_process_plan(process_plan_id)",
     "surface_machining_specs": "aiw_rls_process_plan(process_plan_id)",
+    "operation_setups": "aiw_rls_process_plan(process_plan_id)",
+    "operation_transitions": "aiw_rls_process_plan(process_plan_id)",
+    "operation_tooling_links": "aiw_rls_process_plan(process_plan_id)",
+    "operation_bom_allocations": "aiw_rls_process_plan(process_plan_id)",
+    "operation_auxiliary_materials": "aiw_rls_process_plan(process_plan_id)",
+    "operation_sketches": "aiw_rls_process_plan(process_plan_id)",
+    "operation_cnc_programs": "aiw_rls_process_plan(process_plan_id)",
+    "production_route_batches": "aiw_rls_process_plan(process_plan_id)",
+    "production_batch_step_logs": "aiw_rls_process_plan(process_plan_id)",
     "technology_corrections": (
         f"aiw_rls_process_plan(process_plan_id) AND {_DOC}(source_document_id)"
         " AND aiw_rls_entity(entity_type, entity_id)"
@@ -221,6 +230,9 @@ COMPANY_WIDE: dict[str, str] = {
     "agent_tasks": "реестр задач отдела ИИ",
     "purchase_requests": "закупочные заявки — общий процесс",
     "stock_movements": "склад — общий",
+    "tooling_items": "единый справочник инструмента предприятия (склад ЦИЗ + под заказ)",
+    "tool_assemblies": "инструментальные сборки и наладки предприятия",
+    "shop_tariff_rates": "справочник цехов и тарифных ставок ЕТКС",
 }
 
 _FUNCTIONS = f"""

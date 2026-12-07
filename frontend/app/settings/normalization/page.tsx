@@ -7,6 +7,8 @@ import {
   type NormRuleListResponse,
 } from "@/lib/api-client";
 import { getApiBaseUrl } from "@/lib/api-base";
+import { NtdAndUpscaleCards } from "@/components/settings/NtdAndUpscaleCards";
+import { SettingsPageHeader } from "@/components/settings/settings-ui";
 
 const API = getApiBaseUrl();
 
@@ -163,14 +165,21 @@ export default function NormalizationSettingsPage() {
   };
 
   return (
-    <div className="p-6 max-w-4xl mx-auto">
-      <div className="flex items-center justify-between mb-4">
-        <h1 className="text-xl font-bold">Правила нормализации</h1>
+    <div className="max-w-4xl space-y-6">
+      <SettingsPageHeader
+        title="Нормализация и проверка документов"
+        subtitle="Режим нормоконтроля НТД, подготовка чертежей и правила автоматической нормализации."
+      />
+
+      <NtdAndUpscaleCards />
+
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+        <h3 className="text-lg font-semibold">Правила нормализации</h3>
         <div className="flex gap-2">
           <button
             onClick={handleSuggest}
             disabled={suggesting}
-            className="px-3 py-1.5 text-sm border border-slate-200 rounded-md hover:bg-slate-50 disabled:opacity-50"
+            className="px-3 py-1.5 text-sm border border-border rounded-md hover:bg-muted/50 disabled:opacity-50"
           >
             {suggesting ? "Анализ..." : "Предложить правила"}
           </button>

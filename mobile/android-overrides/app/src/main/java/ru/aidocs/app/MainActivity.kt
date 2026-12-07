@@ -20,6 +20,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.webkit.WebViewFeature
@@ -56,10 +57,14 @@ class MainActivity : BridgeActivity() {
         // which calls load() and reads this.config.
         val saved = ServerConfigPlugin.savedUrl(this)
         if (!saved.isNullOrEmpty()) {
+            val savedHost = runCatching { URL(saved).host }.getOrNull()
             val builder = CapConfig.Builder(this)
                 .setServerUrl(saved)
                 .setAndroidScheme("https")
-                .setAllowNavigation(arrayOf("*"))
+                .setAllowNavigation(
+                    if (!savedHost.isNullOrEmpty()) arrayOf(savedHost, "localhost")
+                    else arrayOf("*"),
+                )
             // A pending path (login-QR redeem stashed by the launcher, or a push
             // deep link) becomes the initial route → land signed-in / on target.
             val pending = ServerConfigPlugin.consumePendingPathValue(this)
@@ -75,8 +80,44 @@ class MainActivity : BridgeActivity() {
             WindowManager.LayoutParams.FLAG_SECURE,
         )
 
+        setupBackNavigation()
         requestNotificationPermission()
         handleDeepLink(intent)
+    }
+
+    /**
+     * Handle system back gesture/button cleanly:
+     * 1. Dismiss an active QR scanner overlay without leaving the app.
+     * 2. Navigate back in WebView history when available.
+     * 3. Otherwise defer to the system default (exit/background activity).
+     */
+    private fun setupBackNavigation() {
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    val webView = bridge?.webView
+                    if (webView == null) {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                        isEnabled = true
+                        return
+                    }
+                    val dismissOverlayJs =
+                        "(function(){ var b = document.querySelector('.qr-scan-cancel, .qr-cancel'); if (b) { b.click(); return true; } return false; })();"
+                    webView.evaluateJavascript(dismissOverlayJs) { result ->
+                        if (result == "true") return@evaluateJavascript
+                        if (webView.canGoBack()) {
+                            webView.goBack()
+                        } else {
+                            isEnabled = false
+                            onBackPressedDispatcher.onBackPressed()
+                            isEnabled = true
+                        }
+                    }
+                }
+            },
+        )
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -135,9 +176,16 @@ class MainActivity : BridgeActivity() {
                     webView.evaluateJavascript(blobReaderJs(url), null)
                     return@setDownloadListener
                 }
-                val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                val cleanUrl = url.substringBefore('?')
+                val isApk = cleanUrl.endsWith(".apk", ignoreCase = true) ||
+                    mimeType.equals("application/vnd.android.package-archive", ignoreCase = true)
+                val effectiveMime = if (isApk) "application/vnd.android.package-archive" else mimeType
+                var fileName = URLUtil.guessFileName(url, contentDisposition, effectiveMime)
+                if (isApk && !fileName.endsWith(".apk", ignoreCase = true)) {
+                    fileName = fileName.substringBeforeLast('.') + ".apk"
+                }
                 val req = DownloadManager.Request(Uri.parse(url)).apply {
-                    setMimeType(mimeType)
+                    if (!effectiveMime.isNullOrEmpty()) setMimeType(effectiveMime)
                     if (!userAgent.isNullOrEmpty()) addRequestHeader("User-Agent", userAgent)
                     CookieManager.getInstance().getCookie(url)?.let { addRequestHeader("cookie", it) }
                     setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)

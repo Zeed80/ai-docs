@@ -3,7 +3,7 @@
 import { getApiBaseUrl } from "@/lib/api-base";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
-import { mutFetch } from "@/lib/auth";
+import { apiFetch, mutFetch } from "@/lib/auth";
 import { tz } from "@/lib/user-time";
 
 const API = getApiBaseUrl();
@@ -14,7 +14,8 @@ interface AlignedItem {
     string,
     {
       description: string;
-      qty: number;
+      quantity?: number;
+      qty?: number;
       unit_price: number;
       amount: number;
     } | null
@@ -35,9 +36,10 @@ interface CompareSession {
 
 interface SupplierSummary {
   supplier_id: string;
-  supplier_name: string;
+  name?: string;
+  supplier_name?: string;
   total: number;
-  item_count: number;
+  item_count?: number;
 }
 
 interface CompareSummary {
@@ -93,12 +95,14 @@ export default function CompareSessionPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [sessRes, sumRes] = await Promise.all([
-        mutFetch(`${API}/api/compare/${id}`),
-        mutFetch(`${API}/api/compare/${id}/summary`),
-      ]);
-      if (sessRes.ok) setSession(await sessRes.json());
-      if (sumRes.ok) setSummary(await sumRes.json());
+      const sessRes = await apiFetch(`${API}/api/compare/${id}`);
+      if (!sessRes.ok) return;
+      const sessData: CompareSession = await sessRes.json();
+      setSession(sessData);
+      if (sessData.status !== "draft" && sessData.status !== "pending") {
+        const sumRes = await apiFetch(`${API}/api/compare/${id}/summary`);
+        if (sumRes.ok) setSummary(await sumRes.json());
+      }
     } finally {
       setLoading(false);
     }
@@ -195,7 +199,7 @@ export default function CompareSessionPage() {
           >
             {session.status}
           </span>
-          {session.status === "pending" && (
+          {(session.status === "draft" || session.status === "pending") && (
             <button
               onClick={runAlign}
               disabled={aligning}
@@ -231,7 +235,7 @@ export default function CompareSessionPage() {
               >
                 <div className="flex items-start justify-between">
                   <div className="text-sm font-semibold text-slate-200 truncate flex-1">
-                    {s.supplier_name}
+                    {s.name ?? s.supplier_name ?? s.supplier_id.slice(0, 8)}
                   </div>
                   {isCheapest && (
                     <span className="text-[10px] px-1.5 py-0.5 bg-green-900/40 text-green-400 rounded-full shrink-0 ml-1">
@@ -242,9 +246,11 @@ export default function CompareSessionPage() {
                 <div className="text-xl font-bold text-slate-100 mt-2">
                   {fmt(s.total)}
                 </div>
-                <div className="text-xs text-slate-400">
-                  {s.item_count} позиций
-                </div>
+                {s.item_count != null && (
+                  <div className="text-xs text-slate-400">
+                    {s.item_count} позиций
+                  </div>
+                )}
                 <PriceBar value={s.total} max={maxTotals} />
               </div>
             );
@@ -284,7 +290,7 @@ export default function CompareSessionPage() {
                         key={sid}
                         className="text-right px-3 py-2 text-xs text-slate-400 border-b border-slate-700 font-medium"
                       >
-                        {sup?.supplier_name ?? sid.slice(0, 8)}
+                        {sup?.name ?? sup?.supplier_name ?? sid.slice(0, 8)}
                       </th>
                     );
                   })}
@@ -333,7 +339,7 @@ export default function CompareSessionPage() {
                               <span title={entry.description}>
                                 {fmt(entry.unit_price)}
                                 <span className="text-slate-400 ml-1 text-[10px]">
-                                  ×{entry.qty}
+                                  ×{entry.quantity ?? entry.qty ?? 1}
                                 </span>
                               </span>
                             ) : (
@@ -392,7 +398,7 @@ export default function CompareSessionPage() {
                 <option value="">— выберите —</option>
                 {(summary?.suppliers ?? []).map((s) => (
                   <option key={s.supplier_id} value={s.supplier_id}>
-                    {s.supplier_name} ({fmt(s.total)})
+                    {s.name ?? s.supplier_name ?? s.supplier_id.slice(0, 8)} ({fmt(s.total)})
                   </option>
                 ))}
               </select>

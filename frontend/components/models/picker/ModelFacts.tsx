@@ -49,6 +49,11 @@ export function ModelFacts({ model }: { model: CatalogModel }) {
           рассуждение
         </Badge>
       )}
+      {model.loop_supported && (
+        <Badge tone="info" title="Двухпроходное додумывание Strata Loop (+ум)">
+          Loop
+        </Badge>
+      )}
       {!isLocal && (
         <Badge tone="warn" title="Данные уйдут внешнему провайдеру">
           облако

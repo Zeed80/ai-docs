@@ -65,6 +65,8 @@ SECTION_CATALOG: list[SectionGroup] = [
             SectionItem(key="drawings", label="Чертежи", href="/drawings"),
             SectionItem(key="studio", label="Студия", href="/studio"),
             SectionItem(key="technology", label="Технология", href="/technology"),
+            SectionItem(key="equipment", label="Оборудование и оснастка", href="/equipment"),
+            SectionItem(key="tooling", label="Инструмент", href="/tooling"),
             SectionItem(key="catalogs", label="Каталоги", href="/catalogs"),
         ],
     ),

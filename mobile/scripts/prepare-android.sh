@@ -19,8 +19,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 cd "$ROOT"
 [ -d android ] || { echo "android/ not found — run 'npx cap add android' first." >&2; exit 1; }
 
-# 1. Drop generated Java MainActivity (conflicts with overrides' Kotlin one).
+# 1. Drop generated Java MainActivity and any stale legacy package files.
 find android/app/src/main/java -name MainActivity.java -delete 2>/dev/null || true
+rm -rf android/app/src/main/java/ru/aiworkspace 2>/dev/null || true
 
 # 2. Overlay our native files.
 cp -r android-overrides/* android/
@@ -61,4 +62,10 @@ if ! grep -q "androidx.webkit:webkit" android/app/build.gradle; then
   sed -i 's#^dependencies {#dependencies {\n    implementation "androidx.webkit:webkit:1.14.0"#' android/app/build.gradle
 fi
 
-echo "android/ prepared (Kotlin enabled, minSdk 28, compileSdk 36, overrides applied)."
+# 7. Keep only real Android phone ABIs (arm64-v8a, armeabi-v7a) — strips ~12 MB
+#    of unused x86/x86_64 emulator native libraries (e.g. libbarhopper_v3.so).
+if ! grep -q "abiFilters" android/app/build.gradle; then
+  sed -i 's#versionName ".*"#&\n        ndk {\n            abiFilters "arm64-v8a", "armeabi-v7a"\n        }#' android/app/build.gradle
+fi
+
+echo "android/ prepared (Kotlin enabled, minSdk 28, compileSdk 36, ARM ABIs, overrides applied)."

@@ -707,7 +707,7 @@ async def test_invalid_continuations_do_not_create_plans(test_engine, monkeypatc
                 agent_config, "get_builtin_agent_config", lambda: BuiltinAgentConfig(max_steps=99)
             )
         elif case == "budget":
-            order.started_at = datetime.now(UTC) - timedelta(hours=3)
+            order.started_at = datetime.now(UTC) - timedelta(hours=25)
         elif case == "new_turn":
             await submit_chat_run(
                 ChatRunCreate(

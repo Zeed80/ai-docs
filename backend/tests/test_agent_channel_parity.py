@@ -261,8 +261,11 @@ async def test_http_telegram_and_cron_share_durable_contract_without_model_intak
     assert snapshots[0]["owner"] == owner_key
     assert snapshots[0]["budgets"] == {
         "max_replans": 0,
-        "max_wall_clock_seconds": 7200,
-        "max_tool_calls": 200,
+        "max_wall_clock_seconds": 86400,
+        "max_active_seconds": 14400,
+        "max_tool_calls": 500,
+        "max_tool_attempts": 500,
+        "max_llm_calls": 200,
     }
     assert calls == []
     update.message.reply_text.assert_not_awaited()

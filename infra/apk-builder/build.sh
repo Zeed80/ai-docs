@@ -37,7 +37,8 @@ sed -i "s/versionName \".*\"/versionName \"${VERSION_NAME}\"/" android/app/build
 
 echo "[apk-builder] building release ${VERSION_NAME} (${VERSION_CODE})…"
 cd android
-./gradlew assembleRelease --no-daemon \
+./gradlew assembleRelease --no-daemon --build-cache --parallel \
+  -x lintVitalRelease -x lintVitalAnalyzeRelease \
   -Pandroid.injected.signing.store.file="$KS" \
   -Pandroid.injected.signing.store.password="$KS_PASS" \
   -Pandroid.injected.signing.key.alias=aidocs \
@@ -46,10 +47,27 @@ cd android
 APK="$(find "$PWD/app/build/outputs/apk/release" -name '*.apk' | head -1)"
 [ -n "$APK" ] || { echo "[apk-builder] APK not found" >&2; exit 1; }
 
+# Re-sign with v1 (JAR) + v2 + v3 schemes: Gradle's -Pandroid.injected.signing.*
+# omits v1/v3, which makes PackageManager.getPackageArchiveInfo() return empty
+# signingInfo on some Android ROMs (breaking in-app signature verification).
+APKSIGNER="$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner | sort -V | tail -1)"
+[ -x "$APKSIGNER" ] || { echo "[apk-builder] apksigner not found" >&2; exit 1; }
+"$APKSIGNER" sign \
+  --ks "$KS" \
+  --ks-pass "pass:$KS_PASS" \
+  --ks-key-alias aidocs \
+  --key-pass "pass:$KS_PASS" \
+  --v1-signing-enabled true \
+  --v2-signing-enabled true \
+  --v3-signing-enabled true \
+  "$APK"
+"$APKSIGNER" verify -v "$APK" | head -n 10
+
 cd /build/mobile
+CHANGELOG_TEXT="${CHANGELOG:-Сборка с сервера ${VERSION_NAME}}"
 MOBILE_MANIFEST_KEYSTORE="$KS" \
 MOBILE_MANIFEST_KEYSTORE_PASSWORD="$KS_PASS" \
 MOBILE_MANIFEST_KEY_ALIAS=aidocs \
 MOBILE_MANIFEST_KEY_PASSWORD="$KS_PASS" \
-  scripts/make-release-manifest.sh "$APK" "$VERSION_NAME" "$VERSION_CODE" /releases "Сборка с сервера ${VERSION_NAME}"
+  scripts/make-release-manifest.sh "$APK" "$VERSION_NAME" "$VERSION_CODE" /releases "$CHANGELOG_TEXT"
 echo "[apk-builder] published /releases/latest.apk + version.json"

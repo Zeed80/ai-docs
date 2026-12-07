@@ -4,7 +4,7 @@ import { getApiBaseUrl } from "@/lib/api-base";
 
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState, useCallback } from "react";
-import { mutFetch } from "@/lib/auth";
+import { apiFetch, mutFetch } from "@/lib/auth";
 import { PipelineSteps, type PipelineStep } from "@/components/pipeline";
 import { CatalogCard } from "@/components/catalogs/CatalogCard";
 import { catalogsApi, type CatalogSummary } from "@/lib/catalogs-api";
@@ -350,7 +350,7 @@ function CatalogTab({
 
   const loadUploads = useCallback(async () => {
     try {
-      const resp = await fetch(
+      const resp = await apiFetch(
         `${API}/api/tool-catalog/by-supplier/${partyId}/uploads`,
       );
       if (!resp.ok) return;

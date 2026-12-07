@@ -74,6 +74,14 @@ BUILD_FROM_RELEASE = (
     "    txt = df.read_text(encoding='utf-8')\n"
     "    cm_txt = cm.read_text(encoding='utf-8')\n"
     "    extras = [t for t in ('maya-hy4', 'maya-ik2', 'maya-ling') if f'add_executable({t}' in cm_txt]\n"
+    "    q4_cmake = pathlib.Path('/src/cmake/qwen4moe.cmake')\n"
+    "    if q4_cmake.is_file() or 'add_executable(maya-qwen4moe' in cm_txt:\n"
+    "        extras.append('maya-qwen4moe')\n"
+    "    if '-DQ4_CUDA_ARCHITECTURES' not in txt and 'CMAKE_CUDA_ARCHITECTURES=' in txt:\n"
+    "        txt = txt.replace(\n"
+    "            '-DCMAKE_CUDA_ARCHITECTURES=\"${CUDA_ARCHITECTURES}\"',\n"
+    '            \'-DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}" -DQ4_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}"\',\n'
+    "        )\n"
     "    if extras and 'for opt in' not in txt:\n"
     "        ex = ' '.join(extras)\n"
     "        txt = txt.replace(\n"
@@ -137,6 +145,8 @@ case "$FAMILY" in
   maya_hy4) MAYA_ENGINE="maya-hy4" ;;
   maya_ik2) MAYA_ENGINE="maya-ik2" ;;
   maya_ling) MAYA_ENGINE="maya-ling" ;;
+  maya_qwen4) MAYA_ENGINE="maya-qwen4moe" ;;
+  maya_qwen) MAYA_ENGINE="maya" ;;
   *) MAYA_ENGINE="maya" ;;
 esac
 cfg="/data/maya/configs/maya-$(printf '%s' "$SETUP_ID" | tr 'A-Z' 'a-z').json"
@@ -208,7 +218,7 @@ if hasattr(maya.S, "tool_version"):
     maya.S.tool_version = _fake_tool_ver
 maya.tools_step = lambda a, packages=None: pathlib.Path("/opt/maya/third_party/llama.cpp")
 built_targets = [
-    t for t in ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-ik2", "maya-ling")
+    t for t in ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-ik2", "maya-ling", "maya-qwen4moe")
     if pathlib.Path("/opt/maya/build", t).is_file()
 ] or ["maya", "maya-ds4", "maya-mm3"]
 maya.build_step = lambda a, pc, llama, target="maya": {
@@ -760,11 +770,10 @@ async def create_server(
         "Runtime": "nvidia",
         "Ulimits": [{"Name": "memlock", "Soft": -1, "Hard": -1}],
         "ShmSize": SHM_BYTES,
-        "PortBindings": {
-            "8080/tcp": [{"HostIp": bind, "HostPort": str(settings.strata_host_port)}]
-        },
+        "PortBindings": {"8080/tcp": [{"HostIp": bind, "HostPort": str(settings.maya_host_port)}]},
         "ExtraHosts": ["host-gateway:host-gateway"],
         "RestartPolicy": {"Name": "no"},
+        **({"NetworkMode": network} if network else {}),
     }
     spec = {
         "Image": image,

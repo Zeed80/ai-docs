@@ -17,10 +17,12 @@ import com.getcapacitor.annotation.CapacitorPlugin
 import org.json.JSONObject
 import java.io.File
 import java.io.ByteArrayInputStream
+import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.security.PublicKey
 import java.security.cert.CertificateFactory
+import java.util.jar.JarFile
 
 /**
  * Self-update from the site (no Play Store): reads /download/version.json, compares
@@ -106,8 +108,34 @@ class AppUpdatePlugin : Plugin() {
 
                 val outDir = File(context.externalCacheDir, "apk").apply { mkdirs() }
                 val apk = File(outDir, "aidocs-latest.apk")
-                URL(apkUrl).openStream().use { input ->
-                    apk.outputStream().use { input.copyTo(it) }
+                val conn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15_000
+                    readTimeout = 60_000
+                    instanceFollowRedirects = true
+                }
+                try {
+                    val total = conn.contentLengthLong
+                    var downloaded = 0L
+                    var lastEmit = 0L
+                    conn.inputStream.use { input ->
+                        apk.outputStream().use { out ->
+                            val buf = ByteArray(131_072) // 128 KB buffer
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                downloaded += n
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmit >= 200L) {
+                                    lastEmit = now
+                                    emitProgress(downloaded, total)
+                                }
+                            }
+                        }
+                    }
+                    emitProgress(downloaded, if (total > 0) total else downloaded)
+                } finally {
+                    conn.disconnect()
                 }
 
                 if (expectedSha.isNotEmpty()) {
@@ -129,12 +157,26 @@ class AppUpdatePlugin : Plugin() {
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                context.startActivity(install)
+                val hostActivity = activity
+                if (hostActivity != null) {
+                    hostActivity.runOnUiThread { hostActivity.startActivity(install) }
+                } else {
+                    context.startActivity(install)
+                }
                 call.resolve()
             } catch (e: Exception) {
                 call.reject(e.message ?: "Update failed")
             }
         }.start()
+    }
+
+    private fun emitProgress(downloaded: Long, total: Long) {
+        val percent = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else -1
+        val data = JSObject()
+        data.put("downloaded", downloaded)
+        data.put("total", total)
+        data.put("percent", percent)
+        notifyListeners("downloadProgress", data)
     }
 
     private fun resolveApkUrl(apkRel: String): String {
@@ -157,14 +199,12 @@ class AppUpdatePlugin : Plugin() {
 
     private fun verifyDownloadedApk(apk: File) {
         val pm = context.packageManager
-        val archive = pm.getPackageArchiveInfo(
-            apk.absolutePath,
-            PackageManager.GET_SIGNING_CERTIFICATES,
-        ) ?: throw IllegalArgumentException("Downloaded APK is not a valid Android package")
+        val archive = getArchiveInfoWithSigs(pm, apk.absolutePath)
+            ?: throw IllegalArgumentException("Скачанный файл не является корректным Android APK")
 
         if (archive.packageName != context.packageName) {
             apk.delete()
-            throw IllegalArgumentException("Downloaded APK package does not match this app")
+            throw IllegalArgumentException("Пакет скачанного APK не совпадает с этим приложением")
         }
 
         val installed = pm.getPackageInfo(
@@ -172,11 +212,54 @@ class AppUpdatePlugin : Plugin() {
             PackageManager.GET_SIGNING_CERTIFICATES,
         )
         val installedCerts = signingCertFingerprints(installed)
-        val archiveCerts = signingCertFingerprints(archive)
+        var archiveCerts = signingCertFingerprints(archive)
+        if (archiveCerts.isEmpty()) {
+            archiveCerts = jarCertFingerprints(apk)
+        }
         if (installedCerts.isEmpty() || archiveCerts.isEmpty() || installedCerts != archiveCerts) {
             apk.delete()
-            throw IllegalArgumentException("Downloaded APK signature does not match this app")
+            val instShort = installedCerts.firstOrNull()?.take(8) ?: "нет"
+            val archShort = archiveCerts.firstOrNull()?.take(8) ?: "нет"
+            throw IllegalArgumentException(
+                "Подпись скачанного APK ($archShort) не совпадает с установленным приложением ($instShort) — удалите старую версию и установите заново",
+            )
         }
+    }
+
+    private fun getArchiveInfoWithSigs(pm: PackageManager, path: String): PackageInfo? {
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageArchiveInfo(
+                path,
+                PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNING_CERTIFICATES)
+        }
+        if (info != null && signingCertificates(info).isNotEmpty()) return info
+        @Suppress("DEPRECATION")
+        return pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNATURES) ?: info
+    }
+
+    /** Fallback for ROMs where getPackageArchiveInfo returns null signingInfo on disk APKs. */
+    private fun jarCertFingerprints(apk: File): Set<String> = try {
+        val out = mutableSetOf<String>()
+        JarFile(apk, true).use { jar ->
+            val buf = ByteArray(8192)
+            val entries = jar.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                if (entry.isDirectory || entry.name.startsWith("META-INF/")) continue
+                jar.getInputStream(entry).use { ins ->
+                    while (ins.read(buf) >= 0) { /* exhaust stream so JarFile populates certificates */ }
+                }
+                entry.certificates?.forEach { cert -> out.add(sha256(cert.encoded)) }
+                if (out.isNotEmpty()) break
+            }
+        }
+        out
+    } catch (_: Exception) {
+        emptySet()
     }
 
     private fun verifyManifest(wrapper: JSONObject): JSONObject {
@@ -228,9 +311,13 @@ class AppUpdatePlugin : Plugin() {
         signingCertificates(info).map { sha256(it.toByteArray()) }.toSet()
 
     private fun signingCertificates(info: PackageInfo): Array<ApkSignature> {
-        val signingInfo = info.signingInfo ?: return emptyArray()
-        return if (signingInfo.hasMultipleSigners()) signingInfo.apkContentsSigners
-        else signingInfo.signingCertificateHistory
+        val signingInfo = info.signingInfo
+        if (signingInfo != null) {
+            return if (signingInfo.hasMultipleSigners()) signingInfo.apkContentsSigners
+            else signingInfo.signingCertificateHistory
+        }
+        @Suppress("DEPRECATION")
+        return info.signatures ?: emptyArray()
     }
 
     private fun sha256(bytes: ByteArray): String {

@@ -4,6 +4,10 @@ import { useCallback, useEffect, useState } from "react";
 
 import { getApiBaseUrl } from "@/lib/api-base";
 import { apiFetch, mutFetch } from "@/lib/auth";
+import {
+  AdminOnlyNotice,
+  useIsExplicitNonAdmin,
+} from "@/components/settings/settings-ui";
 
 const API = getApiBaseUrl();
 const BASE = `${API}/api/web-search`;
@@ -193,6 +197,8 @@ interface RegistrySource {
 }
 
 export default function WebSearchSettingsPage() {
+  const isNonAdmin = useIsExplicitNonAdmin();
+  const [domainFilter, setDomainFilter] = useState("");
   const [s, setS] = useState<Settings | null>(null);
   const [health, setHealth] = useState<WebHealth | null>(null);
   const [registry, setRegistry] = useState<RegistrySource[]>([]);
@@ -240,7 +246,10 @@ export default function WebSearchSettingsPage() {
   const loadHealth = useCallback(async () => {
     try {
       const res = await apiFetch(`${BASE}/health`);
-      if (res.ok) setHealth(await res.json());
+      if (res.ok) {
+        const h = await res.json();
+        setHealth(h?.searxng && h?.browser ? h : null);
+      }
     } catch {
       // best-effort
     }
@@ -379,12 +388,24 @@ export default function WebSearchSettingsPage() {
     }
   }
 
+  if (isNonAdmin) {
+    return (
+      <AdminOnlyNotice description="Настройка поисковых провайдеров, API-ключей и реестра доменов доступна администраторам." />
+    );
+  }
+
   if (loading)
     return <div className="text-sm text-muted-foreground">Загрузка…</div>;
 
   const kinds = s?.supported_providers || ["searxng"];
   const ids = providers.map((p) => p.id.trim());
   const savedIds = new Set((s?.providers || []).map((p) => p.id));
+
+  const filteredRegistry = domainFilter.trim()
+    ? registry.filter((item) =>
+        item.domain.toLowerCase().includes(domainFilter.trim().toLowerCase()),
+      )
+    : registry;
 
   return (
     <div className="space-y-6 max-w-3xl min-w-0">
@@ -398,7 +419,7 @@ export default function WebSearchSettingsPage() {
         </p>
       </div>
 
-      {health && (
+      {health?.searxng && health?.browser && (
         <section className="rounded-lg border border-border p-3 bg-muted/30 flex flex-wrap items-center gap-3 text-xs">
           <span>
             SearXNG: {health.searxng.ok ? "✅ работает" : `⚠️ ${health.searxng.detail || "недоступен"}`}
@@ -754,64 +775,78 @@ export default function WebSearchSettingsPage() {
         </label>
       </section>
 
-      <section className="rounded-lg border border-border p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="font-medium">Реестр доменов ({registry.length})</h3>
-          <span className="text-xs text-muted-foreground">
-            Одобренные сайты читаются первыми, отклонённые исключаются из выдачи.
+      <details className="rounded-lg border border-border">
+        <summary className="flex flex-wrap items-center justify-between gap-2 cursor-pointer px-4 py-3 text-sm font-medium select-none">
+          <span>Реестр доменов ({registry.length})</span>
+          <span className="text-xs font-normal text-muted-foreground">
+            Одобренные и исключённые сайты ▾
           </span>
+        </summary>
+        <div className="space-y-3 border-t border-border p-4">
+          <p className="text-xs text-muted-foreground">
+            Одобренные сайты читаются первыми, отклонённые исключаются из выдачи.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <input
+              value={newDomain}
+              onChange={(e) => setNewDomain(e.target.value)}
+              placeholder="Например: grundfos.ru или https://docs.cntd.ru"
+              className={`${field} flex-1 min-w-0`}
+            />
+            <button
+              type="button"
+              onClick={() => void addDomain()}
+              className="rounded-md border border-border px-3 py-1.5 text-sm hover:bg-muted"
+            >
+              Добавить
+            </button>
+          </div>
+          {registry.length > 5 && (
+            <input
+              type="search"
+              value={domainFilter}
+              onChange={(e) => setDomainFilter(e.target.value)}
+              placeholder="Фильтр по домену…"
+              className={`${field} max-w-xs`}
+            />
+          )}
+          {filteredRegistry.length > 0 && (
+            <ul className="divide-y divide-border text-xs max-h-64 overflow-y-auto">
+              {filteredRegistry.map((item) => (
+                <li
+                  key={item.id}
+                  className="flex flex-wrap items-center justify-between gap-2 py-1.5"
+                >
+                  <div className="min-w-0 truncate">
+                    <span className="font-mono font-medium">{item.domain}</span>{" "}
+                    <span className="text-muted-foreground">({item.status})</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {item.status !== "approved" && (
+                      <button
+                        type="button"
+                        onClick={() => void decideSource(item.id, "approved")}
+                        className="rounded border border-emerald-600/50 px-2 py-0.5 text-emerald-400 hover:bg-emerald-950/40"
+                      >
+                        Одобрить
+                      </button>
+                    )}
+                    {item.status !== "rejected" && (
+                      <button
+                        type="button"
+                        onClick={() => void decideSource(item.id, "rejected")}
+                        className="rounded border border-red-600/50 px-2 py-0.5 text-red-400 hover:bg-red-950/40"
+                      >
+                        В чёрный список
+                      </button>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
-        <div className="flex gap-2">
-          <input
-            value={newDomain}
-            onChange={(e) => setNewDomain(e.target.value)}
-            placeholder="Например: grundfos.ru или https://docs.cntd.ru"
-            className={`${field} flex-1`}
-          />
-          <button
-            type="button"
-            onClick={() => void addDomain()}
-            className="rounded-md border border-border px-3 py-1.5 text-sm hover:bg-muted"
-          >
-            Добавить
-          </button>
-        </div>
-        {registry.length > 0 && (
-          <ul className="divide-y divide-border text-xs max-h-64 overflow-y-auto">
-            {registry.map((item) => (
-              <li
-                key={item.id}
-                className="flex flex-wrap items-center justify-between gap-2 py-1.5"
-              >
-                <div className="min-w-0 truncate">
-                  <span className="font-mono font-medium">{item.domain}</span>{" "}
-                  <span className="text-muted-foreground">({item.status})</span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {item.status !== "approved" && (
-                    <button
-                      type="button"
-                      onClick={() => void decideSource(item.id, "approved")}
-                      className="rounded border border-emerald-600/50 px-2 py-0.5 text-emerald-400 hover:bg-emerald-950/40"
-                    >
-                      Одобрить
-                    </button>
-                  )}
-                  {item.status !== "rejected" && (
-                    <button
-                      type="button"
-                      onClick={() => void decideSource(item.id, "rejected")}
-                      className="rounded border border-red-600/50 px-2 py-0.5 text-red-400 hover:bg-red-950/40"
-                    >
-                      В чёрный список
-                    </button>
-                  )}
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
+      </details>
 
       <div className="flex flex-wrap items-center gap-3">
         <button

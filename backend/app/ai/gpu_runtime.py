@@ -132,6 +132,18 @@ def is_gpu_ollama(base_url: str | None) -> bool:
     return _norm(base_url) == _norm(default)
 
 
+def is_embedded_strata(base_url: str | None) -> bool:
+    """Is ``base_url`` the host-managed embedded Strata/Maya container?"""
+    if not base_url:
+        return True
+    from app.config import settings
+
+    target = _norm(base_url)
+    embedded = {_norm(settings.strata_url), _norm(settings.maya_url)}
+    embedded.discard("")
+    return target in embedded
+
+
 def _resolve_ollama_device_from_registry(base_url: str | None) -> tuple[bool, int | None]:
     """Return ``(explicit, device_id)`` when ``base_url`` has ``extra['gpu_device']``."""
     if not base_url:
@@ -177,6 +189,8 @@ def check_call(
             else:
                 return
         else:
+            if not is_embedded_strata(base_url):
+                return
             eff_device = 0
     else:
         eff_device = int(device_id)

@@ -2,6 +2,7 @@
 
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { AgentAccessTabs } from "@/components/settings/AgentAccessTabs";
 import { getApiBaseUrl } from "@/lib/api-base";
 import { mutFetch } from "@/lib/auth";
 
@@ -127,9 +128,9 @@ export default function DelegationsPage() {
     finally { setBusy(false); }
   }
 
-  return <main className="max-w-3xl mx-auto p-6 space-y-6">
-    <Link href="/settings" className="underline">Настройки</Link>
-    <h1 className="text-2xl font-bold">Разрешения агенту</h1>
+  return <main className="max-w-3xl space-y-6">
+    <AgentAccessTabs active="delegations" />
+    <h2 className="text-xl font-semibold">Разрешения агенту</h2>
     <p>Агент выполняет указанные действия без повторного подтверждения только при точном совпадении ограничений.
       Разрешение не расширяет ваши права. Неудачная попытка также расходует лимит.
       Отзыв запрещает новые вызовы, но не отменяет уже начатое действие.</p>

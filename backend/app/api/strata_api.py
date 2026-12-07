@@ -87,6 +87,7 @@ class ConfigIn(BaseModel):
     family: str | None = None
     context: int = strata_manager.DEFAULT_CONTEXT
     vision: bool = True
+    loop: bool | None = None
 
 
 class LoadIn(BaseModel):
@@ -97,6 +98,7 @@ class InstallIn(BaseModel):
     id: str | None = None
     context: int | None = None
     vision: bool | None = None
+    loop: bool | None = None
     storage: Literal["primary", "extra"] = "primary"
 
 
@@ -609,8 +611,8 @@ def _follow_blockers(new_key: str, vision: bool) -> list[str]:
     return blockers
 
 
-def _load_settings(vid: str) -> tuple[int, bool]:
-    """Context and images for loading an installed variant: the ones it was set up with."""
+def _load_settings(vid: str) -> tuple[int, bool, bool]:
+    """Context, images, and Loop for loading an installed variant: the ones it was set up with."""
     desired = strata_manager.read_desired()
     installed = strata_manager.installed_settings(vid)
     context = (
@@ -619,7 +621,14 @@ def _load_settings(vid: str) -> tuple[int, bool]:
         else desired["context"]
     )
     vision = desired["vision"] if installed["vision"] is None else installed["vision"]
-    return context, vision
+    fam_id = strata_manager.QUANTS[vid]["family"]
+    if strata_manager.family_supports_loop(fam_id):
+        loop = (
+            bool(desired.get("loop")) if installed.get("loop") is None else bool(installed["loop"])
+        )
+    else:
+        loop = False
+    return context, vision, loop
 
 
 @router.get("/load-plan", dependencies=_admin)
@@ -628,7 +637,7 @@ async def strata_load_plan(id: str) -> dict:
     if id not in strata_manager.QUANTS:
         raise HTTPException(404, f"Неизвестная модель Strata: {id}")
     new_key = strata_manager.catalog_key(id)
-    context, vision = _load_settings(id)
+    context, vision, loop = _load_settings(id)
     plan = strata_manager.ram_plan(id, context)
     _slots, _tasks, items = _follow_plan(new_key)
     warnings = []
@@ -645,6 +654,7 @@ async def strata_load_plan(id: str) -> dict:
         "catalog_key": new_key,
         "context": context,
         "vision": vision,
+        "loop": loop,
         "setup_pass": strata_manager.ram_setup_needed(id, plan),
         "ram_plan": plan,
         "follow": [i.model_dump() for i in items],
@@ -680,7 +690,7 @@ async def strata_load(
         else:
             current = await strata_lifecycle.server_version()
             strata_manager.check_version(vid, (current or {}).get("version"))
-        context, vision = _load_settings(vid)
+        context, vision, loop = _load_settings(vid)
         blockers = _follow_blockers(strata_manager.catalog_key(vid), vision)
         if blockers:
             raise strata_manager.StrataError(
@@ -688,8 +698,10 @@ async def strata_load(
             )
         plan = strata_manager.ram_plan(vid, context)
         setup_pass = strata_manager.ram_setup_needed(vid, plan)
+        if strata_manager.family_supports_loop(strata_manager.QUANTS[vid]["family"]):
+            strata_manager.write_runtime(qwen4_loop=loop)
         strata_manager.write_desired(
-            model=vid, context=context, vision=vision, reinstall=setup_pass, ram=plan
+            model=vid, context=context, vision=vision, loop=loop, reinstall=setup_pass, ram=plan
         )
         moved = await _follow(db, user, strata_manager.catalog_key(vid))
         restarted = await strata_manager.restart_if_running()
@@ -711,7 +723,11 @@ async def strata_install(body: InstallIn | None = None) -> dict:
     body = body or InstallIn()
     try:
         vid = await strata_manager.install_strata(
-            body.id, context=body.context, vision=body.vision, storage=body.storage
+            body.id,
+            context=body.context,
+            vision=body.vision,
+            loop=body.loop,
+            storage=body.storage,
         )
     except strata_manager.StrataError as exc:
         logger.warning(
@@ -757,14 +773,24 @@ async def strata_config(
     try:
         vid = strata_manager.resolve_variant(body.family, body.model)
         strata_manager.check_quant_fits_disk(vid)
-        # Context and images are recorded in a quant's run config at setup:
+        # Context, images and Loop are recorded in a quant's run config at setup:
         # an installed quant needs a setup pass (no new download) to change them.
         installed = vid in strata_manager.installed_quants()
         recorded = strata_manager.installed_settings(vid) if installed else {}
+        fam_id = strata_manager.QUANTS[vid]["family"]
+        supports_loop = strata_manager.family_supports_loop(fam_id)
+        want_loop = (
+            bool(body.loop if body.loop is not None else desired.get("loop", False))
+            if supports_loop
+            else False
+        )
+        rec_loop = (
+            desired.get("loop", False) if recorded.get("loop") is None else bool(recorded["loop"])
+        )
         settings_changed = (body.context, body.vision) != (
             recorded.get("context") or desired["context"],
             desired["vision"] if recorded.get("vision") is None else recorded["vision"],
-        )
+        ) or (supports_loop and want_loop != rec_loop)
         plan = strata_manager.ram_plan(vid, body.context)
         new_key = strata_manager.catalog_key(vid)
         blockers = _follow_blockers(new_key, body.vision)
@@ -772,10 +798,35 @@ async def strata_config(
             raise strata_manager.StrataError(
                 "Перенос назначений заблокирован: " + "; ".join(blockers)
             )
+        if supports_loop:
+            strata_manager.write_runtime(qwen4_loop=want_loop)
+            try:
+                from sqlalchemy import select
+
+                from app.ai.model_registry import set_capability_override
+                from app.db.models import ModelRuntimeOverride
+
+                set_capability_override(new_key, loop_supported=True, loop_enabled=want_loop)
+                existing_row = await db.scalar(
+                    select(ModelRuntimeOverride).where(ModelRuntimeOverride.model_key == new_key)
+                )
+                caps_blob = dict((existing_row.capabilities or {}) if existing_row else {})
+                caps_blob["loop_supported"] = True
+                caps_blob["loop_enabled"] = want_loop
+                await model_runtime_store.persist_model_override(
+                    db,
+                    model_key=new_key,
+                    capabilities=caps_blob,
+                )
+                await db.commit()
+                await model_runtime_store.hydrate_runtime_cache(db)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("strata_config_loop_sync_failed", error=str(exc)[:200])
         strata_manager.write_desired(
             model=vid,
             context=body.context,
             vision=body.vision,
+            loop=want_loop,
             reinstall=installed
             and (settings_changed or strata_manager.ram_setup_needed(vid, plan))
             or (desired["reinstall_pending"] and vid == desired["id"]),

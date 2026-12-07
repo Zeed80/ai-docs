@@ -135,6 +135,9 @@ class AIRequest(BaseModel):
     # (``ModelCapability.thinking_levels``); ignored otherwise. None → inherit
     # the per-task/catalog default.
     thinking_level: Literal["low", "medium", "high"] | None = None
+    # Per-call Strata Loop (2-pass recurrent depth) override. None → inherit
+    # per-task/model default; True/False force loop_passes=2/1 when supported.
+    loop: bool | None = None
     # Потолок вывода и параметры сэмплирования. Раньше жили только в
     # ``metadata`` строковыми ключами: без проверки типов и без всякой
     # подсказки вызывающему, что они вообще существуют. Оттуда и брались
@@ -257,6 +260,9 @@ class ModelCapability(BaseModel):
     # (providers_api._ollama_probe_thinking_levels) runs at most once per
     # model instead of on every discovery poll.
     thinking_levels_probed: bool = False
+    # Strata Loop (2-step recurrent transformer adapter) support & default state.
+    loop_supported: bool = False
+    loop_enabled: bool = False
     # Optional pin to a specific provider node (provider_instances.name). When set,
     # calls for this model always route to that node; otherwise the router picks
     # any healthy node of the model's provider kind that hosts the model.

@@ -141,16 +141,97 @@ async def _generate_tp_async(
         if not drawing:
             raise ValueError(f"Drawing {drawing_id} not found")
 
-        # Guard: drawing must be fully analyzed before TP generation
-        if drawing.status not in (DrawingStatus.analyzed, DrawingStatus.needs_review):
-            from app.tasks.drawing_analysis import analyze_drawing
+        # Guard: if drawing has not been analyzed yet (or has no features), run VLM extraction on the spot
+        if (
+            drawing.status not in (DrawingStatus.analyzed, DrawingStatus.needs_review)
+            or not drawing.features
+        ):
+            storage_path = (drawing.metadata_ or {}).get("storage_path")
+            if not storage_path and drawing.document_id:
+                from app.db.models import Document
 
-            if drawing.status == DrawingStatus.uploaded:
-                analyze_drawing.delay(str(drawing_id), None, False, 6, None)
-            raise ValueError(
-                f"Чертёж ещё не обработан (статус: {drawing.status.value}). "
-                "Анализ запущен автоматически, повторите через несколько минут."
-            )
+                doc_row = db.query(Document).filter(Document.id == drawing.document_id).first()
+                storage_path = doc_row.storage_path if doc_row else None
+            fmt = (drawing.format or "").lower().lstrip(".")
+            if storage_path and fmt in {"pdf", "png", "jpg", "jpeg", "webp", "bmp", "tiff", "tif"}:
+                from app.db.models import DrawingFeature, FeatureDimension, FeatureSurface
+                from app.domain.drawing_process_planner import read_drawing_with_vlm
+                from app.storage import download_file
+                from app.tasks.drawing_analysis import (
+                    _safe_dim_type,
+                    _safe_feature_type,
+                    _safe_roughness_type,
+                )
+                from app.tasks.extraction import _SURFACE_TO_FEATURE_TYPE
+
+                file_bytes = download_file(storage_path)
+                if file_bytes:
+                    analysis, vlm_model = await read_drawing_with_vlm(
+                        file_bytes,
+                        file_name=drawing.filename,
+                    )
+                    drawing.drawing_number = analysis.designation or drawing.drawing_number
+                    drawing.part_class = analysis.part_class or drawing.part_class
+                    drawing.title_block = {
+                        **(drawing.title_block or {}),
+                        "title": analysis.part_name,
+                        "drawing_number": analysis.designation,
+                        "material": analysis.material,
+                        "mass_kg": analysis.mass_kg,
+                        "scale": analysis.scale,
+                    }
+                    drawing.status = (
+                        DrawingStatus.analyzed if analysis.material else DrawingStatus.needs_review
+                    )
+                    drawing.metadata_ = {
+                        **(drawing.metadata_ or {}),
+                        "vlm_model": vlm_model,
+                        "vlm_analysis": analysis.model_dump(),
+                    }
+                    if not drawing.features and analysis.surfaces:
+                        for idx, surf in enumerate(analysis.surfaces[:60]):
+                            ftype = _safe_feature_type(
+                                _SURFACE_TO_FEATURE_TYPE.get(surf.surface_type, "other")
+                            )
+                            feat = DrawingFeature(
+                                drawing_id=drawing.id,
+                                feature_type=ftype,
+                                name=surf.name or f"Поверхность {idx + 1}",
+                                description=surf.gdt_notes or surf.thread_spec,
+                                sort_order=idx,
+                                confidence=0.85,
+                                source_view="full",
+                                ai_raw=surf.model_dump(),
+                            )
+                            db.add(feat)
+                            db.flush()
+                            if surf.diameter_mm is not None:
+                                db.add(
+                                    FeatureDimension(
+                                        feature_id=feat.id,
+                                        dim_type=_safe_dim_type("diameter"),
+                                        nominal=float(surf.diameter_mm),
+                                        fit_system=surf.tolerance,
+                                    )
+                                )
+                            if surf.roughness_ra is not None:
+                                db.add(
+                                    FeatureSurface(
+                                        feature_id=feat.id,
+                                        roughness_type=_safe_roughness_type("Ra"),
+                                        value=float(surf.roughness_ra),
+                                    )
+                                )
+                    db.flush()
+            elif drawing.status not in (DrawingStatus.analyzed, DrawingStatus.needs_review):
+                from app.tasks.drawing_analysis import analyze_drawing
+
+                if drawing.status == DrawingStatus.uploaded:
+                    analyze_drawing.delay(str(drawing_id), None, False, 6, None)
+                raise ValueError(
+                    f"Чертёж ещё не обработан (статус: {drawing.status.value}). "
+                    "Анализ запущен автоматически, повторите через несколько минут."
+                )
 
         material = (
             plan.material or (drawing.title_block or {}).get("material", "Сталь 45") or "Сталь 45"
@@ -311,6 +392,10 @@ async def _generate_tp_async(
         )
         plan.total_norm_minutes = round(total, 2)
 
+        # Hydrate structured TechProcess Studio entities (setups, transitions with allowances,
+        # in-stock/orderable tooling links, and baseline planned unit cost)
+        _hydrate_studio_entities_sync(plan, operations, surface_rows, blank_data, batch_size, db)
+
         steps = _set_step(steps, "time_norms", "done")
         _save_steps()
 
@@ -375,6 +460,157 @@ async def _generate_tp_async(
         raise
     finally:
         db.close()
+
+
+def _hydrate_studio_entities_sync(
+    plan: Any,
+    operations: list[Any],
+    surface_rows: list[Any],
+    blank_data: dict[str, Any],
+    batch_size: int,
+    db: Session,
+) -> None:
+    """Populate OperationSetup, OperationTransition (with allowances), OperationToolingLink,
+    and baseline planned_unit_cost_rub for drawing-generated process plans."""
+    from app.db.models import (
+        OperationSetup,
+        OperationToolingLink,
+        OperationTransition,
+        ToolingItem,
+    )
+    from app.domain.allowance_calculator import calculate_operational_dimensions
+    from app.domain.tp_cost_estimator import estimate_material_price_rub_kg
+
+    op_tool_categories: dict[str, tuple[str, ...]] = {
+        "turning": ("turning_insert", "turning_holder"),
+        "milling": ("solid_endmill", "indexable_mill"),
+        "drilling": ("drill", "tap"),
+        "boring": ("boring_bar",),
+        "reaming": ("reamer",),
+    }
+
+    for op in operations:
+        has_setup = db.query(OperationSetup.id).filter(OperationSetup.operation_id == op.id).first()
+        setup_id = None
+        if not has_setup:
+            setup = OperationSetup(
+                process_plan_id=plan.id,
+                operation_id=op.id,
+                setup_code="А",
+                sequence_no=1,
+                basing_description=op.setup_description or "Базирование по ГОСТ 21495",
+                deprived_dof_scheme="3-2-1",
+            )
+            db.add(setup)
+            db.flush()
+            setup_id = setup.id
+
+        has_tr = (
+            db.query(OperationTransition.id)
+            .filter(OperationTransition.operation_id == op.id)
+            .first()
+        )
+        if not has_tr:
+            op_surfaces = [s for s in surface_rows if s.operation_id == op.id]
+            tr_no = 1
+            if op_surfaces:
+                for surf in op_surfaces:
+                    dim_text = None
+                    allowance_val = None
+                    if surf.nominal_mm and surf.nominal_mm > 0:
+                        calc = calculate_operational_dimensions(
+                            surface_type=surf.surface_type,
+                            nominal_mm=float(surf.nominal_mm),
+                            tolerance=surf.fit_system,
+                            roughness_ra=surf.roughness_ra,
+                        )
+                        last_stage = calc["stages"][-1] if calc.get("stages") else None
+                        if last_stage:
+                            dim_text = last_stage.get("dim_text")
+                            allowance_val = last_stage.get("allowance_mm")
+                    db.add(
+                        OperationTransition(
+                            process_plan_id=plan.id,
+                            operation_id=op.id,
+                            setup_id=setup_id,
+                            transition_no=tr_no,
+                            transition_kind="main",
+                            text=f"Обработать поверхность ({surf.surface_type}, {surf.machining_method}, {surf.machining_stage})",
+                            surface_spec_id=surf.id,
+                            operational_dimension_text=dim_text,
+                            allowance_mm=allowance_val,
+                            cutting_or_process_modes=op.cutting_parameters,
+                            to_minutes=round((op.to_minutes or 2.0) / max(len(op_surfaces), 1), 2),
+                        )
+                    )
+                    tr_no += 1
+            else:
+                lines = [ln.strip() for ln in (op.transition_text or "").splitlines() if ln.strip()]
+                for ln in lines or [f"Выполнить операцию «{op.name}» согласно чертежу."]:
+                    db.add(
+                        OperationTransition(
+                            process_plan_id=plan.id,
+                            operation_id=op.id,
+                            setup_id=setup_id,
+                            transition_no=tr_no,
+                            transition_kind="main",
+                            text=ln,
+                            cutting_or_process_modes=op.cutting_parameters,
+                            to_minutes=op.to_minutes,
+                        )
+                    )
+                    tr_no += 1
+
+        # Match tooling (in_stock preferred, fallback to orderable)
+        cats = op_tool_categories.get(op.operation_type or "", ())
+        if cats:
+            has_link = (
+                db.query(OperationToolingLink.id)
+                .filter(OperationToolingLink.operation_id == op.id)
+                .first()
+            )
+            if not has_link:
+                candidates = (
+                    db.query(ToolingItem)
+                    .filter(ToolingItem.status == "active", ToolingItem.category.in_(cats))
+                    .all()
+                )
+                chosen = next(
+                    (
+                        c
+                        for c in candidates
+                        if c.availability_source == "in_stock" and (c.stock_qty_cached or 0) > 0
+                    ),
+                    candidates[0] if candidates else None,
+                )
+                if chosen:
+                    in_stock = (
+                        chosen.availability_source == "in_stock"
+                        and (chosen.stock_qty_cached or 0) > 0
+                    )
+                    db.add(
+                        OperationToolingLink(
+                            process_plan_id=plan.id,
+                            operation_id=op.id,
+                            role="cutting",
+                            tooling_item_id=chosen.id,
+                            display_name=chosen.name,
+                            iso_or_gost_code=chosen.iso_code,
+                            required_qty_per_batch=1.0,
+                            available_qty=float(chosen.stock_qty_cached or 0.0),
+                            provision_status="in_stock" if in_stock else "to_order",
+                            estimated_cost_rub=chosen.unit_price_rub,
+                            supplier_hint=chosen.supplier_name_hint or chosen.brand,
+                        )
+                    )
+
+    # Baseline planned unit cost estimate
+    price_kg, _ = estimate_material_price_rub_kg(plan.material)
+    mass_blank = float(blank_data.get("mass_blank_kg") or 0.0)
+    mat_cost = mass_blank * price_kg
+    hours = float(plan.total_norm_minutes or 0.0) / 60.0
+    plan.planned_unit_cost_rub = round(mat_cost + hours * (2200.0 + 700.0 * 1.302), 2)
+    db.flush()
 
 
 def _current_running_step(steps: list[dict]) -> str:

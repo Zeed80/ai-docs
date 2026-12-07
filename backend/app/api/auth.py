@@ -492,16 +492,48 @@ class QrRedeemRequest(BaseModel):
     token: str
 
 
+async def _audit_mobile_event(
+    db: AsyncSession,
+    *,
+    user_id: str | None,
+    action: str,
+    ip: str | None,
+    details: dict | None = None,
+) -> None:
+    """Best-effort audit record for mobile auth / session lifecycle events."""
+    from app.db.models import AuditLog
+
+    try:
+        db.add(
+            AuditLog(
+                user_id=user_id,
+                action=action,
+                entity_type="mobile_auth",
+                entity_id=None,
+                details=details or {},
+                ip_address=ip,
+            )
+        )
+        await db.commit()
+    except Exception as exc:
+        logger.warning("mobile_audit_write_failed", action=action, error=str(exc))
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+
+
 @router.post("/qr-login/create")
 async def qr_login_create(
     request: Request,
     user: UserInfo = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Mint a durable session for the caller and stash it under a single-use QR token.
 
     The scanning phone gets a long-lived session (see qr_login_session_ttl_minutes),
     so it stays logged in. Role/active status are still re-checked from the DB on
-    every request, and the session can be revoked via the admin endpoint.
+    every request, and the session can be revoked via the admin or self-service endpoint.
     """
     from app.auth.jwt import current_session_epoch, mint_local_session
     from app.utils.redis_client import get_async_redis
@@ -519,23 +551,58 @@ async def qr_login_create(
     )
     r = get_async_redis()
     token = secrets.token_urlsafe(32)
+    token_hash = _token_hash(token)
     await r.setex(f"qrlogin:{token}", _QR_TTL_SECONDS, session_jwt)
+    await r.setex(f"qrlogin_status:{token_hash}", _QR_TTL_SECONDS, f"pending:{user.sub}")
+    ip = _request_ip(request)
     logger.info(
         "qr_login_created",
         user=user.sub,
-        ip=_request_ip(request),
-        token_hash=_token_hash(token),
+        ip=ip,
+        token_hash=token_hash,
     )
-    return {"token": token, "expires_in": _QR_TTL_SECONDS}
+    await _audit_mobile_event(
+        db,
+        user_id=user.sub,
+        action="mobile.qr_login_created",
+        ip=ip,
+        details={"token_hash": token_hash, "ttl_seconds": _QR_TTL_SECONDS},
+    )
+    return {"token": token, "token_hash": token_hash, "expires_in": _QR_TTL_SECONDS}
+
+
+@router.get("/qr-login/status")
+async def qr_login_status(
+    token_hash: str = Query(..., min_length=6, max_length=64),
+    user: UserInfo = Depends(get_current_user),
+) -> dict:
+    """Poll whether a QR-login code issued by the caller has been redeemed."""
+    from app.utils.redis_client import get_async_redis
+
+    r = get_async_redis()
+    val = await r.get(f"qrlogin_status:{token_hash}")
+    if not val:
+        return {"status": "expired"}
+    if val == f"redeemed:{user.sub}":
+        return {"status": "redeemed"}
+    if val == f"pending:{user.sub}":
+        return {"status": "pending"}
+    return {"status": "expired"}
 
 
 @router.post("/qr-login/redeem")
-async def qr_login_redeem(payload: QrRedeemRequest, request: Request) -> Response:
+async def qr_login_redeem(
+    payload: QrRedeemRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> Response:
     """Redeem a QR-login token: set the mobile device's session cookie. Public."""
     from app.utils.redis_client import get_async_redis
 
     r = get_async_redis()
     key = f"qrlogin:{payload.token}"
+    token_hash = _token_hash(payload.token)
+    ip = _request_ip(request)
     pipe = r.pipeline()
     pipe.get(key)
     pipe.delete(key)  # single-use
@@ -543,9 +610,16 @@ async def qr_login_redeem(payload: QrRedeemRequest, request: Request) -> Respons
     if not session_jwt:
         logger.warning(
             "qr_login_redeem_rejected",
-            ip=_request_ip(request),
-            token_hash=_token_hash(payload.token),
+            ip=ip,
+            token_hash=token_hash,
             reason="missing_or_expired",
+        )
+        await _audit_mobile_event(
+            db,
+            user_id=None,
+            action="mobile.qr_login_rejected",
+            ip=ip,
+            details={"token_hash": token_hash, "reason": "missing_or_expired"},
         )
         raise HTTPException(status_code=400, detail="QR-код недействителен или истёк")
 
@@ -557,9 +631,16 @@ async def qr_login_redeem(payload: QrRedeemRequest, request: Request) -> Respons
     except Exception:
         logger.warning(
             "qr_login_redeem_rejected",
-            ip=_request_ip(request),
-            token_hash=_token_hash(payload.token),
+            ip=ip,
+            token_hash=token_hash,
             reason="invalid_session",
+        )
+        await _audit_mobile_event(
+            db,
+            user_id=None,
+            action="mobile.qr_login_rejected",
+            ip=ip,
+            details={"token_hash": token_hash, "reason": "invalid_session"},
         )
         raise HTTPException(status_code=400, detail="Сессия истекла — обновите QR-код")
 
@@ -574,12 +655,44 @@ async def qr_login_redeem(payload: QrRedeemRequest, request: Request) -> Respons
         samesite="lax",
         max_age=_token_max_age(session_jwt),
     )
+    await r.setex(f"qrlogin_status:{token_hash}", 120, f"redeemed:{redeemed_user.sub}")
+    user_agent = (request.headers.get("user-agent") or "")[:160]
     logger.info(
         "qr_login_redeemed",
         user=redeemed_user.sub,
-        ip=_request_ip(request),
-        token_hash=_token_hash(payload.token),
+        ip=ip,
+        token_hash=token_hash,
     )
+    await _audit_mobile_event(
+        db,
+        user_id=redeemed_user.sub,
+        action="mobile.qr_login_redeemed",
+        ip=ip,
+        details={"token_hash": token_hash, "user_agent": user_agent},
+    )
+    try:
+        from app.db.models import NotificationType
+        from app.services.notifications import create_notification
+
+        await create_notification(
+            db,
+            user_sub=redeemed_user.sub,
+            type=NotificationType.system,
+            title="Новый вход в мобильное приложение",
+            body=(
+                f"Выполнен вход по QR-коду (IP: {ip or 'неизвестен'}). "
+                "Если это были не вы, отзовите мобильные сессии в настройках."
+            ),
+            action_url="/settings/interface",
+            source_task="mobile.qr_login_redeemed",
+        )
+        await db.commit()
+    except Exception as exc:
+        logger.warning("qr_login_notification_failed", user=redeemed_user.sub, error=str(exc))
+        try:
+            await db.rollback()
+        except Exception:
+            pass
     return resp
 
 
@@ -640,6 +753,17 @@ async def device_unlock_enroll(
     db.add(cred)
     await db.commit()
     logger.info("device_unlock_enrolled", user=user.sub, method=method)
+    await _audit_mobile_event(
+        db,
+        user_id=user.sub,
+        action="mobile.device_unlock_enrolled",
+        ip=_request_ip(request),
+        details={
+            "method": method,
+            "platform": payload.platform,
+            "app_version": payload.app_version,
+        },
+    )
     return {"handle": handle, "secret": secret}
 
 
@@ -714,22 +838,38 @@ async def device_unlock_status(
     user: UserInfo = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """How many active quick-login credentials the caller has (for settings UI)."""
+    """List active quick-login credentials for the caller (for settings UI)."""
     from app.db.models import DeviceUnlockCredential
 
     res = await db.execute(
-        select(DeviceUnlockCredential).where(
+        select(DeviceUnlockCredential)
+        .where(
             DeviceUnlockCredential.user_sub == user.sub,
             DeviceUnlockCredential.revoked == False,  # noqa: E712
         )
+        .order_by(DeviceUnlockCredential.created_at.desc())
     )
     creds = res.scalars().all()
-    return {"count": len(creds)}
+    items = [
+        {
+            "id": str(c.id),
+            "handle": c.handle,
+            "method": c.method,
+            "label": c.label,
+            "platform": c.platform,
+            "app_version": c.app_version,
+            "created_at": c.created_at.isoformat() if c.created_at else None,
+            "last_used_at": c.last_used_at.isoformat() if c.last_used_at else None,
+        }
+        for c in creds
+    ]
+    return {"count": len(items), "items": items}
 
 
 @router.post("/device-unlock/revoke")
 async def device_unlock_revoke(
     payload: DeviceUnlockRevokeRequest,
+    request: Request,
     user: UserInfo = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
@@ -749,7 +889,48 @@ async def device_unlock_revoke(
         n += 1
     await db.commit()
     logger.info("device_unlock_revoked", user=user.sub, count=n)
+    await _audit_mobile_event(
+        db,
+        user_id=user.sub,
+        action="mobile.device_unlock_revoked",
+        ip=_request_ip(request),
+        details={"count": n, "single_handle": bool(payload.handle)},
+    )
     return {"revoked": n}
+
+
+@router.post("/revoke-my-sessions")
+async def revoke_my_sessions(
+    request: Request,
+    user: UserInfo = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Self-service revocation of all caller's mobile QR sessions and quick-login keys."""
+    from app.auth.jwt import revoke_user_sessions
+    from app.db.models import DeviceUnlockCredential
+
+    await revoke_user_sessions(user.sub)
+    res = await db.execute(
+        select(DeviceUnlockCredential).where(
+            DeviceUnlockCredential.user_sub == user.sub,
+            DeviceUnlockCredential.revoked == False,  # noqa: E712
+        )
+    )
+    creds_revoked = 0
+    for cred in res.scalars().all():
+        cred.revoked = True
+        creds_revoked += 1
+    await db.commit()
+    ip = _request_ip(request)
+    logger.info("mobile_sessions_revoked_self", user=user.sub, credentials_revoked=creds_revoked)
+    await _audit_mobile_event(
+        db,
+        user_id=user.sub,
+        action="mobile.sessions_revoked_self",
+        ip=ip,
+        details={"credentials_revoked": creds_revoked},
+    )
+    return {"revoked": True, "credentials_revoked": creds_revoked}
 
 
 @router.post("/logout")

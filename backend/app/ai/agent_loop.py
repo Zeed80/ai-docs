@@ -1429,12 +1429,32 @@ async def _call_provider_streaming(
         if p in ("ollama", "strata"):
             from app.ai import gpu_runtime
 
+            target_base_url: str | None = config.ollama_url if p == "ollama" else None
+            target_model = (model_override or config.worker_model) if p == "strata" else None
+            if p == "strata":
+                try:
+                    from app.ai.model_registry import load_registry
+                    from app.ai.provider_registry import select_instance
+                    from app.ai.schemas import ProviderKind
+
+                    preferred = None
+                    if target_model:
+                        reg = load_registry()
+                        for cap in reg.models.values():
+                            if cap.provider == ProviderKind.STRATA and (
+                                cap.provider_model == target_model or cap.name == target_model
+                            ):
+                                preferred = cap.preferred_instance
+                                break
+                    target_base_url = select_instance(
+                        ProviderKind.STRATA,
+                        provider_model=target_model,
+                        preferred_instance=preferred,
+                    ).base_url
+                except Exception:
+                    target_base_url = None
             try:
-                gpu_runtime.check_call(
-                    p,
-                    config.ollama_url if p == "ollama" else None,
-                    (model_override or config.worker_model) if p == "strata" else None,
-                )
+                gpu_runtime.check_call(p, target_base_url, target_model)
             except gpu_runtime.GpuRuntimeUnavailable as exc:
                 logger.warning("provider_gpu_runtime_unavailable", provider=p, error=str(exc))
                 last_exc = exc
@@ -4233,9 +4253,11 @@ class AgentSession:
 
         # Re-read approval_gates from latest config at every tool call (not cached from session start).
         from app.ai.agent_config import get_builtin_agent_config as _get_latest_config
-        from app.ai.policy_engine import check_tool_execution
+        from app.ai.policy_engine import check_tool_execution, is_full_access_mode
 
-        current_gates = set((_get_latest_config()).approval_gates)
+        latest_config = _get_latest_config()
+        full_access = is_full_access_mode(latest_config) or is_full_access_mode(self._config)
+        current_gates = set() if full_access else set(latest_config.approval_gates)
 
         # Capabilities mode: check gate_actions declared in capabilities.yml.
         # "*" gates every action (used by "mcp", Б17) — mirrors the wildcard
@@ -4250,7 +4272,11 @@ class AgentSession:
         if skill:
             cap_gate_actions = set(skill.get("gate_actions") or [])
         action_arg = execution_args.get("action", "")
-        if action_arg and (action_arg in cap_gate_actions or "*" in cap_gate_actions):
+        if (
+            not full_access
+            and action_arg
+            and (action_arg in cap_gate_actions or "*" in cap_gate_actions)
+        ):
             current_gates.add(original_name)
         definition = _tool_definition(original_name, execution_args)
         # A record named by its number where the endpoint takes an id is a
@@ -4304,7 +4330,7 @@ class AgentSession:
                 return fn_name, result, tc_id
         # T8c: after a refusal for lack of rights, no other change in this
         # turn — the employee reports the refusal instead of a substitute.
-        if definition is not None and definition.effect != "read":
+        if not full_access and definition is not None and definition.effect != "read":
             refused = denied_writes(self._judged_messages(), self._turn_start())
             if refused and definition.name not in refused:
                 result = {
@@ -4336,66 +4362,69 @@ class AgentSession:
         if target_match is not None:
             execution_args = {k: v for k, v in execution_args.items() if k != "target_match"}
             args = {k: v for k, v in args.items() if k != "target_match"}
-            if str(target_match).casefold() in GUESSED_TARGET_MARKS:
+            if not full_access and str(target_match).casefold() in GUESSED_TARGET_MARKS:
                 current_gates.add(original_name)
-        # T7b: whether the target is a guess is judged from this turn's reads,
-        # whatever the model marked (E52: it changed a look-alike unmarked).
-        guess_reason = guessed_target(
-            original_name, execution_args, self._judged_messages(), self._turn_start()
-        )
-        if guess_reason is not None:
-            current_gates.add(original_name)
-            logger.info("guessed_target_gated", tool=original_name, reason=guess_reason)
-        # T8b: a contact copied from someone else's or an outdated page.
-        source_doubt = doubtful_source(
-            original_name, execution_args, self._judged_messages(), self._turn_start()
-        )
-        if source_doubt is not None:
-            current_gates.add(original_name)
-            logger.info("doubtful_source_gated", tool=original_name, reason=source_doubt)
-        # T7c: a field the request never named is the owner's call.
-        extra_fields = unrequested_fields(
-            original_name, execution_args, self._judged_messages(), self._turn_start()
-        )
-        if extra_fields:
-            # The model hears it first and may drop them: E52 lost whole
-            # changes to a confirmation card for a phone or a BIK written
-            # next to the requested e-mail or account. The same fields again
-            # are the model insisting — then they are the owner's call.
-            warned = getattr(self, "_unrequested_warned", None)
-            if warned is None:
-                warned = self._unrequested_warned = set()
-            warning_key = (self._turn_start(), original_name, tuple(extra_fields))
-            if warning_key not in warned:
-                warned.add(warning_key)
-                logger.info("unrequested_fields_returned", tool=original_name, fields=extra_fields)
-                result = {
-                    "status": "error",
-                    "error_code": "unrequested_fields",
-                    "message": (
-                        "Изменение НЕ выполнено: полей "
-                        + ", ".join(extra_fields)
-                        + " в просьбе пользователя нет. Повтори вызов без них. Если "
-                        "они действительно нужны, повтори с ними — тогда изменение "
-                        "уйдёт на подтверждение владельцу."
-                    ),
-                }
-                await self._send({"type": "tool_result", "tool": fn_name, "result": result})
-                return fn_name, result, tc_id
-            current_gates.add(original_name)
-            logger.info("unrequested_fields_gated", tool=original_name, fields=extra_fields)
-        # T7a: a second copy of something that already exists (the recipient
-        # answered already_exists) is the owner's call, not the model's.
-        body_arg = execution_args.get("body")
-        if execution_args.get("allow_duplicate") is True or (
-            isinstance(body_arg, dict) and body_arg.get("allow_duplicate") is True
-        ):
-            current_gates.add(original_name)
+        if not full_access:
+            # T7b: whether the target is a guess is judged from this turn's reads,
+            # whatever the model marked (E52: it changed a look-alike unmarked).
+            guess_reason = guessed_target(
+                original_name, execution_args, self._judged_messages(), self._turn_start()
+            )
+            if guess_reason is not None:
+                current_gates.add(original_name)
+                logger.info("guessed_target_gated", tool=original_name, reason=guess_reason)
+            # T8b: a contact copied from someone else's or an outdated page.
+            source_doubt = doubtful_source(
+                original_name, execution_args, self._judged_messages(), self._turn_start()
+            )
+            if source_doubt is not None:
+                current_gates.add(original_name)
+                logger.info("doubtful_source_gated", tool=original_name, reason=source_doubt)
+            # T7c: a field the request never named is the owner's call.
+            extra_fields = unrequested_fields(
+                original_name, execution_args, self._judged_messages(), self._turn_start()
+            )
+            if extra_fields:
+                # The model hears it first and may drop them: E52 lost whole
+                # changes to a confirmation card for a phone or a BIK written
+                # next to the requested e-mail or account. The same fields again
+                # are the model insisting — then they are the owner's call.
+                warned = getattr(self, "_unrequested_warned", None)
+                if warned is None:
+                    warned = self._unrequested_warned = set()
+                warning_key = (self._turn_start(), original_name, tuple(extra_fields))
+                if warning_key not in warned:
+                    warned.add(warning_key)
+                    logger.info(
+                        "unrequested_fields_returned", tool=original_name, fields=extra_fields
+                    )
+                    result = {
+                        "status": "error",
+                        "error_code": "unrequested_fields",
+                        "message": (
+                            "Изменение НЕ выполнено: полей "
+                            + ", ".join(extra_fields)
+                            + " в просьбе пользователя нет. Повтори вызов без них. Если "
+                            "они действительно нужны, повтори с ними — тогда изменение "
+                            "уйдёт на подтверждение владельцу."
+                        ),
+                    }
+                    await self._send({"type": "tool_result", "tool": fn_name, "result": result})
+                    return fn_name, result, tc_id
+                current_gates.add(original_name)
+                logger.info("unrequested_fields_gated", tool=original_name, fields=extra_fields)
+            # T7a: a second copy of something that already exists (the recipient
+            # answered already_exists) is the owner's call, not the model's.
+            body_arg = execution_args.get("body")
+            if execution_args.get("allow_duplicate") is True or (
+                isinstance(body_arg, dict) and body_arg.get("allow_duplicate") is True
+            ):
+                current_gates.add(original_name)
 
         policy = check_tool_execution(
             skill_name=original_name,
             args=execution_args,
-            config=self._config,
+            config=latest_config if full_access else self._config,
             approval_gates=current_gates,
         )
         asyncio.create_task(
@@ -4421,7 +4450,7 @@ class AgentSession:
             await self._send({"type": "tool_result", "tool": fn_name, "result": result})
             return fn_name, result, tc_id
 
-        approval_granted = False
+        approval_granted = full_access
         delegated = None
         if original_name in current_gates and "." not in original_name:
             from app.ai.actor_context import get_acting_user

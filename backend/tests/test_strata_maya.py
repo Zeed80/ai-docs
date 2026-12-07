@@ -119,6 +119,99 @@ def test_merge_curated_promotes_discovered_ornith_with_placeholder_setup_id():
     assert any(f.id == "minimax_m31" and f.engine == "maya" for f in merged.families)
 
 
+def test_strata_entrypoint_exports_loop_and_drafting_for_qwen4():
+    script = strata_lifecycle.ENTRYPOINT_SCRIPT
+    assert 'export LOOP="${QWEN4_LOOP:-off}"' in script
+    assert 'export DRAFTING="mtp"' in script
+    assert "Qwen4-35B-A3B-Loop.safetensors" in script
+    assert "loop_needs_setup=1" in script
+
+
+def test_maya_qwen4moe_build_and_entrypoint_mapping():
+    assert "maya-qwen4moe" in maya_lifecycle.BUILD_FROM_RELEASE
+    assert "-DQ4_CUDA_ARCHITECTURES" in maya_lifecycle.BUILD_FROM_RELEASE
+    assert 'maya_qwen4) MAYA_ENGINE="maya-qwen4moe" ;;' in maya_lifecycle.MAYA_ENTRYPOINT_SCRIPT
+    assert 'maya_qwen) MAYA_ENGINE="maya" ;;' in maya_lifecycle.MAYA_ENTRYPOINT_SCRIPT
+
+
+def test_loop_params_only_sent_when_supported_and_safe(monkeypatch):
+    from app.ai import gpu_runtime
+    from app.ai.providers.openai_compatible import _loop_params
+    from app.ai.schemas import AIRequest, AITask
+
+    req_on = AIRequest(task=AITask.CLASSIFICATION, prompt="hi", loop=True)
+    req_off = AIRequest(task=AITask.CLASSIFICATION, prompt="hi", loop=False)
+    req_none = AIRequest(task=AITask.CLASSIFICATION, prompt="hi", loop=None)
+
+    assert _loop_params(req_on, "ollama", "http://ollama:11434") == {}
+    assert _loop_params(req_none, "strata", "http://strata:8080") == {}
+
+    monkeypatch.setattr(gpu_runtime, "is_embedded_strata", lambda url: "strata:8080" in (url or ""))
+    monkeypatch.setattr(strata_manager, "loop_configured", lambda: False)
+    assert _loop_params(req_on, "strata", "http://strata:8080") == {}
+
+    monkeypatch.setattr(strata_manager, "loop_configured", lambda: True)
+    assert _loop_params(req_on, "strata", "http://strata:8080") == {"loop_passes": 2}
+    assert _loop_params(req_off, "strata", "http://strata:8080") == {"loop_passes": 1}
+
+    # External Strata node is never blocked by embedded loop_configured()
+    assert _loop_params(req_on, "strata", "http://192.168.1.50:8090") == {"loop_passes": 2}
+    assert _loop_params(req_off, "strata", "http://192.168.1.50:8090") == {}
+
+
+def test_external_strata_bypasses_local_gpu_owner_lock(monkeypatch):
+    from app.ai import gpu_runtime
+
+    monkeypatch.setattr(gpu_runtime, "current_owner", lambda device_id=0: gpu_runtime.OLLAMA)
+    monkeypatch.setattr(gpu_runtime, "strata_model", lambda: "qwen3.8-flash-next")
+
+    # External Strata server is allowed even while local GPU belongs to Ollama
+    gpu_runtime.check_call("strata", "http://192.168.1.50:8090", "qwen4-35b-a3b")
+
+    # Embedded Strata is still guarded
+    with pytest.raises(gpu_runtime.GpuRuntimeUnavailable):
+        gpu_runtime.check_call("strata", "http://strata:8080", "qwen4-35b-a3b")
+
+
+def test_model_level_loop_settings_in_env_and_installed_config(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    assert strata_manager.family_supports_loop("qwen4-35b-a3b") is True
+    assert strata_manager.family_supports_loop("qwen") is False
+
+    lines_on = strata_manager._env_lines("qwen4-35b-a3b-UD-IQ4_XS", 131072, True, None, loop=True)
+    assert "QWEN4_LOOP=on" in lines_on
+    assert "PARALLEL=1" in lines_on
+    lines_off = strata_manager._env_lines("qwen4-35b-a3b-UD-IQ4_XS", 131072, True, None, loop=False)
+    assert "QWEN4_LOOP=off" in lines_off
+    assert "PARALLEL=2" in lines_off
+
+    strata_manager.write_desired(
+        model="qwen4-35b-a3b-UD-IQ4_XS",
+        context=131072,
+        vision=True,
+        reinstall=False,
+        loop=True,
+    )
+    assert strata_manager.read_desired()["loop"] is True
+
+    install_dir = tmp_path / "install"
+    install_dir.mkdir(parents=True, exist_ok=True)
+    cfg = install_dir / "strata-qwen4-35b-a3b-ud-iq4_xs.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "args": ["--max-context", "131072", "--vision", "--loop-adapter", "/x.safetensors"],
+                "vision": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    inst_cfg = strata_manager.installed_settings("qwen4-35b-a3b-UD-IQ4_XS")
+    assert inst_cfg == {"context": 131072, "vision": True, "loop": True}
+
+
 def test_maya_entrypoint_sets_agent_caching_defaults_and_keeps_engine_maya():
     script = maya_lifecycle.MAYA_ENTRYPOINT_SCRIPT
     assert 'MAYA_GLM_PREFIX_CUT="${MAYA_GLM_PREFIX_CUT:-1}"' in script

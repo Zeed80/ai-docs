@@ -80,6 +80,10 @@ def preprocess_drawing_image(
             bg.paste(img, mask=img.split()[3])
             img = bg
 
+        # Step 0: Auto-orient 90/180/270 deg rotated GOST scans so the title block
+        # sits upright in the bottom-right corner (or full bottom on A4 portrait).
+        img, _rotation = normalize_gost_sheet_orientation(img)
+
         # Step 1: Adaptive scaling
         img = _adaptive_scale(img, _TARGET_LONG_EDGE)
 
@@ -316,6 +320,116 @@ def _rotate_image(img_np: Any, angle: float) -> Any:
         borderValue=(255, 255, 255),
     )
     return rotated
+
+
+def _score_gost_title_block_zone(pil_img: Any) -> float:
+    """Score how strongly the expected GOST 2.104 title-block zone contains an orthogonal ruled table."""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return 0.0
+
+    arr = np.array(pil_img.convert("L"))
+    h, w = arr.shape
+    if h < 120 or w < 120:
+        return 0.0
+    # Landscape (A3/A2/A1): 185x55mm stamp sits in bottom-right corner.
+    # Portrait A4 (GOST 2.301): 185mm stamp spans full bottom width.
+    if w >= h:
+        roi = arr[int(h * 0.72) : int(h * 0.99), int(w * 0.45) : int(w * 0.99)]
+    else:
+        roi = arr[int(h * 0.78) : int(h * 0.99), int(w * 0.08) : int(w * 0.99)]
+    if roi.size == 0:
+        return 0.0
+
+    bw = cv2.adaptiveThreshold(
+        roi, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 10
+    )
+    rh, rw = bw.shape
+    hk = cv2.getStructuringElement(cv2.MORPH_RECT, (max(20, rw // 5), 1))
+    vk = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(12, rh // 4)))
+    h_lines = cv2.morphologyEx(bw, cv2.MORPH_OPEN, hk)
+    v_lines = cv2.morphologyEx(bw, cv2.MORPH_OPEN, vk)
+    intersections = cv2.bitwise_and(
+        cv2.dilate(h_lines, np.ones((3, 3), np.uint8)),
+        cv2.dilate(v_lines, np.ones((3, 3), np.uint8)),
+    )
+    h_density = float(np.count_nonzero(h_lines)) / max(1, bw.size)
+    v_density = float(np.count_nonzero(v_lines)) / max(1, bw.size)
+    inter_density = float(np.count_nonzero(intersections)) / max(1, bw.size)
+    if h_density < 0.003 or v_density < 0.001 or inter_density < 0.0002:
+        return 0.0
+    ratio_bonus = 1.25 if h_density > v_density else 0.75
+    return round((h_density * 2.0 + v_density * 1.0 + inter_density * 18.0) * ratio_bonus, 6)
+
+
+def normalize_gost_sheet_orientation(pil_img: Any) -> tuple[Any, str]:
+    """Detect 90/180/270-degree rotated GOST drawing scans and rotate upright.
+
+    Returns ``(oriented_image, rotation_label)`` where ``rotation_label`` is one
+    of ``"0"``, ``"90_cw"``, ``"180"``, ``"90_ccw"``. Only rotates away from
+    ``"0"`` when the winning orientation beats ``"0"`` by at least 1.8x and
+    exceeds the ruled-table threshold, avoiding accidental flips on borderless
+    sketches.
+    """
+    from PIL import Image as PILImage
+
+    try:
+        candidates = [
+            ("0", pil_img),
+            ("90_cw", pil_img.transpose(PILImage.Transpose.ROTATE_270)),
+            ("180", pil_img.transpose(PILImage.Transpose.ROTATE_180)),
+            ("90_ccw", pil_img.transpose(PILImage.Transpose.ROTATE_90)),
+        ]
+        scores = {label: _score_gost_title_block_zone(im) for label, im in candidates}
+        best = max(scores, key=lambda k: scores[k])
+        if best != "0" and scores[best] < max(0.02, scores["0"] * 1.8):
+            best = "0"
+        for label, im in candidates:
+            if label == best:
+                if best != "0":
+                    logger.info("drawing_auto_oriented", rotation=best, scores=scores)
+                return im, best
+    except Exception as exc:
+        logger.warning("drawing_orientation_check_failed", error=str(exc))
+    return pil_img, "0"
+
+
+def crop_gost_title_block_and_notes(pil_img: Any, *, min_long_edge: int = 1800) -> bytes:
+    """Crop the GOST 2.104 title block + technical requirements above it, upscaled and sharpened."""
+    from PIL import Image as PILImage
+
+    w, h = pil_img.size
+    if w >= h:
+        # Landscape sheet: bottom-right title block + technical notes zone above it
+        crop = pil_img.crop((int(w * 0.36), int(h * 0.44), w, h))
+    else:
+        # Portrait A4 sheet: full bottom title block + technical notes above it
+        crop = pil_img.crop((int(w * 0.03), int(h * 0.54), w, h))
+
+    cw, ch = crop.size
+    long_edge = max(cw, ch)
+    if long_edge < min_long_edge and long_edge > 0:
+        ratio = min_long_edge / long_edge
+        resample = PILImage.LANCZOS if hasattr(PILImage, "LANCZOS") else PILImage.ANTIALIAS
+        crop = crop.resize((max(1, int(cw * ratio)), max(1, int(ch * ratio))), resample)
+
+    try:
+        import cv2
+        import numpy as np
+
+        arr = np.array(crop.convert("RGB"))
+        lab = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+        l_enh = clahe.apply(l_ch)
+        enh = cv2.cvtColor(cv2.merge([l_enh, a_ch, b_ch]), cv2.COLOR_LAB2RGB)
+        crop = PILImage.fromarray(enh)
+    except Exception:
+        pass
+
+    return _img_to_png_bytes(crop)
 
 
 def _detect_title_block(img: Any) -> bytes | None:

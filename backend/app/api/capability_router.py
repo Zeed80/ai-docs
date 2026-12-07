@@ -15,7 +15,11 @@ from fastapi.responses import JSONResponse
 
 from app.ai.agent_config import get_builtin_agent_config
 from app.ai.capability_manifest import load_capability_manifest
-from app.ai.policy_engine import check_tool_execution, classify_capability_action_risk
+from app.ai.policy_engine import (
+    check_tool_execution,
+    classify_capability_action_risk,
+    is_full_access_mode,
+)
 from app.auth.jwt import get_current_user
 from app.auth.models import UserInfo, UserRole
 from app.config import settings
@@ -432,7 +436,7 @@ def _enforce_capability_policy(
     # trustworthiness of an individual MCP tool is unknown at manifest-authoring
     # time (tool set depends on which external servers are connected), so every
     # MCP tool call requires approval by default rather than enumerating names.
-    if action in gate_actions or "*" in gate_actions:
+    if not is_full_access_mode(config) and (action in gate_actions or "*" in gate_actions):
         approval_gates.add(capability_name)
         if not approval_authorized and not _request_has_internal_approval(request, raw_body):
             raise HTTPException(
@@ -634,8 +638,10 @@ async def dispatch_capability(capability_name: str, request: Request) -> JSONRes
         capability_name, action, body, request, raw_body, approval_authorized=True
     )
     delegated = None
-    if action in _capability_gate_actions(capability_name) and not _request_has_internal_approval(
-        request, raw_body
+    if (
+        not is_full_access_mode(get_builtin_agent_config())
+        and action in _capability_gate_actions(capability_name)
+        and not _request_has_internal_approval(request, raw_body)
     ):
         from app.domain.delegations import matching_delegation
 
@@ -665,6 +671,17 @@ async def dispatch_capability(capability_name: str, request: Request) -> JSONRes
         idempotency_key=request.headers.get("X-Agent-Idempotency-Key"),
         extra_headers=_relayed_handoff(capability_name, action, request),
     )
+    # Domain records with a string document-revision field named "version"
+    # (e.g. ProcessPlanOut.version="1.0") collide with ToolResult v1 envelope
+    # detection (`"version" in payload` expects integer 1). Wrap them cleanly
+    # at the capability gateway without altering REST endpoints or ToolResult.
+    if (
+        isinstance(result, dict)
+        and "version" in result
+        and not isinstance(result.get("version"), int)
+    ):
+        wrapper_key = "process_plan" if capability_name == "tech" else "record"
+        return JSONResponse(content={wrapper_key: result})
     return JSONResponse(content=result)
 
 

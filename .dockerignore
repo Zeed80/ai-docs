@@ -8,6 +8,14 @@ mobile/dist
 *.jks
 *.keystore
 .git
+frontend
+backend
+.venv
+data
+aiagent
+example-invoices
+example-drawings
+test-drawings
 datasets
 cad-dataset-out
 cleanup_test_files

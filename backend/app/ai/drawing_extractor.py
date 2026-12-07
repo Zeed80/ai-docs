@@ -33,16 +33,16 @@ DRAWING_ANALYSIS_SYSTEM_PROMPT = """Ты — специализированна�
 Анализируй и возвращай СТРОГО JSON без markdown-блоков. Структура:
 {
   "title_block": {
-    "title": "Вал ведомый",
-    "drawing_number": "ДП-001",
-    "revision": "А",
-    "developer": "Иванов И.И.",
+    "title": "<наименование детали строго из графы 1 штампа или null — НЕ копируй примеры>",
+    "drawing_number": "<обозначение из графы 2 штампа или null>",
+    "revision": null,
+    "developer": null,
     "checker": null,
     "approver": null,
-    "date": "2024-01",
-    "scale": "1:1",
-    "material": "Сталь 45 ГОСТ 1050",
-    "mass_kg": 2.5,
+    "date": null,
+    "scale": "<масштаб из штампа или null>",
+    "material": "<марка материала и ГОСТ из графы 3 штампа или null — НЕ выдумывай>",
+    "mass_kg": null,
     "sheet": 1,
     "sheets_total": 1
   },
@@ -350,6 +350,9 @@ async def _extract_via_router(
             ChatMessage(role="user", content=user_message),
         ],
         images=images_b64,
+        thinking=False,
+        temperature=0.1,
+        max_output_tokens=4096,
         confidential=confidential,
         allow_cloud=allow_cloud,
     )
@@ -552,11 +555,14 @@ async def classify_drawing_image(
             messages=[
                 ChatMessage(
                     role="system",
-                    content="You are an expert engineering drawing classifier. Return only valid JSON.",
+                    content="You are an expert engineering drawing classifier. Return only valid JSON. Never copy example part names if unreadable.",
                 ),
                 ChatMessage(role="user", content=DRAWING_CLASSIFICATION_PROMPT),
             ],
             images=images_b64,
+            thinking=False,
+            temperature=0.0,
+            max_output_tokens=1024,
             confidential=confidential,
             allow_cloud=allow_cloud,
         )

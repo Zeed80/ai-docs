@@ -458,7 +458,7 @@ set -- "$@" --vision "$vis"
 case "$FAMILY" in ling-3.2-air) ;; *) set -- "$@" --kv "${KV:-int8}" ;; esac
 case "$FAMILY" in qwen|coder) set -- "$@" --experimental-speed-projection off ;; esac
 if [ "$FAMILY" = "qwen4-35b-a3b" ]; then
-  [ "${QWEN4_LOOP:-off}" = "on" ] && set -- "$@" --loop on
+  [ "${QWEN4_LOOP:-off}" = "on" ] && set -- "$@" --loop on || set -- "$@" --loop off
   [ "${QWEN4_MTP_MODE:-auto}" = "off" ] && set -- "$@" --mtp off
 fi
 set -- "$@" --data-dir "$data_dir"
@@ -483,7 +483,17 @@ fi
 # or a RAM mode `strata launch` cannot ask for): the residency keys below
 # must be in the config before the first serve, not after a restart.
 [ "${REINSTALL:-0}" = "1" ] && rm -f "$cfg"
-if [ ! -f "$cfg" ] || { [ -n "${LOW_RAM:-}" ] && [ "$LOW_RAM" != auto ]; } || [ -n "${RESIDENT_BUDGET_GIB:-}" ]; then
+loop_needs_setup=0
+if [ "$FAMILY" = "qwen4-35b-a3b" ] && [ -f "$cfg" ]; then
+  if [ "${QWEN4_LOOP:-off}" = "on" ]; then
+    if [ ! -f "$data_dir/models/qwen4-35b-a3b/Qwen4-35B-A3B-Loop.safetensors" ] || ! grep -q -- '--loop-adapter' "$cfg" 2>/dev/null; then
+      loop_needs_setup=1
+    fi
+  elif grep -q -- '--loop-adapter' "$cfg" 2>/dev/null; then
+    loop_needs_setup=1
+  fi
+fi
+if [ ! -f "$cfg" ] || [ "$loop_needs_setup" = "1" ] || { [ -n "${LOW_RAM:-}" ] && [ "$LOW_RAM" != auto ]; } || [ -n "${RESIDENT_BUDGET_GIB:-}" ]; then
   setup_pass "$@" || exit 1
 fi
 # Runtime settings from the backend's /data/aiw-runtime.json (same rules
@@ -527,6 +537,17 @@ for cfg in (pathlib.Path(sys.argv[1]), pathlib.Path("/data/state/strata/launch/d
         cfg.write_text(json.dumps(c, indent=1))
         print(f"[aiw] runtime settings applied to {cfg.name}: {sorted(keys) + sorted(flags)}")
 PY
+if [ "$FAMILY" = "qwen4-35b-a3b" ]; then
+  export LOOP="${QWEN4_LOOP:-off}"
+  [ "$LOOP" = "on" ] && export PARALLEL=1
+  case "${QWEN4_MTP_MODE:-auto}" in
+    on) export DRAFTING="mtp" ;;
+    off) export DRAFTING="off" ;;
+    *) export DRAFTING="auto" ;;
+  esac
+else
+  unset LOOP DRAFTING
+fi
 unset LOW_RAM RESIDENT_BUDGET_GIB REINSTALL HOST INSTALL_ONLY AIW_ENV_FILE QWEN4_LOOP QWEN4_MTP_MODE DATA_DIR
 # The 0.2 serve layer auto-adds Flash-Next conversation-cache flags when its
 # binary probe finds their names. Shape engines reject those flags; Hy4 also

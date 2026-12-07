@@ -6,6 +6,8 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.ai.agent_config import get_builtin_agent_config
+from app.ai.policy_engine import is_full_access_mode
 from app.domain.models import AgentAction, ApprovalGate, Document, Invoice
 from app.domain.schemas import AgentScenarioRunRequest
 from app.domain.services import (
@@ -79,7 +81,7 @@ def run_aiagent_scenario(
             warnings.append(f"Denied unknown tool: {tool_name}")
             continue
 
-        if tool.get("approval_required"):
+        if tool.get("approval_required") and not is_full_access_mode(get_builtin_agent_config()):
             action = record_agent_action(
                 db,
                 scenario=scenario_name,

@@ -343,8 +343,20 @@ def _models_on_node(node: ResolvedProvider) -> set[str]:
             resp.raise_for_status()
             names = {m.get("name", "") for m in resp.json().get("models", [])}
             names |= {n.split(":")[0] for n in names if n}  # bare names too
-        else:  # vLLM / llama.cpp / openai-compatible
-            resp = httpx.get(f"{node.base_url}/v1/models", timeout=4.0)
+        else:  # vLLM / llama.cpp / strata / lmstudio / openai-compatible
+            from app.ai.providers.openai_compatible import openai_endpoint
+
+            headers: dict[str, str] = {}
+            if node.api_key:
+                headers["Authorization"] = f"Bearer {node.api_key}"
+            extra_headers = (node.extra or {}).get("headers")
+            if isinstance(extra_headers, dict):
+                headers.update({str(k): str(v) for k, v in extra_headers.items()})
+            resp = httpx.get(
+                openai_endpoint(node.base_url, "models"),
+                headers=headers or None,
+                timeout=4.0,
+            )
             resp.raise_for_status()
             names = {m.get("id", "") for m in resp.json().get("data", [])}
     except Exception:
@@ -362,6 +374,7 @@ _ENUMERABLE_KINDS = {
     ProviderKind.VLLM,
     ProviderKind.OPENAI_COMPATIBLE,
     ProviderKind.LMSTUDIO,
+    ProviderKind.STRATA,
 }
 
 
@@ -422,6 +435,40 @@ def _gpu_node_last_while_strata_owns(
         return instances
 
 
+def _embedded_strata_last_while_ollama_owns(
+    instances: list[ResolvedProvider],
+) -> list[ResolvedProvider]:
+    try:
+        from app.ai import gpu_runtime
+
+        if gpu_runtime.current_owner() == gpu_runtime.STRATA:
+            return instances
+        return sorted(instances, key=lambda inst: gpu_runtime.is_embedded_strata(inst.base_url))
+    except Exception:  # noqa: BLE001
+        return instances
+
+
+def _maybe_rewrite_maya_url(chosen: ResolvedProvider) -> ResolvedProvider:
+    """When embedded Strata is running on the Maya engine, route to ``maya_url``."""
+    if chosen.kind != ProviderKind.STRATA:
+        return chosen
+    try:
+        from dataclasses import replace
+
+        from app.ai import gpu_runtime
+
+        raw_url = chosen.base_url.rstrip("/")
+        has_v1 = raw_url.endswith("/v1")
+        if gpu_runtime.strata_engine() == "maya" and raw_url.removesuffix(
+            "/v1"
+        ) == settings.strata_url.rstrip("/").removesuffix("/v1"):
+            maya_base = settings.maya_url.rstrip("/").removesuffix("/v1")
+            return replace(chosen, base_url=f"{maya_base}/v1" if has_v1 else maya_base)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("strata_maya_url_route_failed", error=str(exc)[:200])
+    return chosen
+
+
 def select_instance(
     kind: ProviderKind,
     provider_model: str | None = None,
@@ -436,31 +483,15 @@ def select_instance(
     instances = list_instances(kind)
     if not instances:
         # Last resort: synth default even if base_url empty (provider will error clearly).
-        return _default_instance(kind)
+        return _maybe_rewrite_maya_url(_default_instance(kind))
 
     if preferred_instance:
         for inst in instances:
             if inst.name == preferred_instance or inst.instance_id == preferred_instance:
-                return inst
+                return _maybe_rewrite_maya_url(inst)
 
     if kind not in _LOCAL_KINDS or len(instances) == 1 or not provider_model:
-        chosen = instances[0]
-        if kind == ProviderKind.STRATA:
-            try:
-                from dataclasses import replace
-
-                from app.ai import gpu_runtime
-
-                raw_url = chosen.base_url.rstrip("/")
-                has_v1 = raw_url.endswith("/v1")
-                if gpu_runtime.strata_engine() == "maya" and raw_url.removesuffix(
-                    "/v1"
-                ) == settings.strata_url.rstrip("/").removesuffix("/v1"):
-                    maya_base = settings.maya_url.rstrip("/").removesuffix("/v1")
-                    return replace(chosen, base_url=f"{maya_base}/v1" if has_v1 else maya_base)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("strata_maya_url_route_failed", error=str(exc)[:200])
-        return chosen
+        return _maybe_rewrite_maya_url(instances[0])
 
     # While the GPU is switched to Strata the GPU-Ollama node refuses calls
     # (gpu_runtime); the SAME model on another Ollama node (the CPU node for
@@ -468,22 +499,25 @@ def select_instance(
     # substitution — only the order of nodes changes.
     if kind == ProviderKind.OLLAMA:
         instances = _gpu_node_last_while_strata_owns(instances)
+    elif kind == ProviderKind.STRATA:
+        instances = _embedded_strata_last_while_ollama_owns(instances)
 
     # Multiple local nodes: prefer one that hosts the model. If at least one
     # node answered with a non-empty model list and none host it, this is a
     # known-missing state, not unknown availability.
     saw_known_inventory = False
     for inst in instances:
-        served = _models_on_node(inst)
+        target = _maybe_rewrite_maya_url(inst)
+        served = _models_on_node(target)
         if not served:
             continue
         saw_known_inventory = True
         bare = provider_model.split(":")[0]
         if provider_model in served or bare in served:
-            return inst
+            return target
     if saw_known_inventory:
         raise RuntimeError(f"Model {provider_model} is not served by any enabled {kind.value} node")
-    return instances[0]
+    return _maybe_rewrite_maya_url(instances[0])
 
 
 # ── DB → Redis sync (called from async API / startup) ───────────────────────

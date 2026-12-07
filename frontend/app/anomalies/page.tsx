@@ -91,6 +91,14 @@ export default function AnomaliesPage() {
       .finally(() => setLoading(false));
   }, [statusFilter, severityFilter, debouncedQuery, offset]);
 
+  const [focusedId, setFocusedId] = useState<string | null>(null);
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const id = new URLSearchParams(window.location.search).get("id");
+      if (id) setFocusedId(id);
+    }
+  }, []);
+
   useEffect(() => {
     fetchAnomalies();
   }, [fetchAnomalies]);
@@ -265,9 +273,12 @@ export default function AnomaliesPage() {
             {anomalies.map((a) => (
               <div
                 key={a.id}
-                className={`border rounded-lg p-4 ${SEVERITY_STYLES[a.severity] ?? "bg-slate-800 border-slate-700"}`}
+                id={`anomaly-${a.id}`}
+                className={`border rounded-lg p-3 sm:p-4 ${
+                  SEVERITY_STYLES[a.severity] ?? "bg-slate-800 border-slate-700"
+                } ${focusedId === a.id ? "ring-2 ring-sky-400" : ""}`}
               >
-                <div className="flex items-start justify-between gap-3">
+                <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
                   <div className="flex items-start gap-3 flex-1 min-w-0">
                     {a.status === "open" && (
                       <input

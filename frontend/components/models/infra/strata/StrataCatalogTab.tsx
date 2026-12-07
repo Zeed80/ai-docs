@@ -32,7 +32,7 @@ export function StrataCatalogTab({
   onStatus,
 }: {
   st: StrataStatus;
-  params: { context: number; vision: boolean } | null;
+  params: { context: number; vision: boolean; loop?: boolean } | null;
   onStatus: (s: StrataStatus) => void;
 }) {
   const toast = useToast();
@@ -109,6 +109,7 @@ export function StrataCatalogTab({
         id: q.id,
         context: params?.context,
         vision: params?.vision,
+        loop: params?.loop,
         storage: effectiveDisk,
       });
       onStatus(r.status);
@@ -221,21 +222,21 @@ export function StrataCatalogTab({
         <button
           type="button"
           className={`${btnSecondary} ml-auto`}
-          disabled={busy || notCreated}
+          disabled={busy || (notCreated && !st.maya_server?.installed)}
           title={
-            notCreated
-              ? "Сначала установите Strata"
-              : "Перечитать каталог из установленной версии Strata"
+            notCreated && !st.maya_server?.installed
+              ? "Сначала установите Strata или Project Maya"
+              : "Обновить список моделей и технологий из установленных образов Strata и Project Maya"
           }
           onClick={() => void refreshCatalog()}
         >
-          Перечитать каталог
+          {busy ? "Обновляю…" : "Обновить модели"}
         </button>
       </div>
 
       {st.catalog.stale && (
         <div className="text-xs text-amber-300">
-          Каталог Strata устарел относительно образа — нажмите «Перечитать каталог».
+          Каталог Strata/Maya устарел относительно образа — нажмите «Обновить модели».
         </div>
       )}
       {st.catalog.last_error && (
@@ -267,6 +268,14 @@ export function StrataCatalogTab({
                 </span>
                 <EngineBadge engine={fam.engine} />
                 <span className="font-medium text-slate-100">{fam.title}</span>
+                {fam.family === "qwen4-35b-a3b" && (
+                  <span
+                    className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-950 text-indigo-300 border border-indigo-800/60"
+                    title="Поддерживает Strata Loop (2 прохода глубины)"
+                  >
+                    Loop
+                  </span>
+                )}
                 {fam.supports_vision === false && (
                   <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
                     текст

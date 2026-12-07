@@ -193,3 +193,74 @@ async def test_admin_revoke_sessions(client, db_session, fake_redis):
     resp = await client.post("/api/admin/users/u-7/revoke-sessions")
     assert resp.status_code == 200
     assert resp.json()["revoked"] is True
+
+
+@pytest.mark.asyncio
+async def test_qr_login_create_status_redeem_and_audit(
+    client, db_session, fake_redis, no_user_checks
+):
+    from sqlalchemy import select
+
+    from app.db.models import AuditLog
+
+    create_resp = await client.post("/api/auth/qr-login/create")
+    assert create_resp.status_code == 200
+    created = create_resp.json()
+    assert created["token"]
+    assert created["token_hash"]
+
+    status_pending = await client.get(
+        f"/api/auth/qr-login/status?token_hash={created['token_hash']}"
+    )
+    assert status_pending.status_code == 200
+    assert status_pending.json()["status"] == "pending"
+
+    redeem_resp = await client.post("/api/auth/qr-login/redeem", json={"token": created["token"]})
+    assert redeem_resp.status_code == 200
+    assert redeem_resp.json().get("ok") is True
+
+    status_done = await client.get(f"/api/auth/qr-login/status?token_hash={created['token_hash']}")
+    assert status_done.status_code == 200
+    assert status_done.json()["status"] == "redeemed"
+
+    # Re-redeem must be rejected and audited
+    replay_resp = await client.post("/api/auth/qr-login/redeem", json={"token": created["token"]})
+    assert replay_resp.status_code == 400
+
+    audit_actions = set(
+        (
+            await db_session.execute(
+                select(AuditLog.action).where(AuditLog.entity_type == "mobile_auth")
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert "mobile.qr_login_created" in audit_actions
+    assert "mobile.qr_login_redeemed" in audit_actions
+    assert "mobile.qr_login_rejected" in audit_actions
+
+
+@pytest.mark.asyncio
+async def test_device_unlock_status_items_and_self_revoke(client, fake_redis):
+    enroll_resp = await client.post(
+        "/api/auth/device-unlock/enroll",
+        json={"method": "biometric", "platform": "android", "app_version": "1.0.5"},
+    )
+    assert enroll_resp.status_code == 200
+
+    status_resp = await client.get("/api/auth/device-unlock/status")
+    assert status_resp.status_code == 200
+    data = status_resp.json()
+    assert data["count"] >= 1
+    assert isinstance(data["items"], list)
+    assert data["items"][0]["method"] == "biometric"
+
+    revoke_resp = await client.post("/api/auth/revoke-my-sessions")
+    assert revoke_resp.status_code == 200
+    assert revoke_resp.json()["revoked"] is True
+    assert revoke_resp.json()["credentials_revoked"] >= 1
+
+    status_after = await client.get("/api/auth/device-unlock/status")
+    assert status_after.status_code == 200
+    assert status_after.json()["count"] == 0

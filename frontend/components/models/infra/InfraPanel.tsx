@@ -816,11 +816,12 @@ function ProvidersConfigPanel() {
   }, [toast]);
 
   const localKinds = kinds.filter((k) => k.is_local).map((k) => k.kind);
+  const localKindSet = new Set(localKinds);
   const cloud = instances
-    .filter((i) => !i.is_local)
+    .filter((i) => !localKindSet.has(i.kind))
     .sort((a, b) => providerLabel(a.kind).localeCompare(providerLabel(b.kind)));
   const localNodesByKind = (kind: string) =>
-    instances.filter((i) => i.is_local && i.kind === kind);
+    instances.filter((i) => i.kind === kind);
 
   // Default-select the first configured cloud provider (or the first one).
   useEffect(() => {
@@ -922,7 +923,7 @@ function ProvidersConfigPanel() {
         {/* Local nodes */}
         <div>
           <div className="text-xs uppercase tracking-wide text-slate-400 mb-2">
-            Локальные узлы — можно добавить адрес Ollama/vLLM на другой машине
+            Локальные и сторонние узлы — Ollama, Strata/Maya, vLLM, llama.cpp, LM Studio и OpenAI-совместимые
           </div>
           <div className="space-y-3">
             {localKinds.map((kind) => (
@@ -1153,6 +1154,15 @@ function CloudProviderDetail({
   );
 }
 
+const LOCAL_URL_PLACEHOLDER: Record<string, string> = {
+  ollama: "http://192.168.1.50:11434",
+  strata: "http://192.168.1.50:8090",
+  vllm: "http://192.168.1.50:8001/v1",
+  llamacpp: "http://192.168.1.50:11436",
+  lmstudio: "http://192.168.1.50:1234/v1",
+  openai_compatible: "http://192.168.1.50:8001/v1",
+};
+
 function LocalKindBlock({
   kind,
   nodes,
@@ -1170,86 +1180,364 @@ function LocalKindBlock({
 }) {
   const toast = useToast();
   const [adding, setAdding] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [url, setUrl] = useState("http://");
+  const [apiKey, setApiKey] = useState("");
+  const [isLocal, setIsLocal] = useState(true);
+  const [enabled, setEnabled] = useState(true);
+  const [extraJson, setExtraJson] = useState("");
+
+  const resetForm = () => {
+    setName("");
+    setUrl("http://");
+    setApiKey("");
+    setIsLocal(true);
+    setEnabled(true);
+    setExtraJson("");
+  };
+
+  const parseExtra = (): Record<string, unknown> | undefined | null => {
+    const trimmed = extraJson.trim();
+    if (!trimmed) return undefined;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+      toast.error("Доп. параметры должны быть JSON-объектом");
+      return null;
+    } catch (e) {
+      toast.error("Некорректный JSON доп. параметров", String(e));
+      return null;
+    }
+  };
+
   const add = async () => {
+    const extra = parseExtra();
+    if (extra === null) return;
     const r = await provFetch("", {
       method: "POST",
       body: JSON.stringify({
         kind,
-        name: name || `${kind} — узел`,
-        base_url: url,
+        name: name.trim() || `${providerLabel(kind)} — внешний`,
+        base_url: url.trim() || null,
+        api_key: apiKey.trim() || undefined,
+        is_local: isLocal,
+        enabled,
+        ...(extra ? { extra } : {}),
       }),
     });
     if (r.ok) {
       setAdding(false);
-      setName("");
-      setUrl("http://");
+      resetForm();
       flash("Узел добавлен");
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("aiw:models-updated"));
+      }
       onChanged();
     } else {
       const d = await r.json().catch(() => ({}));
       toast.error("Узел не добавлен", detailText(d));
     }
   };
+
+  const startEdit = (n: ProviderInstanceT) => {
+    setAdding(false);
+    setEditingId(n.id);
+    setName(n.name);
+    setUrl(n.base_url || n.default_base_url || "");
+    setApiKey("");
+    setIsLocal(n.is_local);
+    setEnabled(n.enabled);
+    setExtraJson(
+      n.extra && Object.keys(n.extra).length > 0
+        ? JSON.stringify(n.extra, null, 2)
+        : "",
+    );
+  };
+
+  const saveEdit = async (id: string) => {
+    const extra = parseExtra();
+    if (extra === null) return;
+    const body: Record<string, unknown> = {
+      name: name.trim(),
+      base_url: url.trim(),
+      is_local: isLocal,
+      enabled,
+      extra: extra ?? {},
+    };
+    if (apiKey.trim()) body.api_key = apiKey.trim();
+    const r = await provFetch(`/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    });
+    if (r.ok) {
+      setEditingId(null);
+      resetForm();
+      flash("Узел обновлён");
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("aiw:models-updated"));
+      }
+      onChanged();
+    } else {
+      const d = await r.json().catch(() => ({}));
+      toast.error("Не удалось сохранить узел", detailText(d));
+    }
+  };
+
+  const refreshNode = async (n: ProviderInstanceT) => {
+    setRefreshingId(n.id);
+    try {
+      const r = await provFetch(`/${n.id}/refresh-models`, { method: "POST" });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        const cnt = d.count ?? d.added?.length ?? 0;
+        flash(`Модели «${n.name}» обновлены: ${cnt}`);
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("aiw:models-updated"));
+        }
+        onChanged();
+      } else {
+        toast.error(`Не удалось обновить модели «${n.name}»`, detailText(d));
+      }
+    } finally {
+      setRefreshingId(null);
+    }
+  };
+
   const remove = async (id: string) => {
     if (!confirm("Удалить узел?")) return;
     await provFetch(`/${id}`, { method: "DELETE" });
     flash("Узел удалён");
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("aiw:models-updated"));
+    }
     onChanged();
   };
+
+  const placeholder =
+    LOCAL_URL_PLACEHOLDER[kind] ?? "http://192.168.1.50:8080";
+
   return (
     <div className="rounded-md border border-slate-700 bg-slate-900/40 px-3 py-2">
       <div className="flex items-center justify-between mb-1">
         <span className="text-sm text-slate-200">{providerLabel(kind)}</span>
         <button
           className="text-xs text-blue-400 hover:text-blue-300"
-          onClick={() => setAdding((v) => !v)}
+          onClick={() => {
+            setEditingId(null);
+            resetForm();
+            setAdding((v) => !v);
+          }}
         >
           + добавить узел
         </button>
       </div>
       {nodes.map((n) => (
-        <div key={n.id} className="flex items-center gap-2 py-1 text-sm">
-          <StatusDotT ok={n.last_check_ok} />
-          <span className="text-slate-300 w-40 truncate">{n.name}</span>
-          <span className="text-xs text-slate-400 flex-1 truncate">
-            {n.base_url || "(адрес по умолчанию)"}
-          </span>
-          <button
-            className="text-xs text-slate-400 hover:text-slate-200"
-            disabled={busy === n.id}
-            onClick={() => onTest(n.id)}
-          >
-            проверить
-          </button>
-          {!n.name.includes("(default)") && (
+        <div key={n.id} className="py-1 text-sm">
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusDotT ok={n.last_check_ok} />
+            <span className="text-slate-300 w-40 truncate" title={n.name}>
+              {n.name}
+            </span>
+            <span className="text-xs text-slate-400 flex-1 min-w-[140px] truncate">
+              {n.base_url || "(адрес по умолчанию)"}
+            </span>
+            {!n.is_local && (
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300">
+                внешний
+              </span>
+            )}
+            {n.api_key_set && (
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                ключ ✓
+              </span>
+            )}
+            {!n.enabled && (
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-500">
+                выкл
+              </span>
+            )}
             <button
-              className="text-xs text-red-400 hover:text-red-300"
-              onClick={() => remove(n.id)}
+              className="text-xs text-blue-400 hover:text-blue-300 disabled:opacity-50"
+              disabled={refreshingId === n.id}
+              onClick={() => void refreshNode(n)}
             >
-              удалить
+              {refreshingId === n.id ? "обновляю…" : "обновить модели"}
             </button>
+            <button
+              className="text-xs text-slate-400 hover:text-slate-200 disabled:opacity-50"
+              disabled={busy === n.id}
+              onClick={() => onTest(n.id)}
+            >
+              проверить
+            </button>
+            <button
+              className="text-xs text-slate-400 hover:text-slate-200"
+              onClick={() =>
+                editingId === n.id ? setEditingId(null) : startEdit(n)
+              }
+            >
+              изменить
+            </button>
+            {!n.name.includes("(default)") && (
+              <button
+                className="text-xs text-red-400 hover:text-red-300"
+                onClick={() => void remove(n.id)}
+              >
+                удалить
+              </button>
+            )}
+          </div>
+          {editingId === n.id && (
+            <div className="mt-2 p-2.5 rounded border border-slate-700/80 bg-slate-950/50 space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  className={`${input} w-44`}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Имя узла"
+                />
+                <input
+                  className={`${input} flex-1 min-w-[200px]`}
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder={placeholder}
+                />
+                <input
+                  type="password"
+                  className={`${input} w-48`}
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder={
+                    n.api_key_set
+                      ? "Новый API-ключ (оставьте пустым)"
+                      : "API-ключ (опционально)"
+                  }
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-4 text-xs text-slate-300">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isLocal}
+                    onChange={(e) => setIsLocal(e.target.checked)}
+                  />
+                  Доверенный локальный контур (разрешить конфиденциальные документы)
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={enabled}
+                    onChange={(e) => setEnabled(e.target.checked)}
+                  />
+                  Включён
+                </label>
+              </div>
+              <details className="text-xs text-slate-400">
+                <summary className="cursor-pointer hover:text-slate-200">
+                  Доп. заголовки / параметры JSON (опционально)
+                </summary>
+                <textarea
+                  rows={2}
+                  className={`${input} w-full mt-1 font-mono text-xs`}
+                  value={extraJson}
+                  onChange={(e) => setExtraJson(e.target.value)}
+                  placeholder='{"headers": {"X-Custom": "1"}}'
+                />
+              </details>
+              <div className="flex items-center gap-2">
+                <button
+                  className={btnPrimary}
+                  onClick={() => void saveEdit(n.id)}
+                >
+                  Сохранить
+                </button>
+                <button
+                  className="text-xs text-slate-400 hover:text-slate-200"
+                  onClick={() => setEditingId(null)}
+                >
+                  Отмена
+                </button>
+              </div>
+            </div>
           )}
         </div>
       ))}
       {adding && (
-        <div className="flex flex-wrap items-center gap-2 mt-2">
-          <input
-            className={`${input} w-44`}
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="Имя (GPU-сервер 2)"
-          />
-          <input
-            className={`${input} flex-1 min-w-[200px]`}
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            placeholder="http://192.168.1.50:11434"
-          />
-          <button className={btnPrimary} onClick={add}>
-            Добавить
-          </button>
+        <div className="mt-2 p-2.5 rounded border border-slate-700/80 bg-slate-950/50 space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              className={`${input} w-44`}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={
+                kind === "strata"
+                  ? "Имя (Strata GPU-сервер 2)"
+                  : "Имя (GPU-сервер 2)"
+              }
+            />
+            <input
+              className={`${input} flex-1 min-w-[200px]`}
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              placeholder={placeholder}
+            />
+            <input
+              type="password"
+              className={`${input} w-48`}
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              placeholder={
+                kind === "strata"
+                  ? "API-ключ (нужен для внешней Strata)"
+                  : "API-ключ (опционально)"
+              }
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-4 text-xs text-slate-300">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={isLocal}
+                onChange={(e) => setIsLocal(e.target.checked)}
+              />
+              Доверенный локальный контур (разрешить конфиденциальные документы)
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={enabled}
+                onChange={(e) => setEnabled(e.target.checked)}
+              />
+              Включён
+            </label>
+          </div>
+          <details className="text-xs text-slate-400">
+            <summary className="cursor-pointer hover:text-slate-200">
+              Доп. заголовки / параметры JSON (опционально)
+            </summary>
+            <textarea
+              rows={2}
+              className={`${input} w-full mt-1 font-mono text-xs`}
+              value={extraJson}
+              onChange={(e) => setExtraJson(e.target.value)}
+              placeholder='{"headers": {"X-Custom": "1"}}'
+            />
+          </details>
+          <div className="flex items-center gap-2">
+            <button className={btnPrimary} onClick={() => void add()}>
+              Добавить
+            </button>
+            <button
+              className="text-xs text-slate-400 hover:text-slate-200"
+              onClick={() => setAdding(false)}
+            >
+              Отмена
+            </button>
+          </div>
         </div>
       )}
     </div>

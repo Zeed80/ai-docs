@@ -13,10 +13,10 @@ const AssistantPanel = dynamic(
 );
 
 export default function AssistantPage() {
-  // Fill the area between the mobile top bar (3rem) and bottom nav (4rem) so the
-  // composer stays visible. dvh accounts for the mobile browser's address bar.
+  // Fill the area between the mobile top bar (3rem) and bottom nav (4rem) plus
+  // safe-area insets so the composer stays visible and never clips behind BottomNav.
   return (
-    <div className="h-[calc(100dvh-7rem)] min-h-[360px] w-full">
+    <div className="h-[calc(100dvh-7.5rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] min-h-[360px] w-full">
       <AssistantPanel />
     </div>
   );

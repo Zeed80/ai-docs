@@ -277,3 +277,136 @@ async def test_update_supplier_contract_status(client: AsyncClient, supplier):
     )
     assert resp.status_code == 200
     assert resp.json()["status"] == "expired"
+
+
+@pytest.mark.asyncio
+async def test_send_rfq_object_payload(client: AsyncClient, purchase_items, supplier):
+    create_resp = await client.post(
+        "/api/purchase-requests",
+        json={
+            "title": "RFQ объектный тест",
+            "items": purchase_items,
+        },
+    )
+    assert create_resp.status_code == 201
+    req_id = create_resp.json()["id"]
+
+    resp = await client.post(
+        f"/api/purchase-requests/{req_id}/send-rfq",
+        json={
+            "supplier_ids": [str(supplier.id)],
+            "custom_note": "Просьба указать срок поставки в днях.",
+        },
+    )
+    assert resp.status_code == 201
+    data = resp.json()
+    assert data["supplier_count"] == 1
+    assert len(data["draft_email_ids"]) == 1
+
+    get_resp = await client.get(f"/api/purchase-requests/{req_id}")
+    assert get_resp.status_code == 200
+    assert get_resp.json()["status"] == "rfq_sent"
+
+
+@pytest.mark.asyncio
+async def test_permanent_delete_and_bulk_delete_purchase_requests(
+    client: AsyncClient, purchase_items
+):
+    r1 = await client.post(
+        "/api/purchase-requests",
+        json={"title": "На удаление 1", "items": purchase_items},
+    )
+    r2 = await client.post(
+        "/api/purchase-requests",
+        json={"title": "На удаление 2", "items": purchase_items},
+    )
+    r3 = await client.post(
+        "/api/purchase-requests",
+        json={"title": "На удаление 3", "items": purchase_items},
+    )
+    id1, id2, id3 = r1.json()["id"], r2.json()["id"], r3.json()["id"]
+
+    # Permanent single delete
+    del_resp = await client.delete(f"/api/purchase-requests/{id1}", params={"permanent": "true"})
+    assert del_resp.status_code == 200
+    assert del_resp.json()["status"] == "deleted"
+    assert (await client.get(f"/api/purchase-requests/{id1}")).status_code == 404
+
+    # Bulk permanent delete
+    bulk_resp = await client.post(
+        "/api/purchase-requests/bulk-delete",
+        json={"ids": [id2, id3], "permanent": True},
+    )
+    assert bulk_resp.status_code == 200
+    assert bulk_resp.json()["deleted"] == 2
+    assert (await client.get(f"/api/purchase-requests/{id2}")).status_code == 404
+    assert (await client.get(f"/api/purchase-requests/{id3}")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_delete_supplier_contract_and_supplier_name(client: AsyncClient, supplier):
+    create_resp = await client.post(
+        "/api/supplier-contracts",
+        json={
+            "supplier_id": str(supplier.id),
+            "contract_number": "DEL-TEST-001",
+            "payment_terms": "Постоплата 14 дней",
+        },
+    )
+    assert create_resp.status_code == 201
+    created = create_resp.json()
+    assert created["supplier_name"] == supplier.name
+    contract_id = created["id"]
+
+    list_resp = await client.get("/api/supplier-contracts")
+    assert list_resp.status_code == 200
+    matched = [c for c in list_resp.json()["items"] if c["id"] == contract_id]
+    assert len(matched) == 1
+    assert matched[0]["supplier_name"] == supplier.name
+
+    del_resp = await client.delete(f"/api/supplier-contracts/{contract_id}")
+    assert del_resp.status_code == 200
+    assert del_resp.json()["status"] == "deleted"
+    assert (await client.get(f"/api/supplier-contracts/{contract_id}")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_tooling_deficit_request_roundtrip_in_procurement(client: AsyncClient):
+    tool_resp = await client.post(
+        "/api/tooling/items",
+        json={
+            "name": "Фреза концевая Ø12 твёрдосплавная",
+            "iso_code": "EM-SC-D12",
+            "category": "milling",
+            "availability_source": "catalog_orderable",
+            "stock_qty_cached": 0,
+            "unit_price_rub": 3200.0,
+        },
+    )
+    assert tool_resp.status_code == 201
+    tool_id = tool_resp.json()["id"]
+
+    deficit_resp = await client.post(
+        "/api/tooling/create-deficit-purchase-request",
+        json={
+            "tooling_item_ids": [tool_id],
+            "batch_size": 10,
+            "title": "Дефицит фрез для ТП-100",
+        },
+    )
+    assert deficit_resp.status_code == 201
+    pr_id = deficit_resp.json()["purchase_request_id"]
+
+    get_resp = await client.get(f"/api/purchase-requests/{pr_id}")
+    assert get_resp.status_code == 200
+    pr = get_resp.json()
+    assert pr["title"] == "Дефицит фрез для ТП-100"
+    assert pr["status"] == "draft"
+    assert len(pr["items"]) == 1
+
+    approve_resp = await client.patch(
+        f"/api/purchase-requests/{pr_id}",
+        json={"status": "approved"},
+    )
+    assert approve_resp.status_code == 200
+    assert approve_resp.json()["status"] == "approved"

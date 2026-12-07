@@ -2732,6 +2732,38 @@ async def correct_extraction_field(
     field.human_corrected = True
     field.corrected_value = payload.corrected_value
 
+    # Sync human corrections of GOST drawing title-block fields back to the linked Drawing row
+    _DRAWING_TB_SYNC = {
+        "drawing.part_name": "title",
+        "drawing.designation": "drawing_number",
+        "drawing.material": "material",
+        "drawing.scale": "scale",
+    }
+    if payload.field_name in _DRAWING_TB_SYNC or payload.field_name == "drawing.mass_kg":
+        from app.db.models import Drawing
+
+        drw_res = await db.execute(
+            select(Drawing)
+            .where(Drawing.document_id == document_id)
+            .order_by(Drawing.created_at.desc())
+            .limit(1)
+        )
+        linked_drw = drw_res.scalar_one_or_none()
+        if linked_drw is not None:
+            tb = dict(linked_drw.title_block or {})
+            if payload.field_name == "drawing.mass_kg":
+                import re as _re_mass
+
+                m = _re_mass.search(r"\d+(?:[.,]\d+)?", payload.corrected_value or "")
+                if m:
+                    tb["mass_kg"] = float(m.group(0).replace(",", "."))
+            else:
+                tb_key = _DRAWING_TB_SYNC[payload.field_name]
+                tb[tb_key] = payload.corrected_value
+                if tb_key == "drawing_number":
+                    linked_drw.drawing_number = payload.corrected_value
+            linked_drw.title_block = tb
+
     await log_action(
         db,
         action="doc.correct_field",

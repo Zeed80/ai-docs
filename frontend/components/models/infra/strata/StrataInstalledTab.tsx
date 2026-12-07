@@ -31,8 +31,8 @@ export function StrataInstalledTab({
   onOpenCatalog,
 }: {
   st: StrataStatus;
-  params: { context: number; vision: boolean } | null;
-  setParams: (p: { context: number; vision: boolean }) => void;
+  params: { context: number; vision: boolean; loop: boolean } | null;
+  setParams: (p: { context: number; vision: boolean; loop: boolean }) => void;
   onStatus: (s: StrataStatus) => void;
   onOpenCatalog: () => void;
 }) {
@@ -48,13 +48,18 @@ export function StrataInstalledTab({
   );
   const current = st.quants.find((q) => q.id === st.desired.id);
   const recorded = current?.installed_settings;
+  const currentSupportsVision = current?.supports_vision !== false;
+  const currentSupportsLoop = Boolean(
+    current?.supports_loop || current?.family === "qwen4-35b-a3b",
+  );
+  const recordedLoop = Boolean(recorded?.loop ?? st.desired.loop ?? false);
   const paramsChanged =
     !!params &&
     (params.context !== (recorded?.context ?? st.desired.context) ||
-      params.vision !== (recorded?.vision ?? st.desired.vision));
+      params.vision !== (recorded?.vision ?? st.desired.vision) ||
+      (currentSupportsLoop && params.loop !== recordedLoop));
   const running = st.container === "running";
   const notCreated = st.phase === "not_created";
-  const currentSupportsVision = current?.supports_vision !== false;
 
   const loadModel = async (q: StrataQuant) => {
     setBusy(true);
@@ -81,11 +86,17 @@ export function StrataInstalledTab({
     if (!params) return;
     setBusy(true);
     try {
-      const r = await strataConfig({ model: st.desired.id, ...params });
+      const r = await strataConfig({
+        model: st.desired.id,
+        context: params.context,
+        vision: params.vision,
+        loop: currentSupportsLoop ? params.loop : false,
+      });
       onStatus(r.status);
       setParams({
         context: r.status.desired.context,
         vision: r.status.desired.vision,
+        loop: Boolean(r.status.desired.loop ?? false),
       });
       toast.ok(
         "Параметры модели сохранены",
@@ -202,6 +213,7 @@ export function StrataInstalledTab({
                       ` · ${ctxLabel(q.installed_settings.context)}`}
                     {q.installed_settings?.vision != null &&
                       (q.installed_settings.vision ? " · картинки" : " · текст")}
+                    {q.installed_settings?.loop && " · Loop"}
                     {q.ram_mode && RAM_MODE[q.ram_mode]
                       ? ` · ${RAM_MODE[q.ram_mode]}`
                       : ""}
@@ -332,6 +344,25 @@ export function StrataInstalledTab({
             />
             {currentSupportsVision ? "Картинки (~1,2 ГБ VRAM)" : "Только текст"}
           </label>
+          {currentSupportsLoop && (
+            <label
+              className="flex items-center gap-1.5 text-indigo-300"
+              title={
+                st.runtime.loop_file_present
+                  ? "Технология Strata Loop (2 прохода глубины для всей модели; адаптер ~147 МБ скачан)"
+                  : "Технология Strata Loop (2 прохода глубины для всей модели; адаптер ~147 МБ скачается автоматически)"
+              }
+            >
+              <input
+                type="checkbox"
+                checked={params.loop}
+                onChange={(e) =>
+                  setParams({ ...params, loop: e.target.checked })
+                }
+              />
+              Loop (2 прохода, +ум)
+            </label>
+          )}
           <button
             type="button"
             className={btnPrimary}

@@ -3,6 +3,7 @@
 import { getApiBaseUrl } from "@/lib/api-base";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { mutFetch } from "@/lib/auth";
 
 const API = getApiBaseUrl();
@@ -391,16 +392,24 @@ export default function NormCardsPage() {
 
   return (
     <div className="p-6 max-w-5xl mx-auto">
-      <div className="flex items-center justify-between mb-6">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
         <h1 className="text-xl font-semibold text-slate-100">Нормирование</h1>
-        {tab === "cards" && (
-          <button
-            onClick={() => setShowCreate(true)}
-            className="px-4 py-2 bg-indigo-600 text-white rounded-md text-sm font-medium hover:bg-indigo-500"
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            href="/settings/normalization"
+            className="rounded-md border border-border px-3 py-1.5 text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors"
           >
-            + Нормкарточка
-          </button>
-        )}
+            Настройки проверки и нормализации →
+          </Link>
+          {tab === "cards" && (
+            <button
+              onClick={() => setShowCreate(true)}
+              className="px-4 py-2 bg-indigo-600 text-white rounded-md text-sm font-medium hover:bg-indigo-500"
+            >
+              + Нормкарточка
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Tabs */}

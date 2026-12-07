@@ -17,6 +17,7 @@ _LOGIN_PATHS = {
     "/api/auth/callback",
     "/api/auth/qr-login/create",
     "/api/auth/qr-login/redeem",
+    "/api/auth/device-unlock/redeem",
 }
 
 # The embedded ComfyUI UI (Workflow tab) loads dozens of static asset files

@@ -48,18 +48,20 @@
 и одноразовый, но endpoints должны считаться login-поверхностью.
 
 Сделано:
-- `/api/auth/qr-login/create` и `/api/auth/qr-login/redeem` включены в login
-  rate limit.
+- `/api/auth/qr-login/create`, `/api/auth/qr-login/redeem` и `/api/auth/device-unlock/redeem`
+  включены в login rate limit.
 - Логи QR-login включают user sub, IP и короткий hash QR-токена без раскрытия
   самого токена или JWT.
-
-Следующий шаг:
-- Добавить audit event в `AuditLog`: `mobile.qr_login_created`,
-  `mobile.qr_login_redeemed`, `mobile.qr_login_rejected`.
-- Показывать пользователю подтверждение нового мобильного входа на desktop.
-- Отправлять уведомление о новом мобильном устройстве.
-- Ограничить lifetime QR-login session настройкой для production, например
-  30-90 дней вместо дефолта на годы.
+- Добавлены audit events в `AuditLog`: `mobile.qr_login_created`,
+  `mobile.qr_login_redeemed`, `mobile.qr_login_rejected`,
+  `mobile.device_unlock_enrolled`, `mobile.device_unlock_revoked`,
+  `mobile.sessions_revoked_self`.
+- На десктопе (`/auth/qr-login`) показывается живое подтверждение подключения телефона
+  (`GET /api/auth/qr-login/status`), а владельцу уходит уведомление о новом мобильном входе.
+- Дефолт `qr_login_session_ttl_minutes` ограничен до 45 дней (`64_800` мин, настраивается).
+- Добавлен самоотзыв всех мобильных сессий и ключей быстрого входа
+  (`POST /api/auth/revoke-my-sessions`) и управление привязанными устройствами в
+  `/settings/interface`.
 
 Критерии приёмки:
 - Повторный redeem QR-токена всегда отклоняется.
@@ -78,6 +80,8 @@
   защиты от ошибочно отсканированного QR.
 
 Сделано:
+- При заданном `CAP_SERVER_URL` `allowNavigation` сужается до `[hostname, "localhost"]`
+  в `mobile/capacitor.config.ts`, а в `MainActivity.kt` — до хоста сохранённого сервера.
 - После настройки сервера `ServerConfigPlugin` оставляет внутри WebView только
   выбранный origin и bundled launcher origin.
 - Чужие HTTP(S) origin-ы открываются через системный браузер без доступа к

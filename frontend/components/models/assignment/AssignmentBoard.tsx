@@ -29,7 +29,13 @@ import {
   select,
 } from "@/components/ui/primitives/tokens";
 import { buildDraftPayload } from "@/lib/models/draft";
-import { verifyModel } from "@/lib/models/api";
+import {
+  MODELS_UPDATED_EVENT,
+  refreshProviderModels,
+  setModelLoop,
+  strataRefreshCatalog,
+  verifyModel,
+} from "@/lib/models/api";
 import { detailText } from "@/lib/models/format";
 import { providerLabel } from "@/lib/models/labels";
 import type {
@@ -45,6 +51,7 @@ const btnSecondary = `${btn} bg-slate-700 hover:bg-slate-600 text-slate-200`;
 
 const LOCAL_PROVIDERS = [
   "ollama",
+  "strata",
   "llamacpp",
   "vllm",
   "openai_compatible",
@@ -95,6 +102,8 @@ interface CatalogEntry {
   cost_per_1k_output?: number | null;
   notes?: string | null;
   availability?: "available" | "missing" | "unknown";
+  loop_supported?: boolean;
+  loop_enabled?: boolean;
 }
 
 interface SlotItem {
@@ -126,6 +135,10 @@ interface SlotItem {
   thinking_levels?: string[]; // reasoning-effort levels the SELECTED model supports (empty = none)
   thinking_level_override?: string | null; // this slot's explicit level override
   thinking_level_effective?: string | null; // resolved level actually in effect
+  loop_supported_by_model?: boolean;
+  loop_model_default?: boolean;
+  loop_override?: boolean | null;
+  loop_effective?: boolean;
   optional?: boolean; // слот можно выключить целиком — конвейер без него работает
   disabled?: boolean; // оператор выключил слот: стадия не выполняется
   can_follow_main?: boolean; // эмбеддинг и реранк — нет
@@ -270,6 +283,16 @@ export function AssignmentBoard() {
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    const onUpdated = () => {
+      void load();
+    };
+    window.addEventListener(MODELS_UPDATED_EVENT, onUpdated);
+    return () => window.removeEventListener(MODELS_UPDATED_EVENT, onUpdated);
+  }, [load]);
+
+  const [refreshingModels, setRefreshingModels] = useState(false);
 
   const isLocal = (c: ProvModel) => LOCAL_PROVIDERS.includes(c.provider);
   // A physically loaded model is always selectable, even if the catalog marks it
@@ -601,6 +624,48 @@ export function AssignmentBoard() {
     }
   };
 
+  const toggleModelLoop = async (key: string, enabled: boolean) => {
+    try {
+      const res = await setModelLoop(key, enabled);
+      if (res.restart_required) {
+        flash("Loop включён по умолчанию (перезапустите Strata для активации адаптера)");
+      } else {
+        flash(enabled ? "Loop включён по умолчанию" : "Loop выключен по умолчанию");
+      }
+      load();
+    } catch (e) {
+      toast.error("Не удалось переключить Loop", String(e));
+    }
+  };
+
+  const refreshSelectedProviderModels = async () => {
+    setRefreshingModels(true);
+    try {
+      let total = 0;
+      const targets = nodes.filter((n) => n.enabled && (!selProv || n.kind === selProv));
+      if (selProv === "strata" || !selProv) {
+        try {
+          const r = await strataRefreshCatalog();
+          total += r.added + r.updated;
+        } catch {
+          /* встроенная Strata может быть не установлена */
+        }
+      }
+      for (const n of targets) {
+        try {
+          const r = await refreshProviderModels(n.id);
+          total += r.count ?? r.added?.length ?? 0;
+        } catch (e) {
+          toast.error(`Не удалось обновить модели «${n.name}»`, String(e));
+        }
+      }
+      flash(`Модели обновлены (${total})`);
+      await load();
+    } finally {
+      setRefreshingModels(false);
+    }
+  };
+
   // Protected setting: opt a confidential slot into cloud models.
   const delModel = async (m: ProvModel) => {
     if (m.provider !== "ollama") {
@@ -778,7 +843,7 @@ export function AssignmentBoard() {
             выбирают отдельно.
           </p>
           <div className="flex flex-wrap items-center gap-3">
-            <div className="min-w-[320px] flex-1">
+            <div className="min-w-0 w-full sm:min-w-[320px] sm:flex-1">
               <ProviderModelPicker
                 models={models.filter(selectable) as unknown as CatalogModel[]}
                 nodes={nodes}
@@ -936,7 +1001,7 @@ export function AssignmentBoard() {
                         нечем. Теперь при нехватке места переносится строка. */}
                     <div className="flex flex-wrap items-center gap-3 min-w-0">
                       <div
-                        className={`min-w-[320px] flex-1 ${off || onMain ? "opacity-40 pointer-events-none" : ""}`}
+                        className={`min-w-0 w-full sm:min-w-[320px] sm:flex-1 ${off || onMain ? "opacity-40 pointer-events-none" : ""}`}
                         aria-disabled={off || onMain}
                       >
                         {/* Два шага: провайдер, затем его модель. Единый
@@ -1037,12 +1102,22 @@ export function AssignmentBoard() {
       {/* Per-provider models + thinking toggle */}
       <div className={card}>
         <div className={cardH}>
-          <span className="text-sm font-semibold text-slate-100">
-            Модели провайдеров
-          </span>
-          <span className="text-xs text-slate-400">
-            все загруженные модели · скачать новые — во вкладке «Библиотека»
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-semibold text-slate-100">
+              Модели провайдеров
+            </span>
+            <span className="text-xs text-slate-400">
+              все загруженные модели · скачать новые — во вкладке «Библиотека»
+            </span>
+          </div>
+          <button
+            type="button"
+            className={btnSecondary}
+            disabled={refreshingModels}
+            onClick={() => void refreshSelectedProviderModels()}
+          >
+            {refreshingModels ? "Обновляю…" : "Обновить модели"}
+          </button>
         </div>
         <div className="flex flex-col sm:flex-row">
           {/* provider list */}
@@ -1153,6 +1228,21 @@ export function AssignmentBoard() {
                         </div>
                       ) : (
                         <span className="text-xs text-slate-400">без CoT</span>
+                      )}
+                      {m.loop_supported && (
+                        <label
+                          className="inline-flex items-center gap-1.5 text-xs text-indigo-300 cursor-pointer ml-3"
+                          title="Включать Strata Loop (2 прохода) по умолчанию для этой модели"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(m.loop_enabled)}
+                            onChange={(e) =>
+                              void toggleModelLoop(m.key, e.target.checked)
+                            }
+                          />
+                          Loop
+                        </label>
                       )}
                     </td>
                     <td className="py-1.5 pl-2 text-right whitespace-nowrap">

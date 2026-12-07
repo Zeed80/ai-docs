@@ -259,21 +259,13 @@ async def submit_agent_intake(
             source="durable_chat",
             budgets={
                 "max_replans": 0,
-                "max_wall_clock_seconds": 14400,
+                "max_wall_clock_seconds": 86400,
                 "max_active_seconds": 14400,
                 "max_tool_calls": 500,
                 "max_tool_attempts": 500,
                 "max_llm_calls": 200,
             },
             metadata={"chat_session_id": str(session.id)},
-            acceptance_criteria=[
-                {
-                    "criterion_key": "objective_met",
-                    "kind": "semantic",
-                    "description": request.content,
-                    "required": True,
-                }
-            ],
         )
         # The ledger belongs to the same atomic intake boundary as the turn,
         # WorkOrder and plan. Binding after claim would invent a fresh baseline

@@ -7,6 +7,10 @@ import { apiFetch, mutFetch } from "@/lib/auth";
 
 import { SetupGuide } from "./setup-guide";
 import { tz } from "@/lib/user-time";
+import {
+  AdminOnlyNotice,
+  useIsExplicitNonAdmin,
+} from "@/components/settings/settings-ui";
 
 const API = getApiBaseUrl();
 const BASE = `${API}/api/cooling`;
@@ -143,6 +147,7 @@ export default function CoolingSettingsPage() {
   const [data, setData] = useState<FansResponse | null>(null);
   const [events, setEvents] = useState<FanEvent[]>([]);
   const [loading, setLoading] = useState(true);
+  const isNonAdmin = useIsExplicitNonAdmin();
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -159,6 +164,10 @@ export default function CoolingSettingsPage() {
       const res = await apiFetch(`${BASE}/fans`);
       const body: FansResponse = await res.json();
       if (!res.ok) throw new Error((body as unknown as { detail?: string })?.detail || `HTTP ${res.status}`);
+      if (!Array.isArray(body?.channels)) {
+        setData(null);
+        return;
+      }
       setData(body);
       setErr(null);
       if (!editing.current) {
@@ -200,7 +209,7 @@ export default function CoolingSettingsPage() {
   }, [load, loadEvents]);
 
   const channel = useMemo(
-    () => data?.channels.find((c) => c.id === selected) || null,
+    () => (data?.channels ?? []).find((c) => c.id === selected) || null,
     [data, selected],
   );
 
@@ -298,7 +307,7 @@ export default function CoolingSettingsPage() {
   async function applyCurve() {
     if (!channel || !data) return;
     const channels: Record<string, ChannelConfig> = {};
-    for (const c of data.channels) {
+    for (const c of data.channels ?? []) {
       if (!c.controllable) continue;
       channels[c.id] =
         c.id === channel.id
@@ -322,7 +331,7 @@ export default function CoolingSettingsPage() {
   async function savePreset() {
     if (!presetName.trim() || !data) return;
     const channels: Record<string, ChannelConfig> = {};
-    for (const c of data.channels) {
+    for (const c of data.channels ?? []) {
       if (c.controllable && c.config) channels[c.id] = c.config;
     }
     const out = await call("/presets", {
@@ -339,12 +348,18 @@ export default function CoolingSettingsPage() {
   // A stopped fan reads 0%, which is below the channel floor — the label must
   // not claim a value the slider cannot even represent.
   const sliderMin = (c: FanChannel) =>
-    Math.round(Math.max(data?.safety.hard_floor_pct ?? 20, c.min_pct));
+    Math.round(Math.max(data?.safety?.hard_floor_pct ?? 20, c.min_pct));
   const sliderValue = (c: FanChannel) =>
     Math.max(
       sliderMin(c),
       Math.round(manualDraft[c.id] ?? c.target_pct ?? c.pwm_pct ?? c.min_pct),
     );
+
+  if (isNonAdmin) {
+    return (
+      <AdminOnlyNotice description="Управление охлаждением, кривыми вентиляторов и аппаратными каналами сервера доступно администраторам." />
+    );
+  }
 
   if (loading) return <div className="text-sm text-muted-foreground">Загрузка…</div>;
 
@@ -633,7 +648,7 @@ export default function CoolingSettingsPage() {
             <div className="space-y-2">
               <CurvePreview points={[...draft].sort((a, b) => a.t - b.t)} />
               <div className="text-xs text-muted-foreground">
-                Ниже {Math.round(Math.max(data?.safety.hard_floor_pct ?? 20, channel.min_pct))}% обороты
+                Ниже {Math.round(Math.max(data?.safety?.hard_floor_pct ?? 20, channel.min_pct))}% обороты
                 не опустятся: это предел этого канала.
               </div>
             </div>
@@ -667,38 +682,47 @@ export default function CoolingSettingsPage() {
         <h3 className="text-sm font-semibold">Защиты</h3>
         <div className="text-xs text-muted-foreground grid grid-cols-2 gap-x-6 gap-y-1 max-w-xl">
           <div>Нижний предел оборотов</div>
-          <div>{data?.safety.hard_floor_pct}%</div>
+          <div>{data?.safety?.hard_floor_pct}%</div>
           <div>Аварийный обгон</div>
           <div>
-            {Object.entries(data?.safety.emergency_c || {})
+            {Object.entries(data?.safety?.emergency_c || {})
               .map(([s, v]) => `${SENSOR_LABELS[s] || s} ${v}°C`)
               .join(" · ")}{" "}
-            (держится {data?.safety.emergency_hold_s} с)
+            (держится {data?.safety?.emergency_hold_s} с)
           </div>
           <div>Гистерезис / скорость снижения</div>
           <div>
-            {data?.safety.temp_hysteresis_c}°C / не более {data?.safety.max_step_down_pct}% за шаг
+            {data?.safety?.temp_hysteresis_c}°C / не более {data?.safety?.max_step_down_pct}% за шаг
           </div>
         </div>
       </section>
 
       <SetupGuide />
 
-      <section className="space-y-2">
-        <h3 className="text-sm font-semibold">Журнал</h3>
-        {events.length === 0 ? (
-          <div className="text-xs text-muted-foreground">Событий нет.</div>
-        ) : (
-          <ul className="text-xs space-y-0.5 max-h-64 overflow-y-auto">
-            {events.map((e, i) => (
-              <li key={i} className={levelClass(e.level)}>
-                <span className="font-mono">{new Date(e.ts * 1000).toLocaleTimeString("ru-RU", { timeZone: tz() })}</span>{" "}
-                {e.channel && <span className="font-mono">[{e.channel}]</span>} {e.message}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
+      <details className="rounded-lg border border-border">
+        <summary className="cursor-pointer px-4 py-3 text-sm font-semibold select-none">
+          Журнал ({events.length})
+        </summary>
+        <div className="border-t border-border p-4">
+          {events.length === 0 ? (
+            <div className="text-xs text-muted-foreground">Событий нет.</div>
+          ) : (
+            <ul className="text-xs space-y-0.5 max-h-64 overflow-y-auto">
+              {events.map((e, i) => (
+                <li key={i} className={levelClass(e.level)}>
+                  <span className="font-mono">
+                    {new Date(e.ts * 1000).toLocaleTimeString("ru-RU", {
+                      timeZone: tz(),
+                    })}
+                  </span>{" "}
+                  {e.channel && <span className="font-mono">[{e.channel}]</span>}{" "}
+                  {e.message}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </details>
     </div>
   );
 }

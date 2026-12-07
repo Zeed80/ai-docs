@@ -3,7 +3,12 @@
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { loginUrl } from "@/lib/auth";
-import { isNative, scanQr } from "@/lib/native-bridge";
+import {
+  clearServerConfig,
+  getServerConfig,
+  isNative,
+  scanQr,
+} from "@/lib/native-bridge";
 import {
   hasQuickLogin,
   pinLengthHint,
@@ -38,6 +43,7 @@ function Spinner() {
 function LoginScreen() {
   const params = useSearchParams();
   const [native, setNative] = useState<boolean | null>(null);
+  const [serverUrl, setServerUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
 
@@ -65,6 +71,7 @@ function LoginScreen() {
       window.location.href = loginUrl(next);
       return;
     }
+    void getServerConfig().then(setServerUrl);
     if (hasQuickLogin()) setQuick(quickLoginMethod());
   }, [next, authError]);
 
@@ -142,6 +149,17 @@ function LoginScreen() {
     // Fall back to SSO for this launch without dropping the saved quick-login.
     setQuick(null);
     window.location.href = loginUrl(next);
+  }
+
+  async function switchServer() {
+    if (
+      !confirm(
+        "Сменить сервер? Текущий адрес будет сброшен и откроется экран выбора сервера.",
+      )
+    ) {
+      return;
+    }
+    await clearServerConfig();
   }
 
   if (authError) {
@@ -268,6 +286,17 @@ function LoginScreen() {
       </div>
 
       {error && <p className="text-sm text-red-400">{error}</p>}
+
+      <div className="mt-4 flex flex-col items-center gap-1 text-xs text-slate-500">
+        {serverUrl && <span className="font-mono">{serverUrl}</span>}
+        <button
+          type="button"
+          onClick={() => void switchServer()}
+          className="text-slate-400 underline hover:text-slate-200"
+        >
+          Сменить сервер
+        </button>
+      </div>
     </div>
   );
 }

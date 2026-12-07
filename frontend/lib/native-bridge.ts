@@ -750,14 +750,51 @@ export async function checkForUpdate(): Promise<UpdateInfo> {
   }
 }
 
+export interface UpdateProgress {
+  downloaded: number;
+  total: number;
+  percent: number;
+}
+
+export function subscribeUpdateProgress(
+  cb: (p: UpdateProgress) => void,
+): () => void {
+  const updater = plugin("AppUpdate");
+  if (!updater?.addListener) return () => {};
+  let handle: { remove?: () => void } | null = null;
+  try {
+    const maybe = updater.addListener("downloadProgress", (data: any) => {
+      cb({
+        downloaded: Number(data?.downloaded ?? 0),
+        total: Number(data?.total ?? -1),
+        percent: Number(data?.percent ?? -1),
+      });
+    });
+    if (maybe && typeof maybe.then === "function") {
+      maybe.then((h: any) => {
+        handle = h;
+      });
+    } else {
+      handle = maybe;
+    }
+  } catch {
+    /* older APK without downloadProgress listener */
+  }
+  return () => {
+    try {
+      handle?.remove?.();
+    } catch {
+      /* ignore */
+    }
+  };
+}
+
 export async function installUpdate(): Promise<void> {
   const updater = plugin("AppUpdate");
-  if (!updater?.downloadAndInstall) return;
-  try {
-    await updater.downloadAndInstall({ url: VERSION_URL });
-  } catch (e) {
-    console.warn("installUpdate failed", e);
+  if (!updater?.downloadAndInstall) {
+    throw new Error("Модуль автообновления недоступен — скачайте APK вручную");
   }
+  await updater.downloadAndInstall({ url: VERSION_URL });
 }
 
 /** Installed app version/build (from the Capacitor App plugin). Null on web. */

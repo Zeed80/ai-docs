@@ -135,3 +135,38 @@ async def delete_device(
         raise HTTPException(status_code=404, detail="Device not found")
     await db.delete(device)
     await db.commit()
+
+
+@router.post("/test-push")
+async def send_test_push(
+    user: UserInfo = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Send a test push notification to all enabled devices of the caller."""
+    rows = (
+        (
+            await db.execute(
+                select(DeviceRegistration).where(
+                    DeviceRegistration.user_sub == user.sub,
+                    DeviceRegistration.enabled == True,  # noqa: E712
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not rows:
+        return {
+            "sent": 0,
+            "ntfy_enabled": settings.ntfy_enabled,
+            "detail": "Нет активных устройств",
+        }
+    sent = await push.push_to_user(
+        db,
+        user.sub,
+        title="Проверка связи AI-DOCS",
+        body="Push-уведомления на этом устройстве работают исправно.",
+        action_url="/inbox",
+        notification_type="system",
+    )
+    return {"sent": sent, "devices": len(rows), "ntfy_enabled": settings.ntfy_enabled}

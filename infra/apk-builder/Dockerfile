@@ -32,7 +32,7 @@ RUN mkdir -p "$ANDROID_SDK_ROOT/cmdline-tools" \
     && rm /tmp/cli.zip
 ENV PATH="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin:$ANDROID_SDK_ROOT/platform-tools:$PATH"
 RUN yes 2>/dev/null | sdkmanager --licenses >/dev/null 2>&1 || true \
-    && sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" >/dev/null
+    && sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "build-tools;35.0.0" >/dev/null
 
 # Shell source + warmed deps / generated android project (cached in the image)
 COPY mobile/ /build/mobile/
@@ -43,6 +43,13 @@ RUN rm -rf android node_modules \
     && npx cap add android \
     && scripts/prepare-android.sh \
     && npx cap sync android
+
+# Pre-warm Gradle wrapper, Maven dependencies, and local build cache inside the
+# image so on-demand APK rebuilds take ~15-25s instead of downloading ~700 MB.
+RUN cd android \
+    && ./gradlew assembleRelease --no-daemon --build-cache --parallel \
+       -x lintVitalRelease -x lintVitalAnalyzeRelease \
+    && rm -rf app/build/outputs/apk
 
 COPY infra/apk-builder/build.sh /usr/local/bin/build-apk
 RUN chmod +x /usr/local/bin/build-apk

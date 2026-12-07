@@ -121,6 +121,8 @@ class TaskRouting(BaseModel):
     # semantics as ``thinking``. Only meaningful when ``thinking`` resolves to
     # True and the model declares ``thinking_levels``.
     thinking_level: Literal["low", "medium", "high"] | None = None
+    # Per-assignment Strata 2-pass Loop override (tri-state): None -> model default.
+    loop: bool | None = None
     # Явное решение оператора отправить ЭТУ задачу в облако, несмотря на то что
     # она читает содержимое документов. Ставится только назначением модели через
     # экран моделей, где решение подписано предупреждением; по умолчанию False,

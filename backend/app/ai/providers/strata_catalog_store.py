@@ -13,14 +13,14 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.model_runtime_store import (
     hydrate_runtime_cache,
     persist_catalog_entry,
 )
-from app.db.models import StrataCatalogSnapshot
+from app.db.models import ModelCatalogRuntimeEntry, StrataCatalogSnapshot
 
 logger = structlog.get_logger()
 
@@ -204,6 +204,7 @@ async def _latest_snapshot(db: AsyncSession) -> StrataCatalogSnapshot | None:
 async def _publish_families(db: AsyncSession, catalog: Any) -> None:
     from app.ai.providers.strata_catalog import catalog_capability
 
+    promoted_discovered_keys: list[str] = []
     for family in catalog.families:
         capability = catalog_capability(family)
         await persist_catalog_entry(
@@ -214,6 +215,18 @@ async def _publish_families(db: AsyncSession, catalog: Any) -> None:
             capability=capability.model_dump(mode="json", exclude={"name"}),
             source="strata_official",
             verification_status=capability.capability_source,
+        )
+        if family.runtime_profile != "unknown":
+            old_discovered = f"strata_discovered_{family.id}"
+            if old_discovered != family.catalog_key:
+                promoted_discovered_keys.append(old_discovered)
+    if promoted_discovered_keys:
+        await db.execute(
+            delete(ModelCatalogRuntimeEntry).where(
+                ModelCatalogRuntimeEntry.model_key.in_(promoted_discovered_keys),
+                ModelCatalogRuntimeEntry.provider == "strata",
+                ModelCatalogRuntimeEntry.source == "strata_official",
+            )
         )
 
 

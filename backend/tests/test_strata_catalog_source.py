@@ -63,7 +63,7 @@ def test_mcp_adapter_adds_official_variant_and_read_only_family():
     # valid downloadable sizes gets a working generic_shape profile automatically.
     assert discovered.runtime_profile == "generic_shape"
     assert discovered.served_name == "never-seen-before"
-    assert discovered.capability["status"] == "candidate"
+    assert discovered.capability["status"] == "production"
 
 
 def test_mcp_adapter_keeps_malformed_family_read_only():
@@ -337,7 +337,7 @@ async def test_snapshot_registry_and_cache_survive_redis_flush(db_session, monke
         .all()
     )
     assert len(entries) == 16
-    assert {entry.verification_status for entry in entries} == {"manual", "discovered"}
+    assert {entry.verification_status for entry in entries} == {"manual"}
 
 
 @pytest.mark.asyncio

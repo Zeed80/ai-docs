@@ -86,6 +86,8 @@ export interface CatalogModel {
   thinking_enabled: boolean;
   thinking_levels: ThinkingLevel[];
   thinking_level_default: ThinkingLevel | null;
+  loop_supported?: boolean;
+  loop_enabled?: boolean;
   preferred_instance: string | null;
   quality_score: number;
   speed_score: number;
@@ -127,6 +129,10 @@ export interface Slot {
   thinking_levels: ThinkingLevel[];
   thinking_level_override: ThinkingLevel | null;
   thinking_level_effective: ThinkingLevel | null;
+  loop_supported_by_model?: boolean;
+  loop_model_default?: boolean;
+  loop_override?: boolean | null;
+  loop_effective?: boolean;
   /** Слот, без которого конвейер работает: его можно выключить целиком. */
   optional?: boolean;
   /** Оператор выключил слот — стадия не выполняется. */
@@ -331,6 +337,7 @@ export interface StrataQuant {
   size_on_disk_gb: number | null;
   partial_on_disk_gb?: number | null;
   supports_vision?: boolean;
+  supports_loop?: boolean;
   low_ram_mode: boolean;
   ram_mode: StrataRamMode | null;
   fits_ram: boolean | null;
@@ -347,7 +354,11 @@ export interface StrataQuant {
   delete_blocker: string | null;
   /** Strata, начиная с которой setup знает это семейство (Qwen3.6 — 0.1.45). */
   min_version: string | null;
-  installed_settings: { context: number | null; vision: boolean | null } | null;
+  installed_settings: {
+    context: number | null;
+    vision: boolean | null;
+    loop?: boolean | null;
+  } | null;
 }
 
 export interface StrataFamily {
@@ -357,6 +368,7 @@ export interface StrataFamily {
   catalog_key: string;
   engine?: StrataEngine;
   supports_vision?: boolean;
+  supports_loop?: boolean;
 }
 
 export interface StrataRamPlan {
@@ -462,6 +474,7 @@ export interface StrataStatus {
     model: string;
     context: number;
     vision: boolean;
+    loop?: boolean;
     reinstall_pending: boolean;
     install_only: boolean;
     low_ram: string;
@@ -510,6 +523,8 @@ export interface StrataStatus {
     qwen4_effort?: "off" | "low" | "high" | "xhigh";
     qwen4_mtp_mode?: "auto" | "on" | "off";
     qwen4_loop?: boolean;
+    loop_file_present?: boolean;
+    loop_active?: boolean;
   };
   idle_choices: number[];
   parallel_choices: number[];
@@ -522,6 +537,7 @@ export interface StrataLoadPlan {
   catalog_key: string;
   context: number;
   vision: boolean;
+  loop?: boolean;
   setup_pass: boolean;
   ram_plan: StrataRamPlan;
   follow: StrataSlotPlanItem[];
