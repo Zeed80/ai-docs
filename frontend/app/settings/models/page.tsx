@@ -16,6 +16,7 @@ import { LibraryPanel } from "@/components/models/catalog/LibraryPanel";
 import { ParametersPanel } from "@/components/models/catalog/ParametersPanel";
 import { GpuPanel } from "@/components/models/infra/GpuPanel";
 import { InfraPanel } from "@/components/models/infra/InfraPanel";
+import { HelpTooltip } from "@/components/help/help-tooltip";
 import { getApiBaseUrl } from "@/lib/api-base";
 import { useCurrentUser } from "@/lib/auth-context";
 import { hasRole } from "@/lib/rbac";
@@ -93,9 +94,21 @@ function ModelsPageInner() {
   return (
     <div className="max-w-5xl space-y-6">
       <div>
-        <h2 className="text-xl font-semibold text-foreground">
-          Модели и провайдеры
-        </h2>
+        <div className="flex items-center gap-2">
+          <h2 className="text-xl font-semibold text-foreground">
+            Модели и провайдеры
+          </h2>
+          <HelpTooltip
+            compact
+            title="Модели ИИ, Strata 125B+ и Dual AI"
+            description="Назначение локальных (Ollama, Strata/Maya, vLLM, llama.cpp) и облачных моделей по задачам и контроль видеопамяти."
+            bullets={[
+              "Strata (125B+ MoE на GPU+ОЗУ) и GPU-Ollama делят видеокарту автоматически через GPU-lock.",
+              "Конфиденциальные документы (OCR, счета, чертежи) локальны по умолчанию (Dual AI).",
+            ]}
+            articleId="models-strata-admin"
+          />
+        </div>
         <p className="text-sm text-muted-foreground mt-1">
           Ollama, llama.cpp, vLLM и облачные провайдеры · библиотека,
           маршрутизация задач, GPU-бюджет

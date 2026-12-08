@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import clsx from "clsx";
+import { HelpTooltip } from "@/components/help/help-tooltip";
 import {
   useReactTable,
   getCoreRowModel,
@@ -563,9 +564,21 @@ export default function TechnologyPage() {
             <span>/</span>
             <span className="text-slate-200">САПР ТП (ГОСТ ЕСТД)</span>
           </div>
-          <h1 className="text-xl sm:text-2xl font-bold text-white mt-0.5">
-            Технологические процессы (ГОСТ ЕСТД)
-          </h1>
+          <div className="mt-0.5 flex items-center gap-2">
+            <h1 className="text-xl sm:text-2xl font-bold text-white">
+              Технологические процессы (ГОСТ ЕСТД)
+            </h1>
+            <HelpTooltip
+              compact
+              title="САПР ТП (ГОСТ ЕСТД)"
+              description="Проектирование маршрутных и операционных техпроцессов с подбором станков, оснастки, нормоконтролем и цеховым режимом."
+              bullets={[
+                "Используйте «Создать ТП (Мастер)» или попросите агента составить маршрут по чертежу.",
+                "Оборудование и инструмент подбираются из справочников «Станки и оснастка» и «Инструмент».",
+              ]}
+              articleId="technology-ntd"
+            />
+          </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Link

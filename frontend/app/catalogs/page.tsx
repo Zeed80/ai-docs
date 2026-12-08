@@ -6,6 +6,7 @@ import { getApiBaseUrl } from "@/lib/api-base";
 import { isNative, pickImage } from "@/lib/native-bridge";
 import { mutFetch } from "@/lib/auth";
 import { CatalogEntryGrid } from "@/components/catalogs/CatalogEntryGrid";
+import { HelpTooltip } from "@/components/help/help-tooltip";
 import {
   catalogsApi,
   type CatalogEntry,
@@ -232,9 +233,21 @@ export default function CatalogsPage() {
       {/* Header */}
       <div className="flex flex-wrap items-center gap-4 px-6 py-4 bg-zinc-900 border-b border-white/10">
         <div>
-          <h1 className="text-xl font-semibold text-white">
-            Каталоги инструментов
-          </h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-xl font-semibold text-white">
+              Каталоги инструментов
+            </h1>
+            <HelpTooltip
+              compact
+              title="Каталоги и поиск по фото"
+              description="Индексация PDF-каталогов поставщиков с поиском по артикулу, описанию и по фотографии детали/инструмента."
+              bullets={[
+                "Визуальный поиск по фото работает через выделенный сервис vl-embedding (Qdrant).",
+                "Клик по найденной позиции сразу открывает нужную страницу PDF-каталога.",
+              ]}
+              articleId="catalogs-procurement"
+            />
+          </div>
           <p className="text-xs text-white/50 mt-0.5">
             Поиск по позициям всех каталогов — словами, артикулом или по фото
           </p>

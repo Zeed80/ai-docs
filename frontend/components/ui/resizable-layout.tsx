@@ -13,6 +13,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { Maximize2, PanelRightOpen } from "lucide-react";
 import { BottomNav } from "@/components/mobile/BottomNav";
 import { AppearanceTopControls } from "@/components/ui/appearance-controls";
+import { HelpTopButton } from "@/components/help/help-modal";
 import { NotificationBell } from "@/components/ui/notification-bell";
 import { useAgentName } from "@/lib/agent-name";
 import { isNative } from "@/lib/native-bridge";
@@ -54,6 +55,7 @@ const ROUTE_TITLES: Array<[string, string]> = [
   ["/search", "Поиск"],
   ["/chat", "Сообщения"],
   ["/quarantine", "Карантин"],
+  ["/help", "Справка и возможности"],
   ["/admin", "Администрирование"],
 ];
 
@@ -580,6 +582,7 @@ export function ResizableLayout({
 
               <div className="flex shrink-0 items-center gap-0.5">
                 <AppearanceTopControls compact />
+                <HelpTopButton compact />
                 {native && (
                   <button
                     type="button"

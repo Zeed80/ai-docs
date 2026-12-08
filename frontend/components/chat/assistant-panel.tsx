@@ -29,6 +29,7 @@ import {
   speechAvailable,
 } from "@/lib/native-bridge";
 import { GpuStatusBar } from "@/components/gpu-status-bar";
+import { HelpTooltip } from "@/components/help/help-tooltip";
 import { useMentions } from "@/components/chat/use-mentions";
 import { LinkifiedText } from "@/components/chat/linkified-text";
 import {
@@ -1698,14 +1699,19 @@ export function AssistantPanel() {
               </span>
             )}
             {!isLegacyChat && (
-              <span
-                role="status"
-                aria-label="Долговечный чат: задача работает независимо от вкладки"
-                title="Долговечный чат: задача работает независимо от вкладки. Подтверждение разрешает одно действие; автоматического повтора после сбоя нет."
-                className="inline-flex h-4 w-4 shrink-0 cursor-help items-center justify-center rounded-full border border-slate-700 bg-slate-900 text-[10px] font-semibold text-slate-300 hover:border-slate-500 hover:text-white"
-              >
-                i
-              </span>
+              <HelpTooltip
+                compact
+                label="Долговечный чат: задача работает независимо от вкладки"
+                title={`Как работает ${agentName} (Durable Runtime)`}
+                description="Задача выполняется на сервере с чекпоинтами и продолжает работу даже при закрытии или обновлении вкладки."
+                bullets={[
+                  "Отправка писем, утверждение счетов и правки таблиц всегда требуют вашего клика в карточке подтверждения.",
+                  "Упоминайте документы через @ или прикрепляйте файлы — агент проанализирует их в контексте диалога.",
+                  "После сетевого сбоя опасное действие не повторяется вслепую — проверяйте квитанцию в журнале действий.",
+                ]}
+                shortcut="Ctrl+J"
+                articleId="agent-sveta"
+              />
             )}
             {isUploading && (
               <span className="shrink-0 text-[10px] text-amber-400 animate-pulse">

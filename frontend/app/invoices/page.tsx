@@ -3,6 +3,7 @@
 import { getApiBaseUrl } from "@/lib/api-base";
 import { mutFetch } from "@/lib/auth";
 import { useRouter } from "next/navigation";
+import { HelpTooltip } from "@/components/help/help-tooltip";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   useReactTable,
@@ -799,7 +800,20 @@ export default function InvoicesPage() {
     >
       {/* Header */}
       <div className="flex items-center justify-between mb-4">
-        <h1 className="text-xl font-bold text-slate-100">Счета</h1>
+        <div className="flex items-center gap-2">
+          <h1 className="text-xl font-bold text-slate-100">Счета</h1>
+          <HelpTooltip
+            compact
+            title="Реестр счетов и экспорт в 1С"
+            description="Локальный OCR проверяет контрольные суммы ИНН/КПП/БИК/р/с и извлекает товарные позиции."
+            bullets={[
+              "Кнопки справа выгружают текущий отфильтрованный список в Excel, CSV и формат 1С.",
+              "Порог авто-утверждения настраивается в Настройки → Авто-утверждение.",
+            ]}
+            shortcut="g v"
+            articleId="invoices-finance"
+          />
+        </div>
         <div className="flex gap-2">
           <button
             onClick={() => handleExport("xlsx")}

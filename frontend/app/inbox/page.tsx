@@ -5,6 +5,7 @@ import Link from "next/link";
 import { getApiBaseUrl, getWebSocketBaseUrl } from "@/lib/api-base";
 import { apiFetch } from "@/lib/auth";
 import { tz } from "@/lib/user-time";
+import { HelpTooltip } from "@/components/help/help-tooltip";
 
 const API = getApiBaseUrl();
 
@@ -110,7 +111,20 @@ export default function InboxPage() {
   return (
     <div className="p-3 sm:p-4 md:p-6">
       <div className="mb-3 flex items-center justify-between gap-2">
-        <h1 className="text-xl font-bold md:text-2xl">Входящие</h1>
+        <div className="flex items-center gap-2">
+          <h1 className="text-xl font-bold md:text-2xl">Входящие</h1>
+          <HelpTooltip
+            compact
+            title="Входящие и быстрый разбор"
+            description="Все новые документы, счета, письма и аномалии, ожидающие проверки."
+            bullets={[
+              "Фильтруйте поток по типу кнопками под заголовком.",
+              "В карточке проверки работают клавиши: j/k (поля), a (утвердить), r (отклонить), e (править).",
+            ]}
+            shortcut="g i"
+            articleId="documents-inbox"
+          />
+        </div>
         <button
           type="button"
           onClick={load}

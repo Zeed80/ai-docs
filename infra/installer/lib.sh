@@ -37,6 +37,35 @@ detect_arch() {
   esac
 }
 
+# Print detected NVIDIA GPU(s) + system RAM summary to guide AI engine selection.
+detect_gpu_summary() {
+  local ram_gb="" gpu_info=""
+  if [ -r /proc/meminfo ]; then
+    ram_gb="$(awk '/MemTotal:/ {printf "%d", $2/1024/1024}' /proc/meminfo 2>/dev/null || true)"
+  elif has_cmd sysctl; then
+    ram_gb="$(sysctl -n hw.memsize 2>/dev/null | awk '{printf "%d", $1/1024/1024/1024}' || true)"
+  fi
+  if has_cmd nvidia-smi; then
+    gpu_info="$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | paste -sd '; ' - | sed 's/[; ]*$//' || true)"
+  fi
+  if [ -n "$gpu_info" ]; then
+    ok "GPU: $gpu_info${ram_gb:+ | ОЗУ: ${ram_gb} ГБ}"
+    info "Рекомендация: для 24+ ГБ VRAM и 64+ ГБ ОЗУ подходит Ollama + Strata (125B+ MoE); для 8–16 ГБ VRAM — Ollama."
+  else
+    warn "NVIDIA GPU не обнаружен (nvidia-smi недоступен)${ram_gb:+ | ОЗУ: ${ram_gb} ГБ}"
+    info "Рекомендация: используйте CPU-Ollama, внешний сервер моделей или облачный API-ключ."
+  fi
+}
+
+# Return 0 if domain is localhost, LAN hostname (*.local/*.lan/*.internal), or IPv4.
+is_local_or_ip_domain() {
+  local d="${1:-}"
+  case "$d" in
+    ""|localhost|*.local|*.lan|*.internal) return 0 ;;
+  esac
+  printf '%s' "$d" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+}
+
 # ── Dependency checks ───────────────────────────────────────────────────────
 has_cmd() { command -v "$1" >/dev/null 2>&1; }
 

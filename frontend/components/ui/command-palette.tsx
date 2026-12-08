@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { mutFetch } from "@/lib/auth";
 import { useAppearance } from "@/lib/appearance";
+import { useHelp } from "@/components/help/help-context";
 import { useCurrentUser } from "@/lib/auth-context";
 import { canUseSection, pathToSectionKey } from "@/lib/nav-catalog";
 import { httpDetail, notifyError } from "@/components/ui/primitives/Toast";
@@ -132,6 +133,19 @@ const NAV_ITEMS: NavItem[] = [
     href: "/settings/models",
     group: "Настройки",
   },
+  {
+    id: "help-context",
+    label: "Подсказка по текущему экрану",
+    href: "#open-context-help",
+    shortcut: "?",
+    group: "Справка",
+  },
+  {
+    id: "help-center",
+    label: "Справочный центр — все возможности и руководство",
+    href: "/help",
+    group: "Справка",
+  },
 ];
 
 const HISTORY_KEY = "cmd_palette_history";
@@ -194,6 +208,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
   const router = useRouter();
   const user = useCurrentUser();
   const { toggleColorScheme } = useAppearance();
+  const { openContextualHelp } = useHelp();
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<Mode>("nav");
@@ -330,6 +345,11 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
     if (item.href === "#toggle-theme") {
       toggleColorScheme();
       onClose();
+      return;
+    }
+    if (item.href === "#open-context-help") {
+      onClose();
+      openContextualHelp();
       return;
     }
     pushHistory(item.id);

@@ -3,6 +3,7 @@
 import { getApiBaseUrl } from "@/lib/api-base";
 import { NotificationBell } from "@/components/ui/notification-bell";
 import { AppearanceTopControls } from "@/components/ui/appearance-controls";
+import { HelpTopButton } from "@/components/help/help-modal";
 import { useShellLayout } from "@/components/ui/resizable-layout";
 
 import { useTranslations } from "next-intl";
@@ -393,6 +394,7 @@ export function Sidebar() {
           <h1 className="sr-only">AI-DOCS</h1>
         )}
         <AppearanceTopControls collapsed={isCollapsed} />
+        <HelpTopButton collapsed={isCollapsed} />
         {shell && !shell.isStacked && (
           <button
             type="button"

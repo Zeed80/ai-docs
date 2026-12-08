@@ -9,6 +9,8 @@ import { AppQueryProvider } from "@/lib/query-provider";
 import { Sidebar } from "@/components/ui/sidebar";
 import { ResizableLayout } from "@/components/ui/resizable-layout";
 import { CommandPalette } from "@/components/ui/command-palette";
+import { HelpProvider } from "@/components/help/help-context";
+import { HelpModal } from "@/components/help/help-modal";
 import { SectionGuard } from "@/components/auth/section-guard";
 import { useEffect, useState } from "react";
 
@@ -64,6 +66,7 @@ function LayoutInner({ children }: { children: React.ReactNode }) {
           open={paletteOpen}
           onClose={() => setPaletteOpen(false)}
         />
+        <HelpModal />
       </>
     );
   }
@@ -81,6 +84,7 @@ function LayoutInner({ children }: { children: React.ReactNode }) {
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
       />
+      <HelpModal />
     </>
   );
 }
@@ -91,7 +95,9 @@ export function ClientLayout({ children }: { children: React.ReactNode }) {
       <AppearanceProvider>
         <AuthProvider>
           <AgentNameProvider>
-            <LayoutInner>{children}</LayoutInner>
+            <HelpProvider>
+              <LayoutInner>{children}</LayoutInner>
+            </HelpProvider>
           </AgentNameProvider>
         </AuthProvider>
       </AppearanceProvider>

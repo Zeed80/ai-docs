@@ -53,6 +53,7 @@ const PAGES = [
   "/settings/notifications",
   "/settings/models?tab=assignment",
   "/settings/models?tab=overview",
+  "/help",
   "/get-app",
 ];
 

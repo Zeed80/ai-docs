@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
+import { HelpTooltip } from "@/components/help/help-tooltip";
 
 import {
   createBlankSheet,
@@ -234,7 +235,16 @@ export default function CadListPage() {
     <main className="mx-auto w-full max-w-6xl space-y-6 px-4 py-6 md:px-8">
       <header className="flex flex-wrap items-end justify-between gap-4 border-b border-white/10 pb-4">
         <div>
-          <h1 className="text-2xl font-semibold text-zinc-100">{t("title")}</h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-2xl font-semibold text-zinc-100">{t("title")}</h1>
+            <HelpTooltip
+              compact
+              title={t("help_title")}
+              description={t("help_description")}
+              bullets={[t("help_tip_1"), t("help_tip_2")]}
+              articleId="cad-emg"
+            />
+          </div>
           <p className="text-sm text-zinc-400">{t("subtitle")}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

@@ -352,6 +352,10 @@
   "studio": {
     "title": "Image Studio",
     "subtitle": "Create and edit drawings, tooling and diagrams via ComfyUI",
+    "help_title": "Image Studio & LoRA Training",
+    "help_description": "Clean up drawing photos, edit/inpaint, generate ESKD sketches, upscale 2x-4x (ESRGAN), and train custom LoRAs on your drawings.",
+    "help_tip_1": "Raw ComfyUI output is returned by default without forced binarization; enable post-processing only when needed.",
+    "help_tip_2": "In the LoRA tab you can fine-tune existing adapters with automatic architecture and rank compatibility checks.",
     "tab_studio": "Studio",
     "tab_queue": "Queue",
     "tab_workflows": "Workflows",
@@ -1221,6 +1225,10 @@
   "cad": {
     "title": "CAD editor",
     "subtitle": "Drawings: digitized scans, blank sheets and imported DXF",
+    "help_title": "2D/3D CAD Digitization & Engineering Model Graph (EMG)",
+    "help_description": "Digitize scans, PDF, DXF, and DWG from sheet views with VLM supervision, flat 2D editor, and OpenCascade 3D modeling.",
+    "help_tip_1": "Use the 2D / 3D switch in the header to choose layered flat vectorization or parametric 3D assembly.",
+    "help_tip_2": "Disputed dimensions are highlighted in the editor for quick engineering review before DXF/STEP export.",
     "vectorizer_progress_title": "Exact vectorization progress",
     "vectorizer_progress_summary": "Web CAD corpus: {models} models → {sheets} exact sheets → {tiles} training tiles.",
     "vectorizer_quality_summary": "Web layout F1: {layoutF1}; PDF holdout fields: lines {heatmapLineF1}, endpoints {endpointF1}, junctions {junctionF1}. Source-snapped graph: entity F1 {entityF1}, exact-sheet {exactRate}. On the honest native-DXF holdout CV reaches F1 {nativeDxfF1} with false-exact {falseExact}; the line-only candidate is rejected and multi-type CAD is next.",

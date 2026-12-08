@@ -10,6 +10,7 @@ import LoraTrainingPanel from "@/components/studio/LoraTrainingPanel";
 import StudioComposer from "@/components/studio/StudioComposer";
 import StudioQueuePanel from "@/components/studio/StudioQueuePanel";
 import WorkflowPanel from "@/components/studio/WorkflowPanel";
+import { HelpTooltip } from "@/components/help/help-tooltip";
 import { getApiBaseUrl } from "@/lib/api-base";
 import { gpuStatus } from "@/lib/lora-api";
 import { unwrapList } from "@/lib/typed-api";
@@ -198,9 +199,18 @@ export default function StudioPage() {
     <div className="flex flex-col h-full">
       <div className="px-4 sm:px-6 py-3 sm:py-4 border-b border-white/10 bg-zinc-900/60 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-lg sm:text-xl font-semibold text-white">
-            {t("title")}
-          </h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-lg sm:text-xl font-semibold text-white">
+              {t("title")}
+            </h1>
+            <HelpTooltip
+              compact
+              title={t("help_title")}
+              description={t("help_description")}
+              bullets={[t("help_tip_1"), t("help_tip_2")]}
+              articleId="studio-lora"
+            />
+          </div>
           <p className="text-xs text-zinc-400 hidden sm:block">
             {t("subtitle")}
           </p>

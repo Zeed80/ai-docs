@@ -352,6 +352,10 @@
   "studio": {
     "title": "Графическая студия",
     "subtitle": "Создание и редактирование чертежей, оснастки и схем через ComfyUI",
+    "help_title": "Графическая студия и обучение LoRA",
+    "help_description": "Очистка фотографий чертежей, правка/inpaint, техрисунки ЕСКД, апскейл 2×–4× (ESRGAN) и обучение собственных LoRA на ваших чертежах.",
+    "help_tip_1": "По умолчанию отдаётся чистый результат ComfyUI без принудительной бинаризации — включайте постобработку только при необходимости.",
+    "help_tip_2": "На вкладке «Обучение LoRA» можно дообучить существующую модель: совместимость архитектуры и rank проверяются автоматически.",
     "tab_studio": "Студия",
     "tab_queue": "Очередь",
     "tab_workflows": "Воркфлоу",
@@ -1221,6 +1225,10 @@
   "cad": {
     "title": "CAD-редактор",
     "subtitle": "Чертежи: оцифровки, пустые листы и импортированные DXF",
+    "help_title": "2D/3D CAD-оцифровка и Инженерный граф (EMG)",
+    "help_description": "Оцифровка сканов, PDF, DXF и DWG «от видов листа» с VLM-надзором, плоским 2D-редактором и параметрической 3D-сборкой OpenCascade.",
+    "help_tip_1": "Переключатель 2D / 3D в шапке выбирает режим оцифровки: плоский вектор по слоям или параметрическая 3D-модель.",
+    "help_tip_2": "Спорные размеры подсвечиваются в редакторе для быстрой проверки инженером перед экспортом в DXF/STEP.",
     "vectorizer_progress_title": "Прогресс точной векторизации",
     "vectorizer_progress_summary": "Web-CAD корпус: {models} моделей → {sheets} точных листа → {tiles} обучающих тайлов.",
     "vectorizer_quality_summary": "Web layout F1: {layoutF1}; поля PDF holdout: линии {heatmapLineF1}, концы {endpointF1}, узлы {junctionF1}. Source-snapped graph: entity F1 {entityF1}, exact-sheet {exactRate}. На честном native-DXF holdout CV даёт F1 {nativeDxfF1} и ложный exact {falseExact}; line-only кандидат отклонён, следующий этап — multi-type CAD.",

@@ -8,6 +8,8 @@ import { useEffect, useState, useCallback } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AgentWorkspaceBlocks } from "@/components/workspace/agent-workspace-blocks";
+import { SectionHelpBanner } from "@/components/help/section-help-banner";
+import { HelpTooltip } from "@/components/help/help-tooltip";
 import { httpDetail, notifyError } from "@/components/ui/primitives/Toast";
 
 const API = getApiBaseUrl();
@@ -428,11 +430,25 @@ export default function FeedPage() {
   return (
     <div className="h-full flex flex-col">
       {/* Header */}
-      <div className="px-6 py-4 border-b border-slate-700/50 flex items-center justify-between">
+      <div className="px-6 py-4 border-b border-slate-700/50 flex items-center justify-between gap-2">
         <div>
-          <h1 className="text-base font-semibold text-slate-100">
-            Требует решения
-          </h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-base font-semibold text-slate-100">
+              Требует решения
+            </h1>
+            <HelpTooltip
+              compact
+              title="Рабочий стол AI-DOCS"
+              description={`Здесь ${agentName} собирает согласования, аномалии, карантин и сводные метрики дня.`}
+              bullets={[
+                "Нажмите ? в любом разделе для подсказки именно по текущему экрану.",
+                "Ctrl+K открывает палитру команд, поиск документов и NL-запросы через «/».",
+                "Ctrl+J сворачивает или разворачивает панель ИИ-сотрудника справа.",
+              ]}
+              shortcut="?"
+              articleId="quickstart"
+            />
+          </div>
           <p className="text-xs text-slate-400 mt-0.5">
             {agentName} обрабатывает документы и поднимает важное сюда
           </p>
@@ -449,6 +465,18 @@ export default function FeedPage() {
 
       {/* Feed */}
       <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-6">
+        <SectionHelpBanner
+          sectionKey="home-workspace"
+          className="mb-4"
+          title={`Быстрый старт с AI-DOCS и ${agentName}`}
+          summary="Платформа объединяет обработку счетов (экспорт в 1С), 2D/3D CAD-оцифровку, техпроцессы ГОСТ ЕСТД, поиск инструмента по фото и веб-поиск со сносками."
+          tips={[
+            `Поставьте задачу ${agentName} в панели справа (Ctrl+J) — все критичные действия пройдут через карточку подтверждения.`,
+            "Выберите свою роль вверху левого меню, чтобы оставить только нужные разделы, или смените тему и масштаб кнопкой палитры.",
+            "Нажмите ? в любом разделе или откройте /help для полного руководства и примеров запросов.",
+          ]}
+          articleId="quickstart"
+        />
         <CreateCaseForm />
         <AgentWorkspaceBlocks className="mb-4 min-h-[calc(100vh-8.5rem)]" />
         {loading ? (
@@ -484,6 +512,12 @@ export default function FeedPage() {
             <p className="text-xs text-slate-400 mt-3">
               Задайте вопрос ({agentName}) →
             </p>
+            <Link
+              href="/help"
+              className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900/80 px-3 py-1.5 text-xs font-medium text-sky-300 hover:border-sky-500/50 hover:bg-slate-800 hover:text-sky-200 transition-colors"
+            >
+              Открыть справку по всем возможностям →
+            </Link>
           </div>
         ) : (
           <div className="space-y-2 max-w-2xl">
