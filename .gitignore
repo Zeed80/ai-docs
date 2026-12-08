@@ -124,6 +124,9 @@ backend/tests/reports/
 # Server-side backup archives — root only (must NOT match frontend/app/admin/backups/)
 /backups/
 
+# Local archive of retired plans, TODOs, and delivery reports
+/legacy-docs-backup/
+
 # Generated from routes.yml.template by install.sh/update.sh (contains the real domain)
 infra/traefik/prod/routes.yml
 

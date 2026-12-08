@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-This repository is currently a planning workspace. The source of truth is in [`CLAUDE.md`](./CLAUDE.md), [`PLAN.md`](./PLAN.md), and [`DEVPLAN.md`](./DEVPLAN.md). Contributors should keep product, architecture, and delivery changes aligned across those files.
+This repository is the production AI Manufacturing Workspace (AI Docs). The sources of truth are [`CLAUDE.md`](./CLAUDE.md), [`GEMINI.md`](./GEMINI.md), [`docs/audit-2026-12/00-executive-summary-and-roadmap.md`](./docs/audit-2026-12/00-executive-summary-and-roadmap.md), and [`CAD_DIGITIZATION_AUDIT.md`](./CAD_DIGITIZATION_AUDIT.md). Contributors should keep product, architecture, and delivery changes aligned across those files.
 
 The target implementation structure is:
 - `backend/app/` for FastAPI code (`api/`, `domain/`, `tasks/`, `ai/`, `db/`)
@@ -15,7 +15,7 @@ The target implementation structure is:
 ### Делегирование разработки и экономия квот
 
 По прямому поручению пользователя выполнять разработку и закрытие аудита в режиме
-`AGENT_EMPLOYEE_ORCHESTRATION.md`: главный агент — сеньор/оркестратор, ограниченную реализацию
+оркестрации «сеньор + модель-исполнитель»: главный агент — сеньор/оркестратор, ограниченную реализацию
 поручать более лёгкой модели через штатных подагентов с явным параметром модели (НЕ `inherit` на тяжёлой модели), затем независимо проверять `git diff`, инварианты и тесты:
 - **В среде Antigravity (`invoke_subagent` — прямое разрешение владельца на выбор `Model`):**
   - `Model: "flash_lite"` (`TypeName: "research"`) — только простые read-only задачи: поиск файлов/символов/номеров строк, сбор ссылок и кратких сводок (максимум 2 параллельно; не поручать `flash_lite` код, тесты или ревью).
@@ -29,7 +29,7 @@ The target implementation structure is:
 
 ### Проверки
 
-SQL-table HTTP recipient budget handoff (E21.2b8): `python3 -m pytest backend/tests/test_work_budget_http_recipient.py backend/tests/test_work_budget_tools.py backend/tests/test_chat_checkpoints.py backend/tests/test_work_budget_work_orders.py -q` в изолированной testcontainers БД. Пилот поддерживает только direct catalog POST SQL-table и Ollama; generic capability SQL-table пока fail-closed. Подпись/service key/actor проверяются даже при AUTH_ENABLED=false. Отчёт: `docs/agent-employee-delivery/E21-http-recipient-attempts.md`.
+SQL-table HTTP recipient budget handoff (E21.2b8): `python3 -m pytest backend/tests/test_work_budget_http_recipient.py backend/tests/test_work_budget_tools.py backend/tests/test_chat_checkpoints.py backend/tests/test_work_budget_work_orders.py -q` в изолированной testcontainers БД. Пилот поддерживает только direct catalog POST SQL-table и Ollama; generic capability SQL-table пока fail-closed. Подпись/service key/actor проверяются даже при AUTH_ENABLED=false.
 
 Direct durable Ollama text helpers (E21.2b7): `python3 -m pytest backend/tests/test_work_budget_direct_text.py backend/tests/test_work_budget_airouter.py backend/tests/test_work_budget_provider.py backend/tests/test_durable_chat.py -q` в изолированной testcontainers БД. Planner/verifier профили ниже запускать отдельно. HTTP recipient и standalone callers этим не мигрированы; finite token/cost caps без bounds остаются fail-closed.
 
@@ -37,17 +37,13 @@ AIRouter durable Ollama attempts (E21.2b6): `python3 -m pytest backend/tests/tes
 
 Headless retirement и AgentTask atomic intake (E21.2b5): `python3 -m pytest backend/tests/test_work_budget_headless.py backend/tests/test_agent_control_plane.py backend/tests/test_agent_cron_dispatch.py -q` в изолированной testcontainers БД. Non-durable `agent_turn` намеренно недоступен.
 
-Актуальный агентский срез: `AGENT_EMPLOYEE_IMPLEMENTATION_PLAN.md`.
-Подробный план передачи реализации: `AGENT_EMPLOYEE_EXECUTION_PLAYBOOK.md`.
-Порядок укрупнённых пакетов: `AGENT_EMPLOYEE_DELIVERY_ROADMAP.md`; R0 принят в
-ограниченном fake scope, следующий этап P1.1 (остаток E21).
-При продолжении брать одно связное задание внутри пакета, допускающее несколько
-карточек E00–E52. Проверять DAG, неизменяемые ограничения и Definition of Done;
+Актуальный план доработок и аудита: `docs/audit-2026-12/00-executive-summary-and-roadmap.md` (поставка E00–E52 завершена 2026-10-16; исторические планы и покарточные отчёты вынесены из репозитория в локальный архив).
+Проверять DAG, неизменяемые ограничения и Definition of Done;
 security gates не отменяются. Не считать существующий WIP проверенным.
 Начальный employee corpus/изоляция (R0): `python3 -m pytest backend/tests/test_employee_eval_harness.py backend/tests/test_work_budget_ledger.py backend/tests/test_work_order_lease.py -q`.
 Расширенная R0-приёмка: тот же профиль плюс `backend/tests/test_action_receipts.py backend/tests/test_work_budget_tools.py backend/tests/test_chat_checkpoints.py` (отдельная test DB, не production).
 Атомарная квитанция получателя (пилот task_propose): `python3 -m pytest backend/tests/test_action_receipts.py -q`.
-Read-only сверка AgentTask по квитанции (E00): тот же набор и `backend/tests/test_chat_action_journal.py`; отчёт в `docs/agent-employee-delivery/E00-receipt-verification.md`.
+Read-only сверка AgentTask по квитанции (E00): тот же набор и `backend/tests/test_chat_action_journal.py`.
 Проверки границ и разрешений: `python3 -m pytest backend/tests/test_agent_execution_boundary.py backend/tests/test_agent_delegations.py -q`.
 Общий бюджет и physical streaming provider attempts (E21.1/E21.2a): `python3 -m pytest backend/tests/test_work_budget_ledger.py backend/tests/test_work_budget_provider.py backend/tests/test_durable_chat.py -q`.
 Вложенные physical HTTP attempts, shared last-slot и сохранение результата при settlement failure (E21.2b1): `python3 -m pytest backend/tests/test_work_budget_tools.py backend/tests/test_chat_checkpoints.py backend/tests/test_durable_chat.py -q`.
@@ -79,7 +75,7 @@ Prefer:
 - `PascalCase` for React components and Pydantic models
 - feature-focused filenames such as `style_matching.py` or `supplier_profile.tsx`
 
-Add formatters and linters with the implementation. `DEVPLAN.md` already expects pre-commit hooks.
+Formatters and linters (`ruff`, `ruff-format`, `ESLint`, `TypeScript`, `Vitest`) are enforced via `.pre-commit-config.yaml`.
 
 ## Testing Guidelines
 The planned stack is `pytest` for backend logic and API tests, plus Playwright for keyboard-first UI flows. Place backend tests under `backend/tests/` and frontend E2E specs under `frontend/tests/e2e/`.
@@ -87,7 +83,7 @@ The planned stack is `pytest` for backend logic and API tests, plus Playwright f
 Name tests after the behavior under test, for example `test_invoice_duplicate_detection.py` or `inbox-review-streak.spec.ts`.
 
 ## Commit & Pull Request Guidelines
-No local `.git` history is present in this workspace, so commit conventions cannot be inferred from prior commits. Until history exists, use short imperative subjects such as `Add invoice anomaly schema` or `Document AiAgent skill registry flow`.
+Use short imperative English commit subjects such as `Add invoice anomaly schema` or `Humanize agent tool progress labels`.
 
 Pull requests should include:
 - a concise problem/solution summary

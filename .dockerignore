@@ -21,6 +21,7 @@ cad-dataset-out
 cleanup_test_files
 test_vector_files
 backups
+legacy-docs-backup
 test-results
 playwright-report
 docs
