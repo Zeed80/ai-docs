@@ -351,6 +351,11 @@ export class DurableChatTransport {
         if (run.status !== "completed") this.emit({type: "status", content: runOutcomeText(run, checkpoint)});
         this.emit({type: "done"});
         return;
+      } else if (terminal.has(run.status)) {
+        // Terminal run with >= 100 historical events: paginate immediately without
+        // toggling busy/isStreaming or sleeping 1500ms, preserving the replay flag.
+        if (generation === this.generation) void this.poll(generation, cursor, saved, replay);
+        return;
       }
       this.busy = true;
       this.confirmation = null;

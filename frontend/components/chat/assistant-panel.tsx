@@ -3,6 +3,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import {
+  Check,
+  ChevronDown,
+  Columns2,
+  Maximize2,
+  MessageSquare,
+  PanelRightClose,
+  Search,
+  Sparkles,
+} from "lucide-react";
+import { useShellLayout } from "@/components/ui/resizable-layout";
+import {
   buildDurableUserCommand,
   DurableChatTransport,
   type DurableContinuation,
@@ -384,6 +395,7 @@ function ApprovalCardView({
 export function AssistantPanel() {
   const { isDegraded } = useDegradedMode();
   const agentName = useAgentName();
+  const shell = useShellLayout();
   const router = useRouter();
   const pathname = usePathname();
   // handleServerMessage is bound once by the transport, so it reads the
@@ -407,6 +419,10 @@ export function AssistantPanel() {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
   const [isSessionsLoading, setIsSessionsLoading] = useState(false);
+  const [isCreatingSession, setIsCreatingSession] = useState(false);
+  const [isSessionMenuOpen, setIsSessionMenuOpen] = useState(false);
+  const [sessionSearch, setSessionSearch] = useState("");
+  const sessionMenuRef = useRef<HTMLDivElement>(null);
   const [isHistoryLoading, setIsHistoryLoading] = useState(true);
   const [isDragging, setIsDragging] = useState(false);
   const [workerModel, setWorkerModel] = useState<string | null>(null);
@@ -571,6 +587,29 @@ export function AssistantPanel() {
   useEffect(() => {
     currentSessionIdRef.current = currentSessionId;
   }, [currentSessionId]);
+
+  useEffect(() => {
+    if (!isSessionMenuOpen) return;
+    function onPointerDown(e: MouseEvent) {
+      if (
+        sessionMenuRef.current &&
+        !sessionMenuRef.current.contains(e.target as Node)
+      ) {
+        setIsSessionMenuOpen(false);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        setIsSessionMenuOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [isSessionMenuOpen]);
 
   useEffect(() => {
     void refreshSessions();
@@ -1330,27 +1369,68 @@ export function AssistantPanel() {
     transportRef.current.send(JSON.stringify({ type: "stop" }));
   }
 
+  const resetSessionViewState = useCallback((nextSessionId: string | null) => {
+    activeHistoryLoadRef.current = nextSessionId;
+    currentSessionIdRef.current = nextSessionId;
+    streamingIdRef.current = null;
+    tgStreamingIdRef.current = null;
+    currentTurnToolsRef.current = [];
+    setCurrentSessionId(nextSessionId);
+    setMessages([]);
+    setActiveTodo([]);
+    setLastTurnTools([]);
+    setActiveToolCall(null);
+    setIsStreaming(false);
+    setDurableRunId(null);
+    setDurableConfirmation(null);
+    setDecisionPending(false);
+    setIsLegacyChat(false);
+    setSelectedArchiveMessageIds(new Set());
+    setAttachedFiles([]);
+    setFeedbackFor(null);
+    setFeedbackText("");
+  }, []);
+
   async function handleCreateNewChat() {
-    if (isStreaming) return;
+    if (isCreatingSession) return;
+    setIsCreatingSession(true);
+    setIsSessionMenuOpen(false);
+    setSessionSearch("");
     try {
       const created = await createChatSession("Новый чат");
-      currentSessionIdRef.current = created.id;
+      resetSessionViewState(created.id);
+      setIsHistoryLoading(false);
+      setInput("");
+      persistSessionToStorage(created.id);
       setSessions((prev) => [
         created,
         ...prev.filter((x) => x.id !== created.id),
       ]);
-      setCurrentSessionId(created.id);
-      setIsLegacyChat(false);
-      await transportRef.current?.watchSession(created.id);
-      persistSessionToStorage(created.id);
-      setMessages([]);
-      setInput("");
-      setAttachedFiles([]);
-      streamingIdRef.current = null;
-      tgStreamingIdRef.current = null;
-      await reloadSessionListOnly();
-    } catch {
-      /* create failed — keep current UI */
+      // watchSession increments transport generation synchronously before any network await,
+      // preventing stale events from the previous session from leaking into the new chat.
+      const watchPromise = transportRef.current?.watchSession(created.id);
+      await watchPromise;
+      try {
+        const items = await listChatSessions();
+        setSessions((prev) => {
+          const activeId = currentSessionIdRef.current;
+          if (items.some((x) => x.id === created.id) || activeId !== created.id) {
+            return items;
+          }
+          const preserved = prev.find((x) => x.id === created.id) ?? created;
+          return [preserved, ...items];
+        });
+      } catch {
+        // Keep optimistic session list if refresh fails.
+      }
+      inputRef.current?.focus();
+    } catch (err) {
+      notifyError(
+        "Не удалось создать новый чат",
+        err instanceof Error ? err.message : undefined,
+      );
+    } finally {
+      setIsCreatingSession(false);
     }
   }
 
@@ -1436,14 +1516,11 @@ export function AssistantPanel() {
   }
 
   async function handleSelectChat(sessionId: string) {
-    if (!sessionId || sessionId === currentSessionId || isStreaming) return;
-    currentSessionIdRef.current = sessionId;
-    setCurrentSessionId(sessionId);
+    setIsSessionMenuOpen(false);
+    setSessionSearch("");
+    if (!sessionId || sessionId === currentSessionId) return;
+    resetSessionViewState(sessionId);
     persistSessionToStorage(sessionId);
-    setMessages([]);
-    setAttachedFiles([]);
-    streamingIdRef.current = null;
-    tgStreamingIdRef.current = null;
     await hydrateMessages(sessionId);
   }
 
@@ -1468,6 +1545,8 @@ export function AssistantPanel() {
 
   async function handleDeleteCurrentChat() {
     if (!currentSessionId) return;
+    setIsSessionMenuOpen(false);
+    setSessionSearch("");
     try {
       await deleteChatSession(currentSessionId);
     } catch {
@@ -1477,23 +1556,21 @@ export function AssistantPanel() {
     setSessions(remainingAfterDelete);
     if (remainingAfterDelete.length > 0) {
       const next = remainingAfterDelete[0]!.id;
-      currentSessionIdRef.current = next;
-      setCurrentSessionId(next);
+      resetSessionViewState(next);
       persistSessionToStorage(next);
       await hydrateMessages(next);
     } else {
       try {
         const created = await createChatSession("Новый чат");
-        currentSessionIdRef.current = created.id;
+        resetSessionViewState(created.id);
+        setIsHistoryLoading(false);
         setSessions([created]);
-        setCurrentSessionId(created.id);
         persistSessionToStorage(created.id);
-        setMessages([]);
+        await transportRef.current?.watchSession(created.id);
       } catch {
-        currentSessionIdRef.current = null;
-        setCurrentSessionId(null);
+        resetSessionViewState(null);
+        setIsHistoryLoading(false);
         persistSessionToStorage(null);
-        setMessages([]);
       }
     }
   }
@@ -1509,7 +1586,8 @@ export function AssistantPanel() {
 
   return (
     <aside
-      className={`relative w-full min-w-0 h-full bg-slate-800 border-l flex flex-col overflow-hidden transition-colors ${isDragging ? "border-blue-500 bg-slate-700" : "border-slate-700"}`}
+      className={`relative w-full min-w-0 h-full bg-[var(--shell-bg)] border-l flex flex-col overflow-hidden transition-colors ${isDragging ? "border-sky-500 bg-slate-900" : "border-slate-800/90"}`}
+      style={{ backgroundImage: "var(--shell-glow-right)" }}
       onDragEnter={(e) => {
         e.preventDefault();
         dragCounterRef.current++;
@@ -1530,7 +1608,7 @@ export function AssistantPanel() {
       }}
     >
       {/* Header */}
-      <div className="border-b border-slate-700">
+      <div className="border-b border-slate-800/90">
         {isLegacyChat && (
           <p className="px-4 py-2 text-xs text-amber-200" role="status">
             Архивный чат: выберите сообщения для безопасного переноса в новый долговечный разговор.
@@ -1598,42 +1676,112 @@ export function AssistantPanel() {
           </section>
         )}
         <GpuStatusBar variant="dark" />
-        <div className="px-4 py-2.5 flex min-w-0 items-center gap-2">
-          <span
-            className={`w-2 h-2 rounded-full shrink-0 ${isConnected ? "bg-green-400" : "bg-slate-500"}`}
-          />
-          <span className="font-semibold text-sm text-slate-100 shrink-0">
-            {agentName}
-          </span>
-          {isStreaming ? (
-            <span className="shrink-0 text-[10px] text-blue-400 animate-pulse">
-              думает...
-            </span>
-          ) : (
-            <span className="shrink-0 text-[10px] text-slate-400">
-              {isConnected ? "онлайн" : "офлайн"}
-            </span>
-          )}
-          {!isLegacyChat && (
+        <div className="px-3.5 py-2.5 flex min-w-0 items-center gap-2">
+          <div className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-sky-500/25 via-blue-500/15 to-indigo-500/25 ring-1 ring-inset ring-sky-400/35 text-sky-300">
+            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
             <span
-              role="status"
-              aria-label="Долговечный чат: задача работает независимо от вкладки"
-              title="Долговечный чат: задача работает независимо от вкладки. Подтверждение разрешает одно действие; автоматического повтора после сбоя нет."
-              className="inline-flex h-4 w-4 shrink-0 cursor-help items-center justify-center rounded-full border border-slate-600 text-[10px] font-semibold text-slate-400 hover:border-slate-500 hover:text-slate-200"
-            >
-              i
+              aria-hidden="true"
+              className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-2 ring-[var(--shell-bg)] ${isConnected ? "bg-emerald-400" : "bg-slate-500"}`}
+            />
+          </div>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="font-display font-bold text-[15px] text-white shrink-0 leading-none">
+              {agentName}
             </span>
-          )}
-          {isUploading && (
-            <span className="shrink-0 text-[10px] text-amber-400 animate-pulse">
-              загружаю...
-            </span>
-          )}
+            {isStreaming ? (
+              <span className="shrink-0 rounded-full bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300 animate-pulse">
+                думает...
+              </span>
+            ) : (
+              <span className="shrink-0 text-[10px] text-slate-400">
+                {isConnected ? "онлайн" : "офлайн"}
+              </span>
+            )}
+            {!isLegacyChat && (
+              <span
+                role="status"
+                aria-label="Долговечный чат: задача работает независимо от вкладки"
+                title="Долговечный чат: задача работает независимо от вкладки. Подтверждение разрешает одно действие; автоматического повтора после сбоя нет."
+                className="inline-flex h-4 w-4 shrink-0 cursor-help items-center justify-center rounded-full border border-slate-700 bg-slate-900 text-[10px] font-semibold text-slate-300 hover:border-slate-500 hover:text-white"
+              >
+                i
+              </span>
+            )}
+            {isUploading && (
+              <span className="shrink-0 text-[10px] text-amber-400 animate-pulse">
+                загружаю...
+              </span>
+            )}
+          </div>
           <div className="ml-auto shrink-0 flex items-center gap-1.5">
             {workerModel && (
-              <span className="text-[10px] text-slate-300 bg-slate-700 border border-slate-600 rounded px-1.5 py-0.5 font-mono">
+              <span
+                title={workerModel}
+                className="max-w-[120px] truncate text-[10px] text-slate-300 bg-slate-900 border border-slate-700/80 rounded-md px-1.5 py-0.5 font-mono"
+              >
                 {workerModel}
               </span>
+            )}
+            {shell && !shell.isStacked && (
+              <div className="flex items-center gap-1">
+                <div
+                  role="group"
+                  aria-label="Ширина панели агента"
+                  className="inline-flex items-center rounded-lg border border-slate-800 bg-slate-900/90 p-0.5 gap-0.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => shell.applyChatPreset("standard")}
+                    aria-label="Стандартная ширина панели агента"
+                    aria-pressed={shell.chatPreset === "standard"}
+                    title="Стандартная ширина (380 px)"
+                    className={`rounded-md px-1.5 py-0.5 text-[10px] font-mono font-semibold transition-colors ${
+                      shell.chatPreset === "standard"
+                        ? "bg-sky-500/20 text-sky-200 ring-1 ring-inset ring-sky-400/40"
+                        : "text-slate-300 hover:bg-slate-800 hover:text-white"
+                    }`}
+                  >
+                    1×
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => shell.applyChatPreset("wide")}
+                    aria-label="Широкая панель агента"
+                    aria-pressed={shell.chatPreset === "wide"}
+                    title="Широкая панель (580 px)"
+                    className={`flex h-5 w-5 items-center justify-center rounded-md transition-colors ${
+                      shell.chatPreset === "wide"
+                        ? "bg-sky-500/20 text-sky-200 ring-1 ring-inset ring-sky-400/40"
+                        : "text-slate-300 hover:bg-slate-800 hover:text-white"
+                    }`}
+                  >
+                    <Columns2 className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => shell.applyChatPreset("focus")}
+                    aria-label="Режим фокуса панели агента"
+                    aria-pressed={shell.chatPreset === "focus"}
+                    title="Широкий режим совместной работы (56%)"
+                    className={`flex h-5 w-5 items-center justify-center rounded-md transition-colors ${
+                      shell.chatPreset === "focus"
+                        ? "bg-sky-500/20 text-sky-200 ring-1 ring-inset ring-sky-400/40"
+                        : "text-slate-300 hover:bg-slate-800 hover:text-white"
+                    }`}
+                  >
+                    <Maximize2 className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={shell.toggleChatCollapsed}
+                  aria-label="Свернуть панель агента"
+                  title="Свернуть панель агента (Ctrl+J)"
+                  className="flex h-6 w-6 items-center justify-center rounded-lg border border-slate-800 bg-slate-900/90 text-slate-300 hover:border-slate-700 hover:bg-slate-800 hover:text-white transition-colors"
+                >
+                  <PanelRightClose className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -1672,33 +1820,142 @@ export function AssistantPanel() {
           </div>
         ) : null}
       </div>
-      <div className="min-w-0 px-3 py-2 border-b border-slate-700 flex flex-col gap-2">
-        <select
-          value={currentSessionId ?? ""}
-          onChange={(e) => void handleSelectChat(e.target.value)}
-          className="block w-full max-w-full min-w-0 appearance-none truncate bg-slate-700 border border-slate-600 rounded px-2 py-1 text-xs text-slate-100"
-          disabled={isSessionsLoading || isStreaming}
-          aria-label="Выбор сохраненного чата"
-          title="Выбор сохраненного чата"
-        >
-          {sessions.map((session) => (
-            <option key={session.id} value={session.id}>
-              {formatSessionLabel(session)}
-            </option>
-          ))}
-        </select>
-        <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-2">
+      <div className="min-w-0 px-3 py-2 border-b border-slate-800/90 bg-slate-950/35 flex flex-col gap-2">
+        <div ref={sessionMenuRef} className="relative w-full min-w-0">
+          {(() => {
+            const activeSession = sessions.find((s) => s.id === currentSessionId) ?? null;
+            const activeTitle = activeSession?.title?.trim() || "Новый чат";
+            const activeTime = activeSession
+              ? formatSessionTime(activeSession.last_message_at ?? activeSession.updated_at)
+              : "";
+            const query = sessionSearch.trim().toLowerCase();
+            const filteredSessions = query
+              ? sessions.filter((s) =>
+                  formatSessionLabel(s).toLowerCase().includes(query),
+                )
+              : sessions;
+
+            return (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setIsSessionMenuOpen((open) => !open)}
+                  disabled={isSessionsLoading || isCreatingSession}
+                  aria-label="Выбор сохраненного чата"
+                  aria-haspopup="listbox"
+                  aria-expanded={isSessionMenuOpen}
+                  title={activeSession ? formatSessionLabel(activeSession) : "Выбор сохраненного чата"}
+                  className="flex w-full max-w-full min-w-0 items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-100 hover:border-slate-700 focus:border-sky-500 transition-colors disabled:opacity-50"
+                >
+                  <MessageSquare
+                    className="h-3.5 w-3.5 shrink-0 text-sky-400"
+                    aria-hidden="true"
+                  />
+                  <span className="min-w-0 flex-1 truncate text-left font-medium">
+                    {activeTitle}
+                  </span>
+                  {activeTime && (
+                    <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                      {activeTime}
+                    </span>
+                  )}
+                  <ChevronDown
+                    aria-hidden="true"
+                    className={`h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform duration-150 ${
+                      isSessionMenuOpen ? "rotate-180" : ""
+                    }`}
+                  />
+                </button>
+
+                {isSessionMenuOpen && (
+                  <div className="absolute left-0 right-0 top-full z-40 mt-1.5 flex max-h-80 w-full max-w-full flex-col overflow-hidden rounded-xl border border-slate-700/90 bg-[var(--shell-popover)] shadow-2xl ring-1 ring-black/50">
+                    {sessions.length > 4 && (
+                      <div className="flex items-center gap-1.5 border-b border-slate-800/90 bg-slate-900/80 px-2.5 py-1.5">
+                        <Search
+                          className="h-3.5 w-3.5 shrink-0 text-slate-400"
+                          aria-hidden="true"
+                        />
+                        <input
+                          type="text"
+                          value={sessionSearch}
+                          onChange={(e) => setSessionSearch(e.target.value)}
+                          aria-label="Поиск по сохраненным чатам"
+                          placeholder="Найти чат…"
+                          className="w-full min-w-0 bg-transparent text-xs text-slate-100 placeholder-slate-400 outline-none"
+                        />
+                      </div>
+                    )}
+                    <div
+                      role="listbox"
+                      aria-label="Сохраненные чаты"
+                      className="shell-scroll overflow-y-auto p-1 space-y-0.5"
+                    >
+                      {filteredSessions.length === 0 ? (
+                        <p className="px-2.5 py-3 text-center text-xs text-slate-400">
+                          Чаты не найдены
+                        </p>
+                      ) : (
+                        filteredSessions.map((session) => {
+                          const isSelected = session.id === currentSessionId;
+                          const title = session.title?.trim() || "Новый чат";
+                          const ts = formatSessionTime(
+                            session.last_message_at ?? session.updated_at,
+                          );
+                          return (
+                            <button
+                              key={session.id}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              onClick={() => void handleSelectChat(session.id)}
+                              title={formatSessionLabel(session)}
+                              className={`flex w-full min-w-0 items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                                isSelected
+                                  ? "bg-sky-500/15 text-white ring-1 ring-inset ring-sky-400/30"
+                                  : "text-slate-200 hover:bg-slate-800/80 hover:text-white"
+                              }`}
+                            >
+                              <span className="mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                                {isSelected && (
+                                  <Check
+                                    className="h-3.5 w-3.5 text-sky-400"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <p className="line-clamp-2 break-words text-xs font-medium leading-snug">
+                                  {title}
+                                </p>
+                                <p className="mt-0.5 font-mono text-[10px] text-slate-400">
+                                  {ts}
+                                </p>
+                              </div>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                )}
+              </>
+            );
+          })()}
+        </div>
+        <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-1.5">
           <button
+            type="button"
             onClick={() => void handleCreateNewChat()}
-            className="w-full min-w-0 overflow-hidden truncate whitespace-nowrap px-2 py-1 text-xs rounded bg-slate-700 border border-slate-600 text-slate-200 hover:bg-slate-600 disabled:opacity-50"
-            disabled={isStreaming}
+            className="w-full min-w-0 overflow-hidden truncate whitespace-nowrap px-2.5 py-1.5 text-xs font-medium rounded-lg bg-slate-900/90 border border-slate-800 text-slate-200 hover:bg-slate-800 hover:border-slate-700 disabled:opacity-50 transition-colors"
+            disabled={isCreatingSession}
             title="Создать новый чат"
           >
-            + Чат
+            {isCreatingSession ? "Создаю…" : "+ Чат"}
           </button>
           <button
+            type="button"
             onClick={() => void handleShareCurrentChat()}
-            className="w-full min-w-0 overflow-hidden truncate whitespace-nowrap px-2 py-1 text-xs rounded bg-slate-700 border border-slate-600 text-slate-300 hover:bg-slate-600 disabled:opacity-50"
+            className="w-full min-w-0 overflow-hidden truncate whitespace-nowrap px-2.5 py-1.5 text-xs font-medium rounded-lg bg-slate-900/90 border border-slate-800 text-slate-300 hover:bg-slate-800 hover:border-slate-700 disabled:opacity-50 transition-colors"
             disabled={!currentSessionId || isStreaming}
             title="Поделиться чатом"
           >
@@ -1707,7 +1964,7 @@ export function AssistantPanel() {
           <button
             type="button"
             onClick={() => void handleDeleteCurrentChat()}
-            className="px-2 py-1 text-xs rounded bg-slate-700 border border-slate-600 text-slate-400 hover:bg-red-900/50 hover:border-red-700/50 hover:text-red-200 disabled:opacity-50"
+            className="px-2.5 py-1.5 text-xs rounded-lg bg-slate-900/90 border border-slate-800 text-slate-300 hover:bg-red-950/60 hover:border-red-700/60 hover:text-red-200 disabled:opacity-50 transition-colors"
             disabled={!currentSessionId || isStreaming}
             title="Удалить текущий чат"
             aria-label="Удалить текущий чат"
@@ -1719,32 +1976,45 @@ export function AssistantPanel() {
 
       {/* Drag overlay */}
       {isDragging && (
-        <div className="absolute inset-0 z-10 flex items-center justify-center bg-blue-900/30 border-2 border-dashed border-blue-500 rounded pointer-events-none">
-          <div className="text-blue-300 text-sm font-medium">
+        <div className="absolute inset-0 z-10 flex items-center justify-center bg-sky-950/50 border-2 border-dashed border-sky-400 rounded pointer-events-none backdrop-blur-[1px]">
+          <div className="font-display text-sky-200 text-sm font-semibold">
             Отпустите файлы для прикрепления
           </div>
         </div>
       )}
 
       {/* Messages */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-2">
+      <div
+        key={currentSessionId ?? "no-session"}
+        className="shell-scroll flex-1 overflow-y-auto p-3 space-y-2.5"
+      >
         {isHistoryLoading && (
           <div className="text-center text-slate-400 text-xs mt-10">
             Загружаю историю чата...
           </div>
         )}
         {!isHistoryLoading && messages.length === 0 && (
-          <div className="text-center text-slate-400 text-xs mt-10 space-y-1">
-            <p className="text-2xl">👋</p>
-            <p className="font-medium text-slate-300">Привет! Я {agentName}.</p>
-            <p>Спросите меня о счётах, аномалиях или поручите задачу.</p>
-            <p>Можно прикрепить файл — перетащите или нажмите скрепку.</p>
-            <p className="mt-3 text-slate-400">
-              <kbd className="px-1 py-0.5 bg-slate-700 rounded text-slate-200">
-                Ctrl+K
-              </kbd>{" "}
-              — фокус
+          <div className="mx-auto mt-8 max-w-sm rounded-2xl border border-slate-800/90 bg-slate-900/60 p-4 text-center text-xs text-slate-300 space-y-2.5">
+            <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500/25 via-blue-500/15 to-indigo-500/25 ring-1 ring-inset ring-sky-400/35 text-sky-300">
+              <Sparkles className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <p className="font-display text-sm font-bold text-white">
+              Привет! Я {agentName}.
             </p>
+            <p className="text-slate-300 leading-relaxed">
+              Спросите меня о счетах, чертежах, техпроцессах, закупках или поручите задачу.
+              Можно перетащить файл прямо сюда или нажать скрепку.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1 text-[11px] text-slate-300">
+              <span className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5">
+                <kbd className="font-mono text-[10px] text-sky-300">Ctrl+K</kbd>
+                <span>поиск</span>
+              </span>
+              <span className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5">
+                <kbd className="font-mono text-[10px] text-sky-300">Ctrl+J</kbd>
+                <span>панель</span>
+              </span>
+            </div>
           </div>
         )}
 

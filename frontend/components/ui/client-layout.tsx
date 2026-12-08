@@ -4,6 +4,7 @@ import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
 import { AuthProvider } from "@/lib/auth-context";
 import { AgentNameProvider } from "@/lib/agent-name";
+import { AppearanceProvider } from "@/lib/appearance";
 import { AppQueryProvider } from "@/lib/query-provider";
 import { Sidebar } from "@/components/ui/sidebar";
 import { ResizableLayout } from "@/components/ui/resizable-layout";
@@ -31,7 +32,7 @@ const AssistantPanel = dynamic(
     })),
   {
     ssr: false,
-    loading: () => <div className="relative w-full h-full bg-slate-800" />,
+    loading: () => <div className="relative w-full h-full bg-[var(--shell-bg)]" />,
   },
 );
 
@@ -69,7 +70,11 @@ function LayoutInner({ children }: { children: React.ReactNode }) {
 
   return (
     <>
-      <ResizableLayout sidebar={<Sidebar />} chat={<AssistantPanel />}>
+      <ResizableLayout
+        sidebar={<Sidebar />}
+        chat={<AssistantPanel />}
+        onOpenCommandPalette={() => setPaletteOpen(true)}
+      >
         <SectionGuard>{children}</SectionGuard>
       </ResizableLayout>
       <CommandPalette
@@ -83,11 +88,13 @@ function LayoutInner({ children }: { children: React.ReactNode }) {
 export function ClientLayout({ children }: { children: React.ReactNode }) {
   return (
     <AppQueryProvider>
-      <AuthProvider>
-        <AgentNameProvider>
-          <LayoutInner>{children}</LayoutInner>
-        </AgentNameProvider>
-      </AuthProvider>
+      <AppearanceProvider>
+        <AuthProvider>
+          <AgentNameProvider>
+            <LayoutInner>{children}</LayoutInner>
+          </AgentNameProvider>
+        </AuthProvider>
+      </AppearanceProvider>
     </AppQueryProvider>
   );
 }

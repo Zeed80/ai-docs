@@ -25,7 +25,7 @@ export const metadata: Metadata = {
 };
 
 export const viewport: Viewport = {
-  themeColor: "#1e293b",
+  themeColor: "#0b1120",
   width: "device-width",
   initialScale: 1,
 };
@@ -39,8 +39,8 @@ export default async function RootLayout({
   const messages = await getMessages();
 
   return (
-    <html lang={locale}>
-      <body className="bg-slate-900 text-slate-100 antialiased">
+    <html lang={locale} suppressHydrationWarning>
+      <body className="bg-slate-900 text-slate-100 antialiased selection:bg-sky-500/30 selection:text-sky-100">
         <NextIntlClientProvider messages={messages}>
           {/* Провайдер сообщений на весь сайт: до этого об ошибке запроса
               разделы либо молчали (`if (r.ok)` без ветки else), либо звали

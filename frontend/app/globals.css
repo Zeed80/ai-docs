@@ -1,17 +1,176 @@
 @import "tailwindcss";
+@import "./fonts.css";
 
 :root {
   --color-bg: #f8fafc;
-  --color-sidebar: #1e293b;
-  --color-sidebar-hover: #334155;
+  --color-sidebar: #0b1120;
+  --color-sidebar-hover: #1e293b;
   --color-primary: #3b82f6;
   --color-success: #22c55e;
   --color-warning: #f59e0b;
   --color-danger: #ef4444;
+  --ui-scale: 1;
+  --shell-bg: #0b1120;
+  --shell-elevated: #111827;
+  --shell-popover: #0f172a;
+  --shell-border: rgba(148, 163, 184, 0.14);
+  --shell-glow: radial-gradient(120% 180px at 0% 0%, rgba(56, 189, 248, 0.10), transparent);
+  --shell-glow-right: radial-gradient(120% 180px at 100% 0%, rgba(56, 189, 248, 0.08), transparent);
+  --shell-ink-strong: #ffffff;
+  --font-sans: "Golos Text", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-display: "Exo 2", "Golos Text", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --default-font-family: var(--font-sans);
+  --default-mono-font-family: var(--font-mono);
 }
 
-body {
-  font-family: system-ui, -apple-system, sans-serif;
+@layer base {
+  html {
+    font-size: calc(16px * var(--ui-scale, 1));
+    color-scheme: dark;
+  }
+
+  html[data-color-scheme="light"] {
+    color-scheme: light;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    font-feature-settings: "cv02", "cv03", "cv04";
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+    letter-spacing: -0.015em;
+  }
+
+  code,
+  pre,
+  kbd {
+    font-family: var(--font-mono);
+  }
+}
+
+/* ── Light color-scheme adaptations across dark-first Tailwind v4 surfaces ── */
+html[data-color-scheme="light"] {
+  --color-amber-200: #92400e;
+  --color-amber-300: #78350f;
+  --color-amber-400: #92400e;
+  --color-amber-900: #fde68a;
+  --color-amber-950: #fef3c7;
+  --color-red-200: #b91c1c;
+  --color-red-300: #b91c1c;
+  --color-red-400: #dc2626;
+  --color-red-900: #fecaca;
+  --color-red-950: #fee2e2;
+  --color-emerald-200: #047857;
+  --color-emerald-300: #047857;
+  --color-emerald-400: #059669;
+  --color-emerald-900: #a7f3d0;
+  --color-emerald-950: #d1fae5;
+  --color-green-200: #15803d;
+  --color-green-300: #15803d;
+  --color-green-400: #16a34a;
+  --color-green-900: #bbf7d0;
+  --color-green-950: #dcfce7;
+  --color-orange-200: #c2410c;
+  --color-orange-300: #c2410c;
+  --color-orange-400: #ea580c;
+  --color-orange-900: #fed7aa;
+  --color-orange-950: #ffedd5;
+  --color-violet-300: #6d28d9;
+  --color-violet-400: #7c3aed;
+  --color-violet-900: #ddd6fe;
+  --color-violet-950: #ede9fe;
+  --color-cyan-300: #0e7490;
+  --color-cyan-400: #0891b2;
+  --color-cyan-900: #a5f3fc;
+  --color-cyan-950: #cffafe;
+}
+
+html[data-color-scheme="light"] .text-white,
+html[data-color-scheme="light"] .hover\:text-white:hover {
+  color: var(--shell-ink-strong, #0f172a);
+}
+
+/* Keep crisp pure white text on solid saturated buttons, badges & avatars */
+html[data-color-scheme="light"] :is(
+  .bg-blue-500, .bg-blue-600, .bg-blue-700,
+  .bg-sky-500, .bg-sky-600, .bg-sky-700,
+  .bg-indigo-500, .bg-indigo-600, .bg-indigo-700,
+  .bg-violet-600, .bg-violet-700,
+  .bg-purple-600, .bg-purple-700,
+  .bg-emerald-600, .bg-emerald-700,
+  .bg-green-600, .bg-green-700,
+  .bg-red-500, .bg-red-600, .bg-red-700,
+  .bg-rose-500, .bg-rose-600,
+  .bg-amber-600, .bg-amber-700,
+  .bg-orange-600, .bg-orange-700,
+  .from-sky-500, .from-blue-500, .from-indigo-500,
+  .qr-scan-cancel,
+  [data-keep-white="true"]
+):is(.text-white, .hover\:text-white:hover),
+html[data-color-scheme="light"] :is(
+  .bg-blue-500, .bg-blue-600, .bg-blue-700,
+  .bg-sky-500, .bg-sky-600, .bg-sky-700,
+  .bg-indigo-500, .bg-indigo-600, .bg-indigo-700,
+  .bg-violet-600, .bg-violet-700,
+  .bg-purple-600, .bg-purple-700,
+  .bg-emerald-600, .bg-emerald-700,
+  .bg-green-600, .bg-green-700,
+  .bg-red-500, .bg-red-600, .bg-red-700,
+  .bg-rose-500, .bg-rose-600,
+  .bg-amber-600, .bg-amber-700,
+  .bg-orange-600, .bg-orange-700,
+  .from-sky-500, .from-blue-500, .from-indigo-500,
+  [data-keep-white="true"]
+) .text-white {
+  color: #ffffff;
+}
+
+html[data-color-scheme="light"] .border-white\/10 {
+  border-color: rgba(15, 23, 42, 0.12);
+}
+html[data-color-scheme="light"] .bg-white\/5 {
+  background-color: rgba(15, 23, 42, 0.04);
+}
+html[data-color-scheme="light"] .bg-white\/10 {
+  background-color: rgba(15, 23, 42, 0.07);
+}
+
+.font-display {
+  font-family: var(--font-display);
+  letter-spacing: -0.015em;
+}
+
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+.shell-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(100, 116, 139, 0.35) transparent;
+}
+
+.shell-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.shell-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.shell-scroll::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.35);
+  border-radius: 9999px;
+}
+
+.shell-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.55);
 }
 
 /* Keyboard-first focus styles */

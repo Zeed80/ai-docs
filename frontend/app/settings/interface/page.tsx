@@ -19,6 +19,7 @@ import {
   SectionCard,
   SettingsPageHeader,
 } from "@/components/settings/settings-ui";
+import { AppearanceStudioCard } from "@/components/ui/appearance-controls";
 
 interface PushDevice {
   id: string;
@@ -209,8 +210,10 @@ export default function InterfaceSettingsPage() {
     <div className="max-w-3xl space-y-6">
       <SettingsPageHeader
         title="Интерфейс и приложение"
-        subtitle="Личные настройки отображения, установка Android-приложения и управление привязанными мобильными устройствами."
+        subtitle="Темы оформления, шрифты, масштаб интерфейса, установка Android-приложения и управление привязанными мобильными устройствами."
       />
+
+      <AppearanceStudioCard />
 
       <GpuBarToggleCard />
 

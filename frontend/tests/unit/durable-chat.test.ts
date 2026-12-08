@@ -278,4 +278,24 @@ describe("долговечный транспорт чата", () => {
     expect(posts).toHaveLength(1);
     expect(JSON.parse(String(posts[0][1]?.body))).toMatchObject({attachments, workspace_context});
   });
+
+  it("дочитывает многостраничную историю завершённого запуска без паузы 1.5с и без durable_state active:true", async () => {
+    const blocked = {...run, status: "blocked"};
+    const fullPage = Array.from({length: 100}, (_, idx) => event(idx + 1, "status", `step-${idx + 1}`));
+    fetcher
+      .mockResolvedValueOnce(response({run: blocked, legacy: false}))
+      .mockResolvedValueOnce(response(blocked))
+      .mockResolvedValueOnce(response({items: fullPage, next_cursor: 100}))
+      .mockResolvedValueOnce(response(blocked))
+      .mockResolvedValueOnce(response({items: [event(101, "workspace.updated")], next_cursor: 101}))
+      .mockResolvedValueOnce(response({can_resume: false}));
+
+    await transport.watchSession("session");
+    await flush();
+
+    // No 1500ms timer advance was needed and durable_state active:true was never emitted.
+    expect(emit).not.toHaveBeenCalledWith({type: "durable_state", active: true});
+    expect(emit).toHaveBeenCalledWith(expect.objectContaining({type: "workspace.updated", replayed: true}));
+    expect(emit).toHaveBeenLastCalledWith({type: "done"});
+  });
 });

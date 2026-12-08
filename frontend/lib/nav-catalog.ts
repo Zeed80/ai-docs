@@ -15,6 +15,8 @@ export interface NavGroup {
   key: string;
   /** Section-group heading; empty for the primary group (no heading). */
   title: string;
+  /** Subtle domain accent key used for visual grouping in the sidebar. */
+  accent?: string;
   items: NavItem[];
 }
 
@@ -30,6 +32,7 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     key: "docs",
     title: "Документы",
+    accent: "sky",
     items: [
       { key: "inbox", href: "/inbox", icon: "inbox" },
       { key: "documents", href: "/documents", icon: "file-text" },
@@ -41,12 +44,13 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     key: "engineering",
     title: "Производство",
+    accent: "cyan",
     items: [
-      { key: "cad", href: "/cad", icon: "drafting-compass" },
-      { key: "engineering", href: "/engineering", icon: "drafting-compass" },
-      { key: "drawings", href: "/drawings", icon: "drafting-compass" },
+      { key: "cad", href: "/cad", icon: "compass" },
+      { key: "engineering", href: "/engineering", icon: "layers" },
+      { key: "drawings", href: "/drawings", icon: "ruler" },
       { key: "studio", href: "/studio", icon: "image-studio" },
-      { key: "technology", href: "/technology", icon: "cpu" },
+      { key: "technology", href: "/technology", icon: "workflow" },
       { key: "equipment", href: "/equipment", icon: "factory" },
       { key: "tooling", href: "/tooling", icon: "wrench" },
       { key: "catalogs", href: "/catalogs", icon: "tool-catalog" },
@@ -55,11 +59,13 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     key: "warehouse",
     title: "Склад",
+    accent: "amber",
     items: [{ key: "warehouse", href: "/warehouse", icon: "box" }],
   },
   {
     key: "procurement",
     title: "Закупки",
+    accent: "orange",
     items: [
       { key: "procurement", href: "/procurement", icon: "shopping-cart" },
       { key: "suppliers", href: "/suppliers", icon: "users" },
@@ -70,6 +76,7 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     key: "finance",
     title: "Финансы",
+    accent: "emerald",
     items: [
       { key: "payments", href: "/payments", icon: "credit-card" },
       { key: "calendar", href: "/calendar", icon: "calendar" },
@@ -79,20 +86,22 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     key: "data",
     title: "Данные",
+    accent: "violet",
     items: [
-      { key: "boms", href: "/boms", icon: "list" },
+      { key: "boms", href: "/boms", icon: "list-tree" },
       { key: "anomalies", href: "/anomalies", icon: "alert-triangle" },
       { key: "canonical", href: "/canonical", icon: "tag" },
       { key: "search", href: "/search", icon: "search" },
-      { key: "ntd", href: "/settings/ntd", icon: "file-text" },
+      { key: "ntd", href: "/settings/ntd", icon: "book-marked" },
       { key: "normalization", href: "/settings/norm-cards", icon: "sliders" },
     ],
   },
   {
     key: "system",
     title: "Система",
+    accent: "indigo",
     items: [
-      { key: "work_orders", href: "/work-orders", icon: "cpu" },
+      { key: "work_orders", href: "/work-orders", icon: "bot" },
       { key: "quarantine", href: "/quarantine", icon: "shield" },
       { key: "settings", href: "/settings", icon: "settings" },
       { key: "admin", href: "/admin", icon: "admin", adminOnly: true },
@@ -101,6 +110,7 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     key: "comms",
     title: "Общение",
+    accent: "blue",
     items: [{ key: "chat", href: "/chat", icon: "chat" }],
   },
 ];

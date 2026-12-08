@@ -5,6 +5,7 @@ import { getApiBaseUrl } from "@/lib/api-base";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { mutFetch } from "@/lib/auth";
+import { useAppearance } from "@/lib/appearance";
 import { useCurrentUser } from "@/lib/auth-context";
 import { canUseSection, pathToSectionKey } from "@/lib/nav-catalog";
 import { httpDetail, notifyError } from "@/components/ui/primitives/Toast";
@@ -115,7 +116,8 @@ const NAV_ITEMS: NavItem[] = [
   { id: "settings-tools", label: "Инструменты и MCP", href: "/settings/tools", group: "Настройки" },
   { id: "settings-memory", label: "Память и граф знаний", href: "/settings/memory", group: "Настройки" },
   { id: "settings-browser", label: "Доступы агенту (пароли и разрешения)", href: "/settings/browser", group: "Настройки" },
-  { id: "settings-interface", label: "Интерфейс и мобильное приложение", href: "/settings/interface", group: "Настройки" },
+  { id: "toggle-theme", label: "Переключить тёмную / светлую тему", href: "#toggle-theme", group: "Оформление" },
+  { id: "settings-interface", label: "Интерфейс — темы, шрифты, масштаб и приложение", href: "/settings/interface", group: "Настройки" },
   { id: "work-orders", label: "Поручения", href: "/work-orders", group: "Навигация" },
   {
     id: "norm-rules",
@@ -191,6 +193,7 @@ interface CommandPaletteProps {
 export function CommandPalette({ open, onClose }: CommandPaletteProps) {
   const router = useRouter();
   const user = useCurrentUser();
+  const { toggleColorScheme } = useAppearance();
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<Mode>("nav");
@@ -324,6 +327,11 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
         : (nlResult?.results ?? []);
 
   function navigateTo(item: NavItem) {
+    if (item.href === "#toggle-theme") {
+      toggleColorScheme();
+      onClose();
+      return;
+    }
     pushHistory(item.id);
     setHistory(loadHistory());
     router.push(item.href);

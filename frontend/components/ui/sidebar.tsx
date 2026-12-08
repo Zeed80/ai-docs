@@ -2,13 +2,58 @@
 
 import { getApiBaseUrl } from "@/lib/api-base";
 import { NotificationBell } from "@/components/ui/notification-bell";
+import { AppearanceTopControls } from "@/components/ui/appearance-controls";
+import { useShellLayout } from "@/components/ui/resizable-layout";
 
 import { useTranslations } from "next-intl";
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import clsx from "clsx";
+import {
+  AlertTriangle,
+  ArrowRightLeft,
+  BookMarked,
+  BookOpen,
+  Bot,
+  Briefcase,
+  Building2,
+  CalendarDays,
+  CheckCircle2,
+  ChevronDown,
+  Compass,
+  Cpu,
+  CreditCard,
+  Factory,
+  FileText,
+  FolderKanban,
+  Inbox,
+  Layers,
+  LayoutDashboard,
+  ListTree,
+  LogOut,
+  Mail,
+  MessagesSquare,
+  Package,
+  PanelLeftClose,
+  PanelLeftOpen,
+  QrCode,
+  ReceiptText,
+  Ruler,
+  Scale,
+  Search,
+  Settings,
+  ShieldAlert,
+  ShoppingCart,
+  SlidersHorizontal,
+  Sparkles,
+  Tags,
+  UserCog,
+  Workflow,
+  Wrench,
+  type LucideIcon,
+} from "lucide-react";
 import { logout } from "@/lib/auth";
 import { useCurrentUser } from "@/lib/auth-context";
 import { useAgentName } from "@/lib/agent-name";
@@ -23,6 +68,7 @@ import {
 
 const API = getApiBaseUrl();
 const PRESET_STORAGE_KEY = "workspace_nav_preset";
+const COLLAPSED_GROUPS_STORAGE_KEY = "layout:collapsedNavGroups";
 
 function isWorkspacePresetId(value: string | null): value is WorkspacePresetId {
   return WORKSPACE_PRESETS.some((p) => p.id === value);
@@ -62,453 +108,78 @@ function useQuarantineCount() {
   return data;
 }
 
-// ── Icons ─────────────────────────────────────────────────────────────────────
+// ── Icons & Domain Accents ────────────────────────────────────────────────────
 
-function Icon({ name }: { name: string }) {
-  const map: Record<string, React.ReactNode> = {
-    home: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"
-        />
-      </svg>
-    ),
-    inbox: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M20 13V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0h-2.586a1 1 0 00-.707.293l-2.414 2.414a1 1 0 01-.707.293h-2.172a1 1 0 01-.707-.293l-2.414-2.414A1 1 0 006.586 13H4"
-        />
-      </svg>
-    ),
-    "file-text": (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
-        />
-      </svg>
-    ),
-    receipt: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01"
-        />
-      </svg>
-    ),
-    mail: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"
-        />
-      </svg>
-    ),
-    users: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"
-        />
-      </svg>
-    ),
-    "alert-triangle": (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
-        />
-      </svg>
-    ),
-    calendar: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"
-        />
-      </svg>
-    ),
-    shield: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"
-        />
-      </svg>
-    ),
-    admin: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M5.121 17.804A13.937 13.937 0 0112 16c2.5 0 4.847.655 6.879 1.804M15 10a3 3 0 11-6 0 3 3 0 016 0zm6 2a9 9 0 11-18 0 9 9 0 0118 0z"
-        />
-      </svg>
-    ),
-    settings: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.066 2.573c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.573 1.066c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.066-2.573c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"
-        />
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
-        />
-      </svg>
-    ),
-    box: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"
-        />
-      </svg>
-    ),
-    "shopping-cart": (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M3 3h2l.4 2M7 13h10l4-8H5.4M7 13L5.4 5M7 13l-2.293 2.293c-.63.63-.184 1.707.707 1.707H17m0 0a2 2 0 100 4 2 2 0 000-4zm-8 2a2 2 0 11-4 0 2 2 0 014 0z"
-        />
-      </svg>
-    ),
-    "credit-card": (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z"
-        />
-      </svg>
-    ),
-    "check-circle": (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"
-        />
-      </svg>
-    ),
-    sliders: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4"
-        />
-      </svg>
-    ),
-    list: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01"
-        />
-      </svg>
-    ),
-    "drafting-compass": (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M9 3H5a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2V5a2 2 0 00-2-2h-4M9 3V1m0 2v2m6-2V1m0 2v2M9 7h6M9 11h6M9 15h4"
-        />
-      </svg>
-    ),
-    "image-studio": (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"
-        />
-      </svg>
-    ),
-    "tool-catalog": (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M11 4a2 2 0 114 0v1a1 1 0 001 1h3a1 1 0 011 1v3a1 1 0 01-1 1h-1a2 2 0 100 4h1a1 1 0 011 1v3a1 1 0 01-1 1h-3a1 1 0 01-1-1v-1a2 2 0 10-4 0v1a1 1 0 01-1 1H7a1 1 0 01-1-1v-3a1 1 0 00-1-1H4a2 2 0 110-4h1a1 1 0 001-1V7a1 1 0 011-1h3a1 1 0 001-1V4z"
-        />
-      </svg>
-    ),
-    chat: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M17 8h2a2 2 0 012 2v6a2 2 0 01-2 2h-2v4l-4-4H9a1.994 1.994 0 01-1.414-.586m0 0L11 14h4a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2v4l.586-.586z"
-        />
-      </svg>
-    ),
-    scale: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M3 6l9-3 9 3M3 6v6l9 3 9-3V6M12 9v12"
-        />
-      </svg>
-    ),
-    folder: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"
-        />
-      </svg>
-    ),
-    tag: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M7 7h.01M7 3h5c.512 0 1.024.195 1.414.586l7 7a2 2 0 010 2.828l-7 7a2 2 0 01-2.828 0l-7-7A1.994 1.994 0 013 12V7a4 4 0 014-4z"
-        />
-      </svg>
-    ),
-    search: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
-        />
-      </svg>
-    ),
-    "arrow-right-circle": (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M13 9l3 3m0 0l-3 3m3-3H8m13 0a9 9 0 11-18 0 9 9 0 0118 0z"
-        />
-      </svg>
-    ),
-    cpu: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M9 3v2m6-2v2M9 19v2m6-2v2M3 9h2m-2 6h2m14-6h2m-2 6h2M7 7h10v10H7V7zm3 3h4v4h-4v-4z"
-        />
-      </svg>
-    ),
-    factory: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M3 21h18M4 21V9l5 3V9l5 3V4h6v17M8 17h2m4 0h2"
-        />
-      </svg>
-    ),
-    wrench: (
-      <svg
-        className="w-4 h-4"
-        fill="none"
-        stroke="currentColor"
-        viewBox="0 0 24 24"
-      >
-        <path
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          strokeWidth={2}
-          d="M14.7 6.3a4 4 0 00-5.4 5.4l-5.6 5.6a2 2 0 102.8 2.8l5.6-5.6a4 4 0 005.4-5.4l-2.1 2.1-2.8-2.8 2.1-2.1z"
-        />
-      </svg>
-    ),
-  };
-  return <>{map[name] ?? null}</>;
+export const NAV_ICON_MAP: Record<string, LucideIcon> = {
+  home: LayoutDashboard,
+  inbox: Inbox,
+  "file-text": FileText,
+  receipt: ReceiptText,
+  "arrow-right-circle": ArrowRightLeft,
+  mail: Mail,
+  compass: Compass,
+  "drafting-compass": Compass,
+  layers: Layers,
+  ruler: Ruler,
+  "image-studio": Sparkles,
+  workflow: Workflow,
+  cpu: Cpu,
+  factory: Factory,
+  wrench: Wrench,
+  "tool-catalog": BookOpen,
+  box: Package,
+  "shopping-cart": ShoppingCart,
+  users: Building2,
+  scale: Scale,
+  folder: FolderKanban,
+  "credit-card": CreditCard,
+  calendar: CalendarDays,
+  "check-circle": CheckCircle2,
+  "list-tree": ListTree,
+  list: ListTree,
+  "alert-triangle": AlertTriangle,
+  tag: Tags,
+  search: Search,
+  "book-marked": BookMarked,
+  sliders: SlidersHorizontal,
+  bot: Bot,
+  shield: ShieldAlert,
+  settings: Settings,
+  admin: UserCog,
+  chat: MessagesSquare,
+};
+
+const GROUP_ACCENT_DOT: Record<string, string> = {
+  sky: "bg-sky-400",
+  cyan: "bg-cyan-400",
+  amber: "bg-amber-400",
+  orange: "bg-orange-400",
+  emerald: "bg-emerald-400",
+  violet: "bg-violet-400",
+  indigo: "bg-indigo-400",
+  blue: "bg-blue-400",
+};
+
+function NavIcon({
+  name,
+  active,
+}: {
+  name: string;
+  active: boolean;
+}) {
+  const IconComp = NAV_ICON_MAP[name] ?? FileText;
+  return (
+    <IconComp
+      aria-hidden="true"
+      strokeWidth={active ? 2 : 1.75}
+      className={clsx(
+        "w-4 h-4 shrink-0 transition-colors",
+        active
+          ? "text-sky-300"
+          : "text-slate-400 group-hover:text-slate-200",
+      )}
+    />
+  );
 }
 
 // ── NavItem ───────────────────────────────────────────────────────────────────
@@ -519,29 +190,63 @@ function NavItem({
   label,
   badge,
   exact = false,
+  collapsed = false,
 }: {
   href: string;
   icon: string;
   label: string;
   badge?: number | null;
   exact?: boolean;
+  collapsed?: boolean;
 }) {
   const pathname = usePathname();
   const isActive = exact ? pathname === href : pathname.startsWith(href);
+
+  if (collapsed) {
+    return (
+      <Link
+        href={href}
+        title={label}
+        aria-label={label}
+        aria-current={isActive ? "page" : undefined}
+        className={clsx(
+          "group relative mx-auto flex h-9 w-9 items-center justify-center rounded-xl transition-all duration-150",
+          isActive
+            ? "bg-gradient-to-br from-sky-500/25 via-blue-500/15 to-indigo-500/15 text-white ring-1 ring-inset ring-sky-400/35 shadow-[0_0_12px_rgba(56,189,248,0.16)]"
+            : "text-slate-300 hover:bg-slate-800/80 hover:text-white",
+        )}
+      >
+        {isActive && (
+          <span
+            aria-hidden="true"
+            className="absolute -left-1.5 top-2 bottom-2 w-[3px] rounded-r-full bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.8)]"
+          />
+        )}
+        <NavIcon name={icon} active={isActive} />
+        {badge != null && badge > 0 && (
+          <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-600 px-1 text-[9px] font-bold leading-none text-white tabular-nums ring-2 ring-[var(--shell-bg)]">
+            {badge > 99 ? "99+" : badge}
+          </span>
+        )}
+      </Link>
+    );
+  }
+
   return (
     <Link
       href={href}
+      aria-current={isActive ? "page" : undefined}
       className={clsx(
-        "flex items-center gap-2.5 px-3 py-2 rounded-md text-sm transition-colors",
+        "group relative flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] leading-snug transition-all duration-150",
         isActive
-          ? "bg-slate-700 text-white"
-          : "text-slate-400 hover:bg-slate-700/50 hover:text-slate-200",
+          ? "bg-gradient-to-r from-sky-500/18 via-blue-500/10 to-transparent text-white font-medium ring-1 ring-inset ring-sky-400/25 shadow-sm before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-[3px] before:rounded-r-full before:bg-sky-400 before:shadow-[0_0_8px_rgba(56,189,248,0.7)]"
+          : "text-slate-300 hover:bg-slate-800/70 hover:text-white",
       )}
     >
-      <Icon name={icon} />
-      <span className="flex-1 text-xs">{label}</span>
+      <NavIcon name={icon} active={isActive} />
+      <span className="flex-1 truncate">{label}</span>
       {badge != null && badge > 0 && (
-        <span className="text-[10px] font-bold bg-red-500 text-white rounded-full px-1.5 py-0.5 leading-none">
+        <span className="shrink-0 rounded-full bg-red-600 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white tabular-nums">
           {badge}
         </span>
       )}
@@ -553,13 +258,20 @@ function NavItem({
 
 export function Sidebar() {
   const t = useTranslations("nav");
-  const router = useRouter();
+  const pathname = usePathname();
+  const shell = useShellLayout();
   const feedCount = useFeedCount();
   const quarantineCount = useQuarantineCount();
   const user = useCurrentUser();
   const agentName = useAgentName();
   const isAdmin = useHasRole("admin");
+
   const [preset, setPreset] = useState<WorkspacePresetId>("all");
+  const [collapsedGroups, setCollapsedGroups] = useState<
+    Record<string, boolean>
+  >({});
+
+  const isCollapsed = Boolean(shell && !shell.isStacked && shell.sidebarCollapsed);
 
   useEffect(() => {
     try {
@@ -567,8 +279,15 @@ export function Sidebar() {
       if (isWorkspacePresetId(saved)) {
         setPreset(saved);
       }
+      const savedGroups = localStorage.getItem(COLLAPSED_GROUPS_STORAGE_KEY);
+      if (savedGroups) {
+        const parsed = JSON.parse(savedGroups) as unknown;
+        if (parsed && typeof parsed === "object") {
+          setCollapsedGroups(parsed as Record<string, boolean>);
+        }
+      }
     } catch {
-      // Storage unavailable (e.g. restricted WebView); keep default "all".
+      // Storage unavailable (e.g. restricted WebView); keep defaults.
     }
   }, []);
 
@@ -581,6 +300,28 @@ export function Sidebar() {
     }
   }
 
+  function toggleGroup(groupKey: string) {
+    setCollapsedGroups((prev) => {
+      const next = { ...prev, [groupKey]: !prev[groupKey] };
+      try {
+        localStorage.setItem(COLLAPSED_GROUPS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors.
+      }
+      return next;
+    });
+  }
+
+  function handleOpenSearch() {
+    if (shell?.openCommandPalette) {
+      shell.openCommandPalette();
+      return;
+    }
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }),
+    );
+  }
+
   async function handleLogout() {
     const logoutUrl = await logout();
     // Use full navigation so the browser hits Authentik's end-session endpoint,
@@ -588,37 +329,161 @@ export function Sidebar() {
     window.location.href = logoutUrl;
   }
 
+  const userInitial = user
+    ? (user.name[0] ?? user.preferred_username[0] ?? "?").toUpperCase()
+    : "…";
+
   return (
-    <aside className="w-full h-full bg-slate-800 border-r border-slate-700 flex flex-col overflow-hidden">
-      {/* Logo */}
-      <div className="px-4 py-3 border-b border-slate-700">
-        <h1 className="text-sm font-bold text-slate-100 tracking-tight">
-          AI-DOCS
-        </h1>
-        <p className="text-[10px] text-slate-400 mt-0.5">
-          {agentName} · рабочее место
-        </p>
+    <aside
+      className="w-full h-full bg-[var(--shell-bg)] border-r border-slate-800/90 flex flex-col overflow-hidden"
+      style={{ backgroundImage: "var(--shell-glow)" }}
+    >
+      {/* Brand header */}
+      <div
+        className={clsx(
+          "shrink-0 border-b border-slate-800/80 flex items-center gap-1.5",
+          isCollapsed ? "flex-col justify-center px-2 py-3 gap-2" : "px-3 py-3",
+        )}
+      >
+        <Link
+          href="/"
+          title="AI-DOCS — Рабочий стол"
+          className={clsx(
+            "flex items-center gap-2 min-w-0",
+            isCollapsed ? "justify-center" : "flex-1",
+          )}
+        >
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500/25 via-blue-500/15 to-indigo-500/25 ring-1 ring-inset ring-sky-400/35 shadow-[0_0_16px_rgba(56,189,248,0.16)]">
+            <svg
+              className="h-4 w-4 text-sky-300"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2}
+              aria-hidden="true"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"
+              />
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M12 12l8-4.5M12 12v9M12 12L4 7.5"
+              />
+            </svg>
+          </div>
+          {!isCollapsed && (
+            <div className="min-w-0">
+              <h1 className="font-display text-[15px] font-bold tracking-tight text-white leading-none truncate">
+                AI-DOCS
+              </h1>
+              <p className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-300/90 truncate leading-none">
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]"
+                />
+                <span className="truncate">{agentName}</span>
+              </p>
+            </div>
+          )}
+        </Link>
+        {isCollapsed && (
+          <h1 className="sr-only">AI-DOCS</h1>
+        )}
+        <AppearanceTopControls collapsed={isCollapsed} />
+        {shell && !shell.isStacked && (
+          <button
+            type="button"
+            onClick={shell.toggleSidebarCollapsed}
+            aria-label={
+              isCollapsed ? "Развернуть боковое меню" : "Свернуть боковое меню"
+            }
+            title={
+              isCollapsed
+                ? "Развернуть меню (Ctrl+B)"
+                : "Свернуть в панель иконок (Ctrl+B)"
+            }
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-slate-800/90 bg-slate-900/80 text-slate-300 hover:border-slate-700 hover:bg-slate-800 hover:text-white transition-colors"
+          >
+            {isCollapsed ? (
+              <PanelLeftOpen className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <PanelLeftClose className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+          </button>
+        )}
       </div>
 
-      {/* Workspace role preset selector */}
-      <div className="px-3 py-2 border-b border-slate-700/80">
-        <select
-          aria-label="Режим рабочего места"
-          value={preset}
-          onChange={(e) => handlePresetChange(e.target.value as WorkspacePresetId)}
-          className="w-full rounded bg-slate-900/70 border border-slate-700 px-2 py-1 text-xs text-slate-200 outline-none focus:border-blue-400"
-        >
-          {WORKSPACE_PRESETS.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.label}
-            </option>
-          ))}
-        </select>
+      {/* Quick command palette launcher + workspace role lens */}
+      <div
+        className={clsx(
+          "shrink-0 border-b border-slate-800/80",
+          isCollapsed ? "px-2 py-2 flex flex-col items-center gap-2" : "px-3 py-2.5 space-y-2",
+        )}
+      >
+        {isCollapsed ? (
+          <button
+            type="button"
+            onClick={handleOpenSearch}
+            aria-label="Поиск и команды (Ctrl+K)"
+            title="Поиск и команды (Ctrl+K)"
+            className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-800 bg-slate-900/90 text-slate-300 hover:border-sky-500/40 hover:bg-slate-800 hover:text-white transition-colors"
+          >
+            <Search className="h-4 w-4" aria-hidden="true" />
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={handleOpenSearch}
+              className="w-full flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-700 hover:bg-slate-800/90 hover:text-white transition-colors"
+            >
+              <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+              <span className="flex-1 truncate text-left">Поиск и команды…</span>
+              <kbd className="shrink-0 rounded border border-slate-700/80 bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] leading-none text-slate-300">
+                Ctrl K
+              </kbd>
+            </button>
+
+            <div className="relative">
+              <Briefcase
+                aria-hidden="true"
+                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-sky-400/90"
+              />
+              <select
+                aria-label="Режим рабочего места"
+                value={preset}
+                onChange={(e) =>
+                  handlePresetChange(e.target.value as WorkspacePresetId)
+                }
+                className="w-full appearance-none rounded-lg border border-slate-800 bg-slate-900/80 pl-8 pr-7 py-1.5 text-xs font-medium text-slate-200 outline-none hover:border-slate-700 focus:border-sky-500 transition-colors"
+              >
+                {WORKSPACE_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id} className="bg-slate-900 text-slate-100">
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown
+                aria-hidden="true"
+                className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+              />
+            </div>
+          </>
+        )}
       </div>
 
       {/* Navigation — groups/items filtered by the user's granted sections.
           Admins see everything; base sections (feed) are always visible. */}
-      <nav aria-label="Основное меню" className="flex-1 p-2 space-y-4 overflow-y-auto">
+      <nav
+        aria-label="Основное меню"
+        className={clsx(
+          "shell-scroll flex-1 overflow-y-auto",
+          isCollapsed ? "px-1.5 py-2.5 space-y-2" : "px-2.5 py-3 space-y-3.5",
+        )}
+      >
         {NAV_GROUPS.map((group) => {
           const visible = group.items.filter((item) => {
             if (item.adminOnly && !isAdmin) return false;
@@ -628,85 +493,145 @@ export function Sidebar() {
             );
           });
           if (visible.length === 0) return null;
+
+          const hasActiveItem = visible.some((item) =>
+            item.exact ? pathname === item.href : pathname.startsWith(item.href),
+          );
+          const groupCollapsed =
+            !isCollapsed &&
+            Boolean(group.title) &&
+            Boolean(collapsedGroups[group.key]) &&
+            !hasActiveItem;
+
+          const groupBadgeSum = visible.reduce((acc, item) => {
+            if (item.key === "feed") return acc + (feedCount || 0);
+            if (item.key === "quarantine") return acc + (quarantineCount || 0);
+            return acc;
+          }, 0);
+
+          const dotClass =
+            GROUP_ACCENT_DOT[group.accent ?? "sky"] ?? "bg-sky-400";
+
           return (
-            <div key={group.key}>
-              {group.title && (
-                <p className="px-3 mb-1 text-[9px] font-semibold uppercase tracking-wider text-slate-400">
-                  {group.title}
-                </p>
-              )}
-              {visible.map((item) => (
-                <NavItem
-                  key={item.key}
-                  href={item.href}
-                  icon={item.icon}
-                  label={t(item.key)}
-                  exact={item.exact}
-                  badge={
-                    item.key === "feed"
-                      ? feedCount || null
-                      : item.key === "quarantine"
-                        ? quarantineCount || null
-                        : null
-                  }
+            <div key={group.key} className={isCollapsed ? "space-y-1" : "space-y-0.5"}>
+              {isCollapsed && group.title && (
+                <div
+                  aria-hidden="true"
+                  className="mx-3 my-1.5 h-px bg-slate-800/80"
                 />
-              ))}
+              )}
+              {!isCollapsed && group.title && (
+                <button
+                  type="button"
+                  onClick={() => toggleGroup(group.key)}
+                  aria-expanded={!groupCollapsed}
+                  className="w-full flex items-center gap-2 px-2.5 py-1 mb-0.5 rounded-md text-left hover:bg-slate-800/50 transition-colors"
+                >
+                  <span
+                    aria-hidden="true"
+                    className={clsx("h-1.5 w-1.5 shrink-0 rounded-full", dotClass)}
+                  />
+                  <span className="font-display flex-1 text-[10.5px] font-semibold uppercase tracking-[0.09em] text-slate-300">
+                    {group.title}
+                  </span>
+                  {groupCollapsed && groupBadgeSum > 0 && (
+                    <span className="rounded-full bg-red-600 px-1.5 py-0.5 text-[9px] font-bold leading-none text-white tabular-nums">
+                      {groupBadgeSum}
+                    </span>
+                  )}
+                  <ChevronDown
+                    aria-hidden="true"
+                    className={clsx(
+                      "h-3 w-3 shrink-0 text-slate-400 transition-transform duration-150",
+                      groupCollapsed && "-rotate-90",
+                    )}
+                  />
+                </button>
+              )}
+              {!groupCollapsed &&
+                visible.map((item) => (
+                  <NavItem
+                    key={item.key}
+                    href={item.href}
+                    icon={item.icon}
+                    label={t(item.key)}
+                    exact={item.exact}
+                    collapsed={isCollapsed}
+                    badge={
+                      item.key === "feed"
+                        ? feedCount || null
+                        : item.key === "quarantine"
+                          ? quarantineCount || null
+                          : null
+                    }
+                  />
+                ))}
             </div>
           );
         })}
       </nav>
 
-      {/* User panel */}
-      <div className="p-2 border-t border-slate-700 flex items-center gap-2 min-w-0">
-        <div className="w-6 h-6 rounded-full bg-blue-600 flex items-center justify-center text-[10px] font-bold text-white shrink-0">
-          {user
-            ? (user.name[0] ?? user.preferred_username[0] ?? "?").toUpperCase()
-            : "…"}
-        </div>
-        <div className="flex-1 min-w-0">
-          <p className="text-xs font-medium text-slate-300 truncate leading-tight">
-            {user?.name ?? "…"}
-          </p>
-        </div>
-        <NotificationBell />
-        <Link
-          href="/auth/qr-login"
-          title="Вход на телефоне по QR-коду"
-          className="p-1 rounded hover:bg-slate-700 text-slate-400 hover:text-slate-300 transition-colors shrink-0"
-        >
-          <svg
-            className="w-3.5 h-3.5"
-            fill="none"
-            stroke="currentColor"
-            viewBox="0 0 24 24"
-          >
-            <path
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              strokeWidth={2}
-              d="M4 4h6v6H4V4zm10 0h6v6h-6V4zM4 14h6v6H4v-6zm10 3h3m0 0h3m-3 0v3m0-3v-3"
-            />
-          </svg>
-        </Link>
-        <button
-          onClick={handleLogout}
-          title="Выйти"
-          className="p-1 rounded hover:bg-slate-700 text-slate-400 hover:text-slate-300 transition-colors shrink-0"
-        >
-          <svg
-            className="w-3.5 h-3.5"
-            fill="none"
-            stroke="currentColor"
-            viewBox="0 0 24 24"
-          >
-            <path
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              strokeWidth={2}
-              d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"
-            />
-          </svg>
-        </button>
+      {/* User dock card */}
+      <div
+        className={clsx(
+          "shrink-0 border-t border-slate-800/80",
+          isCollapsed
+            ? "p-2 flex flex-col items-center gap-2"
+            : "p-2",
+        )}
+      >
+        {isCollapsed ? (
+          <>
+            <div
+              title={user?.name ?? "Пользователь"}
+              className="flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br from-sky-500 to-indigo-600 text-xs font-bold text-white ring-2 ring-slate-800"
+            >
+              {userInitial}
+            </div>
+            <NotificationBell />
+            <button
+              type="button"
+              onClick={handleLogout}
+              title="Выйти"
+              aria-label="Выйти"
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
+            >
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </>
+        ) : (
+          <div className="flex items-center gap-2 rounded-xl border border-slate-800/90 bg-slate-900/85 p-2 min-w-0">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-sky-500 to-indigo-600 text-xs font-bold text-white ring-2 ring-slate-800">
+              {userInitial}
+            </div>
+            <div className="flex-1 min-w-0">
+              <p className="text-xs font-semibold text-slate-100 truncate leading-tight">
+                {user?.name ?? "…"}
+              </p>
+              <p className="text-[10px] text-slate-400 truncate leading-tight mt-0.5">
+                {isAdmin ? "Администратор" : "Сотрудник"}
+              </p>
+            </div>
+            <NotificationBell />
+            <Link
+              href="/auth/qr-login"
+              title="Вход на телефоне по QR-коду"
+              aria-label="Вход на телефоне по QR-коду"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
+            >
+              <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
+            </Link>
+            <button
+              type="button"
+              onClick={handleLogout}
+              title="Выйти"
+              aria-label="Выйти"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
+            >
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
       </div>
     </aside>
   );
