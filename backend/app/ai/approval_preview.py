@@ -132,14 +132,13 @@ async def build_preview(skill_name: str, args: dict, db=None) -> ApprovalPreview
 
 def _generic(skill_name: str, args: dict) -> ApprovalPreview:
     """Запасной вариант: аргументы парами «поле — значение», а не JSON-дамп."""
-    action = str(args.get("action") or "").strip()
     fields = [
         PreviewField(label=k, value=str(v)[:300])
         for k, v in args.items()
         if k not in ("action", "reason") and v not in (None, "", [], {})
     ]
     return ApprovalPreview(
-        title=f"{skill_name}: {action}" if action else skill_name,
+        title=describe_approval_title(skill_name, args),
         fields=fields[:12],
     )
 
@@ -326,58 +325,13 @@ async def _rfq(args: dict, db=None) -> ApprovalPreview | None:
 
 
 # ── Короткое описание вызова (для плана хода) ──────────────────────────────
+# Re-exported from human_tool_labels for backward compatibility and shared use.
 
-_ACTION_VERBS = {
-    "list": "посмотрю список",
-    "search": "поищу",
-    "get": "открою",
-    "read": "прочитаю",
-    "draft": "подготовлю черновик",
-    "compose": "составлю письмо",
-    "reply": "подготовлю ответ",
-    "send": "отправлю письмо",
-    "risk_check": "проверю риски",
-    "approve": "утвержу",
-    "reject": "отклоню",
-    "validate": "проверю",
-    "extract": "извлеку данные",
-    "classify": "определю тип",
-    "export_excel": "выгружу в Excel",
-    "export_1c": "выгружу в 1С",
-    "spec_table": "соберу таблицу",
-    "mark_paid": "отмечу оплату",
-    "search_positions": "поищу позиции в каталоге",
-    "search_visual": "поищу по изображению",
-    "fetch_new": "проверю новую почту",
-}
-
-_CAPABILITY_NOUNS = {
-    "email": "в почте",
-    "invoices": "по счетам",
-    "documents": "по документам",
-    "suppliers": "по поставщикам",
-    "payments": "по платежам",
-    "anomalies": "по аномалиям",
-    "tool_catalog": "в каталогах",
-    "workspace": "на рабочем столе",
-    "memory": "в памяти",
-    "analytics": "в аналитике",
-}
-
-
-def describe_call(skill_name: str, args: dict) -> str:
-    """Человеческая формулировка одного шага: «отправлю письмо в почте».
-
-    Нужна для плана, который агент показывает ДО выполнения: список имён
-    инструментов («email», «invoices») ничего не говорит о намерении, а по
-    факту выполнения план уже поздно поправлять.
-    """
-    capability = skill_name.split(".")[0]
-    action = str((args or {}).get("action") or skill_name.rsplit(".", 1)[-1]).strip()
-    verb = _ACTION_VERBS.get(action)
-    noun = _CAPABILITY_NOUNS.get(capability)
-    if verb and noun:
-        return f"{verb} {noun}"
-    if verb:
-        return verb
-    return f"{capability}: {action}" if action else capability
+from app.ai.human_tool_labels import (  # noqa: E402, F401
+    compact_plan_steps,
+    describe_approval_title,
+    describe_call,
+    describe_tool_call,
+    describe_tool_result,
+    parse_tool_call_name_and_args,
+)

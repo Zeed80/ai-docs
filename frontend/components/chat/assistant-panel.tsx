@@ -42,6 +42,14 @@ import {
   type WebSource,
 } from "@/components/chat/web-sources";
 import {
+  formatCapabilityBadge,
+  formatToolBatchSummary,
+  formatToolMessageLabel,
+  isToolResultError,
+  normalizeAndCompactPlanSteps,
+  resolveToolAndAction,
+} from "@/lib/human-tool-labels";
+import {
   createChatSession,
   deleteChatSession,
   getChatMessages,
@@ -153,6 +161,67 @@ interface ChatMessage {
     archiveAttachmentId?: string;
   }[];
   source?: "telegram";
+}
+
+type DisplayMessageItem =
+  | { kind: "message"; msg: ChatMessage }
+  | { kind: "tool_group"; id: string; items: ChatMessage[]; technicalCode: string };
+
+function isBatchableToolMessage(msg: ChatMessage): boolean {
+  if (msg.role !== "tool") return false;
+  if (msg.status !== "calling" && hasWebDetails(msg.tool, msg.result)) return false;
+  if (msg.status !== "calling" && extractHandoffUrl(msg.result) !== null) return false;
+  return true;
+}
+
+function groupDisplayMessages(messages: ChatMessage[]): DisplayMessageItem[] {
+  const result: DisplayMessageItem[] = [];
+  let idx = 0;
+  while (idx < messages.length) {
+    const cur = messages[idx];
+    if (!isBatchableToolMessage(cur)) {
+      result.push({ kind: "message", msg: cur });
+      idx += 1;
+      continue;
+    }
+
+    const curResolved = resolveToolAndAction(cur.tool, cur.args);
+    const groupKey = `${curResolved.capability}.${curResolved.action}`;
+    let end = idx + 1;
+    while (end < messages.length && isBatchableToolMessage(messages[end])) {
+      const nxtResolved = resolveToolAndAction(messages[end].tool, messages[end].args);
+      if (`${nxtResolved.capability}.${nxtResolved.action}` !== groupKey) break;
+      end += 1;
+    }
+
+    const run = messages.slice(idx, end);
+    if (run.length >= 3) {
+      result.push({
+        kind: "tool_group",
+        id: run[0].id,
+        items: run,
+        technicalCode: curResolved.technicalCode,
+      });
+    } else if (run.length === 2) {
+      const firstLabel = formatToolMessageLabel(run[0].tool, run[0].args, run[0].status, run[0].result);
+      const secondLabel = formatToolMessageLabel(run[1].tool, run[1].args, run[1].status, run[1].result);
+      if (firstLabel === secondLabel) {
+        result.push({
+          kind: "tool_group",
+          id: run[0].id,
+          items: run,
+          technicalCode: curResolved.technicalCode,
+        });
+      } else {
+        result.push({ kind: "message", msg: run[0] });
+        result.push({ kind: "message", msg: run[1] });
+      }
+    } else {
+      result.push({ kind: "message", msg: cur });
+    }
+    idx = end;
+  }
+  return result;
 }
 
 type AttachedFileStatus = "uploading" | "uploaded" | "error";
@@ -428,6 +497,7 @@ export function AssistantPanel() {
   const [isDragging, setIsDragging] = useState(false);
   const [workerModel, setWorkerModel] = useState<string | null>(null);
   const [activeToolCall, setActiveToolCall] = useState<string | null>(null);
+  const [activeToolLabel, setActiveToolLabel] = useState<string | null>(null);
   const [lastTurnTools, setLastTurnTools] = useState<string[]>([]);
   const [ratings, setRatings] = useState<Record<string, 1 | -1>>({});
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -821,6 +891,7 @@ export function AssistantPanel() {
       streamingIdRef.current = null;
       setIsStreaming(false);
       setActiveToolCall(null);
+      setActiveToolLabel(null);
       void reloadSessionListOnly();
       return;
     }
@@ -894,7 +965,9 @@ export function AssistantPanel() {
     if (type === "tool_call") {
       if (isTelegram) return;
       const toolName = data.tool as string;
+      const toolArgs = (data.args as Record<string, unknown> | undefined) ?? undefined;
       setActiveToolCall(toolName);
+      setActiveToolLabel(formatToolMessageLabel(toolName, toolArgs, "calling"));
       if (!currentTurnToolsRef.current.includes(toolName)) {
         currentTurnToolsRef.current = [
           ...currentTurnToolsRef.current,
@@ -907,7 +980,7 @@ export function AssistantPanel() {
           id: genId(),
           role: "tool",
           tool: toolName,
-          args: data.args as Record<string, unknown>,
+          args: toolArgs,
           status: "calling",
         },
       ]);
@@ -1024,17 +1097,15 @@ export function AssistantPanel() {
     // ── Approval (skip Telegram — handled by inline buttons) ─────────────────
     // Что агент собирается сделать в этом шаге — до выполнения.
     if (type === "plan") {
-      const steps = (data.steps as { text?: string; irreversible?: boolean }[]) ?? [];
+      const rawSteps = (data.steps as { text?: string; irreversible?: boolean; tool?: string }[]) ?? [];
+      const steps = normalizeAndCompactPlanSteps(rawSteps);
       if (steps.length) {
         setMessages((prev) => [
           ...prev,
           {
             id: genId(),
             role: "plan",
-            planSteps: steps.map((st) => ({
-              text: String(st.text ?? ""),
-              irreversible: Boolean(st.irreversible),
-            })),
+            planSteps: steps,
           },
         ]);
       }
@@ -1381,6 +1452,7 @@ export function AssistantPanel() {
     setActiveTodo([]);
     setLastTurnTools([]);
     setActiveToolCall(null);
+    setActiveToolLabel(null);
     setIsStreaming(false);
     setDurableRunId(null);
     setDurableConfirmation(null);
@@ -1796,7 +1868,10 @@ export function AssistantPanel() {
         (!isStreaming && lastTurnTools.length > 0) ? (
           <div className="px-4 pb-2 flex items-center gap-1.5 flex-wrap">
             {isStreaming && activeToolCall && (
-              <span className="flex items-center gap-1 text-[10px] bg-blue-900/50 text-blue-300 border border-blue-700/50 rounded px-1.5 py-0.5 font-mono max-w-[200px] truncate">
+              <span
+                className="flex items-center gap-1 text-[10px] bg-blue-900/50 text-blue-300 border border-blue-700/50 rounded px-1.5 py-0.5 max-w-[280px] truncate"
+                title={activeToolCall.replace(/__/g, ".")}
+              >
                 <svg
                   className="w-2.5 h-2.5 shrink-0 animate-spin"
                   viewBox="0 0 24 24"
@@ -1810,17 +1885,25 @@ export function AssistantPanel() {
                     d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
                   />
                 </svg>
-                {activeToolCall.replace(/__/g, ".")}
+                {activeToolLabel || formatCapabilityBadge(activeToolCall)}
               </span>
             )}
             {!isStreaming &&
-              lastTurnTools.map((tool) => (
+              Array.from(
+                lastTurnTools.reduce<Map<string, string[]>>((acc, tool) => {
+                  const badge = formatCapabilityBadge(tool);
+                  const list = acc.get(badge) ?? [];
+                  list.push(tool.replace(/__/g, "."));
+                  acc.set(badge, list);
+                  return acc;
+                }, new Map()),
+              ).map(([badge, rawNames]) => (
                 <span
-                  key={tool}
-                  className="text-[10px] bg-slate-700 text-slate-400 border border-slate-600 rounded px-1.5 py-0.5 font-mono truncate max-w-[160px]"
-                  title={tool}
+                  key={badge}
+                  className="text-[10px] bg-slate-700 text-slate-300 border border-slate-600 rounded px-1.5 py-0.5 truncate max-w-[180px]"
+                  title={rawNames.join(", ")}
                 >
-                  {tool.replace(/__/g, ".")}
+                  {badge}
                 </span>
               ))}
           </div>
@@ -2024,7 +2107,62 @@ export function AssistantPanel() {
           </div>
         )}
 
-        {messages.map((msg) => {
+        {groupDisplayMessages(messages).map((entry) => {
+          if (entry.kind === "tool_group") {
+            const anyCalling = entry.items.some((it) => it.status === "calling");
+            const anyError = entry.items.some(
+              (it) => it.status !== "calling" && isToolResultError(it.result).isError,
+            );
+            const dotClass = anyCalling
+              ? "bg-amber-400 animate-pulse"
+              : anyError
+                ? "bg-rose-400"
+                : "bg-green-400";
+            const summaryText = formatToolBatchSummary(entry.items);
+            return (
+              <div key={`group-${entry.id}`} className="px-1 min-w-0">
+                <details className="min-w-0">
+                  <summary className="flex cursor-pointer list-none items-center gap-2">
+                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotClass}`} />
+                    <span
+                      className="text-[11px] text-slate-300/90 truncate"
+                      title={entry.technicalCode}
+                    >
+                      {summaryText} {anyCalling ? "…" : anyError ? "" : "✓"}
+                    </span>
+                    <span className="shrink-0 text-[10px] text-slate-400 hover:text-slate-200">
+                      список ({entry.items.length}) ▾
+                    </span>
+                  </summary>
+                  <ol className="mt-1 ml-3.5 space-y-0.5 border-l border-slate-700/70 pl-2.5">
+                    {entry.items.map((it, idx) => {
+                      const errState =
+                        it.status === "calling" ? null : isToolResultError(it.result);
+                      const suffix =
+                        it.status === "calling"
+                          ? "…"
+                          : errState?.isError
+                            ? "✕"
+                            : errState?.isWaiting || errState?.isUnknown
+                              ? "!"
+                              : "✓";
+                      return (
+                        <li
+                          key={it.id}
+                          className="text-[10px] text-slate-400 truncate"
+                          title={resolveToolAndAction(it.tool, it.args).technicalCode}
+                        >
+                          {idx + 1}. {formatToolMessageLabel(it.tool, it.args, it.status, it.result)}{" "}
+                          {suffix}
+                        </li>
+                      );
+                    })}
+                  </ol>
+                </details>
+              </div>
+            );
+          }
+          const msg = entry.msg;
           if (msg.role === "user") {
             const isTg = msg.source === "telegram";
             return (
@@ -2268,15 +2406,39 @@ export function AssistantPanel() {
             );
           }
           if (msg.role === "tool") {
+            const { technicalCode } = resolveToolAndAction(msg.tool, msg.args);
+            const resStatus =
+              msg.status === "calling" ? null : isToolResultError(msg.result);
+            const dotClass =
+              msg.status === "calling"
+                ? "bg-amber-400 animate-pulse"
+                : resStatus?.isError
+                  ? "bg-rose-400"
+                  : resStatus?.isWaiting || resStatus?.isUnknown
+                    ? "bg-amber-400"
+                    : "bg-green-400";
+            const statusMark =
+              msg.status === "calling"
+                ? "…"
+                : resStatus?.isError
+                  ? "✕"
+                  : resStatus?.isWaiting || resStatus?.isUnknown
+                    ? "!"
+                    : "✓";
+            const humanLabel = formatToolMessageLabel(
+              msg.tool,
+              msg.args,
+              msg.status,
+              msg.result,
+            );
             const line = (
               <>
+                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotClass}`} />
                 <span
-                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${msg.status === "calling" ? "bg-amber-400 animate-pulse" : "bg-green-400"}`}
-                />
-                <span className="text-[10px] text-slate-400 font-mono truncate">
-                  {msg.tool?.replace("__", ".")}
-                  {typeof msg.args?.action === "string" ? ` · ${msg.args.action}` : ""}{" "}
-                  {msg.status === "calling" ? "…" : "✓"}
+                  className="text-[11px] text-slate-300/90 truncate"
+                  title={technicalCode}
+                >
+                  {humanLabel} {statusMark}
                 </span>
               </>
             );

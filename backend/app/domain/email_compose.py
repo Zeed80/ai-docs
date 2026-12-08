@@ -305,14 +305,11 @@ async def _run_agent_email_turn(
         elif etype == "error":
             errors.append(str(event.get("content") or ""))
         elif etype == "tool_call" and progress_cb:
-            tool = str(event.get("tool") or "").replace("__", ".").split(".")[0]
-            action = ""
-            try:
-                action = str((event.get("args") or {}).get("action") or "")
-            except Exception:  # noqa: BLE001
-                pass
-            label = _TOOL_LABELS.get(tool, f"{tool}")
-            progress_cb(f"{label}{(': ' + action) if action else ''}")
+            from app.ai.human_tool_labels import describe_tool_call
+
+            raw_tool = str(event.get("tool") or "")
+            raw_args = event.get("args") if isinstance(event.get("args"), dict) else {}
+            progress_cb(describe_tool_call(raw_tool, raw_args))
 
     token = None
     prev = get_acting_user()

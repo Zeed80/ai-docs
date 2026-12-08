@@ -4819,28 +4819,40 @@ class AgentSession:
         Только когда шагов больше одного или действие необратимое: для
         одиночного «посмотрю список» объявление было бы шумом.
         """
-        from app.ai.approval_preview import describe_call, is_irreversible
+        from app.ai.approval_preview import is_irreversible
+        from app.ai.human_tool_labels import (
+            compact_plan_steps,
+            describe_call,
+            extract_item_hint,
+            parse_tool_call_name_and_args,
+            split_capability_action,
+        )
 
-        steps: list[dict] = []
+        raw_steps: list[dict] = []
         for tc in tool_calls:
             fn = tc.get("function") or {}
             raw_name = str(fn.get("name") or "")
-            skill = self._skill_map.get(raw_name)
-            name = skill["name"] if skill else raw_name.replace("__", ".")
-            try:
-                args = json.loads(fn.get("arguments") or "{}")
-            except (json.JSONDecodeError, TypeError):
-                args = {}
-            steps.append(
+            name, args = parse_tool_call_name_and_args(
+                raw_name, fn.get("arguments"), self._skill_map
+            )
+            capability, action = split_capability_action(name, args)
+            # Skip internal bookkeeping calls from the user-facing plan card.
+            if capability == "todo" or (capability == "tools" and action == "describe"):
+                continue
+            raw_steps.append(
                 {
                     "tool": name,
+                    "capability": capability,
+                    "action": action,
                     "text": describe_call(name, args),
+                    "hint": extract_item_hint(name, args),
                     "irreversible": is_irreversible(name, args),
                 }
             )
 
-        if len(steps) < 2 and not any(s["irreversible"] for s in steps):
+        if len(raw_steps) < 2 and not any(s["irreversible"] for s in raw_steps):
             return
+        steps = compact_plan_steps(raw_steps)
         await self._send({"type": "plan", "iteration": iteration, "steps": steps})
 
     async def _execute_tools_sequential(
