@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +155,179 @@ def _page(data, offset: int, limit: int):
     return data
 
 
+_PLAN_OP_LIST_KEYS = frozenset({"route_card", "ready_custom_operations", "operations"})
+_HEAVY_NESTED_KEYS = frozenset(
+    {"raw_text", "ai_raw", "passport", "used_in_tp", "cutting_parameters"}
+)
+_DROP_IF_COMPACT_KEYS = frozenset({"route_card_report", "operation_card_report"})
+_PROTECTED_SCALAR_KEYS = frozenset(
+    {
+        "vault_ref",
+        "_vault_note",
+        "_reports_note",
+        "document_id",
+        "id",
+        "plan_id",
+        "process_plan_id",
+        "status",
+        "download_url",
+        "file_name",
+    }
+)
+
+
+def _compact_value(
+    value: Any,
+    *,
+    depth: int,
+    max_list: int,
+    max_op_list: int,
+    max_str: int,
+    strip_heavy: bool,
+    key_name: str = "",
+) -> Any:
+    if isinstance(value, str):
+        if key_name in _PROTECTED_SCALAR_KEYS or len(value) <= max_str:
+            return value
+        return value[:max_str] + "...[truncated]"
+    if isinstance(value, list):
+        limit = max_op_list if key_name in _PLAN_OP_LIST_KEYS else max_list
+        sliced = value[:limit]
+        if depth >= 3:
+            return [
+                _compact_value(
+                    item,
+                    depth=depth + 1,
+                    max_list=max_list,
+                    max_op_list=max_op_list,
+                    max_str=min(max_str, 160),
+                    strip_heavy=True,
+                )
+                for item in sliced
+            ]
+        return [
+            _compact_value(
+                item,
+                depth=depth + 1,
+                max_list=max_list,
+                max_op_list=max_op_list,
+                max_str=min(max_str, 240) if key_name in _PLAN_OP_LIST_KEYS else max_str,
+                strip_heavy=strip_heavy,
+            )
+            for item in sliced
+        ]
+    if isinstance(value, dict):
+        if depth >= 4:
+            return {
+                k: (v[:120] + "..." if isinstance(v, str) and len(v) > 120 else v)
+                for k, v in list(value.items())[:8]
+                if not isinstance(v, (dict, list))
+            }
+        out: dict[str, Any] = {}
+        drop_reports = any(
+            k in value for k in ("route_card", "operation_card", "ready_custom_operations")
+        )
+        dropped_any_report = False
+        for k, v in value.items():
+            if drop_reports and k in _DROP_IF_COMPACT_KEYS:
+                dropped_any_report = True
+                continue
+            if strip_heavy and k in _HEAVY_NESTED_KEYS:
+                continue
+            if isinstance(v, list):
+                limit = max_op_list if k in _PLAN_OP_LIST_KEYS else max_list
+                compacted_list = _compact_value(
+                    v,
+                    depth=depth + 1,
+                    max_list=max_list,
+                    max_op_list=max_op_list,
+                    max_str=max_str,
+                    strip_heavy=strip_heavy,
+                    key_name=k,
+                )
+                out[k] = compacted_list
+                if len(v) > limit:
+                    out[f"{k}_total"] = len(v)
+            else:
+                out[k] = _compact_value(
+                    v,
+                    depth=depth + 1,
+                    max_list=max_list,
+                    max_op_list=max_op_list,
+                    max_str=max_str,
+                    strip_heavy=strip_heavy,
+                    key_name=k,
+                )
+        if dropped_any_report and "vault_ref" in value:
+            out["_reports_note"] = (
+                "Таблицы route_card_report/operation_card_report сохранены в полном ответе (vault)."
+            )
+        return out
+    return value
+
+
+def compact_structured_payload(data: dict, max_chars: int = 4800) -> dict:
+    """Recursively compact a structured dict payload into valid JSON <= max_chars.
+
+    Preserves top-level decision keys (needs_clarification, route_card,
+    ready_custom_operations, process_plan.operations, vault_ref) instead of
+    falling through to raw character slicing.
+    """
+    passes = (
+        (8, 15, 800, False),
+        (4, 12, 260, True),
+        (2, 10, 140, True),
+        (1, 8, 90, True),
+    )
+    compacted: dict = data
+    for max_list, max_op_list, max_str, strip_heavy in passes:
+        compacted = _compact_value(
+            data,
+            depth=0,
+            max_list=max_list,
+            max_op_list=max_op_list,
+            max_str=max_str,
+            strip_heavy=strip_heavy,
+        )
+        if len(json.dumps(compacted, ensure_ascii=False)) <= max_chars:
+            return compacted
+
+    # Final tight pass: if an embedded drawing/operation_card payload still blows
+    # the budget, summarize bulky non-essential sub-blocks while keeping critical keys.
+    tight = dict(compacted)
+    if isinstance(tight.get("operation_card"), list) and len(tight["operation_card"]) > 1:
+        total_oc = tight.get("operation_card_total") or len(data.get("operation_card") or [])
+        tight["operation_card"] = tight["operation_card"][:1]
+        tight["operation_card_total"] = total_oc
+    if isinstance(tight.get("drawing"), dict):
+        d = tight["drawing"]
+        keep_drawing = (
+            "part_name",
+            "designation",
+            "material",
+            "material_confidence",
+            "mass_kg",
+            "scale",
+            "hardness_hrc",
+            "part_class",
+            "blank_type",
+            "overall_length_mm",
+            "overall_diameter_mm",
+            "overall_width_mm",
+            "overall_height_mm",
+            "general_roughness_ra",
+            "blank_recommendation",
+            "surfaces_total",
+        )
+        slim = {k: d[k] for k in keep_drawing if k in d and d[k] is not None}
+        if isinstance(data.get("drawing"), dict) and isinstance(
+            data["drawing"].get("surfaces"), list
+        ):
+            slim["surfaces_count"] = len(data["drawing"]["surfaces"])
+        tight["drawing"] = slim
+    return tight
+
+
 def make_vault_envelope(result: dict, vault_ref: str) -> dict:
     """Build the compact envelope that goes into conversation history.
 
@@ -196,4 +370,12 @@ def make_vault_envelope(result: dict, vault_ref: str) -> dict:
         f"[{count}. Для отображения используй workspace.* (рекомендуется). "
         f"Для постраничного чтения: vault vault_ref='{vault_ref}' offset=0 limit=20.]"
     )
+    if len(json.dumps(envelope, ensure_ascii=False)) > 4800:
+        envelope = compact_structured_payload(envelope, max_chars=4600)
+        envelope["vault_ref"] = vault_ref
+        envelope.setdefault(
+            "_vault_note",
+            f"[{count}. Для отображения используй workspace.* (рекомендуется). "
+            f"Для постраничного чтения: vault vault_ref='{vault_ref}' offset=0 limit=20.]",
+        )
     return envelope

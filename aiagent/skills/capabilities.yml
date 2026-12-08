@@ -1211,12 +1211,13 @@ capabilities:
             surface_specs_list | export_gost_forms | export_estd_package |
             operation_template_create | list_equipment | match_equipment |
             search_tooling | calculate_allowances | generate_tp_from_bom |
-            create_manual_tp | recalculate_tp_cost | extended_normcontrol |
+            create_manual_tp | synthesize_tp_from_drawing | auto_equip_tp |
+            operation_update | recalculate_tp_cost | extended_normcontrol |
             release_tp_batch | create_tooling_deficit_request |
             generate_cnc_programs | delete_process_plan
         entity_id:
           type: string
-          description: "ID сущности (плана, нормы, BOM, ресурса, правила)"
+          description: "ID сущности на верхнем уровне вызова (НЕ внутри body!): plan_id для операций с техпроцессом (process_plan_get, operation_add, auto_equip_tp, export_gost_forms, export_estd_package, process_plan_validate, norm_estimate_suggest и др.) или operation_id для operation_update."
         check_id:
           type: string
           description: "ID замечания нормоконтроля (только для normcontrol_resolve)"
@@ -1235,6 +1236,10 @@ capabilities:
             export_estd_package: entity_id (plan_id), body {forms: ["ТЛ","МК","ОК","КК","ВО","ВМ","КЭ","МСЛ"], format: "pdf"|"xlsx", save_document: true}.
             generate_tp_from_bom: body {bom_id, is_welded: bool, batch_size: int, generate_child_part_plans: bool}.
             create_manual_tp: body {product_name, product_code, document_id, plan_scope: "part"|"assembly"|"welded_assembly", material, blank_type, batch_size_default, auto_equip: true, custom_operations, template_preset: "shaft"|"housing_mill"|"sheet_bracket"}.
+            synthesize_tp_from_drawing: основной 1-шаговый инструмент для создания полного ТП ГОСТ ЕСТД по чертежу из чата (document_id) или CAD-чертежу (drawing_id). body {document_id (или drawing_id), batch_size, material_override, blank_type_override, user_hint, auto_equip: true, commit_plan: true}. Если данных не хватает — возвращает status="needs_clarification" и clarification_questions (спроси через clarify); иначе сразу сохраняет ТП с операциями, переходами, нормами и станками и возвращает plan_id.
+            auto_equip_tp: entity_id (plan_id на верхнем уровне!), body {overwrite: false} — автоматически подбирает и привязывает станки, оснастку, инструмент и КИП из парка предприятия к операциям ТП.
+            operation_update: entity_id (operation_id на верхнем уровне!), body {machine_resource_id, fixture_resource_id, name, operation_type, transition_text, to_minutes, tv_minutes, tpz_minutes, ...} — правка операции без пересоздания ТП.
+            operation_add: entity_id (plan_id на верхнем уровне!), body {sequence_no, operation_code, name, operation_type, machine_resource_id, transition_text, ...}.
             calculate_allowances: body {surface_type, nominal_mm, tolerance, roughness_ra, heat_treated}.
             list_equipment: filters {resource_type: "machine"|"fixture"|"measuring_tool", q}.
             match_equipment: body {operation_type, max_d_mm, max_l_mm, width_mm, required_taper}.

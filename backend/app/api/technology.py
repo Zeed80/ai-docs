@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -747,12 +748,35 @@ async def add_operation(
         raise HTTPException(404, "Process plan not found")
     await _validate_resource_refs(db, payload)
 
-    operation = ManufacturingOperation(
-        process_plan_id=plan_id,
-        **payload.model_dump(by_alias=False),
-    )
-    db.add(operation)
-    await db.flush()
+    operation: ManufacturingOperation | None = None
+    if plan.status == "draft":
+        operation = (
+            (
+                await db.execute(
+                    select(ManufacturingOperation)
+                    .where(
+                        ManufacturingOperation.process_plan_id == plan_id,
+                        ManufacturingOperation.sequence_no == payload.sequence_no,
+                    )
+                    .limit(1)
+                )
+            )
+            .scalars()
+            .first()
+        )
+
+    if operation is not None:
+        for field, value in payload.model_dump(exclude_unset=True, by_alias=False).items():
+            if value is not None:
+                setattr(operation, field, value)
+        await db.flush()
+    else:
+        operation = ManufacturingOperation(
+            process_plan_id=plan_id,
+            **payload.model_dump(by_alias=False),
+        )
+        db.add(operation)
+        await db.flush()
     await _link_operation_graph(db, plan, operation)
     await log_action(
         db,
@@ -1252,11 +1276,22 @@ def _build_process_plan_checks(plan: ManufacturingProcessPlan) -> list[dict]:
                         "missing_machine",
                         "critical",
                         f"Операция {operation.sequence_no} не содержит станок.",
-                        "Назначьте подходящее оборудование.",
+                        "Назначьте подходящее оборудование (tech.auto_equip_tp или tech.operation_update).",
                         operation_id=operation.id,
                     )
                 )
-            if not operation.tool_resource_id:
+            has_cutting_link = False
+            try:
+                insp = sa_inspect(operation)
+                if "tooling_links" not in insp.unloaded:
+                    loaded_links = insp.attrs.tooling_links.loaded_value
+                    if isinstance(loaded_links, list):
+                        has_cutting_link = any(
+                            getattr(link, "role", None) == "cutting" for link in loaded_links
+                        )
+            except Exception:  # noqa: BLE001
+                has_cutting_link = False
+            if not operation.tool_resource_id and not has_cutting_link:
                 checks.append(
                     _check(
                         "missing_tool",
@@ -1282,7 +1317,10 @@ def _build_process_plan_checks(plan: ManufacturingProcessPlan) -> list[dict]:
     }
     for operation in plan.operations:
         if operation.id not in operation_ids_with_norms and not (
-            operation.machine_minutes or operation.labor_minutes
+            operation.machine_minutes
+            or operation.labor_minutes
+            or getattr(operation, "to_minutes", None)
+            or getattr(operation, "tsht_minutes", None)
         ):
             checks.append(
                 _check(
@@ -1670,11 +1708,31 @@ async def analyze_drawing_document(
                 tr_no += 1
 
     reports = build_drawing_process_reports(analysis, iso, route_card, operation_card)
+    ready_custom_operations: list[dict] = []
+    for item in route_card:
+        if not isinstance(item, dict):
+            continue
+        op_entry: dict = {
+            "name": item.get("operation") or item.get("name") or "Операция",
+            "operation_type": item.get("operation_type") or "milling",
+            "department_code": item.get("department_code") or "Ц02",
+            "gost_operation_code": item.get("gost_operation_code") or "4110",
+            "transition_text": item.get("content")
+            or item.get("transition_text")
+            or "Выполнить обработку согласно чертежу.",
+            "to_minutes": item.get("to_minutes") or 5.0,
+            "tv_minutes": item.get("tv_minutes") or 1.5,
+            "tpz_minutes": item.get("tpz_minutes") or 15.0,
+        }
+        for res_key in ("machine_resource_id", "fixture_resource_id", "measuring_resource_id"):
+            if item.get(res_key):
+                op_entry[res_key] = item[res_key]
+        ready_custom_operations.append(op_entry)
+
     return {
         "document_id": str(doc.id),
         "file_name": doc.file_name,
         "vlm_model": vlm_model,
-        "drawing": analysis.model_dump(),
         "needs_clarification": clarification["needs_clarification"],
         "missing_fields": clarification["missing_fields"],
         "optional_clarifications": clarification["optional_clarifications"],
@@ -1693,9 +1751,11 @@ async def analyze_drawing_document(
             else None
         ),
         "route_card": route_card,
-        "operation_card": operation_card,
-        "fixtures_summary": fixtures_summary,
+        "ready_custom_operations": ready_custom_operations,
         "warnings": [*advisories, *tool_warnings],
+        "fixtures_summary": fixtures_summary,
+        "drawing": analysis.model_dump(),
+        "operation_card": operation_card,
         **reports,
     }
 
@@ -1730,8 +1790,8 @@ async def generate_tp_from_drawing(
                 422,
                 detail=(
                     "Переданный UUID принадлежит вложению Document, а не оцифрованному CAD-чертежу (Drawing). "
-                    "Для файлов чертежей из чата используйте tech.analyze_drawing_document(document_id=...) "
-                    "и сохраняйте ТП через tech.create_manual_tp(document_id=..., custom_operations=...)."
+                    "Для файлов чертежей из чата используйте tech.synthesize_tp_from_drawing(body={'document_id': ...}) "
+                    "либо tech.analyze_drawing_document(body={'document_id': ...}) → tech.create_manual_tp(body={'document_id': ..., 'custom_operations': ...})."
                 ),
             )
         raise HTTPException(404, detail="Drawing not found")

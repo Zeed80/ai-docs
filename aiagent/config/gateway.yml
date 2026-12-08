@@ -263,6 +263,10 @@ skills:
   - tech.search_tooling
   - tech.calculate_allowances
   - tech.generate_tp_from_bom
+  - tech.analyze_drawing_document
+  - tech.synthesize_tp_from_drawing
+  - tech.auto_equip_tp
+  - tech.operation_update
   - tech.create_manual_tp
   - tech.recalculate_tp_cost
   - tech.extended_normcontrol

@@ -6,7 +6,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import or_, select
+from sqlalchemy import case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import log_action
@@ -75,8 +75,14 @@ async def list_equipment_resources(
                 ManufacturingResource.location.ilike(like),
             )
         )
+    resource_type_order = case(
+        (ManufacturingResource.resource_type == "machine", 0),
+        (ManufacturingResource.resource_type == "workplace", 1),
+        (ManufacturingResource.resource_type == "fixture", 2),
+        else_=3,
+    )
     stmt = stmt.order_by(
-        ManufacturingResource.resource_type, ManufacturingResource.code, ManufacturingResource.name
+        resource_type_order, ManufacturingResource.code, ManufacturingResource.name
     )
     rows = (await db.execute(stmt)).scalars().all()
     items = [_serialize_resource(r) for r in rows]

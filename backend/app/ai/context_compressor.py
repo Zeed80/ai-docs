@@ -77,10 +77,44 @@ def _msg_text(msg: dict) -> str:
     return str(content)
 
 
-def _prune_old_tool_results(messages: list[dict], keep_last: int = 6) -> list[dict]:
-    """Replace tool-result content in older messages with a one-line placeholder."""
+def _align_slice_start(messages: list[dict], idx: int) -> int:
+    """Move a candidate slice start backward so it never begins on an orphaned tool message."""
+    if idx <= 0 or idx >= len(messages):
+        return max(0, min(idx, len(messages)))
+    while idx > 0 and messages[idx].get("role") == "tool":
+        idx -= 1
+    return idx
+
+
+def _prune_old_tool_results(
+    messages: list[dict],
+    keep_last: int = 6,
+    *,
+    turn_start: int = -1,
+    turn_keep_last: int = 24,
+) -> list[dict]:
+    """Replace tool-result content in older messages with a one-line placeholder.
+
+    Within the active turn (``turn_start >= 0``), protect the last
+    ``turn_keep_last`` tool messages, the first tool message of the turn
+    (so initial domain analysis such as drawing extraction survives), and any
+    tool result carrying downloadable artifacts (``generated_files`` /
+    ``download_url``).
+    """
     tool_result_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-    to_prune = tool_result_indices[:-keep_last] if len(tool_result_indices) > keep_last else []
+    protected: set[int] = set(tool_result_indices[-keep_last:] if keep_last > 0 else [])
+    if turn_start >= 0:
+        turn_tool_indices = [i for i in tool_result_indices if i > turn_start]
+        if turn_tool_indices:
+            protected.add(turn_tool_indices[0])
+            protected.update(turn_tool_indices[-turn_keep_last:] if turn_keep_last > 0 else [])
+            for i in turn_tool_indices:
+                text = _msg_text(messages[i])
+                if '"generated_files"' in text or '"download_url"' in text:
+                    protected.add(i)
+    to_prune = {i for i in tool_result_indices if i not in protected}
+    if not to_prune:
+        return list(messages)
     pruned = []
     for i, m in enumerate(messages):
         if i in to_prune:
@@ -162,19 +196,27 @@ class ContextCompressor:
         call_provider is the agent's _call_provider_streaming function.  We call
         it with stream=False (collect full text) using the compression model.
         """
-        before_tokens = estimate_tokens_rough(messages)
+        original_messages = messages
+        before_tokens = estimate_tokens_rough(original_messages)
 
-        # Step 1 — prune old tool results (free, no LLM)
-        messages = _prune_old_tool_results(messages)
+        # Step 1 — prune old tool results on a working copy (never destructively
+        # replace history if summarisation below fails or returns empty)
+        working = _prune_old_tool_results(original_messages)
 
-        # Step 2 — split into head / middle / tail
-        head = messages[: self._protect_first_n]
-        tail = messages[-self._protect_last_n :]
-        middle = messages[self._protect_first_n : len(messages) - self._protect_last_n]
+        # Step 2 — split into head / middle / tail without starting tail on an
+        # orphaned role=="tool" message
+        tail_start = max(self._protect_first_n, len(working) - self._protect_last_n)
+        tail_start = _align_slice_start(working, tail_start)
+        if tail_start <= self._protect_first_n:
+            logger.info("ContextCompressor: nothing to compress (middle is empty)")
+            return original_messages
+        head = working[: self._protect_first_n]
+        middle = working[self._protect_first_n : tail_start]
+        tail = working[tail_start:]
 
         if not middle:
             logger.info("ContextCompressor: nothing to compress (middle is empty)")
-            return messages
+            return original_messages
 
         # Step 3 — build the text to summarise
         conversation_text = self._format_for_summary(middle)
@@ -206,11 +248,11 @@ class ContextCompressor:
         except Exception as exc:
             logger.warning("ContextCompressor: summarisation failed: %s", exc)
             self._cooldown_until = time.time() + 600
-            return messages  # return unchanged on failure
+            return original_messages  # return unchanged on failure
 
         if not summary_text:
             logger.warning("ContextCompressor: got empty summary, skipping compression")
-            return messages
+            return original_messages
 
         self._previous_summary = summary_text
         self._compression_count += 1

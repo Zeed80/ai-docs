@@ -266,6 +266,7 @@ async def _proxy(
         "/api/web-search/",
         "/api/computer-use/",
         "/analyze-drawing-document",
+        "/ai-synthesize-from-drawing",
         "/attach-web-catalog",
         "/ingest-web-source",
         "/discover-catalogs",
@@ -361,7 +362,11 @@ def _validate_capability_contract(
             status_code=422,
             detail={
                 "error_code": "missing_args",
-                "message": f"Missing required path parameters: {missing}",
+                "message": (
+                    f"Missing required path parameters: {missing}. "
+                    f"Pass {', '.join(missing)} as top-level arguments "
+                    f'(e.g. {{"{missing[0]}": "<uuid>"}}).'
+                ),
                 "missing": missing,
             },
         )
@@ -614,12 +619,6 @@ async def dispatch_capability(capability_name: str, request: Request) -> JSONRes
         )
 
     method, path_tpl, path_params = route
-    if capability_name == "tool_catalog" and "party_id" in path_params:
-        await _party_from_tool_supplier(body)
-    _validate_capability_contract(capability_name, action, path_params, body)
-    from app.ai.gateway_config import gateway_config
-
-    base_url = gateway_config.backend_url
 
     # G3: the agent may attach a free-text `reason` ("зачем этот вызов") to
     # any capability call. It is audit metadata, never proxied downstream.
@@ -627,10 +626,21 @@ async def dispatch_capability(capability_name: str, request: Request) -> JSONRes
     if reason is not None and not isinstance(reason, str):
         reason = str(reason)
 
-    # Flatten nested 'filters' and 'body' into top-level args for proxying
+    # Flatten nested 'filters' and 'body' into top-level args BEFORE path-param
+    # validation so callers placing entity_id inside `body` work seamlessly.
+    # `raw_body` was captured above before mutation for approval digest checks.
     from app.domain.capability_payload import flatten_capability_body
 
     flatten_capability_body(body)
+
+    if capability_name == "tool_catalog" and "party_id" in path_params:
+        await _party_from_tool_supplier(body)
+    if capability_name == "tech" and "entity_id" in path_params:
+        _resolve_tech_entity_id(path_tpl, path_params, body)
+    _validate_capability_contract(capability_name, action, path_params, body)
+    from app.ai.gateway_config import gateway_config
+
+    base_url = gateway_config.backend_url
 
     # A grant never bypasses role, mode or tool policy. Validate these first,
     # then atomically reserve standing authority before any downstream effect.
@@ -683,6 +693,27 @@ async def dispatch_capability(capability_name: str, request: Request) -> JSONRes
         wrapper_key = "process_plan" if capability_name == "tech" else "record"
         return JSONResponse(content={wrapper_key: result})
     return JSONResponse(content=result)
+
+
+def _resolve_tech_entity_id(path_tpl: str, path_params: list[str], body: dict) -> None:
+    """Fill missing ``entity_id`` from unambiguous tech domain aliases.
+
+    ``tech`` responses return ``plan_id`` / ``process_plan_id`` / ``operation_id``,
+    so models frequently pass those keys inside ``body`` on actions whose URL
+    uses ``{entity_id}``. Only fills a missing ``entity_id``, never replaces one.
+    """
+    if "entity_id" not in path_params or body.get("entity_id"):
+        return
+    if "/process-plans/{entity_id}" in path_tpl:
+        for alias in ("process_plan_id", "plan_id"):
+            val = body.get(alias)
+            if val is not None and str(val).strip():
+                body["entity_id"] = str(body.pop(alias)).strip()
+                return
+    elif "/operations/{entity_id}" in path_tpl:
+        val = body.get("operation_id")
+        if val is not None and str(val).strip():
+            body["entity_id"] = str(body.pop("operation_id")).strip()
 
 
 async def _party_from_tool_supplier(body: dict) -> None:

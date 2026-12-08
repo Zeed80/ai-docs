@@ -151,7 +151,12 @@ def _trim_tool_result(content: str) -> str:
     """
     if len(content) <= _MAX_TOOL_RESULT_CHARS:
         return content
-    from app.ai.turn_vault import LIST_KEYS, _computer_use_result, _tool_envelope_data
+    from app.ai.turn_vault import (
+        LIST_KEYS,
+        _computer_use_result,
+        _tool_envelope_data,
+        compact_structured_payload,
+    )
 
     try:
         data = json.loads(content)
@@ -222,7 +227,14 @@ def _trim_tool_result(content: str) -> str:
                 if len(result) <= _MAX_TOOL_RESULT_CHARS:
                     return result
 
-                # If even 3 stripped items are too big, fall through to truncation
+            # Structured dict without a top-level list key (or still over limit):
+            # recursively compact into valid JSON instead of hard-slicing mid-JSON.
+            compacted = compact_structured_payload(
+                target, max_chars=max(1500, _MAX_TOOL_RESULT_CHARS - 300)
+            )
+            out = json.dumps(_rewrap(compacted), ensure_ascii=False)
+            if len(out) <= _MAX_TOOL_RESULT_CHARS + 300:
+                return out
     except (json.JSONDecodeError, TypeError, StopIteration):
         pass
     return content[:_MAX_TOOL_RESULT_CHARS] + f"\n...[truncated — original {len(content)} chars]"
@@ -2553,32 +2565,36 @@ def fruitless_reads(calls: list[tuple[str, Any, Any]], seen: set[str]) -> bool |
     """
     if not calls:
         return False
+    domain_calls = [c for c in calls if c[0] != "todo"]
+    if not domain_calls:
+        return False
     fruitless = True
     waiting = True
-    for name, arguments, result in calls:
-        if name == "todo":
-            fruitless = False
-            waiting = False
-            continue
+    for name, arguments, result in domain_calls:
         args = arguments if isinstance(arguments, dict) else {}
         definition = _tool_definition(name, args)
-        key = (
-            f"{name}.{args.get('action') or ''}\n"
-            + hashlib.sha256(
-                json.dumps(_answer(result), sort_keys=True, default=str).encode()
-            ).hexdigest()
-        )
+        answer_digest = hashlib.sha256(
+            json.dumps(_answer(result), sort_keys=True, default=str).encode()
+        ).hexdigest()
+        key = f"{name}.{args.get('action') or ''}\n{answer_digest}"
         repeated = key in seen
         seen.add(key)
-        refused_missing = (
-            isinstance(result, dict) and result.get("error_code") == "record_not_found"
+        exact_call_key = (
+            f"call:{name}\n{json.dumps(args, sort_keys=True, default=str)}\n{answer_digest}"
         )
+        exact_repeated = exact_call_key in seen
+        seen.add(exact_call_key)
+        failed_call = _failed(result)
         is_read = definition is not None and definition.effect == "read"
         if not (is_read and _job_running(result)):
             waiting = False
-        if refused_missing or (isinstance(result, dict) and result.get("status") == "already_read"):
+        if failed_call or (isinstance(result, dict) and result.get("status") == "already_read"):
             continue
-        if not is_read or not (repeated or _found_nothing(result)):
+        if not is_read:
+            if exact_repeated:
+                continue
+            fruitless = False
+        elif not (repeated or _found_nothing(result)):
             fruitless = False
     if waiting:
         return None
@@ -3822,11 +3838,11 @@ class AgentSession:
                         {
                             "role": "system",
                             "content": (
-                                "Последние вызовы повторяют уже полученное или ничего "
-                                "не находят — новых сведений этими поисками не будет. "
-                                "Если для задачи всё нужное уже есть — выполни её. "
-                                "Если нет — не ищи дальше, а ответь пользователю: что "
-                                "сделано, чего найти не удалось и что нужно от него."
+                                "Последние вызовы повторяют уже полученное, возвращают ошибку "
+                                "или ничего не находят — новых сведений этими повторами не будет. "
+                                "Исправь аргументы по тексту ошибки, а если для задачи всё нужное "
+                                "уже есть — выполни её или ответь пользователю: что сделано, "
+                                "чего не удалось и что нужно от него."
                             ),
                         }
                     )
@@ -5093,14 +5109,22 @@ class AgentSession:
         return approved
 
     def _trim_history(self) -> None:
-        keep = self._config.max_history_messages
-        if len(self.messages) > keep:
-            self.messages = self.messages[-keep:]
-        # Eagerly prune old tool results: keep last 6 verbatim, replace older
-        # ones with a stub. This is free (no LLM call) and prevents tool result
-        # payloads from accumulating across turns.
-        from app.ai.context_compressor import _PRUNED, _prune_old_tool_results
+        from app.ai.context_compressor import (
+            _PRUNED,
+            _align_slice_start,
+            _prune_old_tool_results,
+        )
 
+        keep = self._config.max_history_messages
+        turn_idx = self._turn_start()
+        if len(self.messages) > keep:
+            raw_cut = len(self.messages) - keep
+            cut = min(raw_cut, turn_idx) if turn_idx >= 0 else raw_cut
+            cut = _align_slice_start(self.messages, cut)
+            if cut > 0:
+                self.messages = self.messages[cut:]
+
+        turn_idx = self._turn_start()
         # The checks of this turn judge by what was read, so they keep the
         # full results the model no longer sees (E52: the empty lookup of
         # EV-5801 was the 1st of 11 calls; stubbed, the reminder passed).
@@ -5117,7 +5141,12 @@ class AgentSession:
                 full.setdefault(str(call_id), message.get("content"))
         for call_id in [c for c in full if c not in present]:
             del full[call_id]
-        self.messages = _prune_old_tool_results(self.messages, keep_last=6)
+        self.messages = _prune_old_tool_results(
+            self.messages,
+            keep_last=6,
+            turn_start=turn_idx,
+            turn_keep_last=24,
+        )
 
     def _judged_messages(self) -> list[dict]:
         """The history with pruned tool results restored, for the checks."""

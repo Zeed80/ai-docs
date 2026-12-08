@@ -84,7 +84,7 @@ class ManualPlanCreateRequest(BaseModel):
     engineering_revision_id: uuid.UUID | None = None
     created_by: str = "user"
     auto_equip: bool = True
-    custom_operations: list[dict[str, Any]] | None = None
+    custom_operations: list[dict[str, Any] | str] | None = None
     blank_spec: dict[str, Any] | None = None
 
 
@@ -103,13 +103,14 @@ class AIDrawingSynthesizeRequest(BaseModel):
     estd_litera: str = "П"
     tp_type: str | None = None
     material_override: str | None = None
+    material: str | None = None
     blank_type_override: str | None = None
+    blank_type: str | None = None
     user_hint: str | None = None
     force_reanalyze: bool = False
     auto_equip: bool = True
     auto_normcontrol: bool = True
     commit_plan: bool = True
-    created_by: str = "user"
     created_by: str = "sveta"
 
 
@@ -373,7 +374,16 @@ async def create_manual_process_plan(
     if payload.custom_operations:
         seq = 5
         route_names: list[str] = []
-        for cop in payload.custom_operations:
+        for raw_cop in payload.custom_operations:
+            if isinstance(raw_cop, str):
+                text_val = raw_cop.strip()
+                cop: dict[str, Any] = {
+                    "name": (text_val.split(":")[0].strip()[:120] if text_val else "")
+                    or f"Операция {seq:03d}",
+                    "transition_text": text_val or "Выполнить обработку согласно чертежу.",
+                }
+            else:
+                cop = raw_cop
             to_m = float(cop.get("to_minutes") or 5.0)
             tv_m = float(cop.get("tv_minutes") or 1.5)
             tpz_m = float(cop.get("tpz_minutes") or 15.0)
@@ -573,7 +583,9 @@ async def ai_synthesize_process_plan_from_drawing(
     payload: AIDrawingSynthesizeRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    """End-to-end 1-step VLM + LLM CAPP synthesis from a Drawing (or Document).
+    """Skill: tech.synthesize_tp_from_drawing — Synthesize and persist full ГОСТ ЕСТД TP from drawing_id or chat attachment document_id.
+
+    End-to-end 1-step VLM + LLM CAPP synthesis from a Drawing (or Document).
 
     1. Reads or reuses 2-pass VLM drawing extraction (ГОСТ 2.104 stamp + surfaces).
     2. If critical fields (material / surfaces) are unreadable and not overridden,
@@ -741,8 +753,9 @@ async def ai_synthesize_process_plan_from_drawing(
                         )
                     )
 
-    if payload.material_override and payload.material_override.strip():
-        clean_mat, clean_conf, _ = clean_extracted_material(payload.material_override)
+    eff_mat = payload.material_override or payload.material
+    if eff_mat and eff_mat.strip():
+        clean_mat, clean_conf, _ = clean_extracted_material(eff_mat)
         if clean_mat:
             analysis.material = clean_mat
             analysis.material_confidence = clean_conf
@@ -754,8 +767,9 @@ async def ai_synthesize_process_plan_from_drawing(
             if drawing.status != DrawingStatus.analyzed:
                 drawing.status = DrawingStatus.analyzed
 
-    if payload.blank_type_override and payload.blank_type_override.strip():
-        analysis.blank_type = payload.blank_type_override.strip()
+    eff_blank = payload.blank_type_override or payload.blank_type
+    if eff_blank and eff_blank.strip():
+        analysis.blank_type = eff_blank.strip()
 
     iso = classify_iso_material(analysis.material, analysis.hardness_hrc)
     clarification = build_clarification_assessment(
@@ -1301,7 +1315,7 @@ async def trigger_auto_equip_process_plan(
     payload: dict[str, Any] | None = Body(default=None),
     db: AsyncSession = Depends(get_db),
 ):
-    """Automatically match and bind enterprise machines, fixtures, cutting tools, and KIP to a TP."""
+    """Skill: tech.auto_equip_tp — Auto-match and bind enterprise machines, fixtures, cutting tools, and KIP to a process plan."""
     overwrite = bool((payload or {}).get("overwrite", False))
     res = await auto_equip_process_plan(db, plan_id, overwrite=overwrite)
     if res.get("error") == "plan_not_found":
@@ -2115,7 +2129,7 @@ async def update_operation_extended(
     payload: dict[str, Any],
     db: AsyncSession = Depends(get_db),
 ):
-    """Update full CAPP operation fields including subcontracting, grade, norms, and resources."""
+    """Skill: tech.operation_update — Update operation equipment, norms, transitions, and CAPP attributes."""
     op = await db.get(ManufacturingOperation, operation_id)
     if not op:
         raise HTTPException(404, detail="Операция не найдена")

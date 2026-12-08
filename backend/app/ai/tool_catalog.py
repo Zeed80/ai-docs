@@ -1025,6 +1025,27 @@ _OPERATIONS = {
         "write",
         False,
     ),
+    "tech.synthesize_tp_from_drawing": (
+        "POST",
+        "/api/technology/process-plans/ai-synthesize-from-drawing",
+        [],
+        "write",
+        False,
+    ),
+    "tech.auto_equip_tp": (
+        "POST",
+        "/api/technology/process-plans/{entity_id}/auto-equip",
+        ["entity_id"],
+        "write",
+        False,
+    ),
+    "tech.operation_update": (
+        "PATCH",
+        "/api/technology/operations/{entity_id}/extended",
+        ["entity_id"],
+        "write",
+        False,
+    ),
     "tech.recalculate_tp_cost": (
         "POST",
         "/api/technology/process-plans/{entity_id}/recalculate-cost",
