@@ -122,6 +122,8 @@ def strata_model_matches(
             fam = _norm(meta.get("family"))
             if fam and req == fam:
                 return True
+            if _norm(strata_manager.served_name(desired_id)) == req:
+                return True
             if _norm(strata_manager.catalog_key(desired_id)) == req:
                 return True
         except Exception:  # noqa: BLE001
@@ -150,6 +152,11 @@ def resolve_strata_installed_variant(provider_model: str | None) -> str | None:
         meta = quants.get(vid) or {}
         if _norm(meta.get("family")) == req:
             return vid
+        try:
+            if _norm(strata_manager.served_name(vid)) == req:
+                return vid
+        except Exception:  # noqa: BLE001
+            pass
         try:
             if _norm(strata_manager.catalog_key(vid)) == req:
                 return vid
@@ -484,6 +491,33 @@ async def _wait_for_lock(token: str, timeout_s: float = _LOCK_WAIT_TIMEOUT_S) ->
     )
 
 
+async def wait_for_active_switch(timeout_s: float = 180.0) -> bool:
+    """Wait until an in-flight precision GPU auto-switch releases its Redis lock.
+
+    Returns True if a switch was active and cleared, False if no switch was
+    active or Redis was unreadable / timed out.
+    """
+    try:
+        from app.utils.redis_client import get_sync_redis
+
+        r = get_sync_redis()
+        if not r.get(AUTO_SWITCH_LOCK_KEY):
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        await asyncio.sleep(1.0)
+        try:
+            if not r.get(AUTO_SWITCH_LOCK_KEY):
+                return True
+        except Exception:  # noqa: BLE001
+            return False
+    logger.warning("gpu_auto_switch_wait_timed_out", timeout_s=timeout_s)
+    return False
+
+
 async def _heartbeat_loop(token: str) -> None:
     while True:
         await asyncio.sleep(_LOCK_HEARTBEAT_S)
@@ -548,12 +582,13 @@ async def precision_gpu_session(
     hb_task = asyncio.create_task(_heartbeat_loop(lock_token))
     cv_token = None
 
-    switched = False
+    must_restore = False
     prev_owner = gpu_runtime.current_owner() or gpu_runtime.OLLAMA
     prev_desired: dict[str, Any] = {}
     prev_strata_running = False
     prev_llama_running = False
     prev_vllm_running = False
+    strata_svc_name = os.environ.get("STRATA_SERVICE_NAME", "strata")
     slot_saved: tuple[str, str] | None = None
 
     llama_svc = os.environ.get("LLAMACPP_SERVICE_NAME", "llama-server")
@@ -600,6 +635,11 @@ async def precision_gpu_session(
             if await _llamacpp_slot_action("save", slot_fname):
                 slot_saved = ("llamacpp", slot_fname)
 
+        # Mark restoration required BEFORE any container/desired/owner mutation so
+        # a mid-activation timeout, exception, or CancelledError never strands
+        # Strata on the temporary precision model.
+        must_restore = True
+
         # Switch GPU to target engine/model.
         if prov == "strata":
             assert target_vid is not None
@@ -637,7 +677,6 @@ async def precision_gpu_session(
             else:
                 await vllm_manager.ensure_server_running()
 
-        switched = True
         switch_ms = int((time.monotonic() - t_switch) * 1000)
         logger.info(
             "gpu_auto_switch_activated",
@@ -656,17 +695,13 @@ async def precision_gpu_session(
         if cv_token is not None:
             _ACTIVE_SWITCH_TARGET.reset(cv_token)
 
-        if switched:
+        async def _restore_previous_gpu_state() -> None:
             t_restore = time.monotonic()
             slot_restored = False
             try:
                 from app.ai.providers import strata_manager
 
-                if (
-                    prev_owner == gpu_runtime.STRATA
-                    and prev_strata_running
-                    and prev_desired.get("id")
-                ):
+                if prev_owner == gpu_runtime.STRATA and prev_desired.get("id"):
                     if prov == "ollama":
                         await asyncio.to_thread(gpu_lock.unload_ollama)
                     elif prov == "llamacpp":
@@ -675,14 +710,30 @@ async def precision_gpu_session(
                         await _stop_container_if_running(vllm_svc)
 
                     prev_id = str(prev_desired["id"])
-                    await _activate_strata_variant(
-                        prev_id,
-                        was_running=(prov == "strata"),
-                        preferred_context=prev_desired.get("context"),
-                        preferred_vision=prev_desired.get("vision"),
-                    )
-                    if slot_saved and slot_saved[0] == "strata":
-                        slot_restored = await _strata_slot_action("restore", slot_saved[1])
+                    if prev_strata_running:
+                        strata_currently_running = await _is_container_running(strata_svc_name)
+                        await _activate_strata_variant(
+                            prev_id,
+                            was_running=strata_currently_running,
+                            preferred_context=prev_desired.get("context"),
+                            preferred_vision=prev_desired.get("vision"),
+                        )
+                        if slot_saved and slot_saved[0] == "strata":
+                            slot_restored = await _strata_slot_action("restore", slot_saved[1])
+                    else:
+                        if prov == "strata":
+                            await strata_manager.stop_strata()
+                        ctx, vis = _strata_load_settings(
+                            prev_id,
+                            preferred_context=prev_desired.get("context"),
+                            preferred_vision=prev_desired.get("vision"),
+                        )
+                        plan = strata_manager.ram_plan(prev_id, ctx)
+                        setup = strata_manager.ram_setup_needed(prev_id, plan)
+                        strata_manager.write_desired(
+                            model=prev_id, context=ctx, vision=vis, reinstall=setup, ram=plan
+                        )
+                        gpu_runtime.set_owner(gpu_runtime.STRATA)
                 else:
                     if prov == "strata":
                         await strata_manager.stop_strata()
@@ -721,10 +772,20 @@ async def precision_gpu_session(
                     error=str(exc)[:300],
                 )
 
-        hb_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await hb_task
-        _release_redis_lock(lock_token)
+        try:
+            if must_restore:
+                restore_task = asyncio.create_task(_restore_previous_gpu_state())
+                try:
+                    await asyncio.shield(restore_task)
+                except asyncio.CancelledError:
+                    with contextlib.suppress(BaseException):
+                        await restore_task
+                    raise
+        finally:
+            hb_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await hb_task
+            _release_redis_lock(lock_token)
 
 
 @contextlib.asynccontextmanager

@@ -33,6 +33,12 @@ def test_side_download_reads_its_own_env_file():
     assert '. "$envfile"' in script
 
 
+def test_per_variant_preset_avoids_cross_model_launch_collision():
+    script = strata_lifecycle.ENTRYPOINT_SCRIPT
+    assert 'export PRESET="docker-$tag"' in script
+    assert '"/data/state/strata/launch/${PRESET}.json"' in script
+
+
 def test_shape_launch_disables_generic_parallel_and_auto_conversation_cache(data):
     runtime = strata_manager.read_runtime()
     runtime["parallel"] = 2

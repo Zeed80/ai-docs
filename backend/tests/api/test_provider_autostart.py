@@ -136,3 +136,103 @@ async def test_scheduler_starts_one_model_per_lazy_kind(monkeypatch):
 
     # one vLLM (the last, v2) + one llama.cpp, no ollama.
     assert set(started) == {"v2", "l1"}
+
+
+@pytest.mark.asyncio
+async def test_strata_assignment_triggers_write_desired_and_restart(monkeypatch):
+    from app.ai import gpu_auto_switch, gpu_lock, gpu_runtime
+    from app.ai.providers import strata_manager
+    from app.api import strata_api
+
+    actions: list[tuple] = []
+    monkeypatch.setattr(gpu_lock, "is_locked", lambda: False)
+    monkeypatch.setattr(
+        gpu_auto_switch, "resolve_strata_installed_variant", lambda _m: "swift-IQ3_XXS"
+    )
+
+    async def _noop_lock(_token: str):
+        actions.append(("lock",))
+
+    monkeypatch.setattr(gpu_auto_switch, "_wait_for_lock", _noop_lock)
+    monkeypatch.setattr(
+        gpu_auto_switch, "_release_redis_lock", lambda _t: actions.append(("unlock",))
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "read_desired",
+        lambda: {"id": "ling-3.2-air-SQ-96", "known": True, "context": 131072, "vision": True},
+    )
+    monkeypatch.setattr(strata_api, "_load_settings", lambda _vid: (262144, True, False))
+    monkeypatch.setattr(strata_manager, "ram_plan", lambda _vid, _ctx: {"fits": True})
+    monkeypatch.setattr(strata_manager, "ram_setup_needed", lambda _vid, _plan: False)
+    monkeypatch.setattr(strata_manager, "QUANTS", {"swift-IQ3_XXS": {"family": "swift"}})
+    monkeypatch.setattr(strata_manager, "family_supports_loop", lambda _f: False)
+    monkeypatch.setattr(
+        strata_manager,
+        "write_desired",
+        lambda **kw: actions.append(("write_desired", kw["model"], kw["context"])),
+    )
+    monkeypatch.setattr(gpu_runtime, "current_owner", lambda device_id=0: gpu_runtime.STRATA)
+    monkeypatch.setattr(gpu_runtime, "strata_model", lambda: "ling-3.2-air")
+
+    async def _restart():
+        actions.append(("restart",))
+        return True
+
+    monkeypatch.setattr(strata_manager, "restart_if_running", _restart)
+
+    reg = _registry({"strata_swift_1_5": _cap(ProviderKind.STRATA, "swift-1.5")})
+    await providers_api._autostart_assigned_provider("strata_swift_1_5", reg)
+
+    assert actions == [
+        ("lock",),
+        ("write_desired", "swift-IQ3_XXS", 262144),
+        ("restart",),
+        ("unlock",),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_scheduler_prefers_resident_strata_over_precision_slots(monkeypatch):
+    started: list[str] = []
+
+    async def _record(model_key, registry):
+        started.append(model_key)
+
+    monkeypatch.setattr(providers_api, "_autostart_assigned_provider", _record)
+    monkeypatch.setattr(
+        providers_api,
+        "_slot_current_model",
+        lambda slot, _reg: "strata_swift_1_5" if slot == "agent_orchestrator" else None,
+    )
+
+    reg = _registry(
+        {
+            "strata_swift_1_5": _cap(ProviderKind.STRATA, "swift-1.5"),
+            "strata_ling_3_2_air": _cap(ProviderKind.STRATA, "ling-3.2-air"),
+        }
+    )
+
+    # Batch changing both agent_orchestrator (resident) and agent_auditor (precision)
+    # must activate swift-1.5, NOT ling-3.2-air.
+    providers_api._schedule_provider_autostart(
+        ["strata_swift_1_5", "strata_ling_3_2_air"],
+        reg,
+        slot_assignments={
+            "agent_orchestrator": "strata_swift_1_5",
+            "agent_auditor": "strata_ling_3_2_air",
+        },
+    )
+    await asyncio.sleep(0)
+    assert started == ["strata_swift_1_5"]
+
+    # Editing ONLY a precision slot while agent_orchestrator stays on swift-1.5
+    # must NOT hijack resident Strata.
+    started.clear()
+    providers_api._schedule_provider_autostart(
+        ["strata_ling_3_2_air"],
+        reg,
+        slot_assignments={"drawing_vlm": "strata_ling_3_2_air"},
+    )
+    await asyncio.sleep(0)
+    assert started == []

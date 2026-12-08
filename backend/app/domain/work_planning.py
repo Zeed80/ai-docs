@@ -919,15 +919,52 @@ async def _wait_for_strata_load() -> None:
     """Before a planner call, wait out Strata's reload after its idle unload
     (86 s live) instead of spending the call's own timeout on it. Outside any
     transaction; the authority snapshot is re-checked before the plan lands."""
-    from app.ai import gpu_runtime
-    from app.ai.model_resolver import get_reasoning_model
+    from app.ai import gpu_auto_switch, gpu_runtime
+    from app.ai.agent_config import get_builtin_agent_config
+    from app.ai.model_resolver import ModelConfig, get_reasoning_model
 
+    await gpu_auto_switch.wait_for_active_switch()
     if gpu_runtime.current_owner() != gpu_runtime.STRATA:
         return
-    if get_reasoning_model().provider != "strata":
+    model_config = get_reasoning_model()
+    model_name = getattr(model_config, "model", None)
+    if (
+        getattr(model_config, "is_local", False)
+        and model_name
+        and gpu_auto_switch.needs_switch(model_config.provider, model_name)
+    ):
+        cfg = get_builtin_agent_config()
+        worker_model = cfg.worker_model or cfg.model
+        worker_provider = cfg.worker_provider or cfg.provider
+        if worker_model and worker_provider:
+            candidate = ModelConfig(model=worker_model, provider=worker_provider)
+            if candidate.is_local:
+                model_config = candidate
+                model_name = candidate.model
+    if getattr(model_config, "provider", None) != "strata":
         return  # the planner runs elsewhere: loading Strata only costs RAM and time
     from app.ai.providers import strata_manager
 
+    if model_name:
+        desired_id: str | None = None
+        try:
+            desired = strata_manager.read_desired()
+            if desired.get("known"):
+                desired_id = desired.get("id")
+        except Exception:  # noqa: BLE001
+            desired_id = None
+        served = gpu_runtime.strata_model()
+        if (desired_id or served) and not gpu_auto_switch.strata_model_matches(
+            model_name, desired_id, served
+        ):
+            logger.warning(
+                "strata_load_skipped_model_mismatch",
+                path="planner",
+                requested_model=model_name,
+                desired_id=desired_id,
+                served_model=served,
+            )
+            return
     if not await strata_manager.ensure_loaded():
         logger.warning("strata_load_wait_timed_out", path="planner")
 

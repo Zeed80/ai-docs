@@ -441,6 +441,7 @@ FAMILY="${FAMILY:-qwen}"
 MODEL="${MODEL:-IQ2_XS}"
 case "$FAMILY" in qwen) prefix="" ;; ornith) prefix="ornith-1.5-35b-a3b-" ;; *) prefix="${FAMILY}-" ;; esac
 tag="${prefix}$(printf '%s' "$MODEL" | tr 'A-Z' 'a-z')"
+export PRESET="docker-$tag"
 cfg="/data/install/strata-$tag.json"
 data_dir="${DATA_DIR:-}"
 if [ -z "$data_dir" ] && [ -f "$cfg" ] && grep -q '/mnt/scratch-nvme/strata/Strata-data' "$cfg" 2>/dev/null; then
@@ -501,9 +502,10 @@ fi
 # (idle unload, ComfyUI hand-off, parallel), "config_args" engine flags
 # (conversation cache); null removes. Setup keeps both on later passes
 # (keys it does not own; hand-added args as "user_args").
-"$PY" - "$cfg" <<'PY'
+"$PY" - "$cfg" "/data/state/strata/launch/${PRESET}.json" <<'PY'
 import json, pathlib, sys
-for cfg in (pathlib.Path(sys.argv[1]), pathlib.Path("/data/state/strata/launch/docker.json")):
+launch_cfg = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else pathlib.Path("/data/state/strata/launch/docker.json")
+for cfg in (pathlib.Path(sys.argv[1]), launch_cfg):
     rt = pathlib.Path("/data/aiw-runtime.json")
     if cfg.exists() and rt.exists():
         body = json.loads(rt.read_text())

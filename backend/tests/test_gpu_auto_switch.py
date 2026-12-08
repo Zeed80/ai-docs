@@ -382,3 +382,232 @@ def test_strata_load_settings_caps_temp_context_and_preserves_restore(monkeypatc
     )
     assert ctx_restore == 262144
     assert vision_restore is True
+
+
+def test_mid_activation_cancellation_still_restores_resident_strata_and_releases_lock(monkeypatch):
+    """Regression: if asyncio.wait_for cancels precision_gpu_session while
+    _activate_strata_variant is partway through loading the precision model,
+    finally: must still restore prev_desired and release AUTO_SWITCH_LOCK_KEY."""
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr("app.utils.redis_client.get_sync_redis", lambda: fake_redis)
+    monkeypatch.setattr(gpu_lock, "is_locked", lambda: False)
+
+    state = {
+        "owner": gpu_runtime.STRATA,
+        "desired_id": "swift-IQ3_XXS",
+        "served": "swift-1.5",
+    }
+    calls: list[tuple] = []
+
+    monkeypatch.setattr(gpu_runtime, "current_owner", lambda device_id=0: state["owner"])
+    monkeypatch.setattr(gpu_runtime, "strata_model", lambda: state["served"])
+    monkeypatch.setattr(
+        strata_manager,
+        "installed_quants",
+        lambda: ["swift-IQ3_XXS", "ling-3.2-air-SQ-96"],
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "read_desired",
+        lambda: {
+            "id": state["desired_id"],
+            "known": True,
+            "context": 262144,
+            "vision": True,
+        },
+    )
+
+    async def _not_busy():
+        return False
+
+    async def _is_running(svc: str) -> bool:
+        return svc == "strata"
+
+    async def _stop(_svc: str, timeout_s: int = 10) -> bool:
+        return False
+
+    async def _slot(action: str, filename: str) -> bool:
+        calls.append(("slot", action))
+        return True
+
+    async def _activate(vid: str, *, was_running: bool, **_kwargs) -> None:
+        calls.append(("activate", vid))
+        # Simulate write_desired mutating state before waiting on /load
+        state["desired_id"] = vid
+        state["served"] = "ling-3.2-air" if "ling" in vid else "swift-1.5"
+        if "ling" in vid:
+            await asyncio.sleep(5.0)  # will be cancelled by asyncio.wait_for
+
+    monkeypatch.setattr(strata_manager, "busy", _not_busy)
+    monkeypatch.setattr(gpu_auto_switch, "_is_container_running", _is_running)
+    monkeypatch.setattr(gpu_auto_switch, "_stop_container_if_running", _stop)
+    monkeypatch.setattr(gpu_auto_switch, "_strata_slot_action", _slot)
+    monkeypatch.setattr(gpu_auto_switch, "_activate_strata_variant", _activate)
+
+    async def _run():
+        async def _enter():
+            async with gpu_auto_switch.precision_gpu_session(
+                "strata", "ling-3.2-air", reason="audit_timeout"
+            ):
+                calls.append(("body",))
+
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(_enter(), timeout=0.05)
+
+    asyncio.run(_run())
+
+    assert state["desired_id"] == "swift-IQ3_XXS"
+    assert state["served"] == "swift-1.5"
+    assert ("activate", "swift-IQ3_XXS") in calls
+    assert gpu_auto_switch.AUTO_SWITCH_LOCK_KEY not in fake_redis.store
+
+
+def test_wait_for_active_switch_returns_immediately_when_unlocked_and_waits_when_locked(
+    monkeypatch,
+):
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr("app.utils.redis_client.get_sync_redis", lambda: fake_redis)
+
+    # Unlocked -> False immediately
+    assert asyncio.run(gpu_auto_switch.wait_for_active_switch(timeout_s=5.0)) is False
+
+    # Locked -> polls until cleared
+    fake_redis.store[gpu_auto_switch.AUTO_SWITCH_LOCK_KEY] = "autoswitch:abc"
+
+    async def _sleep_and_clear(_sec: float) -> None:
+        fake_redis.store.pop(gpu_auto_switch.AUTO_SWITCH_LOCK_KEY, None)
+
+    monkeypatch.setattr(gpu_auto_switch.asyncio, "sleep", _sleep_and_clear)
+    assert asyncio.run(gpu_auto_switch.wait_for_active_switch(timeout_s=5.0)) is True
+
+
+def test_orchestrator_wait_for_strata_load_skips_ensure_loaded_on_model_mismatch(monkeypatch):
+    from app.ai.agent_config import BuiltinAgentConfig
+    from app.ai.orchestrator import AgentOrchestrator
+
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr("app.utils.redis_client.get_sync_redis", lambda: fake_redis)
+    monkeypatch.setattr(gpu_runtime, "current_owner", lambda device_id=0: gpu_runtime.STRATA)
+    monkeypatch.setattr(gpu_runtime, "strata_model", lambda: "ling-3.2-air")
+    monkeypatch.setattr(
+        strata_manager,
+        "read_desired",
+        lambda: {"id": "ling-3.2-air-SQ-96", "known": True, "context": 131072, "vision": True},
+    )
+
+    loaded_called = []
+
+    async def _boom_ensure_loaded(*_a, **_kw):
+        loaded_called.append(True)
+        return True
+
+    async def _unloaded_health():
+        return {"status": "ok", "loaded": False}
+
+    monkeypatch.setattr(strata_manager, "ensure_loaded", _boom_ensure_loaded)
+    monkeypatch.setattr(strata_manager, "health", _unloaded_health)
+
+    sent: list[dict] = []
+
+    async def _send(ev: dict) -> None:
+        sent.append(ev)
+
+    orch = AgentOrchestrator.__new__(AgentOrchestrator)
+    orch._outer_send = _send
+    cfg = BuiltinAgentConfig(
+        provider="strata",
+        model="swift-1.5",
+        worker_provider="strata",
+        worker_model="swift-1.5",
+        orchestrator_provider="strata",
+        orchestrator_model="swift-1.5",
+    )
+    asyncio.run(orch._wait_for_strata_load(cfg))
+
+    assert loaded_called == []
+    assert sent == []
+
+
+def test_semantic_audit_stays_on_resident_worker_model_for_routine_turns(monkeypatch):
+    from app.ai.agent_config import BuiltinAgentConfig
+    from app.ai.orchestrator import AgentOrchestrator, AuditReport, Tier, _TurnTrace
+
+    monkeypatch.setattr(
+        gpu_auto_switch,
+        "needs_switch",
+        lambda prov, model, _url=None: prov == "strata" and model == "ling-3.2-air",
+    )
+
+    captured: dict = {}
+
+    async def _fake_run(req):
+        captured["preferred_model"] = req.preferred_model
+        captured["precision_auto_switch"] = req.precision_auto_switch
+        return SimpleNamespace(text='{"ok": true, "reason": "ok"}')
+
+    monkeypatch.setattr("app.ai.orchestrator.ai_router.run", _fake_run)
+    monkeypatch.setattr("app.ai.orchestrator._registry_model_name", lambda m: f"reg:{m}")
+
+    async def _send(_ev: dict) -> None:
+        pass
+
+    orch = AgentOrchestrator.__new__(AgentOrchestrator)
+    orch._outer_send = _send
+    orch._trace = _TurnTrace()
+    orch._trace.text_chunks = ["Вот подробный ответ на ваш вопрос " * 5]
+    orch._trace.tool_calls = ["invoices.list"]
+    orch._tier = Tier.LARGE
+    orch._aux_llm_calls = 0
+    orch._llm_calls = 0
+    orch._web_register = lambda: None
+    orch._published_table_brief = lambda: ""
+
+    cfg = BuiltinAgentConfig(
+        audit_enabled=True,
+        provider="strata",
+        model="swift-1.5",
+        worker_provider="strata",
+        worker_model="swift-1.5",
+        auditor_provider="strata",
+        auditor_model="ling-3.2-air",
+        orchestrator_plan_timeout_seconds=8.0,
+    )
+    plan = SimpleNamespace(
+        goal="Покажи счета",
+        intent="answer_self",
+        workspace=SimpleNamespace(required=False, channel="chat", output_type="text"),
+    )
+    audit = AuditReport(passed=False, workspace_verified=False, final_channel="chat")
+
+    asyncio.run(orch._run_semantic_audit(plan, cfg, audit))
+
+    assert captured["preferred_model"] == "reg:swift-1.5"
+    assert captured["precision_auto_switch"] is False
+    assert audit.semantic_passed is True
+
+
+def test_resolve_and_match_strata_variant_by_served_name(monkeypatch):
+    """Family id ('swift') can differ from served_name ('swift-1.5'); both
+    resolve_strata_installed_variant and strata_model_matches must match served_name."""
+    monkeypatch.setattr(strata_manager, "installed_quants", lambda: ["swift-IQ3_XXS"])
+    monkeypatch.setattr(
+        strata_manager,
+        "QUANTS",
+        {"swift-IQ3_XXS": {"family": "swift", "model": "IQ3_XXS"}},
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "served_name",
+        lambda vid: "swift-1.5" if vid == "swift-IQ3_XXS" else vid,
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "catalog_key",
+        lambda vid: "strata_swift_1_5" if vid == "swift-IQ3_XXS" else vid,
+    )
+
+    assert gpu_auto_switch.resolve_strata_installed_variant("swift-1.5") == "swift-IQ3_XXS"
+    assert gpu_auto_switch.strata_model_matches("swift-1.5", "swift-IQ3_XXS", None) is True
+    assert (
+        gpu_auto_switch.strata_model_matches("ling-3.2-air", "swift-IQ3_XXS", "swift-1.5") is False
+    )

@@ -2939,6 +2939,12 @@ def _installed_autoswitch_models() -> dict[tuple[str, str], str]:
             fam = meta.get("family")
             if fam:
                 index.setdefault((ProviderKind.STRATA.value, fam), "strata (auto-switch)")
+            try:
+                served = strata_manager.served_name(vid)
+                if served:
+                    index.setdefault((ProviderKind.STRATA.value, served), "strata (auto-switch)")
+            except Exception:  # noqa: BLE001
+                pass
             index.setdefault((ProviderKind.STRATA.value, vid), "strata (auto-switch)")
     except Exception:  # noqa: BLE001
         pass
@@ -3030,6 +3036,7 @@ async def _validate_assignment_draft(
     current = _assignment_snapshot(registry)["slots"]
     if loaded is None:
         loaded = await _loaded_index()
+    installed_local = _installed_autoswitch_models()
 
     for slot, model_key in draft.items():
         meta = _slot_meta(slot)
@@ -3151,13 +3158,13 @@ async def _validate_assignment_draft(
                         ),
                     )
                 )
-        # A loaded local model has proven it runs → suppress catalog-status and
-        # not-loaded caveats; only real constraints (modality/confidential) stand.
-        from app.ai.gpu_auto_switch import PRECISION_AUTO_SWITCH_SLOTS
-
+        # A loaded local model (or an installed single-model server variant that
+        # auto-activates on assignment / precision switch) has proven it is
+        # present on disk → suppress catalog-status and not-loaded caveats; only
+        # real constraints (modality/confidential) stand.
         node_hit = _loaded_node_for(cap, loaded)
-        if node_hit is None and slot in PRECISION_AUTO_SWITCH_SLOTS:
-            node_hit = _loaded_node_for(cap, _installed_autoswitch_models())
+        if node_hit is None:
+            node_hit = _loaded_node_for(cap, installed_local)
         is_loaded = cap.provider in _LOCAL_KINDS and node_hit is not None
         verification_warning = _verification_warning(slot, model_key, cap, is_loaded=is_loaded)
         if verification_warning is not None:
@@ -3178,6 +3185,39 @@ async def _validate_assignment_draft(
                     slot=slot, old_model=old, new_model=model_key, affected=_slot_affected(slot)
                 )
             )
+
+    from app.ai.gpu_auto_switch import PRECISION_AUTO_SWITCH_SLOTS
+
+    effective_slots = {**current, **{k: v for k, v in draft.items() if k in current}}
+    resident_strata: dict[str, tuple[str, str]] = {}
+    for s_name, s_key in effective_slots.items():
+        if not s_key or s_name in PRECISION_AUTO_SWITCH_SLOTS or s_name == "ocr_large":
+            continue
+        s_cap = registry.models.get(s_key)
+        if s_cap is not None and s_cap.provider == ProviderKind.STRATA:
+            fam = (s_cap.provider_model or s_key).strip().lower()
+            resident_strata[s_name] = (s_key, fam)
+    distinct_fams = {fam for _k, fam in resident_strata.values()}
+    if len(distinct_fams) > 1:
+        primary_fam = (
+            resident_strata["agent_orchestrator"][1]
+            if "agent_orchestrator" in resident_strata
+            else next(iter(distinct_fams))
+        )
+        for s_name, (s_key, fam) in resident_strata.items():
+            if fam != primary_fam and s_name in draft:
+                warnings.append(
+                    AssignmentIssue(
+                        slot=s_name,
+                        model=s_key,
+                        code="strata_resident_conflict",
+                        message=(
+                            f"Strata держит одну основную модель ({primary_fam}), "
+                            f"а слот «{s_name}» указывает на {fam} и не использует "
+                            "автопереключение GPU"
+                        ),
+                    )
+                )
     return diff, warnings, errors
 
 
@@ -3465,22 +3505,23 @@ async def _autostart_assigned_provider(model_key: str, registry) -> None:
     if cap is None:
         return
     try:
-        # VRAM headroom first (auto-frees resident Ollama models). A generic
-        # vLLM/llama.cpp entry has vram_gb_estimate=0, but starting the server
-        # still claims most of the GPU (gpu-memory-utilization × total), so use a
-        # per-kind floor — otherwise the pre-check is a no-op and the server
-        # crashes on startup with "Free memory < desired GPU memory utilization"
-        # while a big Ollama model is still resident (observed live 2026-07-23).
-        _VRAM_FLOOR = {ProviderKind.VLLM: 18.0, ProviderKind.LLAMACPP: 8.0}
-        vram = float(getattr(cap, "vram_gb_estimate", 0) or 0.0)
-        vram = max(vram, _VRAM_FLOOR.get(cap.provider, 0.0))
-        if vram > 0:
-            try:
-                from app.ai import gpu_manager
+        if cap.provider in (ProviderKind.VLLM, ProviderKind.LLAMACPP):
+            # VRAM headroom first (auto-frees resident Ollama models). A generic
+            # vLLM/llama.cpp entry has vram_gb_estimate=0, but starting the server
+            # still claims most of the GPU (gpu-memory-utilization × total), so use a
+            # per-kind floor — otherwise the pre-check is a no-op and the server
+            # crashes on startup with "Free memory < desired GPU memory utilization"
+            # while a big Ollama model is still resident (observed live 2026-07-23).
+            _VRAM_FLOOR = {ProviderKind.VLLM: 18.0, ProviderKind.LLAMACPP: 8.0}
+            vram = float(getattr(cap, "vram_gb_estimate", 0) or 0.0)
+            vram = max(vram, _VRAM_FLOOR.get(cap.provider, 0.0))
+            if vram > 0:
+                try:
+                    from app.ai import gpu_manager
 
-                await gpu_manager.ensure_vram_for(cap.provider.value, vram, auto_free=True)
-            except Exception as exc:  # noqa: BLE001 — pre-check is advisory
-                logger.warning("assignment_autostart_vram_failed", error=str(exc)[:160])
+                    await gpu_manager.ensure_vram_for(cap.provider.value, vram, auto_free=True)
+                except Exception as exc:  # noqa: BLE001 — pre-check is advisory
+                    logger.warning("assignment_autostart_vram_failed", error=str(exc)[:160])
 
         if cap.provider == ProviderKind.VLLM:
             from app.ai.providers import vllm_manager
@@ -3513,6 +3554,53 @@ async def _autostart_assigned_provider(model_key: str, registry) -> None:
                 res = await llamacpp_manager.ensure_server_running()
                 status = res.get("status") if isinstance(res, dict) else None
             logger.info("assignment_autostart", provider="llamacpp", status=status)
+        elif cap.provider == ProviderKind.STRATA:
+            import uuid
+
+            from app.ai import gpu_auto_switch, gpu_lock, gpu_runtime
+            from app.ai.providers import strata_manager
+            from app.api import strata_api
+
+            pm = str(cap.provider_model or model_key or "")
+            vid = gpu_auto_switch.resolve_strata_installed_variant(pm)
+            if vid is None:
+                logger.warning("assignment_autostart_strata_not_installed", model=pm)
+                return
+            if gpu_lock.is_locked():
+                logger.warning("assignment_autostart_gpu_locked", model=vid)
+                return
+            lock_token = f"assign:{uuid.uuid4().hex}"
+            await gpu_auto_switch._wait_for_lock(lock_token)
+            try:
+                desired = strata_manager.read_desired()
+                context, vision, loop = strata_api._load_settings(vid)
+                plan = strata_manager.ram_plan(vid, context)
+                setup_pass = strata_manager.ram_setup_needed(vid, plan)
+                if strata_manager.family_supports_loop(strata_manager.QUANTS[vid]["family"]):
+                    strata_manager.write_runtime(qwen4_loop=loop)
+                needs_reload = desired.get("id") != vid or not gpu_auto_switch.strata_model_matches(
+                    pm, desired.get("id"), gpu_runtime.strata_model()
+                )
+                if needs_reload:
+                    strata_manager.write_desired(
+                        model=vid,
+                        context=context,
+                        vision=vision,
+                        loop=loop,
+                        reinstall=setup_pass,
+                        ram=plan,
+                    )
+                    if gpu_runtime.current_owner() == gpu_runtime.STRATA:
+                        restarted = await strata_manager.restart_if_running()
+                        if not restarted:
+                            await strata_manager.start_strata()
+                    else:
+                        await strata_manager.start_strata()
+                elif gpu_runtime.current_owner() != gpu_runtime.STRATA:
+                    await strata_manager.start_strata()
+                logger.info("assignment_autostart", provider="strata", model=vid)
+            finally:
+                gpu_auto_switch._release_redis_lock(lock_token)
 
         # Give the freshly (re)started server a full idle window so the on-demand
         # idle reaper (server_lifecycle.stop_idle_servers) doesn't stop it before
@@ -3527,11 +3615,72 @@ async def _autostart_assigned_provider(model_key: str, registry) -> None:
         logger.warning("assignment_autostart_failed", model=model_key, error=str(exc)[:200])
 
 
-def _schedule_provider_autostart(model_keys, registry) -> None:
+def _select_resident_strata_autostart(
+    model_keys,
+    registry,
+    slot_assignments: dict[str, str | None] | None = None,
+) -> str | None:
+    """Pick the resident Strata model to activate after an assignment change.
+
+    Precision auto-switch slots (drawing_vlm, cad_spec_read, agent_auditor, etc.)
+    hot-switch GPU on demand and must NEVER hijack the resident Strata model.
+    """
+    from app.ai.gpu_auto_switch import PRECISION_AUTO_SWITCH_SLOTS
+    from app.ai.schemas import ProviderKind
+
+    def _is_strata(key: str | None) -> bool:
+        cap = registry.models.get(key) if key else None
+        return cap is not None and cap.provider == ProviderKind.STRATA
+
+    if slot_assignments is None:
+        chosen = None
+        for model_key in model_keys:
+            if _is_strata(model_key):
+                chosen = model_key
+        return chosen
+
+    # If the main agent slot was assigned to Strata, it always wins as resident.
+    orch_assigned = slot_assignments.get("agent_orchestrator")
+    if _is_strata(orch_assigned):
+        return orch_assigned
+
+    # Otherwise check other touched non-precision resident slots, unless
+    # agent_orchestrator already holds a Strata model.
+    current_orch = None
+    try:
+        current_orch = _slot_current_model("agent_orchestrator", registry)
+    except Exception:  # noqa: BLE001
+        current_orch = None
+    if _is_strata(current_orch):
+        # Resident Strata belongs to agent_orchestrator; precision-only edits
+        # must not switch Strata away from it.
+        return None
+
+    for slot in (
+        "ocr_fast",
+        "structured_extraction",
+        "agent_web",
+        "agent_email",
+        "agent_compression",
+    ):
+        if slot in slot_assignments and _is_strata(slot_assignments.get(slot)):
+            return slot_assignments[slot]
+    for slot, key in slot_assignments.items():
+        if slot not in PRECISION_AUTO_SWITCH_SLOTS and slot != "ocr_large" and _is_strata(key):
+            return key
+    return None
+
+
+def _schedule_provider_autostart(
+    model_keys,
+    registry,
+    *,
+    slot_assignments: dict[str, str | None] | None = None,
+) -> None:
     """Fire-and-forget autostart for assigned models. Bringing an ML server up
     can take minutes, so it must never block the assignment response. At most one
-    model per lazy kind (vLLM/llama.cpp) is started — a single-model server can
-    only serve one, so the last assigned model of each kind wins without racing
+    model per lazy kind (vLLM/llama.cpp/Strata) is started — a single-model server
+    can only serve one, so the last assigned model of each kind wins without racing
     container restarts."""
     import asyncio
 
@@ -3542,6 +3691,11 @@ def _schedule_provider_autostart(model_keys, registry) -> None:
         cap = registry.models.get(model_key) if model_key else None
         if cap is not None and cap.provider in (ProviderKind.VLLM, ProviderKind.LLAMACPP):
             per_kind[cap.provider] = model_key
+    strata_key = _select_resident_strata_autostart(
+        model_keys, registry, slot_assignments=slot_assignments
+    )
+    if strata_key:
+        per_kind[ProviderKind.STRATA] = strata_key
     for model_key in per_kind.values():
         task = asyncio.create_task(_autostart_assigned_provider(model_key, registry))
         _AUTOSTART_TASKS.add(task)
@@ -3653,7 +3807,11 @@ async def apply_assignment_draft(
     )
     await db.commit()
     await model_runtime_store.hydrate_runtime_cache(db)
-    _schedule_provider_autostart([d.new_model for d in diff], after_registry)
+    _schedule_provider_autostart(
+        [d.new_model for d in diff],
+        after_registry,
+        slot_assignments={d.slot: d.new_model for d in diff},
+    )
     return AssignmentDraftOut(
         slots=_all_slots_out(lambda s: _slot_current_model(s, after_registry), after_registry),
         main_model=main,
@@ -3796,9 +3954,7 @@ async def slot_candidates(slot: str) -> list[ModelCandidateOut]:
         logger.warning("slot_candidates_availability_failed", error=str(exc))
         avail = {}
 
-    from app.ai.gpu_auto_switch import PRECISION_AUTO_SWITCH_SLOTS
-
-    autoswitch_idx = _installed_autoswitch_models() if slot in PRECISION_AUTO_SWITCH_SLOTS else {}
+    autoswitch_idx = _installed_autoswitch_models()
     out: list[ModelCandidateOut] = []
     for key, cap in registry.models.items():
         if cap.status == ModelStatus.DISABLED:
@@ -4308,7 +4464,11 @@ async def rollback_assignment_revision(
     )
     await db.commit()
     await model_runtime_store.hydrate_runtime_cache(db)
-    _schedule_provider_autostart([d.new_model for d in diff], after_registry)
+    _schedule_provider_autostart(
+        [d.new_model for d in diff],
+        after_registry,
+        slot_assignments={d.slot: d.new_model for d in diff},
+    )
     return AssignmentDraftOut(
         slots=_all_slots_out(lambda s: _slot_current_model(s, after_registry), after_registry),
         diff=diff,
@@ -4330,7 +4490,7 @@ async def set_slot(
     await _persist_slot_durable(db, slot)
     await db.commit()
     await model_runtime_store.hydrate_runtime_cache(db)
-    _schedule_provider_autostart([payload.model], registry)
+    _schedule_provider_autostart([payload.model], registry, slot_assignments={slot: payload.model})
     key = payload.model
     return {"ok": True, "slot": slot, "model": key}
 

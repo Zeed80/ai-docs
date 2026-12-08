@@ -108,7 +108,20 @@ async def suggest_procedure(work_order_id: uuid.UUID, *, session_factory=None) -
         },
         ensure_ascii=False,
     )
+    from app.ai import gpu_auto_switch
+    from app.ai.model_resolver import ModelConfig
+
     model = get_reasoning_model(confidential=True)
+    if model.is_local and gpu_auto_switch.needs_switch(model.provider, model.model):
+        cfg = get_builtin_agent_config()
+        worker_model = cfg.worker_model or cfg.model
+        worker_provider = cfg.worker_provider or cfg.provider
+        if worker_model and worker_provider:
+            candidate = ModelConfig(model=worker_model, provider=worker_provider)
+            if candidate.is_local and not gpu_auto_switch.needs_switch(
+                candidate.provider, candidate.model
+            ):
+                model = candidate
     try:
         verdict = await generate_json(
             prompt,

@@ -928,8 +928,17 @@ async def execute_skill(
     elif path.endswith("/cap/tech") and _action in {
         "analyze_drawing_document",
         "generate_tp_from_drawing",
+        "process_plan_draft_from_document",
+        "generate_tp_from_bom",
     }:
-        timeout = max(float(timeout), 300.0)
+        timeout = max(float(timeout), 330.0)
+    elif path.endswith("/cap/ntd") and _action in {
+        "norm_control_run",
+        "norm_control_run_payload",
+    }:
+        timeout = max(float(timeout), 330.0)
+    elif path.endswith("/cap/workbench") and _action == "run_python":
+        timeout = max(float(timeout), 330.0)
     elif "/web-search/" in path or "/computer-use/" in path:
         timeout = max(float(timeout), 300.0)
 
@@ -1465,6 +1474,10 @@ async def _call_provider_streaming(
                     ).base_url
                 except Exception:
                     target_base_url = None
+            if p in ("strata", "ollama"):
+                from app.ai import gpu_auto_switch
+
+                await gpu_auto_switch.wait_for_active_switch()
             try:
                 gpu_runtime.check_call(p, target_base_url, target_model)
             except gpu_runtime.GpuRuntimeUnavailable as exc:
@@ -2823,11 +2836,26 @@ class AgentSession:
         tools: list[dict],
     ) -> Any:
         """Async generator adapter used by ContextCompressor for summarisation calls."""
+        from app.ai import gpu_auto_switch
+
         config = self._config
         accumulated: list[str] = []
 
         async def _collect(token: str) -> None:
             accumulated.append(token)
+
+        comp_prov = config.compression_provider or config.worker_provider or config.provider
+        eff_model = model
+        if gpu_auto_switch.needs_switch(comp_prov, eff_model):
+            worker_prov = config.worker_provider or config.provider
+            worker_model = config.worker_model or config.model
+            if (
+                worker_model
+                and worker_prov
+                and not gpu_auto_switch.needs_switch(worker_prov, worker_model)
+            ):
+                eff_model = worker_model
+                comp_prov = worker_prov
 
         await _call_provider_streaming(
             messages,
@@ -2835,8 +2863,8 @@ class AgentSession:
             None,
             config,
             _collect,
-            model_override=model,
-            provider_override=config.compression_provider or config.worker_provider,
+            model_override=eff_model,
+            provider_override=comp_prov,
             disable_thinking_override=config.worker_disable_thinking,
             thinking_level_override=config.worker_thinking_level,
             budget_context=getattr(self, "_work_budget_context", None),

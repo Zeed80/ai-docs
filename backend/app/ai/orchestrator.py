@@ -458,14 +458,35 @@ class AgentOrchestrator:
         about the turn, which loaded 40 GB into RAM for nothing and kept a
         MiniMax turn waiting ~25 s (live, 2026-10-20).
         """
-        from app.ai import gpu_runtime
+        from app.ai import gpu_auto_switch, gpu_runtime
         from app.ai.agent_loop import _get_agent_provider
         from app.ai.providers import strata_manager
 
         if _get_agent_provider(config) != "strata":
             return
+        await gpu_auto_switch.wait_for_active_switch()
         if gpu_runtime.current_owner() != gpu_runtime.STRATA:
             return
+        agent_model = getattr(config, "worker_model", None) or getattr(config, "model", None)
+        if agent_model:
+            desired_id: str | None = None
+            try:
+                desired = strata_manager.read_desired()
+                if desired.get("known"):
+                    desired_id = desired.get("id")
+            except Exception:  # noqa: BLE001
+                desired_id = None
+            served = gpu_runtime.strata_model()
+            if (desired_id or served) and not gpu_auto_switch.strata_model_matches(
+                agent_model, desired_id, served
+            ):
+                logger.warning(
+                    "strata_load_skipped_model_mismatch",
+                    requested_model=agent_model,
+                    desired_id=desired_id,
+                    served_model=served,
+                )
+                return
         h = await strata_manager.health()
         if h is not None and h.get("loaded", True):
             return
@@ -1361,6 +1382,30 @@ class AgentOrchestrator:
             "и не данные другого запроса? "
             'Верни строго JSON: {"ok": true|false, "reason": "<кратко на русском>"}'
         )
+        from app.ai import gpu_auto_switch
+
+        auditor_model_name = config.auditor_model or config.worker_model or config.model
+        auditor_prov = config.auditor_provider or config.worker_provider or config.provider
+        is_engineering_turn = any(
+            t.startswith(("tech.", "cad.", "ntd.")) or "drawing" in t
+            for t in self._trace.tool_calls
+        )
+        use_precision_switch = bool(config.auditor_model)
+        audit_timeout = float(config.orchestrator_plan_timeout_seconds)
+        if gpu_auto_switch.needs_switch(auditor_prov, auditor_model_name):
+            if is_engineering_turn:
+                use_precision_switch = True
+                audit_timeout = max(audit_timeout, 300.0)
+            else:
+                worker_model = config.worker_model or config.model
+                worker_prov = config.worker_provider or config.provider
+                if (
+                    worker_model
+                    and worker_prov
+                    and not gpu_auto_switch.needs_switch(worker_prov, worker_model)
+                ):
+                    auditor_model_name = worker_model
+                    use_precision_switch = False
         try:
             response = await asyncio.wait_for(
                 ai_router.run(
@@ -1377,13 +1422,11 @@ class AgentOrchestrator:
                         # Cloud auditor is opt-in (protected setting); the AI
                         # router still blocks confidential content from cloud.
                         allow_cloud=bool(config.auditor_allow_cloud),
-                        precision_auto_switch=bool(config.auditor_model),
-                        preferred_model=_registry_model_name(
-                            config.auditor_model or config.worker_model or config.model
-                        ),
+                        precision_auto_switch=use_precision_switch,
+                        preferred_model=_registry_model_name(auditor_model_name),
                     )
                 ),
-                timeout=float(config.orchestrator_plan_timeout_seconds),
+                timeout=audit_timeout,
             )
         except Exception as exc:
             log_degraded("orchestrator.semantic_audit", exc)
@@ -1522,6 +1565,10 @@ class AgentOrchestrator:
                     "issue_codes": audit.issue_codes,
                 }
             )
+        elif self._trace.errors and not self._trace.final_text and not self._trace.workspace_events:
+            # Provider/runtime error already surfaced via {"type": "error"};
+            # there is no model answer to audit.
+            return
         else:
             await self._outer_send(
                 {
