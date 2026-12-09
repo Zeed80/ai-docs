@@ -120,7 +120,7 @@ class TaskRouting(BaseModel):
     # Per-assignment reasoning-effort override (tri-state), same defer-if-None
     # semantics as ``thinking``. Only meaningful when ``thinking`` resolves to
     # True and the model declares ``thinking_levels``.
-    thinking_level: Literal["low", "medium", "high"] | None = None
+    thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
     # Per-assignment Strata 2-pass Loop override (tri-state): None -> model default.
     loop: bool | None = None
     # Явное решение оператора отправить ЭТУ задачу в облако, несмотря на то что

@@ -302,7 +302,7 @@ async def generate_capability_plan(
     from app.ai.ollama_client import generate_json
 
     model_config = get_reasoning_model()
-    if model_config.is_local and gpu_auto_switch.needs_switch(
+    if getattr(model_config, "is_local", False) and gpu_auto_switch.needs_switch(
         model_config.provider, model_config.model
     ):
         # Step planning runs before execution — keep it on the resident local

@@ -34,6 +34,11 @@ def _load_native():
         return None
 
 
+def is_rust_pii_vault_active() -> bool:
+    """Return True when the native Rust ``aidocs_fastcore`` PiiTurnVault is available."""
+    return _load_native() is not None
+
+
 class PiiVaultSession:
     """Turn-scoped reversible PII mapping backed by Rust `aidocs_fastcore.PiiTurnVault`."""
 
@@ -55,6 +60,10 @@ class PiiVaultSession:
     @property
     def active(self) -> bool:
         return self._vault is not None
+
+    @property
+    def redacted_count(self) -> int:
+        return self.mapping_size()
 
     def mapping_size(self) -> int:
         if self._vault is None:
@@ -224,14 +233,14 @@ async def call_cloud_streaming_with_pii_vault(
     out_messages, out_system, vault = tokenize_chat_turn(
         messages, system_prompt, custom_terms=custom_terms
     )
-    if vault.mapping_size() == 0:
+    if vault.redacted_count == 0:
         return await invoke(messages, system_prompt, on_token, on_thinking)
 
     wrapped_token, flush_token = wrap_stream_callback(on_token, vault)
     wrapped_thinking, flush_thinking = wrap_stream_callback(on_thinking, vault)
     assert wrapped_token is not None
 
-    logger.debug("pii_vault_cloud_turn_active", entities=vault.mapping_size())
+    logger.info("pii_vault_redacted", redacted_entities=vault.redacted_count)
     result = await invoke(out_messages, out_system, wrapped_token, wrapped_thinking)
     await flush_token()
     await flush_thinking()
@@ -256,8 +265,9 @@ def tokenize_ai_request(request: Any) -> tuple[Any, PiiVaultSession]:
             else:
                 new_msgs.append(msg)
         updates["messages"] = new_msgs
-    if vault.mapping_size() == 0:
+    if vault.redacted_count == 0:
         return request, vault
+    logger.info("pii_vault_redacted", redacted_entities=vault.redacted_count)
     return request.model_copy(update=updates), vault
 
 

@@ -45,15 +45,15 @@ class BuiltinAgentConfig(BaseModel):
     # Per-role reasoning-effort override (tri-state), same defer-if-None
     # semantics as the *_disable_thinking fields above. Only meaningful when
     # the role's thinking resolves ON and the model declares thinking_levels.
-    orchestrator_thinking_level: Literal["low", "medium", "high"] | None = None
+    orchestrator_thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
     worker_model: str | None = None
     worker_provider: str | None = None
     worker_disable_thinking: bool | None = None
-    worker_thinking_level: Literal["low", "medium", "high"] | None = None
+    worker_thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
     auditor_model: str | None = None
     auditor_provider: str | None = None
     auditor_disable_thinking: bool | None = None
-    auditor_thinking_level: Literal["low", "medium", "high"] | None = None
+    auditor_thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
     # Allow the semantic auditor to use a cloud model (e.g. claude_*_anthropic
     # from the registry). Default False — quality checks stay local; the AI
     # router still hard-blocks any confidential content from cloud routes.
@@ -87,7 +87,7 @@ class BuiltinAgentConfig(BaseModel):
     disable_thinking: bool = True
     # Global reasoning-effort fallback when no per-role override/catalog
     # default applies. None → "medium" at resolution time.
-    thinking_level: Literal["low", "medium", "high"] | None = None
+    thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
     ollama_url: str = "http://localhost:11434"
     llamacpp_url: str = "http://localhost:11436"
     vllm_url: str = "http://localhost:8001/v1"
@@ -170,15 +170,15 @@ class BuiltinAgentConfigUpdate(BaseModel):
     orchestrator_model: str | None = None
     orchestrator_provider: str | None = None
     orchestrator_disable_thinking: bool | None = None
-    orchestrator_thinking_level: Literal["low", "medium", "high"] | None = None
+    orchestrator_thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
     worker_model: str | None = None
     worker_provider: str | None = None
     worker_disable_thinking: bool | None = None
-    worker_thinking_level: Literal["low", "medium", "high"] | None = None
+    worker_thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
     auditor_model: str | None = None
     auditor_provider: str | None = None
     auditor_disable_thinking: bool | None = None
-    auditor_thinking_level: Literal["low", "medium", "high"] | None = None
+    auditor_thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
     auditor_allow_cloud: bool | None = None
     sql_full_access: bool | None = None
     cloud_allowed_slots: list[str] | None = None
@@ -191,7 +191,7 @@ class BuiltinAgentConfigUpdate(BaseModel):
     cloud_pii_vault_enabled: bool | None = None
     max_daily_cloud_cost_usd: float | None = Field(default=None, ge=0.0)
     disable_thinking: bool | None = None
-    thinking_level: Literal["low", "medium", "high"] | None = None
+    thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
     ollama_url: str | None = None
     llamacpp_url: str | None = None
     vllm_url: str | None = None

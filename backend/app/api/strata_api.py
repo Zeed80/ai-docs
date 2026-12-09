@@ -385,6 +385,7 @@ async def strata_refresh_catalog(db: AsyncSession = Depends(get_db)) -> dict:
         raise HTTPException(502, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    strata_manager.invalidate_status_cache()
     return {**counts, "status": strata_catalog_store.catalog_status()}
 
 
@@ -759,6 +760,7 @@ async def strata_install_stop() -> dict:
         await maya_lifecycle.stop_installer()
     except strata_manager.StrataError as exc:
         raise HTTPException(409, str(exc)) from exc
+    strata_manager.invalidate_status_cache()
     return {"ok": True, "status": await strata_manager.status()}
 
 
@@ -857,6 +859,10 @@ class RuntimeIn(BaseModel):
     qwen4_effort: str | None = None
     qwen4_mtp_mode: str | None = None
     qwen4_loop: bool | None = None
+    ling32_mtp_mode: str | None = None
+    ling32_turbo_ssd: bool | None = None
+    ling32_vision_device: str | None = None
+    ling32_thinking: str | None = None
 
 
 @router.put("/runtime", dependencies=_admin)
@@ -880,6 +886,10 @@ async def strata_runtime(body: RuntimeIn) -> dict:
             qwen4_effort=body.qwen4_effort,
             qwen4_mtp_mode=body.qwen4_mtp_mode,
             qwen4_loop=body.qwen4_loop,
+            ling32_mtp_mode=body.ling32_mtp_mode,
+            ling32_turbo_ssd=body.ling32_turbo_ssd,
+            ling32_vision_device=body.ling32_vision_device,
+            ling32_thinking=body.ling32_thinking,
         )
         strata_manager.apply_runtime_keys()
         recreated = False
@@ -939,6 +949,7 @@ async def strata_update(body: StrataServerIn | None = None) -> dict:
         )
     except strata_manager.StrataError as exc:
         raise HTTPException(409, str(exc)) from exc
+    strata_manager.invalidate_status_cache()
     return {"ok": True, **result, "status": await strata_manager.status()}
 
 
@@ -946,6 +957,7 @@ async def strata_update(body: StrataServerIn | None = None) -> dict:
 async def strata_update_retry() -> dict:
     """Apply a finished build again after its apply step failed."""
     await strata_lifecycle.retry_apply()
+    strata_manager.invalidate_status_cache()
     return {"ok": True, "status": await strata_manager.status()}
 
 
@@ -953,6 +965,7 @@ async def strata_update_retry() -> dict:
 async def strata_update_dismiss() -> dict:
     """Stop a build / forget a failed one."""
     await strata_lifecycle.dismiss_job()
+    strata_manager.invalidate_status_cache()
     return {"ok": True, "status": await strata_manager.status()}
 
 
@@ -966,6 +979,7 @@ async def strata_server_install(body: StrataServerIn | None = None) -> dict:
         )
     except strata_manager.StrataError as exc:
         raise HTTPException(409, str(exc)) from exc
+    strata_manager.invalidate_status_cache()
     return {"ok": True, **result, "status": await strata_manager.status()}
 
 
@@ -984,6 +998,7 @@ async def strata_server_uninstall(
         result = await strata_lifecycle.uninstall(wipe_models=wipe_models)
     except strata_manager.StrataError as exc:
         raise HTTPException(409, str(exc)) from exc
+    strata_manager.invalidate_status_cache()
     logger.info("strata_uninstall", wipe_models=wipe_models, restored=restored, by=user.sub)
     return {"ok": True, "restored": restored, **result, "status": await strata_manager.status()}
 
@@ -1029,18 +1044,21 @@ async def maya_update(body: MayaInstallIn | None = None) -> dict:
         result = await maya_lifecycle.start_update(archs=body.archs if body else None)
     except strata_manager.StrataError as exc:
         raise HTTPException(409, str(exc)) from exc
+    strata_manager.invalidate_status_cache()
     return {"ok": True, **result, "status": await strata_manager.status()}
 
 
 @router.post("/maya/update/retry", dependencies=_admin)
 async def maya_update_retry() -> dict:
     await maya_lifecycle.retry_apply()
+    strata_manager.invalidate_status_cache()
     return {"ok": True, "status": await strata_manager.status()}
 
 
 @router.delete("/maya/update/job", dependencies=_admin)
 async def maya_update_dismiss() -> dict:
     await maya_lifecycle.dismiss_job()
+    strata_manager.invalidate_status_cache()
     return {"ok": True, "status": await strata_manager.status()}
 
 
@@ -1050,6 +1068,7 @@ async def maya_server_install(body: MayaInstallIn | None = None) -> dict:
         result = await maya_lifecycle.install_server(archs=body.archs if body else None)
     except strata_manager.StrataError as exc:
         raise HTTPException(409, str(exc)) from exc
+    strata_manager.invalidate_status_cache()
     return {"ok": True, **result, "status": await strata_manager.status()}
 
 
@@ -1070,5 +1089,6 @@ async def maya_server_uninstall(
         result = await maya_lifecycle.uninstall(wipe_models=wipe_models)
     except strata_manager.StrataError as exc:
         raise HTTPException(409, str(exc)) from exc
+    strata_manager.invalidate_status_cache()
     logger.info("maya_uninstall", wipe_models=wipe_models, restored=restored, by=user.sub)
     return {"ok": True, "restored": restored, **result, "status": await strata_manager.status()}

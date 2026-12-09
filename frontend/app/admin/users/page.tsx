@@ -6,6 +6,7 @@ import QRCode from "qrcode";
 import { getApiBaseUrl } from "@/lib/api-base";
 import { csrfHeaders } from "@/lib/auth";
 import { ProtectedRoute } from "@/components/auth/protected-route";
+import { useVisibleInterval } from "@/lib/use-visible-interval";
 import { tz } from "@/lib/user-time";
 
 const API = getApiBaseUrl();
@@ -236,9 +237,8 @@ function QrLoginModal({
     void refresh();
   }, [refresh]);
 
-  useEffect(() => {
-    if (secondsLeft <= 0) return;
-    const t = setInterval(() => {
+  useVisibleInterval(
+    () => {
       setSecondsLeft((s) => {
         if (s <= 1) {
           void refresh();
@@ -246,9 +246,10 @@ function QrLoginModal({
         }
         return s - 1;
       });
-    }, 1000);
-    return () => clearInterval(t);
-  }, [secondsLeft, refresh]);
+    },
+    secondsLeft > 0 ? 1000 : null,
+    { immediate: false },
+  );
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40">

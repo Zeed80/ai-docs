@@ -38,6 +38,18 @@ export function StrataSettingsTab({
   const [qwen4MtpMode, setQwen4MtpMode] = useState<"auto" | "on" | "off">(
     st.runtime.qwen4_mtp_mode ?? "auto",
   );
+  const [ling32MtpMode, setLing32MtpMode] = useState<"auto" | "on" | "off">(
+    st.runtime.ling32_mtp_mode ?? "auto",
+  );
+  const [ling32VisionDevice, setLing32VisionDevice] = useState<
+    "auto" | "gpu" | "cpu"
+  >(st.runtime.ling32_vision_device ?? "auto");
+  const [ling32TurboSsd, setLing32TurboSsd] = useState(
+    st.runtime.ling32_turbo_ssd ?? true,
+  );
+  const [ling32Thinking, setLing32Thinking] = useState<"on" | "off">(
+    st.runtime.ling32_thinking ?? "on",
+  );
   const [busy, setBusy] = useState(false);
 
   // Keep form synchronized when model or server runtime changes.
@@ -51,6 +63,10 @@ export function StrataSettingsTab({
     setAgentCacheOpt(st.runtime.agent_cache_optimize ?? true);
     setQwen4Effort(st.runtime.qwen4_effort ?? "high");
     setQwen4MtpMode(st.runtime.qwen4_mtp_mode ?? "auto");
+    setLing32MtpMode(st.runtime.ling32_mtp_mode ?? "auto");
+    setLing32VisionDevice(st.runtime.ling32_vision_device ?? "auto");
+    setLing32TurboSsd(st.runtime.ling32_turbo_ssd ?? true);
+    setLing32Thinking(st.runtime.ling32_thinking ?? "on");
   }, [
     st.desired.id,
     st.runtime.idle_unload_s,
@@ -62,6 +78,10 @@ export function StrataSettingsTab({
     st.runtime.agent_cache_optimize,
     st.runtime.qwen4_effort,
     st.runtime.qwen4_mtp_mode,
+    st.runtime.ling32_mtp_mode,
+    st.runtime.ling32_vision_device,
+    st.runtime.ling32_turbo_ssd,
+    st.runtime.ling32_thinking,
   ]);
 
   const supportsCache = st.conversation_cache_choices.length > 0;
@@ -77,7 +97,11 @@ export function StrataSettingsTab({
     promptCacheSpread !== (st.runtime.prompt_cache_spread ?? true) ||
     agentCacheOpt !== (st.runtime.agent_cache_optimize ?? true) ||
     qwen4Effort !== (st.runtime.qwen4_effort ?? "high") ||
-    qwen4MtpMode !== (st.runtime.qwen4_mtp_mode ?? "auto");
+    qwen4MtpMode !== (st.runtime.qwen4_mtp_mode ?? "auto") ||
+    ling32MtpMode !== (st.runtime.ling32_mtp_mode ?? "auto") ||
+    ling32VisionDevice !== (st.runtime.ling32_vision_device ?? "auto") ||
+    ling32TurboSsd !== (st.runtime.ling32_turbo_ssd ?? true) ||
+    ling32Thinking !== (st.runtime.ling32_thinking ?? "on");
 
   const applyAll = async () => {
     setBusy(true);
@@ -91,6 +115,10 @@ export function StrataSettingsTab({
         agent_cache_optimize: agentCacheOpt,
         qwen4_effort: qwen4Effort,
         qwen4_mtp_mode: qwen4MtpMode,
+        ling32_mtp_mode: ling32MtpMode,
+        ling32_vision_device: ling32VisionDevice,
+        ling32_turbo_ssd: ling32TurboSsd,
+        ling32_thinking: ling32Thinking,
       };
       if (supportsCache) payload.conversation_cache_mib = cacheMib;
       const r = await strataRuntime(payload);
@@ -299,6 +327,99 @@ export function StrataSettingsTab({
               </span>
             ) : null}
           </div>
+        </div>
+      </div>
+
+      {/* Ускорение Ling-3.2-Air */}
+      <div className="rounded border border-slate-800 bg-slate-900/30 p-3 space-y-2.5">
+        <div className="font-medium text-slate-200">
+          Ускорение Ling-3.2-Air (104B/124B MoE)
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-1.5 text-slate-300">
+            MTP-драфтер
+            <select
+              className={`${select} !w-auto`}
+              value={ling32MtpMode}
+              onChange={(e) =>
+                setLing32MtpMode(e.target.value as "auto" | "on" | "off")
+              }
+            >
+              <option value="auto">auto (рекомендуется)</option>
+              <option value="on">on (принудительно)</option>
+              <option value="off">off (выключен)</option>
+            </select>
+          </label>
+          <label className="flex items-center gap-1.5 text-slate-300">
+            Устройство Vision
+            <select
+              className={`${select} !w-auto`}
+              value={ling32VisionDevice}
+              onChange={(e) =>
+                setLing32VisionDevice(
+                  e.target.value as "auto" | "gpu" | "cpu",
+                )
+              }
+            >
+              <option value="auto">auto (по умолчанию)</option>
+              <option value="gpu">gpu (быстрее для изображений)</option>
+              <option value="cpu">cpu (экономия VRAM)</option>
+            </select>
+          </label>
+          <label className="flex items-center gap-1.5 text-slate-300">
+            Рассуждения
+            <select
+              className={`${select} !w-auto`}
+              value={ling32Thinking}
+              onChange={(e) =>
+                setLing32Thinking(e.target.value as "on" | "off")
+              }
+            >
+              <option value="on">on (включены)</option>
+              <option value="off">off (выключены)</option>
+            </select>
+          </label>
+        </div>
+        <label className="flex items-start gap-2 text-slate-300">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={ling32TurboSsd}
+            onChange={(e) => setLing32TurboSsd(e.target.checked)}
+          />
+          <span>
+            Ускоренный SSD-стриминг (<code>--turbo-ssd</code>)
+            <span className="block text-[11px] text-slate-500">
+              Ускоряет подкачку холодных экспертов с NVMe при нехватке ОЗУ.
+            </span>
+          </span>
+        </label>
+        {st.engine_telemetry && (
+          <div className="rounded border border-slate-800/80 bg-slate-950/50 px-2.5 py-2 text-[11px] text-slate-300 space-y-1">
+            <div className="font-medium text-emerald-300">
+              Телеметрия движка (<code>/v1/status</code>)
+            </div>
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-slate-400">
+              {Object.entries(st.engine_telemetry).map(([k, v]) => (
+                <span key={k}>
+                  <span className="text-slate-500">{k}:</span>{" "}
+                  <code className="text-slate-200">
+                    {v === null || v === undefined
+                      ? "—"
+                      : typeof v === "object"
+                        ? JSON.stringify(v)
+                        : String(v)}
+                  </code>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+        <div className="text-[11px] text-slate-500 leading-relaxed">
+          Совет: Tier C <code className="text-slate-300">ling-3.2-air-SQ-96</code>{" "}
+          (88.7 ГБ, Vision + MTP) даёт максимальное качество со стримингом с диска; для полного размещения в памяти без подкачки на 24 ГБ VRAM + 59 ГБ ОЗУ выбирайте Project Maya{" "}
+          <code className="text-slate-300">ling-3.2-air-maya-s</code> (36.9 ГБ) или{" "}
+          <code className="text-slate-300">ling-3.2-air-maya-m</code> (46.0 ГБ).
         </div>
       </div>
 

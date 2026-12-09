@@ -16,6 +16,7 @@ from app.ai.schemas import (
     ProposedToolCall,
     ProviderKind,
 )
+from app.ai.thinking_params import apply_ling32_sampling_guards
 
 _VERSIONED_TAIL = re.compile(r"/(v\d+[a-z]*|openai)$")
 
@@ -289,6 +290,12 @@ class OpenAICompatibleProvider(AIProvider):
                 }
                 for tool in request.tools
             ]
+        apply_ling32_sampling_guards(
+            payload,
+            provider=self.config.kind.value,
+            model=model,
+            explicit_temp="temperature" in ((request.metadata or {}).get("inference_params") or {}),
+        )
 
         from app.domain.work_budget_usage import (
             record_ollama_http_error,

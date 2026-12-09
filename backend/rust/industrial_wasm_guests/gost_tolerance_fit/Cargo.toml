@@ -1,0 +1,11 @@
+[package]
+name = "gost_tolerance_fit"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

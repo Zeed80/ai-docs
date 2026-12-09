@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { mutFetch } from "@/lib/auth";
+import { useVisibleInterval } from "@/lib/use-visible-interval";
 
 export const GPU_BAR_STORAGE_KEY = "gpu_status_bar_enabled";
 export const GPU_BAR_TOGGLE_EVENT = "gpu-statusbar-changed";
@@ -519,25 +520,11 @@ function FanPopover({
     }
   }, []);
 
-  useEffect(() => {
+  // While a curve is running the speed keeps changing with temperature, so
+  // the open panel refreshes instead of showing the value it opened with.
+  useVisibleInterval(() => {
     void load();
-    // While a curve is running the speed keeps changing with temperature, so
-    // the open panel refreshes instead of showing the value it opened with.
-    const id = setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-        return;
-      }
-      void load();
-    }, 2500);
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void load();
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      clearInterval(id);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [load]);
+  }, 2500);
 
   useEffect(() => {
     return () => {
@@ -1130,24 +1117,12 @@ export function GpuStatusBar({ variant }: { variant: "dark" | "light" }) {
     }
   }, []);
 
-  useEffect(() => {
-    if (!enabled) return;
-    void fetchTelemetry();
-    const interval = setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-        return;
-      }
+  useVisibleInterval(
+    () => {
       void fetchTelemetry();
-    }, POLL_INTERVAL_MS);
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void fetchTelemetry();
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      clearInterval(interval);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [enabled, fetchTelemetry]);
+    },
+    enabled ? POLL_INTERVAL_MS : null,
+  );
 
   if (!enabled || hidden || (!gpu && !cpu && ssds.length === 0)) return null;
 

@@ -1486,7 +1486,6 @@ async def _call_provider_streaming(
                 continue
         attempts = 2 if p == "ollama" else 1
         for attempt in range(1, attempts + 1):
-            ollama_path = p == "ollama"
             with capture_ollama_usage(
                 provider=p if p in RECEIPT_PROVIDERS else "ollama",
                 model=model_override or config.worker_model,
@@ -1607,7 +1606,10 @@ async def _call_provider_streaming(
                         await budget_context.charge_provider_call(
                             operation_key,
                             usage_evidence=usage.evidence
-                            if (ollama_path or p == "strata" or usage.observations > 0)
+                            if (
+                                p in ("ollama", "strata", "vllm", "llamacpp", "lmstudio")
+                                or usage.observations > 0
+                            )
                             else None,
                         )
                     return result
@@ -1618,7 +1620,10 @@ async def _call_provider_streaming(
                         await budget_context.charge_provider_call(
                             operation_key,
                             usage_evidence=usage.evidence
-                            if (ollama_path or p == "strata" or usage.observations > 0)
+                            if (
+                                p in ("ollama", "strata", "vllm", "llamacpp", "lmstudio")
+                                or usage.observations > 0
+                            )
                             else None,
                         )
                     if not isinstance(exc, Exception):

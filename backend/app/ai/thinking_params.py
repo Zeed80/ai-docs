@@ -25,7 +25,7 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
-ThinkingLevel = Literal["low", "medium", "high"]
+ThinkingLevel = Literal["low", "medium", "high", "max", "xhigh"]
 
 # Providers whose OpenAI-compatible surface accepts a `reasoning_effort`
 # string. Shared between the AIRouter path (providers/openai_compatible.py,
@@ -207,3 +207,41 @@ def thinking_request_params(
     # Provider without a documented CoT knob — avoid a 400 on a strict
     # endpoint by sending nothing (matches prior behaviour for these).
     return {}
+
+
+_LING32_FORBIDDEN_SAMPLING_KEYS = (
+    "min_p",
+    "repetition_penalty",
+    "frequency_penalty",
+    "presence_penalty",
+    "logprobs",
+    "top_logprobs",
+)
+
+
+def apply_ling32_sampling_guards(
+    payload: dict[str, Any],
+    *,
+    provider: str,
+    model: str | None,
+    explicit_temp: bool = False,
+) -> None:
+    """Apply Ling-3.2-Air sampling constraints on Strata endpoints in-place.
+
+    Strata's Ling-3.2-Air engine rejects min_p, penalty params, and logprobs,
+    and performs poorly below temperature 0.6 without top_p/top_k defaults.
+    """
+    if provider != "strata" or not model or "ling-3.2-air" not in model.lower():
+        return
+    for key in _LING32_FORBIDDEN_SAMPLING_KEYS:
+        payload.pop(key, None)
+    payload.setdefault("top_p", 0.95)
+    payload.setdefault("top_k", 20)
+    if not explicit_temp:
+        raw_temp = payload.get("temperature")
+        try:
+            temp = 0.1 if raw_temp is None else float(raw_temp)
+        except (TypeError, ValueError):
+            temp = 0.1
+        if temp <= 0.25:
+            payload["temperature"] = 0.6

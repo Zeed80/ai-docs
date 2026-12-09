@@ -739,7 +739,9 @@ async def _execute_synthesize(
     from app.ai.model_resolver import ModelConfig
 
     model = get_reasoning_model(confidential=True)
-    if model.is_local and gpu_auto_switch.needs_switch(model.provider, model.model):
+    if getattr(model, "is_local", False) and gpu_auto_switch.needs_switch(
+        model.provider, model.model
+    ):
         cfg = get_builtin_agent_config()
         worker_model = cfg.worker_model or cfg.model
         worker_provider = cfg.worker_provider or cfg.provider
@@ -1247,7 +1249,9 @@ async def verify_semantic_criteria(
         for marker in ('"tech.', '"cad.', '"ntd.', "analyze_drawing", "drawing_id", "гост", "ескд")
     )
     use_auto_switch = False
-    if model.is_local and gpu_auto_switch.needs_switch(model.provider, model.model):
+    if getattr(model, "is_local", False) and gpu_auto_switch.needs_switch(
+        model.provider, model.model
+    ):
         if is_engineering_order:
             use_auto_switch = True
         else:

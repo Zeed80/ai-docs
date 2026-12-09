@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { getApiBaseUrl } from "@/lib/api-base";
 import { csrfHeaders } from "@/lib/auth";
+import { useVisibleInterval } from "@/lib/use-visible-interval";
 
 const API = getApiBaseUrl();
 
@@ -136,11 +137,9 @@ export function BrowserAccess({ workOrderId }: { workOrderId: string }) {
     }
   }, [workOrderId]);
 
-  useEffect(() => {
+  useVisibleInterval(() => {
     void load();
-    const timer = setInterval(() => void load(), 10000);
-    return () => clearInterval(timer);
-  }, [load]);
+  }, 10_000);
 
   useEffect(() => {
     if (!open || preset !== "login") return;

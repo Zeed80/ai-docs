@@ -673,6 +673,28 @@ def merge_maya_discovery(
             title = str(fmeta.get("shown") or fmeta.get("model") or fam_id)
             if "Project Maya" not in title:
                 title = f"{title} (Project Maya)"
+            thinking_levels = (
+                ["low", "medium", "high", "max"]
+                if fam_id == "maya_ling"
+                else ["low", "medium", "high"]
+            )
+            cap = {
+                "status": "production",
+                "modalities": modalities,
+                "max_context_tokens": 131072,
+                "supports_structured_output": True,
+                "supports_tool_calling": True,
+                "thinking_supported": True,
+                "thinking_enabled": True,
+                "thinking_levels": thinking_levels,
+                "local_only": True,
+                "capabilities_unknown": False,
+                "vram_gb_estimate": 22.0,
+                "quality_score": 0.92,
+                "speed_score": 0.55,
+            }
+            if fam_id == "maya_ling":
+                cap["thinking_level_default"] = "medium"
             new_fam = StrataFamily(
                 id=fam_id,
                 title=title,
@@ -688,21 +710,7 @@ def merge_maya_discovery(
                 upstream_present=True,
                 origin="official",
                 available=True,
-                capability={
-                    "status": "production",
-                    "modalities": modalities,
-                    "max_context_tokens": 131072,
-                    "supports_structured_output": True,
-                    "supports_tool_calling": True,
-                    "thinking_supported": True,
-                    "thinking_enabled": True,
-                    "thinking_levels": ["low", "medium", "high"],
-                    "local_only": True,
-                    "capabilities_unknown": False,
-                    "vram_gb_estimate": 22.0,
-                    "quality_score": 0.92,
-                    "speed_score": 0.55,
-                },
+                capability=cap,
             )
             family_idx[fam_id] = len(families)
             families.append(new_fam)
@@ -719,8 +727,13 @@ def merge_maya_discovery(
             cap["supports_structured_output"] = True
             cap["supports_tool_calling"] = True
             cap["thinking_supported"] = True
-            cap.setdefault("thinking_enabled", True)
-            cap.setdefault("thinking_levels", ["low", "medium", "high"])
+            if fam_id == "maya_ling":
+                cap["thinking_enabled"] = True
+                cap["thinking_levels"] = ["low", "medium", "high", "max"]
+                cap.setdefault("thinking_level_default", "medium")
+            else:
+                cap.setdefault("thinking_enabled", True)
+                cap.setdefault("thinking_levels", ["low", "medium", "high"])
             cap["local_only"] = True
             cap["capabilities_unknown"] = False
             families[idx] = existing_fam.model_copy(

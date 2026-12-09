@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "gost_tolerance_fit",
+    "cutting_regimes",
+    "cnc_gcode_linter",
+    "metal_blank_mass",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

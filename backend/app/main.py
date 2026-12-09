@@ -93,6 +93,7 @@ from app.api import (
     tool_catalog,
     tooling,
     warehouse,
+    wasm_plugins_api,
     web_search,
     work_orders,
     workbench,
@@ -617,6 +618,12 @@ def create_app() -> FastAPI:
     app.include_router(tooling.router, prefix="/api/tooling", tags=["tooling"], dependencies=_auth)
     app.include_router(
         engineering.router, prefix="/api/engineering", tags=["engineering"], dependencies=_auth
+    )
+    app.include_router(
+        wasm_plugins_api.router,
+        prefix="/api/wasm-plugins",
+        tags=["wasm-plugins"],
+        dependencies=_auth,
     )
     app.include_router(
         engineering_graphs.router,

@@ -11,7 +11,7 @@ export type Modality =
 
 export type Availability = "available" | "missing" | "unknown";
 
-export type ThinkingLevel = "low" | "medium" | "high";
+export type ThinkingLevel = "low" | "medium" | "high" | "max" | "xhigh";
 
 /** Тройственный выбор рассуждения в интерфейсе; null = как у модели. */
 export type ThinkingChoice = "auto" | "on" | "off";
@@ -468,6 +468,7 @@ export interface StrataStatus {
     loaded?: boolean;
     max_context?: number;
   } | null;
+  engine_telemetry?: Record<string, unknown> | null;
   desired: {
     id: string;
     family: string;
@@ -523,6 +524,10 @@ export interface StrataStatus {
     qwen4_effort?: "off" | "low" | "high" | "xhigh";
     qwen4_mtp_mode?: "auto" | "on" | "off";
     qwen4_loop?: boolean;
+    ling32_mtp_mode?: "auto" | "on" | "off";
+    ling32_turbo_ssd?: boolean;
+    ling32_vision_device?: "auto" | "gpu" | "cpu";
+    ling32_thinking?: "on" | "off";
     loop_file_present?: boolean;
     loop_active?: boolean;
   };

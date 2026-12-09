@@ -2264,7 +2264,7 @@ class SlotDraft(BaseModel):
 
     model: str | None = None
     thinking: bool | None = None
-    thinking_level: Literal["low", "medium", "high"] | None = None
+    thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
     allow_cloud: bool | None = None
     preferred_instance: str | None = None
     # «Не использовать» — отдельное решение, а не сброс модели. Сброс вернул бы
@@ -4601,6 +4601,61 @@ async def set_data_access(
     table_sql_pipeline._FULL_SCHEMA_CACHE = None
     logger.warning("sql_full_access_changed", enabled=payload.enabled, by=user.sub, tables=granted)
     return {**_data_access_state(), "granted_tables": granted}
+
+
+class PiiVaultWrite(BaseModel):
+    enabled: bool
+
+
+def _pii_vault_state() -> dict:
+    from app.ai import pii_vault as _pii_vault_mod
+    from app.ai.agent_config import get_builtin_agent_config
+
+    cfg = get_builtin_agent_config()
+    return {
+        "cloud_pii_vault_enabled": bool(cfg.cloud_pii_vault_enabled),
+        "rust_fastcore_active": bool(_pii_vault_mod.is_rust_pii_vault_active()),
+        "protected_entities": [
+            "inn_mod11",
+            "kpp",
+            "bank_account_20d",
+            "legal_entity",
+            "email",
+            "phone",
+        ],
+    }
+
+
+@router.get("/policy/pii-vault", dependencies=_admin)
+async def get_pii_vault_policy() -> dict:
+    """Reversible PII Turn Vault policy for outbound cloud LLM calls."""
+    return _pii_vault_state()
+
+
+@router.put("/policy/pii-vault")
+async def set_pii_vault_policy(
+    payload: PiiVaultWrite,
+    db: AsyncSession = Depends(get_db),
+    user: UserInfo = Depends(require_role(UserRole.admin)),
+) -> dict:
+    """Toggle reversible PII Turn Vault on outbound cloud LLM calls."""
+    from app.ai.agent_config import BuiltinAgentConfigUpdate, update_builtin_agent_config
+    from app.audit.service import log_action
+
+    config = update_builtin_agent_config(
+        BuiltinAgentConfigUpdate(cloud_pii_vault_enabled=payload.enabled)
+    )
+    await model_runtime_store.persist_agent_config(db, config=config.model_dump(mode="json"))
+    await log_action(
+        db,
+        action="settings.cloud_pii_vault." + ("enabled" if payload.enabled else "disabled"),
+        entity_type="agent_config",
+        user_id=user.sub,
+        details={"cloud_pii_vault_enabled": payload.enabled},
+    )
+    await db.commit()
+    logger.info("cloud_pii_vault_changed", enabled=payload.enabled, by=user.sub)
+    return _pii_vault_state()
 
 
 class SlotThinkingWrite(BaseModel):

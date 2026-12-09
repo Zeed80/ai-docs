@@ -11,6 +11,7 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
+import { useVisibleInterval } from "@/lib/use-visible-interval";
 import { useToast } from "@/components/ui/primitives/Toast";
 import {
   card,
@@ -111,10 +112,9 @@ export function StrataPanel() {
     st?.maya_server?.job?.stage === "building" ||
     st?.maya_server?.job?.stage === "built";
 
-  useEffect(() => {
-    const id = setInterval(() => void load(), active ? 5000 : 20000);
-    return () => clearInterval(id);
-  }, [active, load]);
+  useVisibleInterval(() => void load(), active ? 5000 : 20000, {
+    immediate: false,
+  });
 
   const openConfirm = async (target: "strata" | "ollama") => {
     setConfirm(target);

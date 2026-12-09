@@ -1214,7 +1214,8 @@ capabilities:
             create_manual_tp | synthesize_tp_from_drawing | auto_equip_tp |
             operation_update | recalculate_tp_cost | extended_normcontrol |
             release_tp_batch | create_tooling_deficit_request |
-            generate_cnc_programs | delete_process_plan
+            generate_cnc_programs | delete_process_plan |
+            wasm_plugin_list | wasm_plugin_run
         entity_id:
           type: string
           description: "ID сущности на верхнем уровне вызова (НЕ внутри body!): plan_id для операций с техпроцессом (process_plan_get, operation_add, auto_equip_tp, export_gost_forms, export_estd_package, process_plan_validate, norm_estimate_suggest и др.) или operation_id для operation_update."
@@ -1250,6 +1251,8 @@ capabilities:
             create_tooling_deficit_request [GATE]: body {process_plan_ids: [plan_id], tooling_item_ids: [id], batch_size, title}.
             generate_cnc_programs: entity_id (plan_id), body {dialect: "auto"|"fanuc"|"siemens"|"haas"|"heidenhain"|"baltsystem", overwrite: bool} — автогенерация УП ЧПУ (G-code + таблица корректоров T01..Tn).
             delete_process_plan [GATE]: entity_id (plan_id) — каскадное удаление техпроцесса (требует подтверждения владельца).
+            wasm_plugin_list: список встроенных детерминированных Rust->WASM калькуляторов (схемы входов и SHA-256).
+            wasm_plugin_run: body {plugin: "gost_tolerance_fit"|"cutting_regimes"|"cnc_gcode_linter"|"metal_blank_mass", input: {...}} (или поля входа на верхнем уровне body). ВСЕГДА используй wasm_plugin_run для точных инженерных расчётов по ГОСТ/ЧПУ/массе вместо расчёта в уме: gost_tolerance_fit (допуски/посадки ГОСТ 25346), cutting_regimes (обороты/подача/мощность резания), cnc_gcode_linter (проверка G-code УП), metal_blank_mass (масса заготовки, стружка и КИМ).
       required: [action]
 
   - name: engineering

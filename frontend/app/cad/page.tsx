@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { HelpTooltip } from "@/components/help/help-tooltip";
+import { useVisibleInterval } from "@/lib/use-visible-interval";
 
 import {
   createBlankSheet,
@@ -100,13 +101,14 @@ export default function CadListPage() {
   }, []);
 
   useEffect(() => {
-    void load();
     void getVectorizerDevelopmentStatus()
       .then(setVectorizerStatus)
       .catch(() => setVectorizerStatus(null));
-    const timer = setInterval(load, 10000);
-    return () => clearInterval(timer);
-  }, [load]);
+  }, []);
+
+  useVisibleInterval(() => {
+    void load();
+  }, 10_000);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

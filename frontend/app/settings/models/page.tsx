@@ -10,13 +10,10 @@
  */
 
 import { Suspense, useCallback, useState } from "react";
+import dynamic from "next/dynamic";
 import { useVisibleInterval } from "@/lib/use-visible-interval";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AssignmentBoard } from "@/components/models/assignment/AssignmentBoard";
-import { LibraryPanel } from "@/components/models/catalog/LibraryPanel";
-import { ParametersPanel } from "@/components/models/catalog/ParametersPanel";
-import { GpuPanel } from "@/components/models/infra/GpuPanel";
-import { InfraPanel } from "@/components/models/infra/InfraPanel";
 import { HelpTooltip } from "@/components/help/help-tooltip";
 import { getApiBaseUrl } from "@/lib/api-base";
 import { useCurrentUser } from "@/lib/auth-context";
@@ -26,6 +23,39 @@ import {
   useIsExplicitNonAdmin,
 } from "@/components/settings/settings-ui";
 import type { AllStatus, ModelsTab as Tab } from "@/lib/models/types";
+
+const TabLoading = () => (
+  <div className="py-8 text-sm text-slate-400">Загрузка вкладки…</div>
+);
+
+const LibraryPanel = dynamic(
+  () =>
+    import("@/components/models/catalog/LibraryPanel").then((m) => ({
+      default: m.LibraryPanel,
+    })),
+  { loading: TabLoading },
+);
+const ParametersPanel = dynamic(
+  () =>
+    import("@/components/models/catalog/ParametersPanel").then((m) => ({
+      default: m.ParametersPanel,
+    })),
+  { loading: TabLoading },
+);
+const GpuPanel = dynamic(
+  () =>
+    import("@/components/models/infra/GpuPanel").then((m) => ({
+      default: m.GpuPanel,
+    })),
+  { loading: TabLoading },
+);
+const InfraPanel = dynamic(
+  () =>
+    import("@/components/models/infra/InfraPanel").then((m) => ({
+      default: m.InfraPanel,
+    })),
+  { loading: TabLoading },
+);
 
 const API = getApiBaseUrl();
 

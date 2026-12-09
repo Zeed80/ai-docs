@@ -418,6 +418,10 @@ export const strataRuntime = (body: {
   qwen4_effort?: "off" | "low" | "high" | "xhigh";
   qwen4_mtp_mode?: "auto" | "on" | "off";
   qwen4_loop?: boolean;
+  ling32_mtp_mode?: "auto" | "on" | "off";
+  ling32_turbo_ssd?: boolean;
+  ling32_vision_device?: "auto" | "gpu" | "cpu";
+  ling32_thinking?: "on" | "off";
 }) =>
   request<{
     ok: boolean;

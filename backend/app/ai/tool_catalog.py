@@ -1088,6 +1088,8 @@ _OPERATIONS = {
         "write",
         True,
     ),
+    "tech.wasm_plugin_list": ("GET", "/api/wasm-plugins", [], "read", False),
+    "tech.wasm_plugin_run": ("POST", "/api/wasm-plugins/run", [], "read", False),
     "tech.operation_template_create": (
         "POST",
         "/api/technology/operation-templates",

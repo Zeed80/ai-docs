@@ -13,7 +13,12 @@ from typing import Any
 
 from sqlalchemy import case, func, select
 
-from app.ai.work_budget_context import BudgetExecutionStopped
+from app.ai.work_budget_context import (
+    _AIROUTER_PROVEN_PROVIDERS,
+    _CLOUD_SINGLE_POST_PROVIDERS,
+    BudgetExecutionStopped,
+    _recipient_provider_allowed,
+)
 from app.db.models import WorkOrder
 from app.db.work_budget_models import WorkBudgetLedger, WorkBudgetReservation
 from app.domain.work_budget_ledger import (
@@ -65,12 +70,14 @@ class DetachedPlannerBudgetContext:
 
     async def assert_supported_provider(self, provider: str | None) -> None:
         self.raise_if_stopped()
-        # Strata goes through generate_json's reserved/charged loop like Ollama.
-        if provider not in ("ollama", "strata"):
+        if not (
+            provider in _AIROUTER_PROVEN_PROVIDERS
+            or (provider in _CLOUD_SINGLE_POST_PROVIDERS and _recipient_provider_allowed(provider))
+        ):
             raise await self._stop(
                 BudgetExecutionStopped(
                     "planning_provider_unsupported",
-                    "Budgeted capability planning supports direct Ollama only",
+                    "Budgeted capability planning supports proven local or operator-allowed providers only",
                     details={"provider": str(provider or "")},
                 )
             )

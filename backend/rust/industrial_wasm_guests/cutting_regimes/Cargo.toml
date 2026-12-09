@@ -1,0 +1,11 @@
+[package]
+name = "cutting_regimes"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

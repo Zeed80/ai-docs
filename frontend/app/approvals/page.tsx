@@ -4,6 +4,7 @@ import { getApiBaseUrl } from "@/lib/api-base";
 
 import { useCallback, useEffect, useState } from "react";
 import { mutFetch } from "@/lib/auth";
+import { useVisibleInterval } from "@/lib/use-visible-interval";
 import { tz } from "@/lib/user-time";
 
 const API = getApiBaseUrl();
@@ -132,11 +133,7 @@ export default function ApprovalsPage() {
       .catch(() => {});
   }, [selectedId]);
 
-  useEffect(() => {
-    load();
-    const t = setInterval(load, 30_000);
-    return () => clearInterval(t);
-  }, [load]);
+  useVisibleInterval(load, 30_000);
 
   function showToast(text: string, ok: boolean) {
     setToast({ text, ok });

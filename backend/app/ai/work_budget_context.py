@@ -29,7 +29,7 @@ from app.domain.work_budget_ledger import (
 from app.domain.work_budget_usage import OllamaUsageEvidence
 from app.domain.work_orders import attempt_owns_lease
 
-_AIROUTER_PROVEN_PROVIDERS = frozenset({"ollama", "strata"})
+_AIROUTER_PROVEN_PROVIDERS = frozenset({"ollama", "strata", "vllm", "llamacpp", "lmstudio"})
 _CLOUD_SINGLE_POST_PROVIDERS = frozenset(
     {
         "anthropic",
@@ -1196,11 +1196,14 @@ class DetachedVerifierBudgetContext:
 
     async def assert_supported_provider(self, provider: str | None) -> None:
         self.raise_if_stopped()
-        if provider not in _AIROUTER_PROVEN_PROVIDERS:
+        if not (
+            provider in _AIROUTER_PROVEN_PROVIDERS
+            or (provider in _CLOUD_SINGLE_POST_PROVIDERS and _recipient_provider_allowed(provider))
+        ):
             raise await self._stop(
                 BudgetExecutionStopped(
                     "verification_provider_unsupported",
-                    "Budgeted semantic verification supports direct Ollama only",
+                    "Budgeted semantic verification supports proven local or operator-allowed providers only",
                     details={"provider": str(provider or "")},
                 )
             )

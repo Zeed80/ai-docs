@@ -12,6 +12,7 @@ import { getApiBaseUrl } from "@/lib/api-base";
 import { csrfHeaders } from "@/lib/auth";
 import { useToast } from "@/components/ui/primitives/Toast";
 import { DataAccessCard } from "@/components/models/assignment/DataAccessCard";
+import { PiiVaultCard } from "@/components/models/assignment/PiiVaultCard";
 import { DiffPanel } from "@/components/models/assignment/DiffPanel";
 import { RevisionHistory } from "@/components/models/assignment/RevisionHistory";
 import {
@@ -711,6 +712,7 @@ export function AssignmentBoard() {
   return (
     <div className="space-y-6">
       <DataAccessCard />
+      <PiiVaultCard />
       <RoutingChains />
       <RevisionHistory onRolledBack={load} />
       {/* wrap + gap: на телефоне пояснение и кнопки стояли в одной несжимаемой

@@ -134,7 +134,7 @@ class AIRequest(BaseModel):
     # resolves to True *and* the model declares support
     # (``ModelCapability.thinking_levels``); ignored otherwise. None → inherit
     # the per-task/catalog default.
-    thinking_level: Literal["low", "medium", "high"] | None = None
+    thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
     # Per-call Strata Loop (2-pass recurrent depth) override. None → inherit
     # per-task/model default; True/False force loop_passes=2/1 when supported.
     loop: bool | None = None
@@ -249,10 +249,12 @@ class ModelCapability(BaseModel):
     # budget_tokens table). Empty = on/off only, no granularity — this is the
     # default for every model until manually verified (see model_registry.yaml
     # "Verified ... against ..." convention used for thinking_supported).
-    thinking_levels: list[Literal["low", "medium", "high"]] = Field(default_factory=list)
+    thinking_levels: list[Literal["low", "medium", "high", "max", "xhigh"]] = Field(
+        default_factory=list
+    )
     # Catalog default level when thinking is on and thinking_levels is
     # non-empty. None falls back to "medium" at resolution time.
-    thinking_level_default: Literal["low", "medium", "high"] | None = None
+    thinking_level_default: Literal["low", "medium", "high", "max", "xhigh"] | None = None
     # Has level support already been determined for this (local/discovered)
     # model — either positively (thinking_levels non-empty) or negatively
     # (probed and found unsupported)? Distinguishes "never checked yet" from

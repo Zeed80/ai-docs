@@ -13,6 +13,7 @@ import { getApiBaseUrl } from "@/lib/api-base";
 import { mutFetch } from "@/lib/auth";
 import { enqueueUpload } from "@/lib/offline-queue";
 import { useHasRole } from "@/lib/rbac";
+import { useVisibleInterval } from "@/lib/use-visible-interval";
 import {
   PipelineProgressCard,
   PipelineSteps,
@@ -549,24 +550,18 @@ export default function DocumentsPage() {
     loadPipelineCurrent();
   }, [loadWorkspace, loadPipelineCurrent]);
 
-  useEffect(() => {
-    const hasActivePipeline = Boolean(workspace?.items.some(isPipelineActive));
-    // Fast poll (2.5s) while extraction is running; slow poll (30s) always.
-    const interval = hasActivePipeline || uploading ? 2500 : 30_000;
-    const timer = window.setInterval(() => {
+  const hasActivePipeline = Boolean(workspace?.items.some(isPipelineActive));
+  // Fast poll (2.5s) while extraction is running; slow poll (30s) always.
+  const pollInterval = hasActivePipeline || uploading ? 2500 : 30_000;
+  useVisibleInterval(
+    () => {
       loadWorkspace();
       loadPipelineCurrent();
       if (hasActivePipeline || uploading) loadSummary(selectedId);
-    }, interval);
-    return () => window.clearInterval(timer);
-  }, [
-    loadSummary,
-    loadWorkspace,
-    loadPipelineCurrent,
-    selectedId,
-    uploading,
-    workspace,
-  ]);
+    },
+    pollInterval,
+    { immediate: false },
+  );
 
   useEffect(() => {
     loadSummary(selectedId);

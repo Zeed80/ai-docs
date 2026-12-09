@@ -512,7 +512,14 @@
         "supports_structured_output": true,
         "supports_tool_calling": true,
         "thinking_supported": true,
-        "thinking_enabled": false,
+        "thinking_enabled": true,
+        "thinking_levels": [
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "thinking_level_default": "medium",
         "local_only": true,
         "vram_gb_estimate": 22.0,
         "quality_score": 0.91,

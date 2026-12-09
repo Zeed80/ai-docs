@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { getApiBaseUrl } from "@/lib/api-base";
 import { apiFetch, mutFetch } from "@/lib/auth";
+import { useVisibleInterval } from "@/lib/use-visible-interval";
 
 import { SetupGuide } from "./setup-guide";
 import { tz } from "@/lib/user-time";
@@ -196,17 +197,10 @@ export default function CoolingSettingsPage() {
     return () => Object.values(timers).forEach(clearTimeout);
   }, []);
 
-  useEffect(() => {
+  useVisibleInterval(() => {
     void load();
     void loadEvents();
-    const id = setInterval(() => {
-      if (document.visibilityState === "visible") {
-        void load();
-        void loadEvents();
-      }
-    }, POLL_MS);
-    return () => clearInterval(id);
-  }, [load, loadEvents]);
+  }, POLL_MS);
 
   const channel = useMemo(
     () => (data?.channels ?? []).find((c) => c.id === selected) || null,
