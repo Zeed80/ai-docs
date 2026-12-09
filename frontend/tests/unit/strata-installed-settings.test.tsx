@@ -1,0 +1,282 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { StrataInstalledTab } from "@/components/models/infra/strata/StrataInstalledTab";
+import { StrataSettingsTab } from "@/components/models/infra/strata/StrataSettingsTab";
+import * as modelsApi from "@/lib/models/api";
+import type { StrataQuant, StrataStatus } from "@/lib/models/types";
+
+function makeQuant(overrides: Partial<StrataQuant>): StrataQuant {
+  return {
+    id: "qwen4-35b-a3b-IQ4_XS",
+    family: "qwen4-35b-a3b",
+    engine: "strata",
+    model: "Qwen4-35B-A3B-IQ4_XS",
+    label: "IQ4_XS",
+    download_gb: 20,
+    disk_need_gb: 22,
+    experts_gb: 12,
+    ram_gb: 24,
+    installed: true,
+    storage_disk: "primary",
+    size_on_disk_gb: 20.5,
+    supports_vision: true,
+    supports_loop: false,
+    low_ram_mode: false,
+    ram_mode: "own",
+    fits_ram: true,
+    catalog_key: "strata/qwen4-35b-a3b-IQ4_XS",
+    origin: "official",
+    upstream_present: true,
+    supported: true,
+    unsupported_reason: null,
+    downloadable: true,
+    loadable: true,
+    deletable: true,
+    download_blocker: null,
+    load_blocker: null,
+    delete_blocker: null,
+    min_version: null,
+    installed_settings: {
+      context: 32768,
+      vision: true,
+      loop: false,
+    },
+    ...overrides,
+  };
+}
+
+function makeStatus(overrides: Partial<StrataStatus> = {}): StrataStatus {
+  const ling = makeQuant({
+    id: "ling-3.2-air-SQ-96",
+    family: "ling-3.2-air",
+    model: "Ling-3.2-Air-SQ-96",
+    label: "SQ-96",
+    supports_vision: true,
+    supports_loop: false,
+    context_choices: [32768, 65536],
+    installed_settings: { context: 32768, vision: true },
+  });
+  const qwen4 = makeQuant({
+    id: "qwen4-35b-a3b-IQ4_XS",
+    family: "qwen4-35b-a3b",
+    model: "Qwen4-35B-A3B-IQ4_XS",
+    label: "IQ4_XS",
+    supports_vision: true,
+    supports_loop: true,
+    context_choices: [32768, 131072],
+    installed_settings: { context: 32768, vision: true, loop: false },
+  });
+  return {
+    owner: "strata",
+    active_engine: "strata",
+    server: {
+      current: {
+        version: "0.2.0",
+        commit: "abc",
+        image: "strata:0.2.0",
+        image_id: "sha256:1",
+      },
+      latest: {},
+      update_available: false,
+      job: null,
+    },
+    installer: null,
+    container: "running",
+    docker_error: null,
+    phase: "ready",
+    health: { model: "ling-3.2-air-SQ-96", images: true, loaded: true },
+    engine_telemetry: { experts_gpu: 400, turbo_ssd: true },
+    desired: {
+      id: "ling-3.2-air-SQ-96",
+      family: "ling-3.2-air",
+      model: "Ling-3.2-Air-SQ-96",
+      context: 32768,
+      vision: true,
+      loop: false,
+      reinstall_pending: false,
+      install_only: false,
+      low_ram: "off",
+      known: true,
+      valid: true,
+      origin: "official",
+      setup_id: null,
+      catalog_key: null,
+    },
+    down_while_owner: false,
+    installed: ["ling-3.2-air-SQ-96", "qwen4-35b-a3b-IQ4_XS"],
+    installed_context: 32768,
+    quants: [ling, qwen4],
+    families: [
+      {
+        family: "ling-3.2-air",
+        title: "Ling-3.2-Air",
+        about: "MoE",
+        catalog_key: "ling-3.2-air",
+      },
+      {
+        family: "qwen4-35b-a3b",
+        title: "Qwen4-35B-A3B",
+        about: "MoE",
+        catalog_key: "qwen4-35b-a3b",
+      },
+    ],
+    served_catalog_key: null,
+    active_variant_id: "ling-3.2-air-SQ-96",
+    catalog: {
+      schema_version: 1,
+      source: "remote",
+      source_revision: "1",
+      feed_revision: null,
+      fetched_at: "2026-12-09T00:00:00Z",
+      last_attempt_at: null,
+      last_error: null,
+      warnings: [],
+      refreshing: false,
+      stale: false,
+    },
+    ram_plan: {
+      reserve_gb: 8,
+      limit_gb: null,
+      low_ram: "off",
+      resident_budget_gib: null,
+      mode: "own",
+      fits: true,
+    },
+    reserve_choices: [0, 8, 16],
+    contexts: [32768, 65536],
+    disk_free_gb: 200,
+    storage_disks: [],
+    ram_total_gb: 64,
+    log_tail: [],
+    switch_revision: null,
+    runtime: {
+      idle_unload_s: 600,
+      free_comfyui: true,
+      min_free_vram_mib: 0,
+      parallel: 1,
+      conversation_cache_mib: 0,
+      ram_reserve_gb: 8,
+      prompt_cache_spread: true,
+      agent_cache_optimize: true,
+      qwen4_effort: "high",
+      qwen4_mtp_mode: "auto",
+      qwen4_loop: false,
+      ling32_mtp_mode: "auto",
+      ling32_turbo_ssd: true,
+      ling32_vision_device: "auto",
+      ling32_thinking: "on",
+      loop_file_present: true,
+      loop_active: false,
+    },
+    idle_choices: [0, 600],
+    parallel_choices: [1, 2],
+    conversation_cache_choices: [],
+    external_url: null,
+    ...overrides,
+  };
+}
+
+describe("StrataSettingsTab & StrataInstalledTab per-model settings", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("StrataSettingsTab renders only server-wide settings and hint, without Qwen4 or Ling-3.2-Air cards", () => {
+    const st = makeStatus();
+    render(<StrataSettingsTab st={st} onStatus={vi.fn()} />);
+
+    expect(screen.getByText("Работа модели")).toBeInTheDocument();
+    expect(screen.getByText("Оперативная память")).toBeInTheDocument();
+    expect(screen.getByText("Кэширование для агентов")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Параметры конкретных моделей (контекст, Vision, Loop, MTP-драфтер, Turbo-SSD) теперь настраиваются прямо на карточке нужной модели во вкладке «Установленные».",
+      ),
+    ).toBeInTheDocument();
+
+    expect(screen.queryByText("Настройки Qwen4-35B-A3B")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Ускорение Ling-3\.2-Air/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("StrataInstalledTab expands active Ling-3.2-Air settings without Qwen4 controls, and switches to Qwen4 settings without --turbo-ssd", async () => {
+    const st = makeStatus();
+    const onStatus = vi.fn();
+    const setParams = vi.fn();
+
+    const configSpy = vi
+      .spyOn(modelsApi, "strataConfig")
+      .mockResolvedValue({
+        ok: true,
+        restarted: false,
+        moved: [],
+        status: st,
+      });
+    const runtimeSpy = vi
+      .spyOn(modelsApi, "strataRuntime")
+      .mockResolvedValue({
+        ok: true,
+        restarted: false,
+        status: st,
+      });
+
+    render(
+      <StrataInstalledTab
+        st={st}
+        params={{ context: 32768, vision: true, loop: false }}
+        setParams={setParams}
+        onStatus={onStatus}
+        onOpenCatalog={vi.fn()}
+      />,
+    );
+
+    // Active model ling-3.2-air-SQ-96 is auto-expanded
+    expect(
+      screen.getByText("Настройки модели Ling-3.2-Air · Ling-3.2-Air-SQ-96"),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText(/MTP-драфтер/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Устройство Vision/)).toBeInTheDocument();
+    expect(screen.getByText("--turbo-ssd")).toBeInTheDocument();
+    expect(screen.getByText(/Телеметрия движка/)).toBeInTheDocument();
+    expect(
+      screen.queryByLabelText(/Рассуждения \(effort\)/),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/Loop \(2 прохода, \+ум\)/)).not.toBeInTheDocument();
+
+    // Expand qwen4-35b-a3b-IQ4_XS instead
+    fireEvent.click(
+      screen.getByRole("button", { name: "Настройки qwen4-35b-a3b-IQ4_XS" }),
+    );
+
+    expect(
+      screen.getByText("Настройки модели Qwen4-35B-A3B · Qwen4-35B-A3B-IQ4_XS"),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText(/Рассуждения \(effort\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Loop \(2 прохода, \+ум\)/)).toBeInTheDocument();
+    expect(screen.queryByText("--turbo-ssd")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Устройство Vision/)).not.toBeInTheDocument();
+
+    // Toggle Loop and change Qwen4 effort, then save
+    fireEvent.click(screen.getByLabelText(/Loop \(2 прохода, \+ум\)/));
+    fireEvent.change(screen.getByLabelText(/Рассуждения \(effort\)/), {
+      target: { value: "xhigh" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить настройки" }));
+
+    await waitFor(() => expect(configSpy).toHaveBeenCalledTimes(1));
+    expect(configSpy).toHaveBeenCalledWith({
+      model: "qwen4-35b-a3b-IQ4_XS",
+      context: 32768,
+      vision: true,
+      loop: true,
+    });
+    expect(runtimeSpy).toHaveBeenCalledTimes(1);
+    expect(runtimeSpy).toHaveBeenCalledWith({ qwen4_effort: "xhigh" });
+    expect(onStatus).toHaveBeenCalledWith(st);
+  });
+});

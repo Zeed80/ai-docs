@@ -2016,6 +2016,7 @@ def _collect_disk_and_quants_sync(
                 "fits_ram": plan["fits"] if plan else None,
                 "catalog_key": family["catalog_key"],
                 "min_version": meta.get("min_version") or family.get("min_version"),
+                "context_choices": list(context_choices(vid)),
                 "installed_settings": installed_settings(vid) if is_installed else None,
                 "origin": meta.get("origin", "official"),
                 "upstream_present": meta.get("upstream_present", True),

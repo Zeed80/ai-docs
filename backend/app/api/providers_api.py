@@ -1431,6 +1431,138 @@ async def _node_loaded_models(resolved) -> list[tuple[str, float | None]]:
     return [(n, v) for n, v in out if n]
 
 
+def _installed_strata_catalog_info() -> tuple[set[str], dict[str, str], set[str]]:
+    """Return installed Strata catalog keys, variant aliases, and all known variant aliases."""
+    installed_catalog_keys: set[str] = set()
+    variant_alias_to_catalog_key: dict[str, str] = {}
+    all_known_variant_aliases: set[str] = set()
+    try:
+        from app.ai.providers import strata_manager
+
+        quants = strata_manager.QUANTS
+        families = strata_manager.FAMILIES
+        installed_cfg_cache: dict[str, dict] = {}
+
+        def _cfg_model_name(vid: str) -> str:
+            if vid not in installed_cfg_cache:
+                try:
+                    cfg = strata_manager._installed_config(vid)
+                    installed_cfg_cache[vid] = cfg if isinstance(cfg, dict) else {}
+                except Exception:  # noqa: BLE001
+                    installed_cfg_cache[vid] = {}
+            return str(installed_cfg_cache[vid].get("model_name") or "").strip().lower()
+
+        for vid in strata_manager.installed_quants():
+            meta = quants.get(vid) or {}
+            fam_id = meta.get("family")
+            cat_key = (families.get(fam_id) or {}).get("catalog_key") if fam_id else None
+            if not cat_key:
+                continue
+            installed_catalog_keys.add(cat_key)
+            variant_alias_to_catalog_key[vid.lower()] = cat_key
+            setup_id = str(meta.get("setup_id") or "").strip().lower()
+            if setup_id:
+                variant_alias_to_catalog_key[setup_id] = cat_key
+            model_name = _cfg_model_name(vid)
+            if model_name:
+                variant_alias_to_catalog_key[model_name] = cat_key
+
+        for vid, meta in quants.items():
+            all_known_variant_aliases.add(vid.lower())
+            setup_id = str((meta or {}).get("setup_id") or "").strip().lower()
+            if setup_id:
+                all_known_variant_aliases.add(setup_id)
+            model_name = _cfg_model_name(vid)
+            if model_name:
+                all_known_variant_aliases.add(model_name)
+    except Exception:  # noqa: BLE001
+        return set(), {}, set()
+    return installed_catalog_keys, variant_alias_to_catalog_key, all_known_variant_aliases
+
+
+async def _downloaded_local_keys_and_configured_cloud(
+    registry,
+    seen_keys: set[str],
+    installed_strata_keys: set[str],
+) -> tuple[set[str], set[ProviderKind]]:
+    """Determine which local catalog keys are downloaded/served and which cloud kinds are configured."""
+    ggufs: list[Any] = []
+    try:
+        from app.ai.providers import llamacpp_manager
+
+        ggufs = list(await llamacpp_manager.list_gguf_models() or [])
+    except Exception:  # noqa: BLE001
+        ggufs = []
+
+    vllm_local: list[dict[str, Any]] = []
+    try:
+        from app.ai.providers import vllm_manager
+
+        vllm_local = list(vllm_manager.list_local_models() or [])
+    except Exception:  # noqa: BLE001
+        vllm_local = []
+    vllm_names = {
+        str(item.get("name") or "")
+        for item in vllm_local
+        if isinstance(item, dict) and item.get("name")
+    }
+
+    downloaded_local_keys: set[str] = set()
+    for key, cap in registry.models.items():
+        if cap.provider not in _LOCAL_KINDS and not cap.local_only:
+            continue
+        if cap.provider == ProviderKind.OLLAMA:
+            if key in seen_keys:
+                downloaded_local_keys.add(key)
+        elif cap.provider == ProviderKind.STRATA:
+            if key in seen_keys or key in installed_strata_keys:
+                downloaded_local_keys.add(key)
+        elif cap.provider == ProviderKind.LLAMACPP:
+            if key in seen_keys or len(ggufs) > 0:
+                downloaded_local_keys.add(key)
+        elif cap.provider == ProviderKind.VLLM:
+            if key in seen_keys or (
+                len(vllm_local) > 0
+                and (cap.provider_model == "local" or cap.provider_model in vllm_names)
+            ):
+                downloaded_local_keys.add(key)
+        else:
+            if key in seen_keys:
+                downloaded_local_keys.add(key)
+
+    configured_cloud_kinds: set[ProviderKind] = set()
+    for kind in ProviderKind:
+        if kind in _LOCAL_KINDS:
+            continue
+        try:
+            for inst in provider_registry.list_instances(kind):
+                extra = getattr(inst, "extra", None) or {}
+                if bool(getattr(inst, "api_key", None)) or bool(extra.get("oauth")):
+                    configured_cloud_kinds.add(kind)
+                    break
+        except Exception:  # noqa: BLE001
+            continue
+
+    return downloaded_local_keys, configured_cloud_kinds
+
+
+def _currently_assigned_model_keys(registry=None) -> set[str]:
+    """Return model keys currently assigned to any slot so active choices are never orphaned."""
+    assigned: set[str] = set()
+    try:
+        reg = registry if registry is not None else _registry()
+        for slot, *_ in _SLOTS:
+            try:
+                key = _slot_current_model(slot, reg)
+                if key:
+                    assigned.add(key)
+            except Exception:  # noqa: BLE001
+                continue
+    except Exception:  # noqa: BLE001
+        pass
+    return assigned
+
+
 @router.get("/live-models", response_model=list[LiveModelOut], dependencies=_admin)
 async def live_models(db: AsyncSession = Depends(get_db)) -> list[LiveModelOut]:
     """All selectable models: every model actually loaded on every configured
@@ -1439,6 +1571,9 @@ async def live_models(db: AsyncSession = Depends(get_db)) -> list[LiveModelOut]:
     from app.ai.schemas import Modality, ModelCapability, ModelStatus
 
     registry = _registry()
+    installed_strata_keys, variant_alias_to_catalog_key, all_known_variant_aliases = (
+        _installed_strata_catalog_info()
+    )
     # catalog: provider_model (per provider) → (key, cap)
     by_pm: dict[tuple[str, str], tuple[str, object]] = {}
     for key, cap in registry.models.items():
@@ -1455,6 +1590,9 @@ async def live_models(db: AsyncSession = Depends(get_db)) -> list[LiveModelOut]:
         )
         if existing_is_weaker:
             by_pm[pm_key] = (key, cap)
+    for alias, cat_key in variant_alias_to_catalog_key.items():
+        if cat_key in registry.models:
+            by_pm[(ProviderKind.STRATA.value, alias)] = (cat_key, registry.models[cat_key])
 
     out: dict[str, LiveModelOut] = {}
     seen_keys: set[str] = set()
@@ -1491,7 +1629,12 @@ async def live_models(db: AsyncSession = Depends(get_db)) -> list[LiveModelOut]:
             loaded = []
         for pm, vram in loaded:
             bare = pm.split(":")[0]
-            hit = by_pm.get((kind.value, pm)) or by_pm.get((kind.value, bare))
+            hit = (
+                by_pm.get((kind.value, pm))
+                or by_pm.get((kind.value, bare))
+                or by_pm.get((kind.value, pm.lower()))
+                or by_pm.get((kind.value, bare.lower()))
+            )
             existing = hit[1] if hit else registry.models.get(_synth_key(kind.value, pm))
             # Ollama reports real capabilities (GGUF metadata) — ground truth
             # over the name-hint guess in `_infer_modalities`/`_infer_thinking`.
@@ -1671,18 +1814,33 @@ async def live_models(db: AsyncSession = Depends(get_db)) -> list[LiveModelOut]:
                 )
 
     # 2) Non-loaded catalog models that are still selectable:
-    #    • cloud models (local_only False) — usable once an API key is set; and
-    #    • enabled NON-ollama local single-server providers (vLLM / llama.cpp),
-    #      whose profile-gated server may simply be stopped right now — surfacing
-    #      them makes the provider assignable, and the assignment autostart then
-    #      brings the server up (the concrete downloaded model per such server is
-    #      chosen in the Library tab, since each serves one model at a time).
-    #    A non-loaded OLLAMA model, by contrast, just isn't pulled → keep hidden.
+    #    • configured cloud models (API key or OAuth present);
+    #    • downloaded local models (installed Strata families, GGUFs for llama.cpp,
+    #      local vLLM models on disk); and
+    #    • any model currently assigned to a slot (never orphan active assignments).
+    (
+        downloaded_local_keys,
+        configured_cloud_kinds,
+    ) = await _downloaded_local_keys_and_configured_cloud(
+        registry, seen_keys, installed_strata_keys
+    )
+    assigned_keys = _currently_assigned_model_keys(registry)
+
     for key, cap in registry.models.items():
         if key in seen_keys or cap.status == ModelStatus.DISABLED:
             continue
-        if cap.local_only and cap.provider == ProviderKind.OLLAMA:
+        if (
+            cap.provider == ProviderKind.STRATA
+            and cap.capability_source == "discovered"
+            and cap.provider_model.lower() in all_known_variant_aliases
+        ):
             continue
+        if cap.provider in _LOCAL_KINDS or cap.local_only:
+            if key not in downloaded_local_keys and key not in assigned_keys:
+                continue
+        else:
+            if cap.provider not in configured_cloud_kinds and key not in assigned_keys:
+                continue
         out[key] = LiveModelOut(
             key=key,
             provider=cap.provider.value,
@@ -3954,11 +4112,48 @@ async def slot_candidates(slot: str) -> list[ModelCandidateOut]:
         logger.warning("slot_candidates_availability_failed", error=str(exc))
         avail = {}
 
+    installed_strata_keys, variant_alias_to_catalog_key, all_known_variant_aliases = (
+        _installed_strata_catalog_info()
+    )
+    seen_keys = {
+        key
+        for key, cap in registry.models.items()
+        if cap.provider in _LOCAL_KINDS and _loaded_node_for(cap, loaded) is not None
+    }
+    for (prov, pm), _node in loaded.items():
+        if prov == ProviderKind.STRATA.value:
+            cat_key = variant_alias_to_catalog_key.get(pm.lower())
+            if cat_key and cat_key in registry.models:
+                seen_keys.add(cat_key)
+
+    (
+        downloaded_local_keys,
+        configured_cloud_kinds,
+    ) = await _downloaded_local_keys_and_configured_cloud(
+        registry, seen_keys, installed_strata_keys
+    )
+    try:
+        current_slot_model = _slot_current_model(slot, registry)
+    except Exception:  # noqa: BLE001
+        current_slot_model = None
+
     autoswitch_idx = _installed_autoswitch_models()
     out: list[ModelCandidateOut] = []
     for key, cap in registry.models.items():
         if cap.status == ModelStatus.DISABLED:
             continue
+        if (
+            cap.provider == ProviderKind.STRATA
+            and cap.capability_source == "discovered"
+            and cap.provider_model.lower() in all_known_variant_aliases
+        ):
+            continue
+        if cap.provider in _LOCAL_KINDS or cap.local_only:
+            if key not in downloaded_local_keys and key != current_slot_model:
+                continue
+        else:
+            if cap.provider not in configured_cloud_kinds and key != current_slot_model:
+                continue
         node = _loaded_node_for(cap, loaded) or _loaded_node_for(cap, autoswitch_idx)
         verdict, reasons = _model_eligibility(
             slot, cap, is_loaded=node is not None, slot_local_only=slot_local_only

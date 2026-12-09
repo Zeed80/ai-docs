@@ -59,6 +59,8 @@ export const THINKING_LEVEL_LABEL: Record<ThinkingLevel | string, string> = {
   low: "низкое",
   medium: "среднее",
   high: "высокое",
+  max: "максимум",
+  xhigh: "сверхвысокое",
 };
 
 export const AVAILABILITY_LABEL: Record<string, string> = {

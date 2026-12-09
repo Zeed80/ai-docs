@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useToast } from "@/components/ui/primitives/Toast";
 import { select } from "@/components/ui/primitives/tokens";
 import {
@@ -8,6 +8,7 @@ import {
   strataConfig,
   strataLoad,
   strataMoveQuantDisk,
+  strataRuntime,
 } from "@/lib/models/api";
 import type { StorageDiskId, StrataQuant, StrataStatus } from "@/lib/models/types";
 import {
@@ -25,20 +26,22 @@ import {
 
 export function StrataInstalledTab({
   st,
-  params,
   setParams,
   onStatus,
   onOpenCatalog,
 }: {
   st: StrataStatus;
-  params: { context: number; vision: boolean; loop: boolean } | null;
-  setParams: (p: { context: number; vision: boolean; loop: boolean }) => void;
+  params?: { context: number; vision: boolean; loop: boolean } | null;
+  setParams?: (p: { context: number; vision: boolean; loop: boolean }) => void;
   onStatus: (s: StrataStatus) => void;
   onOpenCatalog: () => void;
 }) {
   const toast = useToast();
   const [busy, setBusy] = useState(false);
   const [movingId, setMovingId] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(
+    st.desired.id || null,
+  );
   const extraDisk = st.storage_disks?.find((d) => d.id === "extra");
   const extraAvailable = extraDisk?.available ?? false;
 
@@ -46,20 +49,7 @@ export function StrataInstalledTab({
   const partials = st.quants.filter(
     (q) => !q.installed && q.partial_on_disk_gb != null && q.partial_on_disk_gb > 0,
   );
-  const current = st.quants.find((q) => q.id === st.desired.id);
-  const recorded = current?.installed_settings;
-  const currentSupportsVision = current?.supports_vision !== false;
-  const currentSupportsLoop = Boolean(
-    current?.supports_loop || current?.family === "qwen4-35b-a3b",
-  );
-  const recordedLoop = Boolean(recorded?.loop ?? st.desired.loop ?? false);
-  const paramsChanged =
-    !!params &&
-    (params.context !== (recorded?.context ?? st.desired.context) ||
-      params.vision !== (recorded?.vision ?? st.desired.vision) ||
-      (currentSupportsLoop && params.loop !== recordedLoop));
   const running = st.container === "running";
-  const notCreated = st.phase === "not_created";
 
   const loadModel = async (q: StrataQuant) => {
     setBusy(true);
@@ -77,35 +67,6 @@ export function StrataInstalledTab({
       );
     } catch (e) {
       toast.error("Модель не загружена", errText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const applyParams = async () => {
-    if (!params) return;
-    setBusy(true);
-    try {
-      const r = await strataConfig({
-        model: st.desired.id,
-        context: params.context,
-        vision: params.vision,
-        loop: currentSupportsLoop ? params.loop : false,
-      });
-      onStatus(r.status);
-      setParams({
-        context: r.status.desired.context,
-        vision: r.status.desired.vision,
-        loop: Boolean(r.status.desired.loop ?? false),
-      });
-      toast.ok(
-        "Параметры модели сохранены",
-        r.restarted
-          ? "Сервер перенастраивается и перезапускается"
-          : "Применятся при следующем включении",
-      );
-    } catch (e) {
-      toast.error("Не удалось сохранить параметры", errText(e));
     } finally {
       setBusy(false);
     }
@@ -162,6 +123,7 @@ export function StrataInstalledTab({
         <div className="space-y-2">
           {installed.map((q) => {
             const selected = q.id === st.desired.id;
+            const expanded = expandedId === q.id;
             const tooOld =
               q.engine !== "maya" &&
               olderThan(st.server?.current?.version, q.min_version);
@@ -177,106 +139,132 @@ export function StrataInstalledTab({
             return (
               <div
                 key={q.id}
-                className={`flex flex-wrap items-center gap-2 rounded border px-3 py-2 text-xs ${
+                className={`rounded border px-3 py-2 text-xs space-y-2.5 ${
                   selected
                     ? "border-blue-600 bg-blue-950/30"
                     : "border-slate-700/80 bg-slate-900/30"
                 }`}
               >
-                <div className="flex-1 min-w-0">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <EngineBadge engine={q.engine} />
-                    <DiskBadge disk={q.storage_disk} />
-                    <span className="text-slate-100 font-medium">
-                      {familyTitle(st, q.family)} · {q.model}
-                    </span>
-                    <span
-                      className={
-                        selected ? "text-blue-300" : "text-emerald-300"
-                      }
-                    >
-                      {stateLabel}
-                    </span>
-                    {q.origin === "retired" && (
-                      <span className="text-amber-300">архивная</span>
-                    )}
-                    {q.origin === "orphan" && (
-                      <span className="text-amber-300">неизвестная</span>
-                    )}
-                  </div>
-                  <div className="text-slate-400 mt-0.5">
-                    {q.size_on_disk_gb != null
-                      ? `${q.size_on_disk_gb} ГБ на диске`
-                      : "размер неизвестен"}
-                    {q.ram_gb != null && ` · ОЗУ ~${q.ram_gb} ГБ`}
-                    {q.installed_settings?.context &&
-                      ` · ${ctxLabel(q.installed_settings.context)}`}
-                    {q.installed_settings?.vision != null &&
-                      (q.installed_settings.vision ? " · картинки" : " · текст")}
-                    {q.installed_settings?.loop && " · Loop"}
-                    {q.ram_mode && RAM_MODE[q.ram_mode]
-                      ? ` · ${RAM_MODE[q.ram_mode]}`
-                      : ""}
-                  </div>
-                  {tooOld && (
-                    <div className="text-amber-300 mt-0.5">
-                      Нужна Strata {q.min_version}+ — обновите на вкладке «Движки»
-                    </div>
-                  )}
-                </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  {!selected && q.loadable && (
+                  <div className="flex-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <EngineBadge engine={q.engine} />
+                      <DiskBadge disk={q.storage_disk} />
+                      <span className="text-slate-100 font-medium">
+                        {familyTitle(st, q.family)} · {q.model}
+                      </span>
+                      <span
+                        className={
+                          selected ? "text-blue-300" : "text-emerald-300"
+                        }
+                      >
+                        {stateLabel}
+                      </span>
+                      {q.origin === "retired" && (
+                        <span className="text-amber-300">архивная</span>
+                      )}
+                      {q.origin === "orphan" && (
+                        <span className="text-amber-300">неизвестная</span>
+                      )}
+                    </div>
+                    <div className="text-slate-400 mt-0.5">
+                      {q.size_on_disk_gb != null
+                        ? `${q.size_on_disk_gb} ГБ на диске`
+                        : "размер неизвестен"}
+                      {q.ram_gb != null && ` · ОЗУ ~${q.ram_gb} ГБ`}
+                      {q.installed_settings?.context &&
+                        ` · ${ctxLabel(q.installed_settings.context)}`}
+                      {q.installed_settings?.vision != null &&
+                        (q.installed_settings.vision ? " · картинки" : " · текст")}
+                      {q.installed_settings?.loop && " · Loop"}
+                      {q.ram_mode && RAM_MODE[q.ram_mode]
+                        ? ` · ${RAM_MODE[q.ram_mode]}`
+                        : ""}
+                    </div>
+                    {tooOld && (
+                      <div className="text-amber-300 mt-0.5">
+                        Нужна Strata {q.min_version}+ — обновите на вкладке «Движки»
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       className={btnSecondary}
-                      disabled={busy || tooOld}
-                      title={q.load_blocker ?? undefined}
-                      aria-label={`Загрузить ${q.id}`}
-                      onClick={() => void loadModel(q)}
-                    >
-                      Загрузить
-                    </button>
-                  )}
-                  {q.supported && (
-                    <button
-                      type="button"
-                      className={btnSecondary}
-                      disabled={
-                        busy ||
-                        (selected && running) ||
-                        (q.storage_disk !== "extra" && !extraAvailable)
-                      }
-                      title={
-                        selected && running
-                          ? "Остановите сервер или выберите другую модель перед переносом"
-                          : q.storage_disk !== "extra" && !extraAvailable
-                            ? (extraDisk?.reason ?? "Дополнительный диск не смонтирован")
-                            : q.storage_disk === "extra"
-                              ? "Перенести модель на основной NVMe"
-                              : "Перенести модель на дополнительный NVMe"
-                      }
+                      aria-expanded={expanded}
+                      aria-label={`Настройки ${q.id}`}
                       onClick={() =>
-                        void moveDisk(
-                          q,
-                          q.storage_disk === "extra" ? "primary" : "extra",
-                        )
+                        setExpandedId((prev) => (prev === q.id ? null : q.id))
                       }
                     >
-                      {movingId === q.id
-                        ? "Перенос…"
-                        : q.storage_disk === "extra"
-                          ? "На основной"
-                          : "На доп. диск"}
+                      Настройки
                     </button>
-                  )}
-                  {!selected && q.deletable && (
-                    <QuantDelete
-                      model={q.id}
-                      sizeGb={q.size_on_disk_gb}
-                      onDeleted={onStatus}
-                    />
-                  )}
+                    {!selected && q.loadable && (
+                      <button
+                        type="button"
+                        className={btnSecondary}
+                        disabled={busy || tooOld}
+                        title={q.load_blocker ?? undefined}
+                        aria-label={`Загрузить ${q.id}`}
+                        onClick={() => void loadModel(q)}
+                      >
+                        Загрузить
+                      </button>
+                    )}
+                    {q.supported && (
+                      <button
+                        type="button"
+                        className={btnSecondary}
+                        disabled={
+                          busy ||
+                          (selected && running) ||
+                          (q.storage_disk !== "extra" && !extraAvailable)
+                        }
+                        title={
+                          selected && running
+                            ? "Остановите сервер или выберите другую модель перед переносом"
+                            : q.storage_disk !== "extra" && !extraAvailable
+                              ? (extraDisk?.reason ?? "Дополнительный диск не смонтирован")
+                              : q.storage_disk === "extra"
+                                ? "Перенести модель на основной NVMe"
+                                : "Перенести модель на дополнительный NVMe"
+                        }
+                        onClick={() =>
+                          void moveDisk(
+                            q,
+                            q.storage_disk === "extra" ? "primary" : "extra",
+                          )
+                        }
+                      >
+                        {movingId === q.id
+                          ? "Перенос…"
+                          : q.storage_disk === "extra"
+                            ? "На основной"
+                            : "На доп. диск"}
+                      </button>
+                    )}
+                    {!selected && q.deletable && (
+                      <QuantDelete
+                        model={q.id}
+                        sizeGb={q.size_on_disk_gb}
+                        onDeleted={onStatus}
+                      />
+                    )}
+                  </div>
                 </div>
+
+                {expanded && (
+                  <InstalledModelSettingsPanel
+                    key={q.id}
+                    q={q}
+                    st={st}
+                    selected={selected}
+                    busy={busy}
+                    setBusy={setBusy}
+                    setParams={setParams}
+                    onStatus={onStatus}
+                  />
+                )}
               </div>
             );
           })}
@@ -310,69 +298,379 @@ export function StrataInstalledTab({
           ))}
         </div>
       )}
+    </div>
+  );
+}
 
-      {/* Компактная строка параметров выбранной модели */}
-      {params && !notCreated && (
-        <div className="flex flex-wrap items-center gap-3 border-t border-slate-800 pt-3 text-xs">
-          <span className="font-medium text-slate-300">
-            Параметры {st.desired.id}:
-          </span>
+function InstalledModelSettingsPanel({
+  q,
+  st,
+  selected,
+  busy,
+  setBusy,
+  setParams,
+  onStatus,
+}: {
+  q: StrataQuant;
+  st: StrataStatus;
+  selected: boolean;
+  busy: boolean;
+  setBusy: (b: boolean) => void;
+  setParams?: (p: { context: number; vision: boolean; loop: boolean }) => void;
+  onStatus: (s: StrataStatus) => void;
+}) {
+  const toast = useToast();
+  const supportsVision = q.supports_vision !== false;
+  const isQwen4 = q.family === "qwen4-35b-a3b";
+  const isLing32 = q.family === "ling-3.2-air";
+  const supportsLoop = Boolean(q.supports_loop || isQwen4);
+  const contextChoices =
+    q.context_choices && q.context_choices.length > 0
+      ? q.context_choices
+      : st.contexts;
+
+  const baseContext =
+    q.installed_settings?.context ??
+    (selected
+      ? st.desired.context
+      : (q.context_choices?.[0] ?? st.contexts[0] ?? 32768));
+  const baseVision =
+    q.installed_settings?.vision ??
+    (selected ? st.desired.vision : supportsVision);
+  const baseLoop = Boolean(
+    q.installed_settings?.loop ??
+      (selected ? st.desired.loop : false) ??
+      st.runtime.qwen4_loop ??
+      false,
+  );
+  const baseQwen4Effort = st.runtime.qwen4_effort ?? "high";
+  const baseQwen4MtpMode = st.runtime.qwen4_mtp_mode ?? "auto";
+  const baseLing32MtpMode = st.runtime.ling32_mtp_mode ?? "auto";
+  const baseLing32VisionDevice = st.runtime.ling32_vision_device ?? "auto";
+  const baseLing32Thinking = st.runtime.ling32_thinking ?? "on";
+  const baseLing32TurboSsd = st.runtime.ling32_turbo_ssd ?? true;
+
+  const [context, setContext] = useState<number>(baseContext);
+  const [vision, setVision] = useState<boolean>(baseVision);
+  const [loop, setLoop] = useState<boolean>(baseLoop);
+  const [qwen4Effort, setQwen4Effort] = useState<
+    "off" | "low" | "high" | "xhigh"
+  >(baseQwen4Effort);
+  const [qwen4MtpMode, setQwen4MtpMode] = useState<"auto" | "on" | "off">(
+    baseQwen4MtpMode,
+  );
+  const [ling32MtpMode, setLing32MtpMode] = useState<"auto" | "on" | "off">(
+    baseLing32MtpMode,
+  );
+  const [ling32VisionDevice, setLing32VisionDevice] = useState<
+    "auto" | "gpu" | "cpu"
+  >(baseLing32VisionDevice);
+  const [ling32Thinking, setLing32Thinking] = useState<"on" | "off">(
+    baseLing32Thinking,
+  );
+  const [ling32TurboSsd, setLing32TurboSsd] =
+    useState<boolean>(baseLing32TurboSsd);
+
+  useEffect(() => {
+    setContext(baseContext);
+    setVision(baseVision);
+    setLoop(baseLoop);
+    setQwen4Effort(baseQwen4Effort);
+    setQwen4MtpMode(baseQwen4MtpMode);
+    setLing32MtpMode(baseLing32MtpMode);
+    setLing32VisionDevice(baseLing32VisionDevice);
+    setLing32Thinking(baseLing32Thinking);
+    setLing32TurboSsd(baseLing32TurboSsd);
+  }, [
+    q.id,
+    baseContext,
+    baseVision,
+    baseLoop,
+    baseQwen4Effort,
+    baseQwen4MtpMode,
+    baseLing32MtpMode,
+    baseLing32VisionDevice,
+    baseLing32Thinking,
+    baseLing32TurboSsd,
+  ]);
+
+  const effectiveVision = supportsVision ? vision : false;
+  const effectiveBaseVision = supportsVision ? baseVision : false;
+  const configChanged =
+    context !== baseContext ||
+    effectiveVision !== effectiveBaseVision ||
+    (supportsLoop && loop !== baseLoop);
+
+  const runtimePatch: Parameters<typeof strataRuntime>[0] = {};
+  if (isQwen4) {
+    if (qwen4Effort !== baseQwen4Effort) {
+      runtimePatch.qwen4_effort = qwen4Effort;
+    }
+    if (qwen4MtpMode !== baseQwen4MtpMode) {
+      runtimePatch.qwen4_mtp_mode = qwen4MtpMode;
+    }
+  }
+  if (isLing32) {
+    if (ling32MtpMode !== baseLing32MtpMode) {
+      runtimePatch.ling32_mtp_mode = ling32MtpMode;
+    }
+    if (ling32VisionDevice !== baseLing32VisionDevice) {
+      runtimePatch.ling32_vision_device = ling32VisionDevice;
+    }
+    if (ling32Thinking !== baseLing32Thinking) {
+      runtimePatch.ling32_thinking = ling32Thinking;
+    }
+    if (ling32TurboSsd !== baseLing32TurboSsd) {
+      runtimePatch.ling32_turbo_ssd = ling32TurboSsd;
+    }
+  }
+  const runtimeChanged = Object.keys(runtimePatch).length > 0;
+  const anyChanged = configChanged || runtimeChanged;
+
+  const options = contextChoices.includes(context)
+    ? contextChoices
+    : [context, ...contextChoices];
+
+  const saveSettings = async () => {
+    setBusy(true);
+    try {
+      let latestStatus = st;
+      let restarted = false;
+      if (configChanged) {
+        const r = await strataConfig({
+          model: q.id,
+          context,
+          vision: effectiveVision,
+          loop: supportsLoop ? loop : false,
+        });
+        latestStatus = r.status;
+        restarted = restarted || r.restarted;
+      }
+      if (runtimeChanged) {
+        const r = await strataRuntime(runtimePatch);
+        latestStatus = r.status;
+        restarted = restarted || r.restarted;
+      }
+      onStatus(latestStatus);
+      if (q.id === latestStatus.desired.id && setParams) {
+        setParams({
+          context: latestStatus.desired.context,
+          vision: latestStatus.desired.vision,
+          loop: Boolean(latestStatus.desired.loop ?? false),
+        });
+      }
+      toast.ok(
+        "Настройки модели сохранены",
+        restarted
+          ? "Сервер перенастраивается и перезапускается"
+          : "Применятся при следующем включении",
+      );
+    } catch (e) {
+      toast.error("Не удалось сохранить настройки", errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="border-t border-slate-800/80 pt-2.5 space-y-2.5">
+      <div className="font-medium text-slate-200">
+        Настройки модели {familyTitle(st, q.family)} · {q.model}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-3">
+        <label className="flex items-center gap-1.5 text-slate-300">
+          Контекст
+          <select
+            className={`${select} !w-auto`}
+            value={context}
+            onChange={(e) => setContext(Number(e.target.value))}
+          >
+            {options.map((c) => (
+              <option key={c} value={c}>
+                {ctxLabel(c)}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="flex items-center gap-1.5 text-slate-300">
+          <input
+            type="checkbox"
+            checked={effectiveVision}
+            disabled={!supportsVision}
+            onChange={(e) => setVision(e.target.checked)}
+          />
+          {supportsVision ? "Картинки (~1,2 ГБ VRAM)" : "Только текст"}
+        </label>
+
+        {supportsLoop && (
+          <label
+            className="flex items-center gap-1.5 text-indigo-300"
+            title={
+              st.runtime.loop_file_present
+                ? "Технология Strata Loop (2 прохода глубины для всей модели; адаптер ~147 МБ скачан)"
+                : "Технология Strata Loop (2 прохода глубины для всей модели; адаптер ~147 МБ скачается автоматически)"
+            }
+          >
+            <input
+              type="checkbox"
+              checked={loop}
+              onChange={(e) => setLoop(e.target.checked)}
+            />
+            Loop (2 прохода, +ум)
+            {st.runtime.loop_active ? (
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300">
+                активен
+              </span>
+            ) : st.runtime.loop_file_present ? (
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-950 text-blue-300">
+                адаптер скачан (~147 МБ)
+              </span>
+            ) : null}
+          </label>
+        )}
+      </div>
+
+      {isQwen4 && (
+        <div className="flex flex-wrap items-center gap-3">
           <label className="flex items-center gap-1.5 text-slate-300">
-            Контекст
+            Рассуждения (effort)
             <select
               className={`${select} !w-auto`}
-              value={params.context}
+              value={qwen4Effort}
               onChange={(e) =>
-                setParams({ ...params, context: Number(e.target.value) })
+                setQwen4Effort(
+                  e.target.value as "off" | "low" | "high" | "xhigh",
+                )
               }
             >
-              {st.contexts.map((c) => (
-                <option key={c} value={c}>
-                  {ctxLabel(c)}
-                </option>
-              ))}
+              <option value="high">high (по умолчанию)</option>
+              <option value="xhigh">xhigh (максимум)</option>
+              <option value="low">low (быстрее)</option>
+              <option value="off">off (без рассуждений)</option>
             </select>
           </label>
           <label className="flex items-center gap-1.5 text-slate-300">
-            <input
-              type="checkbox"
-              checked={currentSupportsVision ? params.vision : false}
-              disabled={!currentSupportsVision}
+            MTP-драфтер
+            <select
+              className={`${select} !w-auto`}
+              value={qwen4MtpMode}
               onChange={(e) =>
-                setParams({ ...params, vision: e.target.checked })
-              }
-            />
-            {currentSupportsVision ? "Картинки (~1,2 ГБ VRAM)" : "Только текст"}
-          </label>
-          {currentSupportsLoop && (
-            <label
-              className="flex items-center gap-1.5 text-indigo-300"
-              title={
-                st.runtime.loop_file_present
-                  ? "Технология Strata Loop (2 прохода глубины для всей модели; адаптер ~147 МБ скачан)"
-                  : "Технология Strata Loop (2 прохода глубины для всей модели; адаптер ~147 МБ скачается автоматически)"
+                setQwen4MtpMode(e.target.value as "auto" | "on" | "off")
               }
             >
-              <input
-                type="checkbox"
-                checked={params.loop}
-                onChange={(e) =>
-                  setParams({ ...params, loop: e.target.checked })
-                }
-              />
-              Loop (2 прохода, +ум)
-            </label>
-          )}
-          <button
-            type="button"
-            className={btnPrimary}
-            disabled={busy || !paramsChanged}
-            onClick={() => void applyParams()}
-          >
-            Применить к {st.desired.id}
-          </button>
+              <option value="auto">auto (рекомендуется)</option>
+              <option value="on">on (принудительно)</option>
+              <option value="off">off (выключен)</option>
+            </select>
+          </label>
         </div>
       )}
+
+      {isLing32 && (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-1.5 text-slate-300">
+              MTP-драфтер
+              <select
+                className={`${select} !w-auto`}
+                value={ling32MtpMode}
+                onChange={(e) =>
+                  setLing32MtpMode(e.target.value as "auto" | "on" | "off")
+                }
+              >
+                <option value="auto">auto (рекомендуется)</option>
+                <option value="on">on (принудительно)</option>
+                <option value="off">
+                  off (выключен — больше слотов в VRAM)
+                </option>
+              </select>
+            </label>
+            <label className="flex items-center gap-1.5 text-slate-300">
+              Устройство Vision
+              <select
+                className={`${select} !w-auto`}
+                value={ling32VisionDevice}
+                onChange={(e) =>
+                  setLing32VisionDevice(
+                    e.target.value as "auto" | "gpu" | "cpu",
+                  )
+                }
+              >
+                <option value="auto">auto (по умолчанию)</option>
+                <option value="cpu">
+                  cpu (+1.64 ГБ VRAM = +360 слотов экспертов)
+                </option>
+                <option value="gpu">gpu (быстрее для изображений)</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-1.5 text-slate-300">
+              Рассуждения
+              <select
+                className={`${select} !w-auto`}
+                value={ling32Thinking}
+                onChange={(e) =>
+                  setLing32Thinking(e.target.value as "on" | "off")
+                }
+              >
+                <option value="on">on (включены)</option>
+                <option value="off">off (выключены)</option>
+              </select>
+            </label>
+          </div>
+          <label className="flex items-start gap-2 text-slate-300">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={ling32TurboSsd}
+              onChange={(e) => setLing32TurboSsd(e.target.checked)}
+            />
+            <span>
+              Ускоренный SSD-стриминг (<code>--turbo-ssd</code>)
+            </span>
+          </label>
+          <div className="text-[11px] text-slate-500 leading-relaxed">
+            Совет: Tier C <code className="text-slate-300">ling-3.2-air-SQ-96</code>{" "}
+            (88.7 ГБ, Vision + MTP) даёт максимальное качество со стримингом с диска; для полного размещения в памяти без подкачки на 24 ГБ VRAM + 59 ГБ ОЗУ выбирайте Project Maya{" "}
+            <code className="text-slate-300">ling-3.2-air-maya-s</code> (36.9 ГБ) или{" "}
+            <code className="text-slate-300">ling-3.2-air-maya-m</code> (46.0 ГБ).
+          </div>
+        </div>
+      )}
+
+      {selected && st.engine_telemetry && (
+        <div className="rounded border border-slate-800/80 bg-slate-950/50 px-2.5 py-2 text-[11px] text-slate-300 space-y-1">
+          <div className="font-medium text-emerald-300">
+            Телеметрия движка (<code>/v1/status</code>)
+          </div>
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-slate-400">
+            {Object.entries(st.engine_telemetry).map(([k, v]) => (
+              <span key={k}>
+                <span className="text-slate-500">{k}:</span>{" "}
+                <code className="text-slate-200">
+                  {v === null || v === undefined
+                    ? "—"
+                    : typeof v === "object"
+                      ? JSON.stringify(v)
+                      : String(v)}
+                </code>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          className={btnPrimary}
+          disabled={busy || !anyChanged}
+          onClick={() => void saveSettings()}
+        >
+          Сохранить настройки
+        </button>
+      </div>
     </div>
   );
 }

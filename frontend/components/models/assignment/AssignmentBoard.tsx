@@ -61,6 +61,7 @@ const LOCAL_PROVIDERS = [
 
 const THINKING_DISABLE_SUPPORTED_PROVIDERS = [
   "ollama",
+  "strata",
   "llamacpp",
   "vllm",
   "openrouter",
@@ -77,6 +78,8 @@ const THINKING_LEVEL_LABEL: Record<string, string> = {
   low: "низкая",
   medium: "средняя",
   high: "высокая",
+  max: "максимальная",
+  xhigh: "сверхвысокая",
 };
 
 const GROUP_ICON: Record<string, string> = {

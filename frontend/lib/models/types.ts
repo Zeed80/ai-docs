@@ -338,6 +338,7 @@ export interface StrataQuant {
   partial_on_disk_gb?: number | null;
   supports_vision?: boolean;
   supports_loop?: boolean;
+  context_choices?: number[];
   low_ram_mode: boolean;
   ram_mode: StrataRamMode | null;
   fits_ram: boolean | null;
