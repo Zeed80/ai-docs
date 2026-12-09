@@ -56,6 +56,8 @@ export function StrataPanel() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState<PanelTab | null>(null);
+  const [focusModel, setFocusModel] = useState<string | null>(null);
+  const [urlScrollPending, setUrlScrollPending] = useState(false);
   const [confirm, setConfirm] = useState<"strata" | "ollama" | null>(null);
   const [plan, setPlan] = useState<StrataSlotPlanItem[] | null>(null);
   const [moveSlots, setMoveSlots] = useState<Set<string>>(new Set());
@@ -93,6 +95,26 @@ export function StrataPanel() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    const sp =
+      typeof window !== "undefined"
+        ? new URLSearchParams(window.location.search)
+        : null;
+    if (sp?.get("strata") === "installed") {
+      setTab("installed");
+      setFocusModel(sp.get("model"));
+      setUrlScrollPending(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!urlScrollPending || !st) return;
+    setUrlScrollPending(false);
+    document
+      .getElementById("strata-panel")
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, [urlScrollPending, st]);
 
   const serverContext = st?.desired.context;
   const serverVision = st?.desired.vision;
@@ -191,7 +213,7 @@ export function StrataPanel() {
 
   if (!st) {
     return (
-      <div className={card}>
+      <div id="strata-panel" className={card}>
         <div className={cardH}>
           <span className="text-sm font-medium text-slate-100">
             Видеокарта: Ollama ⇄ Strata / Maya
@@ -219,7 +241,7 @@ export function StrataPanel() {
   const activeTab: PanelTab = tab ?? "installed";
 
   return (
-    <div className={card}>
+    <div id="strata-panel" className={card}>
       {/* Компактная шапка: заголовок, статус, ресурсы */}
       <div className={`${cardH} flex-wrap gap-2`}>
         <div className="flex flex-wrap items-center gap-2">
@@ -460,6 +482,7 @@ export function StrataPanel() {
             setParams={setParams}
             onStatus={setSt}
             onOpenCatalog={() => setTab("catalog")}
+            focusModelId={focusModel}
           />
         )}
         {activeTab === "catalog" && (

@@ -106,6 +106,10 @@ class MoveDiskIn(BaseModel):
     target_disk: Literal["primary", "extra"]
 
 
+class UpdateModelIn(BaseModel):
+    id: str
+
+
 def _on_gpu_ollama(cap) -> bool:
     from app.ai.provider_registry import select_instance
 
@@ -739,6 +743,16 @@ async def strata_install(body: InstallIn | None = None) -> dict:
             storage=body.storage,
             error=str(exc),
         )
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True, "id": vid, "status": await strata_manager.status()}
+
+
+@router.post("/update-model", dependencies=_admin)
+async def strata_update_model(body: UpdateModelIn) -> dict:
+    """Refresh model and MTP draft-layer files for an installed Strata or Maya model."""
+    try:
+        vid = await strata_manager.update_installed_strata(body.id)
+    except strata_manager.StrataError as exc:
         raise HTTPException(409, str(exc)) from exc
     return {"ok": True, "id": vid, "status": await strata_manager.status()}
 

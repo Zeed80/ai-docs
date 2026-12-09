@@ -239,6 +239,9 @@ describe("StrataSettingsTab & StrataInstalledTab per-model settings", () => {
     expect(
       screen.getByText("Настройки модели Ling-3.2-Air · Ling-3.2-Air-SQ-96"),
     ).toBeInTheDocument();
+    expect(
+      screen.getByText("Ускорение Ling-3.2-Air (104B/124B MoE)"),
+    ).toBeInTheDocument();
     expect(screen.getByLabelText(/MTP-драфтер/)).toBeInTheDocument();
     expect(screen.getByLabelText(/Устройство Vision/)).toBeInTheDocument();
     expect(screen.getByText("--turbo-ssd")).toBeInTheDocument();
@@ -255,6 +258,9 @@ describe("StrataSettingsTab & StrataInstalledTab per-model settings", () => {
 
     expect(
       screen.getByText("Настройки модели Qwen4-35B-A3B · Qwen4-35B-A3B-IQ4_XS"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Ускорение и рассуждения Qwen4-35B-A3B"),
     ).toBeInTheDocument();
     expect(screen.getByLabelText(/Рассуждения \(effort\)/)).toBeInTheDocument();
     expect(screen.getByText(/Loop \(2 прохода, \+ум\)/)).toBeInTheDocument();
@@ -277,6 +283,66 @@ describe("StrataSettingsTab & StrataInstalledTab per-model settings", () => {
     });
     expect(runtimeSpy).toHaveBeenCalledTimes(1);
     expect(runtimeSpy).toHaveBeenCalledWith({ qwen4_effort: "xhigh" });
+    expect(onStatus).toHaveBeenCalledWith(st);
+  });
+
+  it("focusModelId expands qwen4-35b-a3b-UD-IQ4_XS and «Обновить файлы» calls strataUpdateModel", async () => {
+    const qwenUd = makeQuant({
+      id: "qwen4-35b-a3b-UD-IQ4_XS",
+      family: "qwen4-35b-a3b",
+      model: "Qwen4-35B-A3B-UD-IQ4_XS",
+      label: "UD-IQ4_XS",
+      supports_vision: true,
+      supports_loop: true,
+      context_choices: [32768, 131072],
+      installed_settings: { context: 32768, vision: true, loop: false },
+    });
+    const st = makeStatus({
+      installed: ["ling-3.2-air-SQ-96", "qwen4-35b-a3b-UD-IQ4_XS"],
+      quants: [
+        makeQuant({
+          id: "ling-3.2-air-SQ-96",
+          family: "ling-3.2-air",
+          model: "Ling-3.2-Air-SQ-96",
+          label: "SQ-96",
+          supports_vision: true,
+          supports_loop: false,
+          context_choices: [32768, 65536],
+          installed_settings: { context: 32768, vision: true },
+        }),
+        qwenUd,
+      ],
+    });
+    const onStatus = vi.fn();
+    const updateSpy = vi
+      .spyOn(modelsApi, "strataUpdateModel")
+      .mockResolvedValue({
+        ok: true,
+        id: "qwen4-35b-a3b-UD-IQ4_XS",
+        status: st,
+      });
+
+    render(
+      <StrataInstalledTab
+        st={st}
+        params={{ context: 32768, vision: true, loop: false }}
+        setParams={vi.fn()}
+        onStatus={onStatus}
+        onOpenCatalog={vi.fn()}
+        focusModelId="qwen4-35b-a3b-UD-IQ4_XS"
+      />,
+    );
+
+    expect(
+      screen.getByText("Ускорение и рассуждения Qwen4-35B-A3B"),
+    ).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Обновить файлы qwen4-35b-a3b-UD-IQ4_XS" }),
+    );
+
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
+    expect(updateSpy).toHaveBeenCalledWith("qwen4-35b-a3b-UD-IQ4_XS");
     expect(onStatus).toHaveBeenCalledWith(st);
   });
 });

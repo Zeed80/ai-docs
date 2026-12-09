@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useToast } from "@/components/ui/primitives/Toast";
 import { select } from "@/components/ui/primitives/tokens";
 import {
@@ -9,6 +9,7 @@ import {
   strataLoad,
   strataMoveQuantDisk,
   strataRuntime,
+  strataUpdateModel,
 } from "@/lib/models/api";
 import type { StorageDiskId, StrataQuant, StrataStatus } from "@/lib/models/types";
 import {
@@ -29,12 +30,14 @@ export function StrataInstalledTab({
   setParams,
   onStatus,
   onOpenCatalog,
+  focusModelId,
 }: {
   st: StrataStatus;
   params?: { context: number; vision: boolean; loop: boolean } | null;
   setParams?: (p: { context: number; vision: boolean; loop: boolean }) => void;
   onStatus: (s: StrataStatus) => void;
   onOpenCatalog: () => void;
+  focusModelId?: string | null;
 }) {
   const toast = useToast();
   const [busy, setBusy] = useState(false);
@@ -42,6 +45,8 @@ export function StrataInstalledTab({
   const [expandedId, setExpandedId] = useState<string | null>(
     st.desired.id || null,
   );
+  const appliedFocusRef = useRef<string | null>(null);
+  const initializedDesiredRef = useRef<boolean>(Boolean(st.desired.id));
   const extraDisk = st.storage_disks?.find((d) => d.id === "extra");
   const extraAvailable = extraDisk?.available ?? false;
 
@@ -50,6 +55,29 @@ export function StrataInstalledTab({
     (q) => !q.installed && q.partial_on_disk_gb != null && q.partial_on_disk_gb > 0,
   );
   const running = st.container === "running";
+
+  useEffect(() => {
+    if (focusModelId) {
+      if (appliedFocusRef.current === focusModelId) return;
+      const needle = focusModelId.toLowerCase();
+      const match =
+        installed.find((q) => q.id === focusModelId) ??
+        installed.find((q) => q.family === focusModelId) ??
+        installed.find((q) => q.catalog_key === focusModelId) ??
+        installed.find((q) => q.id.toLowerCase().includes(needle));
+      if (match) {
+        appliedFocusRef.current = focusModelId;
+        setExpandedId(match.id);
+      }
+    } else if (
+      !initializedDesiredRef.current &&
+      expandedId === null &&
+      st.desired.id
+    ) {
+      initializedDesiredRef.current = true;
+      setExpandedId(st.desired.id);
+    }
+  }, [focusModelId, installed, expandedId, st.desired.id]);
 
   const loadModel = async (q: StrataQuant) => {
     setBusy(true);
@@ -101,6 +129,22 @@ export function StrataInstalledTab({
       );
     } catch (e) {
       toast.error("Не удалось очистить остатки", errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const updateModelFiles = async (q: StrataQuant) => {
+    setBusy(true);
+    try {
+      const r = await strataUpdateModel(q.id);
+      onStatus(r.status);
+      toast.ok(
+        `Обновление файлов ${q.id} запущено`,
+        "Проверяются веса, новый MTP-драфтер и конфигурация Strata (без повторного скачивания модели)",
+      );
+    } catch (e) {
+      toast.error("Не удалось обновить файлы модели", errText(e));
     } finally {
       setBusy(false);
     }
@@ -198,6 +242,16 @@ export function StrataInstalledTab({
                       }
                     >
                       Настройки
+                    </button>
+                    <button
+                      type="button"
+                      className={btnSecondary}
+                      disabled={busy || st.installer?.stage === "downloading"}
+                      aria-label={`Обновить файлы ${q.id}`}
+                      title="Проверить и докачать обновления файлов модели (новый MTP-драфтер, Vision, конфигурация Strata) без повторного скачивания весов"
+                      onClick={() => void updateModelFiles(q)}
+                    >
+                      Обновить файлы
                     </button>
                     {!selected && q.loadable && (
                       <button
@@ -533,43 +587,54 @@ function InstalledModelSettingsPanel({
       </div>
 
       {isQwen4 && (
-        <div className="flex flex-wrap items-center gap-3">
-          <label className="flex items-center gap-1.5 text-slate-300">
-            Рассуждения (effort)
-            <select
-              className={`${select} !w-auto`}
-              value={qwen4Effort}
-              onChange={(e) =>
-                setQwen4Effort(
-                  e.target.value as "off" | "low" | "high" | "xhigh",
-                )
-              }
-            >
-              <option value="high">high (по умолчанию)</option>
-              <option value="xhigh">xhigh (максимум)</option>
-              <option value="low">low (быстрее)</option>
-              <option value="off">off (без рассуждений)</option>
-            </select>
-          </label>
-          <label className="flex items-center gap-1.5 text-slate-300">
-            MTP-драфтер
-            <select
-              className={`${select} !w-auto`}
-              value={qwen4MtpMode}
-              onChange={(e) =>
-                setQwen4MtpMode(e.target.value as "auto" | "on" | "off")
-              }
-            >
-              <option value="auto">auto (рекомендуется)</option>
-              <option value="on">on (принудительно)</option>
-              <option value="off">off (выключен)</option>
-            </select>
-          </label>
+        <div className="rounded border border-indigo-800/70 bg-indigo-950/20 p-2.5 space-y-2">
+          <div className="font-medium text-indigo-200">
+            Ускорение и рассуждения Qwen4-35B-A3B
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-1.5 text-slate-300">
+              Рассуждения (effort)
+              <select
+                className={`${select} !w-auto`}
+                value={qwen4Effort}
+                onChange={(e) =>
+                  setQwen4Effort(
+                    e.target.value as "off" | "low" | "high" | "xhigh",
+                  )
+                }
+              >
+                <option value="high">high (по умолчанию)</option>
+                <option value="xhigh">xhigh (максимум)</option>
+                <option value="low">low (быстрее)</option>
+                <option value="off">off (без рассуждений)</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-1.5 text-slate-300">
+              MTP-драфтер
+              <select
+                className={`${select} !w-auto`}
+                value={qwen4MtpMode}
+                onChange={(e) =>
+                  setQwen4MtpMode(e.target.value as "auto" | "on" | "off")
+                }
+              >
+                <option value="auto">auto (рекомендуется)</option>
+                <option value="on">on (принудительно)</option>
+                <option value="off">off (выключен)</option>
+              </select>
+            </label>
+          </div>
+          <div className="text-[11px] text-slate-400">
+            Чтобы скачать новый MTP-драфтер Qwen от 07.12.2026, нажмите «Обновить файлы» на карточке модели.
+          </div>
         </div>
       )}
 
       {isLing32 && (
-        <div className="space-y-2">
+        <div className="rounded border border-blue-800/70 bg-blue-950/20 p-2.5 space-y-2">
+          <div className="font-medium text-blue-200">
+            Ускорение Ling-3.2-Air (104B/124B MoE)
+          </div>
           <div className="flex flex-wrap items-center gap-3">
             <label className="flex items-center gap-1.5 text-slate-300">
               MTP-драфтер

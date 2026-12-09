@@ -718,6 +718,7 @@ def write_install_env(
     *,
     storage: str = "primary",
     loop: bool | None = None,
+    refresh_files: bool = False,
 ) -> str:
     """The env file of a side download (strata_lifecycle's installer container).
 
@@ -725,6 +726,16 @@ def write_install_env(
     Returns its path inside the container.
     """
     lines = [*_env_lines(vid, context, vision, None, loop=loop), "INSTALL_ONLY=1"]
+    if refresh_files:
+        runtime = read_runtime()
+        lines.append("REFRESH_MODEL_FILES=1")
+        fam = QUANTS[vid]["family"]
+        if fam == "ling-3.2-air":
+            lines.append(f"LING32_MTP_MODE={runtime.get('ling32_mtp_mode', 'auto')}")
+        elif fam == "qwen4-35b-a3b" and not any(
+            line.startswith("QWEN4_MTP_MODE=") for line in lines
+        ):
+            lines.append(f"QWEN4_MTP_MODE={runtime.get('qwen4_mtp_mode', 'auto')}")
     if storage == "extra":
         lines.append(f"DATA_DIR={extra_strata_data_dir()}")
     _atomic_write(data_dir() / INSTALL_ENV_FILE_NAME, "\n".join(lines) + "\n")
@@ -1373,8 +1384,46 @@ def _orphan_installs(known: list[str]) -> list[dict]:
     ]
 
 
+def _recover_backup_configs() -> None:
+    """Restore missing variant run configs from `.json.bak` when their model files exist on disk."""
+    for model in QUANTS:
+        cfg_path = _config_path(model)
+        if cfg_path.is_file() or _legacy_config_path(model).is_file():
+            continue
+        bak = Path(f"{cfg_path}.bak")
+        if not bak.is_file() or bak.is_symlink():
+            continue
+        try:
+            raw_text = bak.read_text(encoding="utf-8")
+            cfg = json.loads(raw_text)
+        except (OSError, ValueError):
+            continue
+        args = cfg.get("args") if isinstance(cfg, dict) else None
+        if not isinstance(cfg, dict) or not cfg.get("exe") or not isinstance(args, list):
+            continue
+        has_artifact = False
+        for idx, arg in enumerate(args):
+            if arg in ("--model", "--native", "--pack") and idx + 1 < len(args):
+                raw_path = args[idx + 1]
+                if isinstance(raw_path, str):
+                    mapped = _container_to_backend_path(raw_path)
+                    if mapped is not None and mapped.exists():
+                        has_artifact = True
+                        break
+        if not has_artifact:
+            continue
+        try:
+            _atomic_write(cfg_path, raw_text)
+            logger.info("strata_config_recovered_from_bak", model=model)
+        except StrataError as exc:
+            logger.warning(
+                "strata_config_recover_from_bak_failed", model=model, error=str(exc)[:200]
+            )
+
+
 def installed_quants() -> list[str]:
     """Known completed setups plus safe synthetic ids for unknown local configs."""
+    _recover_backup_configs()
     known = [
         model
         for model in QUANTS
@@ -1436,6 +1485,26 @@ def _installed_referenced_names(installed: Iterable[str] | None = None) -> set[s
     return names
 
 
+def _is_shared_qwen4_ple_shard_for_other_variant(
+    directory: Path,
+    meta: dict,
+    filename: str,
+    dir_entries: list[tuple[Path, str, int]],
+) -> bool:
+    """Protect shared Qwen4 PLE shard 2 when another Qwen4 GGUF variant owns it."""
+    if meta.get("family") != "qwen4-35b-a3b":
+        return False
+    if filename.lower() != "qwen4-35b-a3b-ud-q4_k_xl-00002-of-00002.gguf":
+        return False
+    if any(n.lower() == "qwen4-35b-a3b-ud-q4_k_xl-00001-of-00002.gguf" for _, n, _ in dir_entries):
+        return False
+    return any(
+        "trunk40-ud-" in n.lower()
+        or ("-00001-of-00002.gguf" in n.lower() and "ud-q4_k_xl" not in n.lower())
+        for _, n, _ in dir_entries
+    )
+
+
 def _shape_variant_files(
     model: str,
     *,
@@ -1456,10 +1525,15 @@ def _shape_variant_files(
         directory = base / meta["family"]
         if not directory.is_dir():
             continue
-        for full, name, _sz in _cached_walk_files(directory, dir_files_cache):
+        entries = _cached_walk_files(directory, dir_files_cache)
+        for full, name, _sz in entries:
             if marker not in name.lower():
                 continue
             if name in protected:
+                continue
+            if exclude_installed_refs and _is_shared_qwen4_ple_shard_for_other_variant(
+                directory, meta, name, entries
+            ):
                 continue
             matched.append(full)
     return matched
@@ -1485,10 +1559,15 @@ def _shape_variant_size_gb(
         directory = base / meta["family"]
         if not directory.is_dir():
             continue
-        for _full, name, sz in _cached_walk_files(directory, dir_files_cache):
+        entries = _cached_walk_files(directory, dir_files_cache)
+        for _full, name, sz in entries:
             if marker not in name.lower():
                 continue
             if name in protected:
+                continue
+            if exclude_installed_refs and _is_shared_qwen4_ple_shard_for_other_variant(
+                directory, meta, name, entries
+            ):
                 continue
             total += sz
     if total == 0:
@@ -2512,6 +2591,14 @@ def _cleanup_orphaned_family_files(model: str, *, active_download: str | None = 
     return round(extra_freed, 1)
 
 
+def _unlink_backup_configs(model: str) -> None:
+    """Remove `.json.bak` backups on explicit delete so the variant is not auto-restored."""
+    for cfg_p in (_config_path(model), _legacy_config_path(model)):
+        bak = Path(f"{cfg_p}.bak")
+        if _is_safe_storage_path(bak):
+            bak.unlink(missing_ok=True)
+
+
 async def delete_quant(model: str) -> float:
     """Remove one quant's files from the volume; returns the GB freed."""
     from app.ai.providers import maya_lifecycle, strata_lifecycle
@@ -2562,6 +2649,7 @@ async def delete_quant(model: str) -> float:
                     shutil.rmtree(target)
                 elif target.exists():
                     target.unlink()
+            _unlink_backup_configs(model)
         except PermissionError as exc:
             raise StrataError(f"Нет прав на удаление файлов {model} в томе Strata.") from exc
         invalidate_status_cache()
@@ -2578,6 +2666,7 @@ async def delete_quant(model: str) -> float:
             result = await remove_official_variant(dict(QUANTS[model]))
         except StrataCatalogSourceError as exc:
             raise StrataError(str(exc)) from exc
+        _unlink_backup_configs(model)
         extra_freed = _cleanup_orphaned_family_files(model, active_download=running_dl)
         freed = round(
             float((result.get("plan") or {}).get("gb") or result.get("freed_gb") or 0.0)
@@ -2615,6 +2704,7 @@ async def delete_quant(model: str) -> float:
                 shutil.rmtree(target)
             elif target.exists():
                 target.unlink()
+        _unlink_backup_configs(model)
     except PermissionError as exc:
         raise StrataError(
             f"Нет прав на удаление файлов {model} в томе Strata. Перезапустите контейнер "
@@ -2788,6 +2878,54 @@ async def install_strata(
     await strata_lifecycle.run_installer(vid, env_file)
     invalidate_status_cache()
     logger.info("strata_install_started", model=vid, storage=storage)
+    return vid
+
+
+async def update_installed_strata(vid: str) -> str:
+    """Refresh model and MTP draft-layer files for an already installed variant."""
+    from app.ai.providers import maya_lifecycle, strata_lifecycle
+
+    if vid not in QUANTS:
+        raise StrataError(f"Неизвестное квантование: {vid}")
+    if not variant_supported(vid):
+        raise StrataError(f"Runtime profile {vid} не подтверждён — обновление запрещено")
+    if vid not in installed_quants():
+        raise StrataError(f"{vid} не установлена — сначала скачайте её из каталога")
+    running = (await strata_lifecycle.installer_variant()) or (
+        await maya_lifecycle.installer_variant()
+    )
+    if running:
+        raise StrataError(f"Уже скачивается {running}. Дождитесь окончания или остановите его.")
+    desired = read_desired()
+    rec = installed_settings(vid)
+    choices = context_choices(vid)
+    context = rec.get("context")
+    if context not in choices:
+        fallback_ctx = desired["context"]
+        context = (
+            fallback_ctx
+            if fallback_ctx in choices
+            else max((c for c in choices if c <= fallback_ctx), default=choices[0])
+        )
+    vision = desired["vision"] if rec.get("vision") is None else bool(rec["vision"])
+    fam_id = QUANTS[vid]["family"]
+    if family_supports_loop(fam_id):
+        loop = bool(desired.get("loop")) if rec.get("loop") is None else bool(rec["loop"])
+    else:
+        loop = None
+    storage = quant_storage_disk(vid) or "primary"
+    eng = variant_engine(vid)
+    if eng == "maya" and not family_supports_vision(fam_id):
+        vision = False
+    env_file = write_install_env(
+        vid, context, vision, storage=storage, loop=loop, refresh_files=True
+    )
+    if eng == "maya":
+        await maya_lifecycle.run_installer(vid, env_file)
+    else:
+        await strata_lifecycle.run_installer(vid, env_file)
+    invalidate_status_cache()
+    logger.info("strata_model_update_started", model=vid, storage=storage, engine=eng)
     return vid
 
 

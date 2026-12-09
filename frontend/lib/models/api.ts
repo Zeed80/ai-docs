@@ -389,6 +389,12 @@ export const strataStopInstall = () =>
     { method: "DELETE" },
   );
 
+export const strataUpdateModel = (id: string) =>
+  request<{ ok: boolean; id: string; status: StrataStatus }>(
+    "/api/local-models/strata/update-model",
+    { method: "POST", body: JSON.stringify({ id }) },
+  );
+
 export const strataLoadPlan = (id: string) =>
   request<StrataLoadPlan>(
     `/api/local-models/strata/load-plan?id=${encodeURIComponent(id)}`,

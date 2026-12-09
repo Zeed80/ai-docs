@@ -460,7 +460,15 @@ case "$FAMILY" in ling-3.2-air) ;; *) set -- "$@" --kv "${KV:-int8}" ;; esac
 case "$FAMILY" in qwen|coder) set -- "$@" --experimental-speed-projection off ;; esac
 if [ "$FAMILY" = "qwen4-35b-a3b" ]; then
   [ "${QWEN4_LOOP:-off}" = "on" ] && set -- "$@" --loop on || set -- "$@" --loop off
-  [ "${QWEN4_MTP_MODE:-auto}" = "off" ] && set -- "$@" --mtp off
+  if [ "${QWEN4_MTP_MODE:-auto}" = "off" ]; then
+    set -- "$@" --mtp off
+  elif [ "${QWEN4_MTP_MODE:-auto}" = "on" ] || [ "${REFRESH_MODEL_FILES:-0}" = "1" ]; then
+    set -- "$@" --mtp on
+  fi
+elif [ "$FAMILY" = "ling-3.2-air" ]; then
+  if [ "${REFRESH_MODEL_FILES:-0}" = "1" ] && [ "${LING32_MTP_MODE:-auto}" != "off" ]; then
+    set -- "$@" --mtp on
+  fi
 fi
 set -- "$@" --data-dir "$data_dir"
 case "$FAMILY" in
@@ -475,34 +483,13 @@ setup_pass() {
       STRATA_INSTALL_DIR=/data/install STRATA_NEED_ENGINE=1 PYTHONNOUSERSITE=1 \
       PYTHONPATH=/opt/strata/terminal "$PY" setup.py "$@" )
 }
-if [ "${INSTALL_ONLY:-0}" = "1" ]; then
-  # Download/setup only, then exit. The GPU stays with Ollama meanwhile.
-  setup_pass "$@"
-  exit $?
-fi
-# A setup pass first when the variant has no run config yet (or REINSTALL,
-# or a RAM mode `strata launch` cannot ask for): the residency keys below
-# must be in the config before the first serve, not after a restart.
-[ "${REINSTALL:-0}" = "1" ] && rm -f "$cfg"
-loop_needs_setup=0
-if [ "$FAMILY" = "qwen4-35b-a3b" ] && [ -f "$cfg" ]; then
-  if [ "${QWEN4_LOOP:-off}" = "on" ]; then
-    if [ ! -f "$data_dir/models/qwen4-35b-a3b/Qwen4-35B-A3B-Loop.safetensors" ] || ! grep -q -- '--loop-adapter' "$cfg" 2>/dev/null; then
-      loop_needs_setup=1
-    fi
-  elif grep -q -- '--loop-adapter' "$cfg" 2>/dev/null; then
-    loop_needs_setup=1
-  fi
-fi
-if [ ! -f "$cfg" ] || [ "$loop_needs_setup" = "1" ] || { [ -n "${LOW_RAM:-}" ] && [ "$LOW_RAM" != auto ]; } || [ -n "${RESIDENT_BUDGET_GIB:-}" ]; then
-  setup_pass "$@" || exit 1
-fi
-# Runtime settings from the backend's /data/aiw-runtime.json (same rules
-# as strata_manager.merge_run_config): "config_keys" are run-config keys
-# (idle unload, ComfyUI hand-off, parallel), "config_args" engine flags
-# (conversation cache); null removes. Setup keeps both on later passes
-# (keys it does not own; hand-added args as "user_args").
-"$PY" - "$cfg" "/data/state/strata/launch/${PRESET}.json" <<'PY'
+apply_runtime_json() {
+  # Runtime settings from the backend's /data/aiw-runtime.json (same rules
+  # as strata_manager.merge_run_config): "config_keys" are run-config keys
+  # (idle unload, ComfyUI hand-off, parallel), "config_args" engine flags
+  # (conversation cache); null removes. Setup keeps both on later passes
+  # (keys it does not own; hand-added args as "user_args").
+  "$PY" - "$cfg" "/data/state/strata/launch/${PRESET}.json" <<'PY'
 import json, pathlib, sys
 launch_cfg = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else pathlib.Path("/data/state/strata/launch/docker.json")
 for cfg in (pathlib.Path(sys.argv[1]), launch_cfg):
@@ -539,6 +526,35 @@ for cfg in (pathlib.Path(sys.argv[1]), launch_cfg):
         cfg.write_text(json.dumps(c, indent=1))
         print(f"[aiw] runtime settings applied to {cfg.name}: {sorted(keys) + sorted(flags)}")
 PY
+}
+if [ "${INSTALL_ONLY:-0}" = "1" ]; then
+  # Download/setup only, then exit. The GPU stays with Ollama meanwhile.
+  setup_pass "$@" || exit $?
+  if [ "${REFRESH_MODEL_FILES:-0}" = "1" ] && [ -f "$cfg" ]; then
+    ( cd /opt/strata/terminal && env -u PYTHONHOME -u VIRTUAL_ENV STRATA_CONTROL_INSTALL=1 \
+        STRATA_INSTALL_DIR=/data/install STRATA_NEED_ENGINE=1 PYTHONNOUSERSITE=1 \
+        PYTHONPATH=/opt/strata/terminal "$PY" setup.py --refresh-draft-layer "$cfg" ) || true
+    apply_runtime_json
+  fi
+  exit 0
+fi
+# A setup pass first when the variant has no run config yet (or REINSTALL,
+# or a RAM mode `strata launch` cannot ask for): the residency keys below
+# must be in the config before the first serve, not after a restart.
+loop_needs_setup=0
+if [ "$FAMILY" = "qwen4-35b-a3b" ] && [ -f "$cfg" ]; then
+  if [ "${QWEN4_LOOP:-off}" = "on" ]; then
+    if [ ! -f "$data_dir/models/qwen4-35b-a3b/Qwen4-35B-A3B-Loop.safetensors" ] || ! grep -q -- '--loop-adapter' "$cfg" 2>/dev/null; then
+      loop_needs_setup=1
+    fi
+  elif grep -q -- '--loop-adapter' "$cfg" 2>/dev/null; then
+    loop_needs_setup=1
+  fi
+fi
+if [ ! -f "$cfg" ] || [ "${REINSTALL:-0}" = "1" ] || [ "$loop_needs_setup" = "1" ] || { [ -n "${LOW_RAM:-}" ] && [ "$LOW_RAM" != auto ]; } || [ -n "${RESIDENT_BUDGET_GIB:-}" ]; then
+  setup_pass "$@" || exit 1
+fi
+apply_runtime_json
 if [ "$FAMILY" = "qwen4-35b-a3b" ]; then
   export LOOP="${QWEN4_LOOP:-off}"
   [ "$LOOP" = "on" ] && export PARALLEL=1
@@ -550,7 +566,7 @@ if [ "$FAMILY" = "qwen4-35b-a3b" ]; then
 else
   unset LOOP DRAFTING
 fi
-unset LOW_RAM RESIDENT_BUDGET_GIB REINSTALL HOST INSTALL_ONLY AIW_ENV_FILE QWEN4_LOOP QWEN4_MTP_MODE DATA_DIR
+unset LOW_RAM RESIDENT_BUDGET_GIB REINSTALL HOST INSTALL_ONLY AIW_ENV_FILE QWEN4_LOOP QWEN4_MTP_MODE LING32_MTP_MODE REFRESH_MODEL_FILES DATA_DIR
 # The 0.2 serve layer auto-adds Flash-Next conversation-cache flags when its
 # binary probe finds their names. Shape engines reject those flags; Hy4 also
 # accepts only one request, so its config must not grow cache slots via parallel.

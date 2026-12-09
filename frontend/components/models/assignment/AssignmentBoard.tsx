@@ -8,6 +8,7 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import { getApiBaseUrl } from "@/lib/api-base";
 import { csrfHeaders } from "@/lib/auth";
 import { useToast } from "@/components/ui/primitives/Toast";
@@ -873,6 +874,20 @@ export function AssignmentBoard() {
               Все слоты — на основную
             </button>
           </div>
+          {(() => {
+            const mainChosen = modelByKey(effectiveMain);
+            if (mainChosen?.provider !== "strata") return null;
+            return (
+              <div className="pt-1">
+                <Link
+                  href={`/settings/models?tab=overview&strata=installed&model=${encodeURIComponent(mainChosen.provider_model)}`}
+                  className="inline-flex items-center gap-1 text-xs text-blue-300 hover:text-blue-200 underline underline-offset-2"
+                >
+                  ⚙ Настройки и обновление модели в Strata →
+                </Link>
+              </div>
+            );
+          })()}
         </div>
       </section>
 
@@ -1095,6 +1110,18 @@ export function AssignmentBoard() {
                           {verified[s.slot]}
                         </span>
                       )}
+                      {(() => {
+                        const slotChosen = draftChosen ?? chosen;
+                        if (off || slotChosen?.provider !== "strata") return null;
+                        return (
+                          <Link
+                            href={`/settings/models?tab=overview&strata=installed&model=${encodeURIComponent(slotChosen.provider_model)}`}
+                            className="text-xs text-blue-300 hover:text-blue-200 underline underline-offset-2"
+                          >
+                            ⚙ Настройки и обновление модели в Strata →
+                          </Link>
+                        );
+                      })()}
                     </div>
                   </div>
                 );

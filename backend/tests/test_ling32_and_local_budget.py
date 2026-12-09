@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from app.ai.agent_config import BuiltinAgentConfigUpdate, update_builtin_agent_config
 from app.ai.planner_budget_context import DetachedPlannerBudgetContext
-from app.ai.providers import strata_manager
+from app.ai.providers import maya_lifecycle, strata_lifecycle, strata_manager
 from app.ai.thinking_params import apply_ling32_sampling_guards
 from app.ai.work_budget_context import (
     BudgetExecutionStopped,
@@ -313,3 +315,176 @@ async def test_e21_contexts_allow_local_engines_and_gate_cloud_on_sql_full_acces
         await verifier_ctx.assert_supported_provider("openai")
     finally:
         update_builtin_agent_config(BuiltinAgentConfigUpdate(sql_full_access=False))
+
+
+@pytest.mark.asyncio
+async def test_strata_config_bak_auto_recovery_and_delete_cleanup(tmp_path, monkeypatch):
+    data_root = tmp_path / "data"
+    extra_root = tmp_path / "extra"
+    monkeypatch.setattr(strata_manager, "data_dir", lambda: data_root)
+    monkeypatch.setattr(strata_manager, "extra_root", lambda: extra_root)
+    monkeypatch.setattr(strata_manager, "extra_strata_data_dir", lambda: extra_root / "Strata-data")
+    strata_manager.invalidate_status_cache()
+
+    model_file = (
+        data_root
+        / strata_manager.STRATA_DATA
+        / "models"
+        / "ling-3.2-air"
+        / "Ling-3.2-Air-SQ-96.strata"
+    )
+    _make_sparse(model_file, 1024)
+
+    valid_bak = Path(f"{strata_manager._config_path('ling-3.2-air-SQ-96')}.bak")
+    valid_bak.parent.mkdir(parents=True, exist_ok=True)
+    valid_bak.write_text(
+        json.dumps(
+            {
+                "exe": "/opt/strata/bin/strata-ling32",
+                "args": [
+                    "--model",
+                    "/data/Strata-data/models/ling-3.2-air/Ling-3.2-Air-SQ-96.strata",
+                    "--max-context",
+                    "65536",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    missing_bak = Path(f"{strata_manager._config_path('ling-3.2-air-SQ-48')}.bak")
+    missing_bak.write_text(
+        json.dumps(
+            {
+                "exe": "/opt/strata/bin/strata-ling32",
+                "args": [
+                    "--model",
+                    "/data/Strata-data/models/ling-3.2-air/Ling-3.2-Air-SQ-48.strata",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    installed = strata_manager.installed_quants()
+    assert "ling-3.2-air-SQ-96" in installed
+    assert strata_manager._config_path("ling-3.2-air-SQ-96").is_file()
+    assert "ling-3.2-air-SQ-48" not in installed
+    assert not strata_manager._config_path("ling-3.2-air-SQ-48").exists()
+
+    # Deleting the variant must also unlink `.json.bak` so it cannot auto-recover.
+    async def _no_installer():
+        return None
+
+    async def _v01_server():
+        return {"version": "0.1.45"}
+
+    monkeypatch.setattr(strata_lifecycle, "installer_variant", _no_installer)
+    monkeypatch.setattr(strata_lifecycle, "server_version", _v01_server)
+    await strata_manager.delete_quant("ling-3.2-air-SQ-96")
+    assert not valid_bak.exists()
+    assert "ling-3.2-air-SQ-96" not in strata_manager.installed_quants()
+
+
+def test_shared_qwen4_ple_shard_is_not_counted_as_leftover(tmp_path, monkeypatch):
+    data_root = tmp_path / "data"
+    extra_root = tmp_path / "extra"
+    monkeypatch.setattr(strata_manager, "data_dir", lambda: data_root)
+    monkeypatch.setattr(strata_manager, "extra_root", lambda: extra_root)
+    monkeypatch.setattr(strata_manager, "extra_strata_data_dir", lambda: extra_root / "Strata-data")
+
+    qwen4_dir = data_root / strata_manager.STRATA_DATA / "models" / "qwen4-35b-a3b"
+    iq4_shard1 = qwen4_dir / "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+    shared_ple = qwen4_dir / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+    _make_sparse(iq4_shard1, 1_000_000_000)
+    _make_sparse(shared_ple, 5_000_000_000)
+
+    assert (
+        strata_manager._shape_variant_size_gb(
+            "qwen4-35b-a3b-UD-Q4_K_XL", exclude_installed_refs=True
+        )
+        is None
+    )
+    assert (
+        strata_manager._shape_variant_files("qwen4-35b-a3b-UD-Q4_K_XL", exclude_installed_refs=True)
+        == []
+    )
+
+    q4_shard1 = qwen4_dir / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+    _make_sparse(q4_shard1, 2_000_000_000)
+    assert (
+        strata_manager._shape_variant_size_gb(
+            "qwen4-35b-a3b-UD-Q4_K_XL", exclude_installed_refs=True
+        )
+        == 7.0
+    )
+
+
+def test_entrypoint_script_safe_reinstall_and_refresh_flags():
+    script = strata_lifecycle.ENTRYPOINT_SCRIPT
+    assert 'rm -f "$cfg"' not in script
+    assert '[ "${REINSTALL:-0}" = "1" ]' in script
+    assert '--refresh-draft-layer "$cfg"' in script
+    assert "--mtp on" in script
+    assert "REFRESH_MODEL_FILES" in script
+    assert "LING32_MTP_MODE" in script
+    subprocess.run(["sh", "-n", "-c", script], check=True)
+
+
+@pytest.mark.asyncio
+async def test_update_installed_strata_writes_refresh_env_and_launches_installer(
+    tmp_path, monkeypatch
+):
+    data_root = tmp_path / "data"
+    extra_root = tmp_path / "extra"
+    monkeypatch.setattr(strata_manager, "data_dir", lambda: data_root)
+    monkeypatch.setattr(strata_manager, "extra_root", lambda: extra_root)
+    monkeypatch.setattr(strata_manager, "extra_strata_data_dir", lambda: extra_root / "Strata-data")
+    strata_manager.invalidate_status_cache()
+
+    with pytest.raises(
+        strata_manager.StrataError, match="не установлена — сначала скачайте её из каталога"
+    ):
+        await strata_manager.update_installed_strata("ling-3.2-air-SQ-96")
+
+    cfg_path = strata_manager._config_path("ling-3.2-air-SQ-96")
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "exe": "/opt/strata/bin/strata-ling32",
+                "args": [
+                    "--model",
+                    "/data/Strata-data/models/ling-3.2-air/Ling-3.2-Air-SQ-96.strata",
+                    "--max-context",
+                    "65536",
+                    "--vision",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    strata_manager.write_runtime(ling32_mtp_mode="on")
+
+    calls: list[tuple[str, str]] = []
+
+    async def _no_installer():
+        return None
+
+    async def _fake_run_installer(vid: str, env_file: str) -> None:
+        calls.append((vid, env_file))
+
+    monkeypatch.setattr(strata_lifecycle, "installer_variant", _no_installer)
+    monkeypatch.setattr(maya_lifecycle, "installer_variant", _no_installer)
+    monkeypatch.setattr(strata_lifecycle, "run_installer", _fake_run_installer)
+
+    vid = await strata_manager.update_installed_strata("ling-3.2-air-SQ-96")
+    assert vid == "ling-3.2-air-SQ-96"
+    assert calls == [("ling-3.2-air-SQ-96", "/data/aiw-install.env")]
+
+    env_text = (data_root / strata_manager.INSTALL_ENV_FILE_NAME).read_text(encoding="utf-8")
+    assert "REFRESH_MODEL_FILES=1" in env_text
+    assert "LING32_MTP_MODE=on" in env_text
+    assert "INSTALL_ONLY=1" in env_text
+    assert "CONTEXT=65536" in env_text
+    assert "VISION=yes" in env_text
