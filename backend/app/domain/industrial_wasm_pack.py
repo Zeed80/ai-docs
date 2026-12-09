@@ -12,8 +12,9 @@ from app.domain.wasm_plugins import (
 )
 
 WASM_PACK_DIR = Path(__file__).resolve().parent / "wasm_pack"
-DEFAULT_INDUSTRIAL_FUEL_LIMIT = 5_000_000
-DEFAULT_INDUSTRIAL_MAX_MEMORY_BYTES = 16 * 1024 * 1024
+DEFAULT_INDUSTRIAL_FUEL_LIMIT = 250_000_000
+DEFAULT_INDUSTRIAL_MAX_MEMORY_BYTES = 32 * 1024 * 1024
+_VERIFIED_WASM_CACHE: dict[tuple[str, int, int, str], bytes] = {}
 
 PINNED_SHA256: dict[str, str] = {
     "gost_tolerance_fit": "a7b91a32ad920719f1d016514a18adeaa7bb11cb56964f21d7028afdb5ee12ef",
@@ -190,13 +191,18 @@ def run_industrial_plugin(plugin_name: str, payload: dict[str, Any]) -> dict[str
     if not wasm_path.is_file():
         raise WasmPluginError(f"wasm_binary_missing:{plugin_name}:{wasm_path}")
 
-    wasm_bytes = wasm_path.read_bytes()
-    actual_sha = module_sha256(wasm_bytes)
     expected_sha = PINNED_SHA256[plugin_name]
-    if actual_sha != expected_sha:
-        raise WasmPluginError(
-            f"wasm_sha256_mismatch:{plugin_name}:expected={expected_sha}:actual={actual_sha}"
-        )
+    st = wasm_path.stat()
+    cache_key = (str(wasm_path), st.st_mtime_ns, st.st_size, expected_sha)
+    wasm_bytes = _VERIFIED_WASM_CACHE.get(cache_key)
+    if wasm_bytes is None:
+        wasm_bytes = wasm_path.read_bytes()
+        actual_sha = module_sha256(wasm_bytes)
+        if actual_sha != expected_sha:
+            raise WasmPluginError(
+                f"wasm_sha256_mismatch:{plugin_name}:expected={expected_sha}:actual={actual_sha}"
+            )
+        _VERIFIED_WASM_CACHE[cache_key] = wasm_bytes
 
     exec_res = run_wasm_plugin(
         wasm_bytes,

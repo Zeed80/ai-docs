@@ -190,6 +190,18 @@ def test_cnc_gcode_linter_valid_and_error_detection():
     assert "MISSING_PROGRAM_END" in warn_codes
 
 
+def test_large_3000_line_cnc_gcode_program_succeeds():
+    gcode = "\n".join(
+        ["O2026", "G90 G54 G17", "T01 M06", "S3200 M03", "G00 X0 Y0 Z10."]
+        + [f"G01 X{i * 0.5:.2f} Y{(i % 20) * 1.2:.2f} Z-2.5 F450" for i in range(1, 3000)]
+        + ["G00 Z50.", "M05", "M30"]
+    )
+    out = run_industrial_plugin("cnc_gcode_linter", {"gcode": gcode, "safe_z_mm": 0.0})
+    assert out["ok"] is True
+    assert out["result"]["valid"] is True
+    assert out["result"]["line_count"] >= 3000
+
+
 def test_metal_blank_mass_round_bar_tube_plate_hex_and_kim_warning():
     bar = run_industrial_plugin(
         "metal_blank_mass",
