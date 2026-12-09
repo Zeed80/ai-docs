@@ -9,7 +9,8 @@
  * теперь можно, не открывая остальные.
  */
 
-import { Suspense, useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useState } from "react";
+import { useVisibleInterval } from "@/lib/use-visible-interval";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AssignmentBoard } from "@/components/models/assignment/AssignmentBoard";
 import { LibraryPanel } from "@/components/models/catalog/LibraryPanel";
@@ -76,11 +77,9 @@ function ModelsPageInner() {
     setLoading(false);
   }, []);
 
-  useEffect(() => {
-    loadStatus();
-    const t = setInterval(loadStatus, 30000);
-    return () => clearInterval(t);
-  }, [loadStatus]);
+  useVisibleInterval(() => {
+    void loadStatus();
+  }, 30_000);
 
   if (isNonAdmin) {
     return (

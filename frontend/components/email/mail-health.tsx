@@ -8,9 +8,10 @@
  * никуда не всплывает само — нужен экран, куда смотрят.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 import { getApiBaseUrl } from "@/lib/api-base";
 import { apiFetch, mutFetch } from "@/lib/auth";
+import { useVisibleInterval } from "@/lib/use-visible-interval";
 
 const API = getApiBaseUrl();
 
@@ -140,11 +141,7 @@ export function MailHealthSection() {
       .finally(() => setLoading(false));
   }, []);
 
-  useEffect(() => {
-    load();
-    const t = setInterval(load, 60_000);
-    return () => clearInterval(t);
-  }, [load]);
+  useVisibleInterval(load, 60_000);
 
   return (
     <section className="bg-slate-800 border border-slate-700 rounded-lg p-6">

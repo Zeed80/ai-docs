@@ -11,6 +11,7 @@ import type { CanvasBlock } from "@/lib/canvas-context";
 import { getApiBaseUrl } from "@/lib/api-base";
 import { mutFetch } from "@/lib/auth";
 import { useAgentName } from "@/lib/agent-name";
+import { useVisibleInterval } from "@/lib/use-visible-interval";
 import {
   getActiveTabularSurface,
   setActiveTabularSurface,
@@ -183,14 +184,14 @@ export function AgentWorkspaceBlocks({
     const onPending = () => setPending(true);
     window.addEventListener("workspace-blocks-updated", onUpdate);
     window.addEventListener("workspace-pending", onPending);
-    // Fallback poll every 15 s in case the WS event was lost
-    const timer = setInterval(load, 15_000);
     return () => {
       window.removeEventListener("workspace-blocks-updated", onUpdate);
       window.removeEventListener("workspace-pending", onPending);
-      clearInterval(timer);
     };
   }, [load]);
+
+  // Fallback poll every 15 s in case the WS event was lost (paused while tab hidden)
+  useVisibleInterval(load, 15_000, { immediate: false });
 
   if (loading) {
     return (

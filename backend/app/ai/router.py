@@ -808,15 +808,27 @@ class AIRouter:
             return await provider.embedding(request, provider_model)
         if request.task == AITask.RERANKING:
             return await provider.rerank(request, provider_model)
+
+        pii_session = None
+        if not getattr(provider, "is_local", True) and request.metadata.get("pii_vault", True):
+            from app.ai.pii_vault import detokenize_ai_response, tokenize_ai_request
+
+            request, pii_session = tokenize_ai_request(request)
+
         if request.task == AITask.TOOL_CALLING:
-            return await provider.tool_calling(request, provider_model)
+            response = await provider.tool_calling(request, provider_model)
         # Vision only when images are actually supplied — a model having the
         # vision modality must still serve text-only requests via chat.
-        if request.images:
-            return await provider.vision(request, provider_model)
-        if request.response_schema is not None:
-            return await provider.structured_extract(request, provider_model)
-        return await provider.chat(request, provider_model)
+        elif request.images:
+            response = await provider.vision(request, provider_model)
+        elif request.response_schema is not None:
+            response = await provider.structured_extract(request, provider_model)
+        else:
+            response = await provider.chat(request, provider_model)
+
+        if pii_session is not None and pii_session.mapping_size() > 0:
+            return detokenize_ai_response(response, pii_session)
+        return response
 
     async def _run_candidate(
         self,

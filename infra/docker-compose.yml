@@ -1004,7 +1004,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     healthcheck:
-      test: ["CMD-SHELL", "python3 -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:2375/_ping', timeout=3).status==200 else 1)\""]
+      test: ["CMD", "/docker-socket-proxy", "--healthcheck"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -1088,7 +1088,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8078/health', timeout=3).status==200 else 1)\""]
+      test: ["CMD", "/agent-script-supervisor", "--healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3

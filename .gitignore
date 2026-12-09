@@ -156,3 +156,7 @@ infra/traefik/certs/*.cnf
 # proposal → решение человека → promote.
 backend/app/ai/generated_skills/*.py
 !backend/app/ai/generated_skills/__init__.py
+
+# Rust build artifacts (Packages R1-R3)
+backend/rust/**/target/
+infra/*/target/

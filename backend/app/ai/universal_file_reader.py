@@ -105,6 +105,21 @@ class _HTMLTextExtractor(HTMLParser):
 
 
 def _read_excel(data: bytes, ext: str, sheet: str | None) -> UniversalReadResult:
+    try:
+        import aidocs_fastcore
+
+        text, count, names = aidocs_fastcore.read_spreadsheet_preview(
+            data, sheet, _MAX_EXCEL_ROWS_PER_SHEET
+        )
+        return UniversalReadResult(
+            text=text,
+            source="universal_excel_rs",
+            pages_total=count,
+            metadata={"sheets": names},
+        )
+    except Exception:  # noqa: BLE001 — fall back to Python xlrd/openpyxl
+        pass
+
     import openpyxl
 
     if ext == ".xls":
@@ -169,6 +184,20 @@ def _read_excel(data: bytes, ext: str, sheet: str | None) -> UniversalReadResult
 
 
 def _read_csv(data: bytes, ext: str) -> UniversalReadResult:
+    try:
+        import aidocs_fastcore
+
+        text, total_rows, delimiter = aidocs_fastcore.read_csv_preview(
+            data, ext, _MAX_EXCEL_ROWS_PER_SHEET
+        )
+        return UniversalReadResult(
+            text=text,
+            source="universal_csv_rs",
+            metadata={"rows": total_rows, "delimiter": delimiter},
+        )
+    except Exception:  # noqa: BLE001 — fall back to Python csv reader
+        pass
+
     decoded = decode_text_bytes(data)
     delimiter = "\t" if ext == ".tsv" else (";" if decoded.count(";") > decoded.count(",") else ",")
     reader = csv.reader(io.StringIO(decoded), delimiter=delimiter)

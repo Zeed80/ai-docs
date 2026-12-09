@@ -1512,74 +1512,97 @@ async def _call_provider_streaming(
                         )
                     oauth_node = _oauth_node(p)
                     oauth_api = (oauth_node.extra or {}).get("api") if oauth_node else None
-                    if oauth_api == "responses":
-                        result = await _call_responses_streaming(
-                            messages,
-                            tools,
-                            system_prompt,
-                            config,
-                            on_token,
-                            node=oauth_node,
-                            model_override=model_override,
-                            disable_thinking=disable_thinking_override,
-                            thinking_level=thinking_level_override,
+
+                    async def _dispatch_once(
+                        _msgs: list[dict],
+                        _sys: str | None,
+                        _on_tok: Callable[[str], Awaitable[None]],
+                        _on_thk: Callable[[str], Awaitable[None]] | None,
+                    ) -> dict:
+                        if oauth_api == "responses":
+                            return await _call_responses_streaming(
+                                _msgs,
+                                tools,
+                                _sys,
+                                config,
+                                _on_tok,
+                                node=oauth_node,
+                                model_override=model_override,
+                                disable_thinking=disable_thinking_override,
+                                thinking_level=thinking_level_override,
+                                on_thinking=_on_thk,
+                            )
+                        if oauth_api == "anthropic":
+                            return await _call_anthropic_streaming(
+                                _msgs,
+                                tools,
+                                _sys,
+                                config,
+                                _on_tok,
+                                max_tokens=max_tokens,
+                                node=oauth_node,
+                                model_override=model_override,
+                                disable_thinking=disable_thinking_override,
+                                thinking_level=thinking_level_override,
+                                on_thinking=_on_thk,
+                            )
+                        if p == "ollama":
+                            return await _call_ollama_streaming(
+                                _msgs,
+                                tools,
+                                _sys,
+                                config,
+                                _on_tok,
+                                model_override=model_override,
+                                disable_thinking=disable_thinking_override,
+                                thinking_level=thinking_level_override,
+                                max_tokens=max_tokens,
+                            )
+                        if p in _OPENAI_COMPATIBLE_PROVIDERS:
+                            return await _call_openai_streaming(
+                                _msgs,
+                                tools,
+                                _sys,
+                                config,
+                                _on_tok,
+                                provider=p,
+                                model_override=model_override,
+                                disable_thinking=disable_thinking_override,
+                                thinking_level=thinking_level_override,
+                                on_thinking=_on_thk,
+                                max_tokens=max_tokens,
+                            )
+                        if p == "anthropic":
+                            return await _call_anthropic_streaming(
+                                _msgs,
+                                tools,
+                                _sys,
+                                config,
+                                _on_tok,
+                                max_tokens=max_tokens,
+                                model_override=model_override,
+                                disable_thinking=disable_thinking_override,
+                                thinking_level=thinking_level_override,
+                                on_thinking=_on_thk,
+                            )
+                        raise ValueError(f"Unsupported LLM provider: {p!r}")
+
+                    from app.ai import pii_vault as _pii_vault
+
+                    if p not in _pii_vault.LOCAL_PROVIDERS and getattr(
+                        config, "cloud_pii_vault_enabled", True
+                    ):
+                        result = await _pii_vault.call_cloud_streaming_with_pii_vault(
+                            messages=messages,
+                            system_prompt=system_prompt,
+                            on_token=on_token,
                             on_thinking=on_thinking,
-                        )
-                    elif oauth_api == "anthropic":
-                        result = await _call_anthropic_streaming(
-                            messages,
-                            tools,
-                            system_prompt,
-                            config,
-                            on_token,
-                            max_tokens=max_tokens,
-                            node=oauth_node,
-                            model_override=model_override,
-                            disable_thinking=disable_thinking_override,
-                            thinking_level=thinking_level_override,
-                            on_thinking=on_thinking,
-                        )
-                    elif p == "ollama":
-                        result = await _call_ollama_streaming(
-                            messages,
-                            tools,
-                            system_prompt,
-                            config,
-                            on_token,
-                            model_override=model_override,
-                            disable_thinking=disable_thinking_override,
-                            thinking_level=thinking_level_override,
-                            max_tokens=max_tokens,
-                        )
-                    elif p in _OPENAI_COMPATIBLE_PROVIDERS:
-                        result = await _call_openai_streaming(
-                            messages,
-                            tools,
-                            system_prompt,
-                            config,
-                            on_token,
-                            provider=p,
-                            model_override=model_override,
-                            disable_thinking=disable_thinking_override,
-                            thinking_level=thinking_level_override,
-                            on_thinking=on_thinking,
-                            max_tokens=max_tokens,
-                        )
-                    elif p == "anthropic":
-                        result = await _call_anthropic_streaming(
-                            messages,
-                            tools,
-                            system_prompt,
-                            config,
-                            on_token,
-                            max_tokens=max_tokens,
-                            model_override=model_override,
-                            disable_thinking=disable_thinking_override,
-                            thinking_level=thinking_level_override,
-                            on_thinking=on_thinking,
+                            invoke=_dispatch_once,
                         )
                     else:
-                        raise ValueError(f"Unsupported LLM provider: {p!r}")
+                        result = await _dispatch_once(
+                            messages, system_prompt, on_token, on_thinking
+                        )
                     if operation_key is not None:
                         await budget_context.charge_provider_call(
                             operation_key,

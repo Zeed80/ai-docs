@@ -60,6 +60,12 @@ async def test_full_reader_grants_read_data_and_withhold_secrets(test_engine):
     assert await as_full_reader("SELECT count(*) FROM email_messages")
     assert await as_full_reader("SELECT id FROM chat_sessions LIMIT 1")
     assert not await as_full_reader("SELECT share_token FROM chat_sessions LIMIT 1")
+    assert await as_full_reader("SELECT id, delivery_state FROM agent_outbox LIMIT 1")
+    assert not await as_full_reader("SELECT lease_token FROM agent_outbox LIMIT 1")
+    assert await as_full_reader(
+        "SELECT work_order_id, allowed_hosts FROM computer_use_grants LIMIT 1"
+    )
+    assert not await as_full_reader("SELECT secret_ids FROM computer_use_grants LIMIT 1")
     for table in sorted(data_access.SECRET_TABLES):
         assert not await as_full_reader(f"SELECT 1 FROM {table} LIMIT 1"), table
     # Read-only even here.

@@ -81,6 +81,8 @@ class BuiltinAgentConfig(BaseModel):
     fallback_providers: list[str] = Field(default_factory=list)
     # Inject Anthropic prompt-cache breakpoints (effective with provider="anthropic")
     prompt_cache_enabled: bool = True
+    # Package R2: reversible Rust PII Turn Vault on outbound cloud LLM calls
+    cloud_pii_vault_enabled: bool = True
     max_daily_cloud_cost_usd: float | None = Field(default=None, ge=0.0)
     disable_thinking: bool = True
     # Global reasoning-effort fallback when no per-role override/catalog
@@ -186,6 +188,7 @@ class BuiltinAgentConfigUpdate(BaseModel):
     provider: str | None = None
     fallback_providers: list[str] | None = None
     prompt_cache_enabled: bool | None = None
+    cloud_pii_vault_enabled: bool | None = None
     max_daily_cloud_cost_usd: float | None = Field(default=None, ge=0.0)
     disable_thinking: bool | None = None
     thinking_level: Literal["low", "medium", "high"] | None = None

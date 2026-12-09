@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     app_env: str = "development"
     app_debug: bool = False
     app_secret_key: str = "dev-secret-key"
+    # Comma-separated retired app_secret_key values kept decrypt-only during key rotation (SEC-04).
+    app_previous_secret_keys: str = ""
     # The company's clock for "today"/"tomorrow" in plans (users.timezone is
     # mostly unset; the mail deploy defaults to the same zone).
     default_timezone: str = "Europe/Moscow"

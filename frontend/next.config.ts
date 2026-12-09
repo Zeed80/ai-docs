@@ -4,11 +4,15 @@ import { withSentryConfig } from "@sentry/nextjs";
 
 const withNextIntl = createNextIntlPlugin("./i18n/request.ts");
 
-// CSP: 'unsafe-inline' needed for Next.js inline styles; 'unsafe-eval' for dev HMR.
-// In production with HTTPS, replace 'unsafe-eval' with nonce-based CSP.
+// CSP: 'unsafe-inline' needed for Next.js inline styles; 'unsafe-eval' only for dev HMR.
+const isProd = process.env.NODE_ENV === "production";
+const scriptSrc = isProd
+  ? "script-src 'self' 'unsafe-inline'"
+  : "script-src 'self' 'unsafe-inline' 'unsafe-eval'";
+
 const csp = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+  scriptSrc,
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "connect-src 'self' ws: wss:",

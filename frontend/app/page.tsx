@@ -4,7 +4,8 @@ import { getApiBaseUrl } from "@/lib/api-base";
 import { apiFetch } from "@/lib/auth";
 import { useAgentName } from "@/lib/agent-name";
 
-import { useEffect, useState, useCallback } from "react";
+import { useState, useCallback } from "react";
+import { useVisibleInterval } from "@/lib/use-visible-interval";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AgentWorkspaceBlocks } from "@/components/workspace/agent-workspace-blocks";
@@ -234,27 +235,24 @@ interface SystemMetrics {
 function SystemHealthBar() {
   const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
 
-  useEffect(() => {
-    function load() {
-      fetch(`${API}/api/metrics`)
-        .then((r) => r.json())
-        .then((data) => {
-          if (
-            data &&
-            data.documents &&
-            data.invoices &&
-            data.approvals &&
-            data.anomalies
-          ) {
-            setMetrics(data as SystemMetrics);
-          }
-        })
-        .catch(() => {});
-    }
-    load();
-    const t = setInterval(load, 60_000);
-    return () => clearInterval(t);
+  const load = useCallback(() => {
+    fetch(`${API}/api/metrics`)
+      .then((r) => r.json())
+      .then((data) => {
+        if (
+          data &&
+          data.documents &&
+          data.invoices &&
+          data.approvals &&
+          data.anomalies
+        ) {
+          setMetrics(data as SystemMetrics);
+        }
+      })
+      .catch(() => {});
   }, []);
+
+  useVisibleInterval(load, 60_000);
 
   if (!metrics) return null;
 
@@ -421,11 +419,9 @@ export default function FeedPage() {
     setLoading(false);
   }, []);
 
-  useEffect(() => {
-    load();
-    const t = setInterval(load, 30_000);
-    return () => clearInterval(t);
-  }, [load]);
+  useVisibleInterval(() => {
+    void load();
+  }, 30_000);
 
   return (
     <div className="h-full flex flex-col">

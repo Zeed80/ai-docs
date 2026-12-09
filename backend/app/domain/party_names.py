@@ -31,10 +31,22 @@ _LEGAL_FORMS = (
 _QUOTES = re.compile(r"[\"'«»“”„()]")
 
 
-def company_core_name(name: str) -> str:
-    """Lowercase name without legal form, quotes and extra spaces."""
+def _py_company_core_name(name: str) -> str:
+    """Pure-Python fallback: lowercase name without legal form, quotes and extra spaces."""
     s = (name or "").lower().strip()
     for pattern in _LEGAL_FORMS:
         s = re.sub(pattern, "", s)
     s = _QUOTES.sub("", s)
     return re.sub(r"\s+", " ", s).strip()
+
+
+def company_core_name(name: str) -> str:
+    """Lowercase name without legal form, quotes and extra spaces."""
+    if not name:
+        return ""
+    try:
+        import aidocs_fastcore
+
+        return aidocs_fastcore.company_core_name(name)
+    except ImportError:
+        return _py_company_core_name(name)

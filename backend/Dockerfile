@@ -24,6 +24,30 @@ RUN curl -fsSL \
     && make install-strip \
     && rm -rf /tmp/libredwg*
 
+# ── Stage 1b: Build aidocs_fastcore PyO3 wheel (Packages R1/R2/R3b) ──────────
+FROM libredwg-builder AS rust-builder
+
+COPY --from=ghcr.io/astral-sh/uv:0.10.0 /uv /uvx /bin/
+
+ENV CARGO_HOME=/root/.cargo \
+    RUSTUP_HOME=/root/.rustup \
+    PATH="/root/.cargo/bin:$PATH" \
+    PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1
+
+RUN curl -fsSL "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init" -o /tmp/rustup-init \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --default-toolchain stable --profile minimal \
+    && rm -f /tmp/rustup-init
+
+WORKDIR /build/aidocs_fastcore
+COPY rust/aidocs_fastcore/Cargo.toml rust/aidocs_fastcore/pyproject.toml ./
+COPY rust/aidocs_fastcore/src ./src
+
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/root/.cargo/git \
+    --mount=type=cache,target=/build/aidocs_fastcore/target \
+    uvx maturin build --release --interpreter python3 --out /wheels
+
 # ── Stage 2: Runtime image ────────────────────────────────────────────────────
 FROM python:3.12-slim
 
@@ -57,6 +81,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 COPY . .
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-editable
+COPY --from=rust-builder /wheels /tmp/wheels
+RUN uv pip install --python /opt/venv/bin/python --no-deps /tmp/wheels/*.whl \
+    && rm -rf /tmp/wheels
 
 RUN groupadd --gid 10001 appuser \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser \

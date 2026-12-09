@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "aidocs-fastcore"
+version = "0.1.0"
+requires-python = ">=3.11"
+description = "Rust native acceleration core for AI Docs"
+
+[tool.maturin]
+module-name = "aidocs_fastcore"
+features = ["extension-module"]

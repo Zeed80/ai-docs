@@ -14,6 +14,8 @@ from sqlalchemy import select
 
 from app.db.models import WorkArtifact
 from app.domain.script_broker import (
+    INPUT_MAX_FILES,
+    OUTPUT_MAX_FILES,
     BrokerRefused,
     ScriptInputRef,
     materialize_inputs,
@@ -130,7 +132,7 @@ async def test_input_names_cannot_carry_a_path(db_session, name):
 async def test_too_many_input_files_are_refused(db_session):
     refs = [
         ScriptInputRef(artifact_id=uuid.uuid4(), sha256="0" * 64, name=f"f{i}.txt")
-        for i in range(21)
+        for i in range(INPUT_MAX_FILES + 1)
     ]
     with pytest.raises(BrokerRefused) as refused:
         await materialize_inputs(db_session, owner_key="alice", refs=refs, fetch=lambda _p: b"")
@@ -206,7 +208,7 @@ async def test_many_small_outputs_are_refused(db_session):
             work_order_id=order.id,
             step_id=None,
             run_id="run-many",
-            outputs=[_output(f"f{i}.txt", b"x") for i in range(21)],
+            outputs=[_output(f"f{i}.txt", b"x") for i in range(OUTPUT_MAX_FILES + 1)],
             store=_Store().put,
         )
     assert refused.value.reason == "too_many_outputs"

@@ -40,6 +40,53 @@ def test_secret_box_mask_hides_secret():
     assert "secret" not in masked
 
 
+def test_secret_box_decrypts_legacy_sha256_ciphertext():
+    import base64
+    import hashlib
+
+    from cryptography.fernet import Fernet, InvalidToken
+
+    from app.config import settings
+
+    legacy_key = base64.urlsafe_b64encode(
+        hashlib.sha256(settings.app_secret_key.encode("utf-8")).digest()
+    )
+    legacy_fernet = Fernet(legacy_key)
+    legacy_ct = legacy_fernet.encrypt(b"sk-legacy-value-999").decode("ascii")
+
+    assert secret_box.decrypt(legacy_ct) == "sk-legacy-value-999"
+    assert secret_box.key_state(legacy_ct) == "set"
+
+    rotated = secret_box.rotate(legacy_ct)
+    assert rotated
+    assert rotated != legacy_ct
+    assert secret_box.decrypt(rotated) == "sk-legacy-value-999"
+    with pytest.raises(InvalidToken):
+        legacy_fernet.decrypt(rotated.encode("ascii"))
+
+
+def test_secret_box_key_rotation_with_previous_keys(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "app_secret_key", "old-secret-key-v1")
+    monkeypatch.setattr(settings, "app_previous_secret_keys", "")
+    old_ct = secret_box.encrypt("sk-rotate-me-42")
+    assert secret_box.decrypt(old_ct) == "sk-rotate-me-42"
+
+    monkeypatch.setattr(settings, "app_secret_key", "new-secret-key-v2")
+    monkeypatch.setattr(settings, "app_previous_secret_keys", "old-secret-key-v1")
+    assert secret_box.decrypt(old_ct) == "sk-rotate-me-42"
+    assert secret_box.key_state(old_ct) == "set"
+
+    new_ct = secret_box.rotate(old_ct)
+    assert new_ct
+    assert new_ct != old_ct
+
+    monkeypatch.setattr(settings, "app_previous_secret_keys", "")
+    assert secret_box.decrypt(old_ct) == ""
+    assert secret_box.decrypt(new_ct) == "sk-rotate-me-42"
+
+
 # ── provider_registry resolution ────────────────────────────────────────────
 
 

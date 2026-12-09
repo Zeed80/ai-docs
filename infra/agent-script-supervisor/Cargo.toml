@@ -1,0 +1,24 @@
+[package]
+name = "agent-script-supervisor"
+version = "0.1.0"
+edition = "2021"
+description = "Static Rust isolated container script supervisor (E27/E29) + air-gapped WASM plugin host (R3b)"
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+hex = "0.4"
+hmac = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tar = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+wasmi = "0.40"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

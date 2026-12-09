@@ -41,7 +41,9 @@ SECRET_TABLES = frozenset(
 )
 # Tables that are useful data apart from one secret column.
 SECRET_COLUMNS: dict[str, frozenset[str]] = {
+    "agent_outbox": frozenset({"lease_token"}),
     "chat_sessions": frozenset({"share_token"}),
+    "computer_use_grants": frozenset({"secret_ids"}),
 }
 # Never offered to the model: migration bookkeeping, not business data.
 _HIDDEN_TABLES = frozenset({"alembic_version"})

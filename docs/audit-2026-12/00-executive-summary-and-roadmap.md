@@ -4,6 +4,17 @@
 **Объект:** AI Manufacturing Workspace («Света») — весь стек от исходного кода, БД и безопасности до UI/UX 92 экранов, мобильной оболочки и технологической стратегии 2026–2027 гг.  
 **Режим проведения:** 100% доказательный read-only аудит (статический AST-анализ **400 973 строк кода**, инспекция живой PostgreSQL на **204 таблицы** и Qdrant на **11 коллекций**, проверка контейнеров `infra-*`, живой и mock-обход `Playwright` + `axe-core` со съёмкой скриншотов на десктопных и мобильных разрешениях).
 
+> [!IMPORTANT]
+> **Статус реализации на 2026-12-08:** базовые пакеты Этапов 1–3 выполнены в серии коммитов `42a31e7d` (Stage 1: `pwdlib` + `PyJWT`, безопасность бэкенда и 51 индекс FK), `0e1ad545` (Stage 2: Prompt Caching облака, гибридный поиск Qdrant BM25+RRF, `docker-socket-proxy`), `4e123cff` (Stage 3: Python 3.12 + `uv`, `psycopg3`, PyTorch 2.6 CAD, Multi-GPU, Batch API, OpenTelemetry), `4a53ba2d` (Stage 1–3 Frontend: безопасный `CanvasMarkdown`, `error.tsx`/`global-error.tsx`/`not-found.tsx`, двухэтажная `<textarea>` чата «Светы», React Compiler, снятие `maximumScale: 1`, разбиение `/settings`) и `a235db66` (декомпозиция ORM и импортов).
+>
+> Дополнительно в Пакете 1 (2026-12-08) закрыты остаточные хвосты безопасности и фонового поллинга:
+> - `SEC-01`: удалён `'unsafe-eval'` из production `Content-Security-Policy` в `frontend/next.config.ts`;
+> - `SEC-04`: доменное разделение ключей `HKDF-SHA256` и прозрачная ротация `MultiFernet` в `backend/app/ai/secret_box.py` (`APP_PREVIOUS_SECRET_KEYS`);
+> - `SEC-06`: в `SECRET_COLUMNS` (`backend/app/ai/data_access.py`) скрыты `agent_outbox.lease_token` и `computer_use_grants.secret_ids`;
+> - `FE-02` / `DB-02`: внедрён visibility-aware поллинг (`frontend/lib/use-visible-interval.ts`) на ключевых экранах (`/work-orders`, `/`, `/settings/models`, блоки рабочего стола, здоровье почты).
+>
+> **Серверный Rust и гибридный контур (Пакеты R1–R3 выполнены и в проде 2026-12-09):** [`09-rust-and-hybrid-roadmap.md`](./09-rust-and-hybrid-roadmap.md) (`aidocs_fastcore` PyO3, обратимый потоковый PII-шлюз `PiiTurnVault`, статические `FROM scratch` сайдкары `docker-socket-proxy` `2.12 MB` и `agent-script-supervisor` `2.41 MB`, встроенная WASM-песочница `wasmi`).
+
 ---
 
 ## 1. Интегральная оценка здоровья проекта по 8 направлениям

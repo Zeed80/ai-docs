@@ -158,6 +158,20 @@ def _looks_textual(text: str) -> bool:
 
 
 def _parse_plain_text(content: bytes, ext: str) -> ParsedDocument:
+    if ext == ".xml" or content.lstrip().startswith(b"<?xml"):
+        try:
+            import aidocs_fastcore
+
+            upd_json = aidocs_fastcore.parse_fns_upd_xml(content)
+            if upd_json:
+                upd = json.loads(upd_json)
+                return ParsedDocument(
+                    text=upd.get("formatted_text", ""),
+                    parser_name="fns_upd_xml_rs",
+                    meta={"upd": upd},
+                )
+        except Exception as exc:  # noqa: BLE001 — fall back to plain text on malformed/non-UPD XML
+            logger.debug("fns_upd_xml_rs_skipped", error=str(exc))
     return ParsedDocument(text=_safe_decode(content), parser_name=f"text{ext or ''}")
 
 
@@ -203,6 +217,18 @@ def _parse_docx(content: bytes) -> ParsedDocument:
 
 
 def _parse_xlsx(content: bytes) -> ParsedDocument:
+    try:
+        import aidocs_fastcore
+
+        text, page_count, sheets = aidocs_fastcore.read_spreadsheet_preview(content, None, 2000)
+        return ParsedDocument(
+            text=text,
+            parser_name="xlsx_rs",
+            page_count=page_count,
+            meta={"sheets": sheets},
+        )
+    except Exception:  # noqa: BLE001 — fall back to openpyxl
+        pass
     try:
         import openpyxl
     except ImportError:
@@ -448,7 +474,19 @@ def _step_entity_counts(content: str) -> dict[str, int]:
 
 
 def _parse_xls(content: bytes) -> ParsedDocument:
-    """Parse legacy .xls binary Excel workbooks via xlrd."""
+    """Parse legacy .xls binary Excel workbooks via Rust calamine or xlrd fallback."""
+    try:
+        import aidocs_fastcore
+
+        text, page_count, sheets = aidocs_fastcore.read_spreadsheet_preview(content, None, 2000)
+        return ParsedDocument(
+            text=text,
+            parser_name="xls_rs",
+            page_count=page_count,
+            meta={"sheets": sheets},
+        )
+    except Exception:  # noqa: BLE001 — fall back to xlrd
+        pass
     try:
         import xlrd
 

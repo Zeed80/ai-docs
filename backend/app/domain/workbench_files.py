@@ -275,6 +275,22 @@ def _build_xlsx(
                 }
             )
 
+    # Fast path: build styled .xlsx via Rust rust_xlsxwriter (GIL released).
+    try:
+        import aidocs_fastcore
+
+        rs_specs = [
+            {
+                "name": str(spec.get("name") or f"Лист {idx + 1}"),
+                "columns": [str(c) for c in (spec.get("columns") or [])],
+                "rows": spec.get("rows") or [],
+            }
+            for idx, spec in enumerate(normalized_sheets)
+        ]
+        return bytes(aidocs_fastcore.build_xlsx_bytes(json.dumps(rs_specs, default=str)))
+    except Exception:  # noqa: BLE001 — fall back to openpyxl when native core unavailable
+        pass
+
     header_font = Font(bold=True, color="FFFFFF")
     header_fill = PatternFill(start_color="1E3A5F", end_color="1E3A5F", fill_type="solid")
 

@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { genId } from "@/lib/ws-url";
 import { tz } from "@/lib/user-time";
 import { unwrapList } from "@/lib/typed-api";
+import { useVisibleInterval } from "@/lib/use-visible-interval";
 import { httpDetail, notifyError } from "@/components/ui/primitives/Toast";
 
 const API = getApiBaseUrl();
@@ -332,23 +333,24 @@ export default function WorkOrdersPage() {
     }
   }, []);
 
-  useEffect(() => {
-    loadOrders();
-    const timer = setInterval(loadOrders, 5000);
-    return () => clearInterval(timer);
-  }, [loadOrders]);
-  useEffect(() => {
-    loadMetrics();
-    const timer = setInterval(loadMetrics, 30000);
-    return () => clearInterval(timer);
-  }, [loadMetrics]);
+  useVisibleInterval(() => {
+    void loadOrders();
+  }, 5000);
+  useVisibleInterval(() => {
+    void loadMetrics();
+  }, 30000);
   useEffect(() => {
     selectedRef.current = selected;
     if (!selected) return;
-    loadDetail(selected);
-    const timer = setInterval(() => loadDetail(selected), 5000);
-    return () => clearInterval(timer);
+    void loadDetail(selected);
   }, [selected, loadDetail]);
+  useVisibleInterval(
+    () => {
+      if (selected) void loadDetail(selected);
+    },
+    selected ? 5000 : null,
+    { immediate: false },
+  );
 
   const levels = useMemo(() => stepLevels(steps), [steps]);
   const toolCallsByStep = useMemo(() => {
