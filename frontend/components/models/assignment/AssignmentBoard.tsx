@@ -880,7 +880,7 @@ export function AssignmentBoard() {
             return (
               <div className="pt-1">
                 <Link
-                  href={`/settings/models?tab=overview&strata=installed&model=${encodeURIComponent(mainChosen.provider_model)}`}
+                  href={`/settings/models?tab=overview&strata=installed&model=${encodeURIComponent(mainChosen.key)}`}
                   className="inline-flex items-center gap-1 text-xs text-blue-300 hover:text-blue-200 underline underline-offset-2"
                 >
                   ⚙ Настройки и обновление модели в Strata →
@@ -1115,7 +1115,7 @@ export function AssignmentBoard() {
                         if (off || slotChosen?.provider !== "strata") return null;
                         return (
                           <Link
-                            href={`/settings/models?tab=overview&strata=installed&model=${encodeURIComponent(slotChosen.provider_model)}`}
+                            href={`/settings/models?tab=overview&strata=installed&model=${encodeURIComponent(slotChosen.key)}`}
                             className="text-xs text-blue-300 hover:text-blue-200 underline underline-offset-2"
                           >
                             ⚙ Настройки и обновление модели в Strata →

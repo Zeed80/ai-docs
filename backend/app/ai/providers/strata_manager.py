@@ -1161,6 +1161,16 @@ def _save_runtime(runtime: dict) -> None:
     vid = desired["id"] if desired["known"] else DEFAULT_QUANT
     body["config_keys"] = _config_keys(body, vid)
     body["config_args"] = _config_args(body, vid)
+    by_tag: dict[str, dict] = {}
+    for candidate_vid in QUANTS:
+        if not variant_supported(candidate_vid) or variant_engine(candidate_vid) == "maya":
+            continue
+        tag = _tag(_setup_id(candidate_vid))
+        by_tag[tag] = {
+            "config_keys": _config_keys(body, candidate_vid),
+            "config_args": _config_args(body, candidate_vid),
+        }
+    body["by_tag"] = by_tag
     body["maya_config_keys"] = _maya_config_keys(body)
     _atomic_write(path, json.dumps(body, indent=1))
 
@@ -1211,9 +1221,14 @@ def _config_keys(runtime: dict, vid: str | None = None) -> dict:
         out["effort"] = runtime.get("qwen4_effort", "high")
         out["qwen4_mtp_mode"] = runtime.get("qwen4_mtp_mode", "auto")
         out["loop_direct_t1"] = True if runtime.get("qwen4_loop") else None
+    else:
+        out["qwen4_mtp_mode"] = None
+        out["loop_direct_t1"] = None
     if profile == "ling32_shape":
         out["ling32_mtp_mode"] = runtime.get("ling32_mtp_mode", "auto")
         out["thinking"] = runtime.get("ling32_thinking", "on")
+    else:
+        out["ling32_mtp_mode"] = None
     if parallel <= 1 and profile != "hy4_shape":
         out["slot_save_path"] = "/data/slot-cache"
     return out
@@ -1234,6 +1249,9 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
             dev = runtime.get("ling32_vision_device", "auto")
             args["--turbo-ssd"] = True if runtime.get("ling32_turbo_ssd", True) else None
             args["--vision-device"] = dev if dev in ("gpu", "cpu") else None
+        else:
+            args["--turbo-ssd"] = None
+            args["--vision-device"] = None
         return args
     mib = int(runtime["conversation_cache_mib"])
     agent_opt = bool(runtime.get("agent_cache_optimize", True))
@@ -1245,6 +1263,8 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
             str(CONVERSATION_CACHE_MIN_TOKENS) if (mib and agent_opt) else None
         ),
         "--prompt-cache-spread": True if spread else None,
+        "--turbo-ssd": None,
+        "--vision-device": None,
     }
 
 
@@ -1262,18 +1282,20 @@ def merge_run_config(cfg: dict, keys: dict, args: dict) -> dict:
             new[key] = value
     if "slot_save_path" not in keys and keys.get("parallel"):
         new.pop("slot_save_path", None)
-    for field in ("args", "user_args"):
+    for field in ("args", "user_args", "args_written", "args_derived"):
+        if field in ("args_written", "args_derived") and not isinstance(new.get(field), list):
+            continue
         argv = list(new.get(field) or [])
         for flag, value in args.items():
             while flag in argv:
                 i = argv.index(flag)
                 has_val = i + 1 < len(argv) and not str(argv[i + 1]).startswith("--")
                 del argv[i : i + (2 if has_val else 1)]
-            # Managed values belong in args only: launch merges user_args back
-            # into args, so storing a value in both would duplicate the flag.
-            if value is True and field == "args":
+            # Managed values belong in args (and existing launch snapshots so
+            # Strata's arg_layers does not re-capture them as user_args).
+            if value is True and field != "user_args":
                 argv.append(flag)
-            elif value not in (None, False) and field == "args":
+            elif value not in (None, False) and field != "user_args":
                 argv += [flag, str(value)]
         # Launch moves unknown/generated flags to user_args and merges them back
         # on every start. Removing a flag only from args therefore does not
@@ -1332,6 +1354,20 @@ def apply_runtime_keys() -> list[str]:
                 logger.warning("strata_config_unwritable", path=str(path), error=str(exc)[:200])
                 continue
             changed.append(model)
+        if variant_engine(model) != "maya":
+            launch_path = (
+                data_dir() / "state" / "strata" / "launch" / f"docker-{_tag(_setup_id(model))}.json"
+            )
+            try:
+                if launch_path.is_file():
+                    lcfg = json.loads(launch_path.read_text(encoding="utf-8"))
+                    lnew = merge_run_config(
+                        lcfg, _config_keys(runtime, model), _config_args(runtime, model)
+                    )
+                    if lnew != lcfg:
+                        _atomic_write(launch_path, json.dumps(lnew, indent=1))
+            except (OSError, ValueError, StrataError):
+                pass  # launch state is owner-only (0700/0600); container startup cleans it as root
     if changed:
         logger.info("strata_runtime_keys_applied", quants=changed, **runtime)
     invalidate_status_cache()
@@ -3271,6 +3307,21 @@ async def move_quant_disk(model: str, target_disk: str) -> dict:
                 get_sync_redis().delete(_MOVE_DISK_LOCK_KEY)
             except Exception:  # noqa: BLE001
                 pass
+
+
+async def is_server_running(vid: str | None = None) -> bool:
+    """Return True when the active Strata or Project Maya serving container is running."""
+    from app.ai.providers import maya_lifecycle
+
+    desired = read_desired()
+    if desired.get("install_only"):
+        return False
+    eng = variant_engine(vid) if vid and vid in QUANTS else desired.get("engine", "strata")
+    try:
+        c = await maya_lifecycle.find_container() if eng == "maya" else await _find_container()
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(c and c.get("State") == "running")
 
 
 async def stop_strata() -> None:

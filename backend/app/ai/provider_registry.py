@@ -392,7 +392,39 @@ class Availability(str, Enum):
     UNKNOWN = "unknown"
 
 
-def model_availability(kind: ProviderKind, provider_model: str) -> Availability:
+def _strata_engine_matches(catalog_key: str | None) -> bool:
+    if not catalog_key:
+        return True
+    try:
+        from app.ai import gpu_runtime
+        from app.ai.model_registry import is_maya_catalog_key
+
+        active_engine = gpu_runtime.strata_engine() or "strata"
+        return is_maya_catalog_key(catalog_key) == (active_engine == "maya")
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _strata_name_matches(provider_model: str, names: set[str]) -> bool:
+    if provider_model in names or provider_model.split(":")[0] in names:
+        return True
+    pm_low = provider_model.strip().lower()
+    if not pm_low:
+        return False
+    prefix = f"{pm_low.rstrip('-')}-"
+    for raw in names:
+        low = str(raw or "").strip().lower()
+        if low == pm_low or low.startswith(prefix):
+            return True
+    return False
+
+
+def model_availability(
+    kind: ProviderKind,
+    provider_model: str,
+    *,
+    catalog_key: str | None = None,
+) -> Availability:
     """Whether ``provider_model`` is served by any enabled node of ``kind``."""
     if kind not in _ENUMERABLE_KINDS:
         return Availability.UNKNOWN
@@ -400,13 +432,27 @@ def model_availability(kind: ProviderKind, provider_model: str) -> Availability:
     if not instances:
         return Availability.UNKNOWN
     answered = False
+    is_strata = kind == ProviderKind.STRATA
+    engine_ok = _strata_engine_matches(catalog_key) if is_strata else True
     for node in instances:
         names = _models_on_node(node)
         if not names:
             continue  # unreachable, or genuinely empty — cannot tell them apart
         answered = True
-        if provider_model in names or provider_model.split(":")[0] in names:
+        if is_strata:
+            if engine_ok and _strata_name_matches(provider_model, names):
+                return Availability.AVAILABLE
+        elif provider_model in names or provider_model.split(":")[0] in names:
             return Availability.AVAILABLE
+    if is_strata:
+        try:
+            from app.ai.gpu_auto_switch import resolve_strata_installed_variant
+
+            lookup = catalog_key if catalog_key else provider_model
+            if resolve_strata_installed_variant(lookup) is not None:
+                return Availability.AVAILABLE
+        except Exception:  # noqa: BLE001
+            pass
     return Availability.MISSING if answered else Availability.UNKNOWN
 
 
@@ -415,7 +461,7 @@ def catalog_availability(models: dict) -> dict[str, Availability]:
     out: dict[str, Availability] = {}
     for key, cap in models.items():
         try:
-            out[key] = model_availability(cap.provider, cap.provider_model)
+            out[key] = model_availability(cap.provider, cap.provider_model, catalog_key=key)
         except Exception as exc:  # noqa: BLE001
             logger.debug("availability_probe_failed", key=key, error=str(exc))
             out[key] = Availability.UNKNOWN

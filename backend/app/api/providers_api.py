@@ -918,9 +918,7 @@ async def list_models(
         if not include_disabled and cap.status.value == "disabled":
             continue
         model_avail = avail.get(key, "unknown")
-        if cap.provider == ProviderKind.STRATA and resolve_strata_installed_variant(
-            cap.provider_model
-        ):
+        if cap.provider == ProviderKind.STRATA and resolve_strata_installed_variant(key):
             model_avail = "available"
         out.append(
             CatalogModelOut(
@@ -987,7 +985,7 @@ async def routing_health() -> list[RoutingChainOut]:
         if cap is None:
             return RoutingChainEntry(key=key, availability="not_in_catalog", is_primary=primary)
         try:
-            state = model_availability(cap.provider, cap.provider_model).value
+            state = model_availability(cap.provider, cap.provider_model, catalog_key=key).value
         except Exception:  # noqa: BLE001
             state = Availability.UNKNOWN.value
         return RoutingChainEntry(
@@ -1466,6 +1464,15 @@ def _installed_strata_catalog_info() -> tuple[set[str], dict[str, str], set[str]
             model_name = _cfg_model_name(vid)
             if model_name:
                 variant_alias_to_catalog_key[model_name] = cat_key
+            fam_alias = str(fam_id or "").strip().lower()
+            if fam_alias:
+                variant_alias_to_catalog_key.setdefault(fam_alias, cat_key)
+            try:
+                served_alias = str(strata_manager.served_name(vid) or "").strip().lower()
+            except Exception:  # noqa: BLE001
+                served_alias = ""
+            if served_alias:
+                variant_alias_to_catalog_key.setdefault(served_alias, cat_key)
 
         for vid, meta in quants.items():
             all_known_variant_aliases.add(vid.lower())
@@ -2347,14 +2354,20 @@ _THINKING_DISABLE_SUPPORTED_PROVIDERS = {
 }
 
 
-def _key_for_raw(registry, raw: str | None) -> str | None:
+def _key_for_raw(
+    registry,
+    raw: str | None,
+    provider: str | None = None,
+    *,
+    preferred_key: str | None = None,
+) -> str | None:
     """Map a raw provider_model name (or key) to its catalog key."""
-    if not raw:
+    if not raw and not preferred_key:
         return None
-    for k, cap in registry.models.items():
-        if k == raw or cap.provider_model == raw:
-            return k
-    return raw
+    from app.ai.model_registry import resolve_catalog_key
+
+    resolved = resolve_catalog_key(registry, raw, provider=provider, preferred_key=preferred_key)
+    return resolved or raw
 
 
 def _slot_current_model(slot: str, registry) -> str | None:
@@ -2393,11 +2406,26 @@ def _slot_current_model(slot: str, registry) -> str | None:
             return None
     cfg = get_builtin_agent_config()
     if slot == "agent_orchestrator":
-        return _key_for_raw(registry, cfg.orchestrator_model or cfg.model)
+        return _key_for_raw(
+            registry,
+            cfg.orchestrator_model or cfg.model,
+            provider=cfg.orchestrator_provider or cfg.provider,
+            preferred_key=cfg.orchestrator_model_key or cfg.main_model,
+        )
     if slot == "agent_compression":
-        return _key_for_raw(registry, cfg.compression_model)
+        return _key_for_raw(
+            registry,
+            cfg.compression_model,
+            provider=cfg.compression_provider or cfg.worker_provider or cfg.provider,
+            preferred_key=cfg.compression_model_key or cfg.main_model,
+        )
     if slot == "agent_auditor":
-        return _key_for_raw(registry, cfg.auditor_model)
+        return _key_for_raw(
+            registry,
+            cfg.auditor_model,
+            provider=cfg.auditor_provider or cfg.worker_provider or cfg.provider,
+            preferred_key=cfg.auditor_model_key or cfg.main_model,
+        )
     return None
 
 
@@ -2998,7 +3026,7 @@ def _set_ocr_fallback(model_key: str | None) -> None:
 
     routing = get_routing_for(AITask.INVOICE_OCR)
     head = routing.models[0] if routing.models else None
-    tail = [m for m in routing.models[1:] if m != model_key]
+    tail = list(dict.fromkeys(m for m in routing.models[1:] if m != model_key and m != head))
     models = [m for m in ([head] + ([model_key] if model_key else []) + tail) if m]
     save_task_routing(AITask.INVOICE_OCR, routing.model_copy(update={"models": models}))
 
@@ -3094,6 +3122,12 @@ def _installed_autoswitch_models() -> dict[tuple[str, str], str]:
 
         for vid in strata_manager.installed_quants():
             meta = strata_manager.QUANTS.get(vid) or {}
+            try:
+                cat_key = strata_manager.catalog_key(vid)
+                if cat_key:
+                    index.setdefault(("strata_key", cat_key), "strata (auto-switch)")
+            except Exception:  # noqa: BLE001
+                pass
             fam = meta.get("family")
             if fam:
                 index.setdefault((ProviderKind.STRATA.value, fam), "strata (auto-switch)")
@@ -3122,6 +3156,18 @@ def _loaded_node_for(cap: ModelCapability, index: dict[tuple[str, str], str]) ->
     if cap.provider not in _LOCAL_KINDS:
         return None
     pv = cap.provider.value
+    if cap.provider == ProviderKind.STRATA:
+        if any(k[0] == "strata_key" for k in index):
+            return index.get(("strata_key", cap.name))
+        try:
+            from app.ai import gpu_runtime
+            from app.ai.model_registry import is_maya_catalog_key
+
+            active_engine = gpu_runtime.strata_engine() or "strata"
+            if is_maya_catalog_key(cap.name) != (active_engine == "maya"):
+                return None
+        except Exception:  # noqa: BLE001
+            pass
     direct = index.get((pv, cap.provider_model)) or index.get(
         (pv, cap.provider_model.split(":")[0])
     )
@@ -3419,7 +3465,7 @@ def _apply_slot_assignment(slot: str, model_key: str, registry) -> None:
                 models=stale_tail,
             )
         source_tail = current.models if fallback_keys is None else fallback_keys
-        tail = [m for m in source_tail if m != model_key and m in valid_keys]
+        tail = list(dict.fromkeys(m for m in source_tail if m != model_key and m in valid_keys))
         # Политика следует за выбранной моделью, а хвост цепочки — нет: после
         # облачного назначения в нём оставались облачные модели, и назначение
         # ЛОКАЛЬНОЙ модели на конфиденциальную задачу отвергалось валидацией
@@ -3504,6 +3550,7 @@ def _apply_slot_assignment(slot: str, model_key: str, registry) -> None:
                     model=cap.provider_model,
                     orchestrator_provider=cap.provider.value,
                     orchestrator_model=cap.provider_model,
+                    orchestrator_model_key=key,
                     worker_provider=cap.provider.value,
                     worker_model=cap.provider_model,
                 )
@@ -3518,6 +3565,7 @@ def _apply_slot_assignment(slot: str, model_key: str, registry) -> None:
                 BuiltinAgentConfigUpdate(
                     compression_provider=cap.provider.value,
                     compression_model=cap.provider_model,
+                    compression_model_key=key,
                 )
             )
         elif slot == "agent_auditor":
@@ -3525,6 +3573,7 @@ def _apply_slot_assignment(slot: str, model_key: str, registry) -> None:
                 BuiltinAgentConfigUpdate(
                     auditor_provider=cap.provider.value,
                     auditor_model=cap.provider_model,
+                    auditor_model_key=key,
                 )
             )
     except ValueError as exc:
@@ -3545,8 +3594,12 @@ def _unset_slot(slot: str, registry) -> None:
     if slot == "agent_orchestrator":
         update_builtin_agent_config(
             BuiltinAgentConfigUpdate(
+                provider=defaults.provider,
                 model=defaults.model,
+                orchestrator_provider=defaults.orchestrator_provider,
                 orchestrator_model=defaults.orchestrator_model,
+                orchestrator_model_key=None,
+                worker_provider=defaults.worker_provider,
                 worker_model=defaults.worker_model,
             )
         )
@@ -3557,6 +3610,7 @@ def _unset_slot(slot: str, registry) -> None:
             BuiltinAgentConfigUpdate(
                 compression_provider=defaults.compression_provider,
                 compression_model=defaults.compression_model,
+                compression_model_key=None,
             )
         )
     elif slot == "agent_auditor":
@@ -3564,6 +3618,7 @@ def _unset_slot(slot: str, registry) -> None:
             BuiltinAgentConfigUpdate(
                 auditor_provider=defaults.auditor_provider,
                 auditor_model=defaults.auditor_model,
+                auditor_model_key=None,
             )
         )
     else:
@@ -3720,7 +3775,9 @@ async def _autostart_assigned_provider(model_key: str, registry) -> None:
             from app.api import strata_api
 
             pm = str(cap.provider_model or model_key or "")
-            vid = gpu_auto_switch.resolve_strata_installed_variant(pm)
+            vid = gpu_auto_switch.resolve_strata_installed_variant(
+                model_key
+            ) or gpu_auto_switch.resolve_strata_installed_variant(pm)
             if vid is None:
                 logger.warning("assignment_autostart_strata_not_installed", model=pm)
                 return
@@ -3754,7 +3811,10 @@ async def _autostart_assigned_provider(model_key: str, registry) -> None:
                             await strata_manager.start_strata()
                     else:
                         await strata_manager.start_strata()
-                elif gpu_runtime.current_owner() != gpu_runtime.STRATA:
+                elif (
+                    gpu_runtime.current_owner() != gpu_runtime.STRATA
+                    or not await strata_manager.is_server_running(vid)
+                ):
                     await strata_manager.start_strata()
                 logger.info("assignment_autostart", provider="strata", model=vid)
             finally:

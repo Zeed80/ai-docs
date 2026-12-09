@@ -353,11 +353,12 @@ def _model_thinking_default(model_name: str | None) -> bool | None:
     if not model_name:
         return None
     try:
+        from app.ai.model_registry import resolve_model_capability
         from app.ai.router import ai_router
 
-        for cap in ai_router.registry.models.values():
-            if cap.name == model_name or cap.provider_model == model_name:
-                return cap.thinking_enabled if cap.thinking_supported else False
+        cap = resolve_model_capability(ai_router.registry, model_name)
+        if cap is not None:
+            return cap.thinking_enabled if cap.thinking_supported else False
     except Exception:
         return None
     return None
@@ -373,11 +374,12 @@ def _model_thinking_levels(model_name: str | None) -> list[str]:
     if not model_name:
         return []
     try:
+        from app.ai.model_registry import resolve_model_capability
         from app.ai.router import ai_router
 
-        for cap in ai_router.registry.models.values():
-            if cap.name == model_name or cap.provider_model == model_name:
-                return _thinking_request_levels(cap)
+        cap = resolve_model_capability(ai_router.registry, model_name)
+        if cap is not None:
+            return _thinking_request_levels(cap)
     except Exception:
         return []
     return []
@@ -396,14 +398,15 @@ def _model_thinking_level_default(model_name: str | None) -> str | None:
     if not model_name:
         return None
     try:
+        from app.ai.model_registry import resolve_model_capability
         from app.ai.router import ai_router
 
-        for cap in ai_router.registry.models.values():
-            if cap.name == model_name or cap.provider_model == model_name:
-                levels = _thinking_request_levels(cap)
-                if not levels:
-                    return None
-                return cap.thinking_level_default or "medium"
+        cap = resolve_model_capability(ai_router.registry, model_name)
+        if cap is not None:
+            levels = _thinking_request_levels(cap)
+            if not levels:
+                return None
+            return cap.thinking_level_default or "medium"
     except Exception:
         return None
     return None
@@ -1454,19 +1457,21 @@ async def _call_provider_streaming(
             target_model = (model_override or config.worker_model) if p == "strata" else None
             if p == "strata":
                 try:
-                    from app.ai.model_registry import load_registry
+                    from app.ai.model_registry import load_registry, resolve_model_capability
                     from app.ai.provider_registry import select_instance
                     from app.ai.schemas import ProviderKind
 
                     preferred = None
                     if target_model:
                         reg = load_registry()
-                        for cap in reg.models.values():
-                            if cap.provider == ProviderKind.STRATA and (
-                                cap.provider_model == target_model or cap.name == target_model
-                            ):
-                                preferred = cap.preferred_instance
-                                break
+                        cap = resolve_model_capability(
+                            reg,
+                            target_model,
+                            provider="strata",
+                            preferred_key=getattr(config, "orchestrator_model_key", None),
+                        )
+                        if cap is not None:
+                            preferred = cap.preferred_instance
                     target_base_url = select_instance(
                         ProviderKind.STRATA,
                         provider_model=target_model,

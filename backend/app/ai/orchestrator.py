@@ -1756,13 +1756,9 @@ def _registry_model_name(model_name: str | None) -> str | None:
     """
     if not model_name:
         return None
-    models = ai_router.registry.models
-    if model_name in models:
-        return model_name
-    for key, cap in models.items():
-        if getattr(cap, "provider_model", None) == model_name:
-            return key
-    return None
+    from app.ai.model_registry import resolve_catalog_key
+
+    return resolve_catalog_key(ai_router.registry, model_name)
 
 
 _CELL_REF_RE = re.compile(r"^([A-Z]+)([1-9][0-9]*)$", re.IGNORECASE)

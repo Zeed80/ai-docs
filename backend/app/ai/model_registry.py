@@ -422,3 +422,119 @@ class ModelRegistry:
                 for key, value in self.routes.items()
             },
         }
+
+
+_MAYA_CATALOG_KEYS_STATIC = frozenset(
+    {
+        "strata_glm53_flash",
+        "strata_deepseek_v4_1_flash",
+        "strata_minimax_m31_flash",
+    }
+)
+
+
+def is_maya_catalog_key(key: str | None) -> bool:
+    """Return True when ``key`` refers to a Project Maya catalog family."""
+    if not key:
+        return False
+    if key.startswith("strata_maya_") or key in _MAYA_CATALOG_KEYS_STATIC:
+        return True
+    try:
+        from app.ai.providers import strata_manager
+
+        for fam in strata_manager.FAMILIES.values():
+            if fam.get("catalog_key") == key:
+                return str(fam.get("runtime_profile") or "").startswith("maya_")
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _installed_strata_catalog_keys() -> set[str]:
+    try:
+        from app.ai.providers import strata_manager
+
+        out: set[str] = set()
+        for vid in strata_manager.installed_quants():
+            cat_key = strata_manager.catalog_key(vid)
+            if cat_key:
+                out.add(cat_key)
+        return out
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def resolve_catalog_key(
+    registry: ModelRegistry,
+    raw: str | None,
+    provider: str | None = None,
+    *,
+    preferred_key: str | None = None,
+) -> str | None:
+    """Resolve a catalog key or raw ``provider_model`` deterministically.
+
+    Prefers an explicit consistent ``preferred_key``, then exact catalog key,
+    then ranks ``provider_model`` matches by installed Strata variants, active
+    Strata engine (official Strata vs Project Maya), curated vs discovered,
+    and production status.
+    """
+    if preferred_key and preferred_key in registry.models:
+        pref_cap = registry.models[preferred_key]
+        if (not raw or preferred_key == raw or pref_cap.provider_model == raw) and (
+            not provider or pref_cap.provider.value == provider
+        ):
+            return preferred_key
+    if not raw:
+        return None
+    if raw in registry.models:
+        return raw
+
+    candidates: list[tuple[str, ModelCapability]] = []
+    if provider:
+        candidates = [
+            (k, cap)
+            for k, cap in registry.models.items()
+            if cap.provider_model == raw and cap.provider.value == provider
+        ]
+    if not candidates:
+        candidates = [(k, cap) for k, cap in registry.models.items() if cap.provider_model == raw]
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0][0]
+
+    installed_strata = _installed_strata_catalog_keys()
+    active_engine = "strata"
+    try:
+        from app.ai import gpu_runtime
+
+        active_engine = gpu_runtime.strata_engine() or "strata"
+    except Exception:  # noqa: BLE001
+        active_engine = "strata"
+
+    def _rank(item: tuple[str, ModelCapability]) -> tuple[int, int, int, int]:
+        k, cap = item
+        is_strata = cap.provider == ProviderKind.STRATA
+        installed_score = 1 if (is_strata and k in installed_strata) else 0
+        if is_strata:
+            want_maya = active_engine == "maya"
+            engine_score = 1 if (is_maya_catalog_key(k) == want_maya) else 0
+        else:
+            engine_score = 1
+        curated_score = 1 if cap.capability_source != "discovered" else 0
+        prod_score = 1 if cap.status == ModelStatus.PRODUCTION else 0
+        return (installed_score, engine_score, curated_score, prod_score)
+
+    return max(candidates, key=_rank)[0]
+
+
+def resolve_model_capability(
+    registry: ModelRegistry,
+    raw: str | None,
+    provider: str | None = None,
+    *,
+    preferred_key: str | None = None,
+) -> ModelCapability | None:
+    """Resolve a catalog key or raw ``provider_model`` to its :class:`ModelCapability`."""
+    key = resolve_catalog_key(registry, raw, provider=provider, preferred_key=preferred_key)
+    return registry.models.get(key) if key else None

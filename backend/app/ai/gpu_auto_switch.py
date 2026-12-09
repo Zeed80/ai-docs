@@ -149,16 +149,17 @@ def resolve_strata_installed_variant(provider_model: str | None) -> str | None:
         if _norm(vid) == req:
             return vid
     for vid in installed:
+        try:
+            if _norm(strata_manager.catalog_key(vid)) == req:
+                return vid
+        except Exception:  # noqa: BLE001
+            pass
+    for vid in installed:
         meta = quants.get(vid) or {}
         if _norm(meta.get("family")) == req:
             return vid
         try:
             if _norm(strata_manager.served_name(vid)) == req:
-                return vid
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            if _norm(strata_manager.catalog_key(vid)) == req:
                 return vid
         except Exception:  # noqa: BLE001
             pass
@@ -548,7 +549,8 @@ async def precision_gpu_session(
     if not needs_switch(prov, target_model, base_url):
         if prov == "strata":
             # Strata may already be the configured owner/model while its weights
-            # were temporarily evicted by ComfyUI (e.g. Unlimited-SVG / SeedVR2).
+            # were temporarily evicted by ComfyUI (e.g. Unlimited-SVG / SeedVR2),
+            # or while the container itself exited after a crash/restart.
             try:
                 base, _headers = _strata_endpoint()
                 async with httpx.AsyncClient(timeout=5.0) as client:
@@ -557,6 +559,26 @@ async def precision_gpu_session(
                         await _wait_strata_ready_and_load()
             except Exception as exc:  # noqa: BLE001
                 logger.debug("gpu_auto_switch_strata_warm_check_skipped", error=str(exc)[:160])
+                from app.ai.providers import strata_manager
+                from app.utils.docker_http import docker_socket_available
+
+                if (
+                    docker_socket_available()
+                    and not gpu_lock.is_locked()
+                    and not await strata_manager.is_server_running()
+                ):
+                    lock_token = f"recover:{uuid.uuid4().hex}"
+                    await _wait_for_lock(lock_token)
+                    try:
+                        if not await strata_manager.is_server_running():
+                            logger.warning(
+                                "gpu_auto_switch_strata_recovering_stopped_container",
+                                target=target_model,
+                            )
+                            await strata_manager.start_strata()
+                            await _wait_strata_ready_and_load()
+                    finally:
+                        _release_redis_lock(lock_token)
         cv_noop = _ACTIVE_SWITCH_TARGET.set((prov, _norm(target_model) or None))
         try:
             yield False

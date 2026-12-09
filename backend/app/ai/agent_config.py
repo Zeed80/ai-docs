@@ -28,6 +28,7 @@ class BuiltinAgentConfig(BaseModel):
     agent_name: str = "Света"
     model: str = "qwen3.5:9b"
     orchestrator_model: str | None = None
+    orchestrator_model_key: str | None = None
     orchestrator_provider: str | None = None
     # Переопределение рассуждения для роли (три состояния). Поле называется
     # `disable_*`, то есть хранит ОТРИЦАНИЕ — читать его напрямую неудобно и
@@ -51,6 +52,7 @@ class BuiltinAgentConfig(BaseModel):
     worker_disable_thinking: bool | None = None
     worker_thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
     auditor_model: str | None = None
+    auditor_model_key: str | None = None
     auditor_provider: str | None = None
     auditor_disable_thinking: bool | None = None
     auditor_thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
@@ -147,6 +149,7 @@ class BuiltinAgentConfig(BaseModel):
     context_compression_enabled: bool = True
     context_compression_threshold: float = Field(0.85, ge=0.5, le=0.98)
     compression_model: str | None = None  # None = use primary model
+    compression_model_key: str | None = None
     # Провайдер модели сжатия. Без него сжатие всегда уходило провайдеру
     # worker'а: имя модели брали из настроек, а адрес — из чужой роли,
     # и облачное имя молча отправлялось в локальную Ollama.
@@ -168,6 +171,7 @@ class BuiltinAgentConfigUpdate(BaseModel):
     agent_name: str | None = None
     model: str | None = None
     orchestrator_model: str | None = None
+    orchestrator_model_key: str | None = None
     orchestrator_provider: str | None = None
     orchestrator_disable_thinking: bool | None = None
     orchestrator_thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
@@ -176,6 +180,7 @@ class BuiltinAgentConfigUpdate(BaseModel):
     worker_disable_thinking: bool | None = None
     worker_thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
     auditor_model: str | None = None
+    auditor_model_key: str | None = None
     auditor_provider: str | None = None
     auditor_disable_thinking: bool | None = None
     auditor_thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
@@ -222,6 +227,7 @@ class BuiltinAgentConfigUpdate(BaseModel):
     context_compression_enabled: bool | None = None
     context_compression_threshold: float | None = Field(default=None, ge=0.5, le=0.98)
     compression_model: str | None = None
+    compression_model_key: str | None = None
     compression_provider: str | None = None
     mcp_servers: list[dict] | None = None
     agent_tone: Literal["neutral", "friendly", "formal", "concise"] | None = None

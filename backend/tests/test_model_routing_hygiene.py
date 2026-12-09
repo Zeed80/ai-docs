@@ -174,3 +174,64 @@ def test_a_configured_but_unusable_verifier_holds_the_document(monkeypatch, tmp_
     assert "_hold_for_review" in empty_branch.split("# ── Approve")[0], (
         "документ уходит в approved, хотя настроенная проверка не отработала"
     )
+
+
+def test_strata_availability_matches_variant_prefix_and_installed_disk_models(monkeypatch):
+    """Strata /v1/models reports the concrete variant tag (qwen4-35b-a3b-ud-iq4_xs)
+    while catalog entries use the family name (qwen4-35b-a3b). Running and installed
+    official Strata models must report AVAILABLE; uninstalled Maya must stay MISSING."""
+    from types import SimpleNamespace
+
+    from app.ai import gpu_runtime
+    from app.ai.provider_registry import catalog_availability, model_availability
+    from app.ai.providers import strata_manager
+
+    _patch(
+        monkeypatch,
+        [_Node("http://strata:8080", kind=ProviderKind.STRATA)],
+        {"http://strata:8080": {"qwen4-35b-a3b-ud-iq4_xs"}},
+    )
+    monkeypatch.setattr(gpu_runtime, "strata_engine", lambda: "strata")
+    monkeypatch.setattr(
+        strata_manager,
+        "installed_quants",
+        lambda: ["qwen4-35b-a3b-UD-IQ4_XS", "swift-IQ3_XXS"],
+    )
+
+    assert (
+        model_availability(ProviderKind.STRATA, "qwen4-35b-a3b", catalog_key="strata_qwen4_35b_a3b")
+        is Availability.AVAILABLE
+    )
+    assert (
+        model_availability(ProviderKind.STRATA, "swift-1.5", catalog_key="strata_swift_1_5")
+        is Availability.AVAILABLE
+    )
+    assert (
+        model_availability(
+            ProviderKind.STRATA, "qwen4-35b-a3b", catalog_key="strata_maya_qwen4_35b_a3b"
+        )
+        is Availability.MISSING
+    )
+    assert (
+        model_availability(ProviderKind.STRATA, "nonexistent", catalog_key="strata_nonexistent")
+        is Availability.MISSING
+    )
+
+    avail = catalog_availability(
+        {
+            "strata_qwen4_35b_a3b": SimpleNamespace(
+                provider=ProviderKind.STRATA, provider_model="qwen4-35b-a3b"
+            ),
+            "strata_swift_1_5": SimpleNamespace(
+                provider=ProviderKind.STRATA, provider_model="swift-1.5"
+            ),
+            "strata_maya_qwen4_35b_a3b": SimpleNamespace(
+                provider=ProviderKind.STRATA, provider_model="qwen4-35b-a3b"
+            ),
+        }
+    )
+    assert avail == {
+        "strata_qwen4_35b_a3b": Availability.AVAILABLE,
+        "strata_swift_1_5": Availability.AVAILABLE,
+        "strata_maya_qwen4_35b_a3b": Availability.MISSING,
+    }

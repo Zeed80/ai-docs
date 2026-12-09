@@ -257,15 +257,12 @@ def _openai_compatible_provider_config(
         preferred = None
         if model_name:
             try:
-                from app.ai.model_registry import load_registry
+                from app.ai.model_registry import load_registry, resolve_model_capability
 
                 reg = load_registry()
-                for cap in reg.models.values():
-                    if cap.provider == ProviderKind.STRATA and (
-                        cap.provider_model == model_name or cap.name == model_name
-                    ):
-                        preferred = cap.preferred_instance
-                        break
+                cap = resolve_model_capability(reg, model_name, provider="strata")
+                if cap is not None:
+                    preferred = cap.preferred_instance
             except Exception:
                 pass
         resolved = select_instance(
@@ -415,19 +412,15 @@ async def _call_openai_streaming(
     if provider == "strata":
         try:
             from app.ai import gpu_runtime
-            from app.ai.model_registry import load_registry
+            from app.ai.model_registry import load_registry, resolve_model_capability
             from app.ai.providers import strata_manager
-            from app.ai.schemas import ProviderKind
 
             reg = load_registry()
-            cap = next(
-                (
-                    c
-                    for c in reg.models.values()
-                    if c.provider == ProviderKind.STRATA
-                    and (c.provider_model == model or c.name == model)
-                ),
-                None,
+            cap = resolve_model_capability(
+                reg,
+                model,
+                provider="strata",
+                preferred_key=getattr(config, "orchestrator_model_key", None),
             )
             if cap is not None and cap.loop_supported:
                 slot_overrides = getattr(config, "slot_loop_overrides", None) or {}

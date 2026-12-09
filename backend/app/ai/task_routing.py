@@ -445,13 +445,12 @@ _LEGACY_KEY_FIELD_TASKS: dict[str, list[AITask]] = {
 def _catalog_key_for(model_name: str, provider: str) -> str | None:
     """Find a catalog key whose provider_model + provider matches a legacy raw name."""
     try:
+        from app.ai.model_registry import resolve_catalog_key
+
         reg = _registry()
     except Exception:
         return None
-    for key, cap in reg.models.items():
-        if cap.provider_model == model_name and cap.provider.value == provider:
-            return key
-    return None
+    return resolve_catalog_key(reg, model_name, provider=provider)
 
 
 def migrate_from_ai_config() -> dict[str, Any]:

@@ -488,3 +488,64 @@ async def test_update_installed_strata_writes_refresh_env_and_launches_installer
     assert "INSTALL_ONLY=1" in env_text
     assert "CONTEXT=65536" in env_text
     assert "VISION=yes" in env_text
+
+
+def test_strata_config_strips_ling32_flags_from_qwen4_and_swift_snapshots(tmp_path, monkeypatch):
+    """Non-Ling32 profiles must strip --turbo-ssd, --vision-device, and ling32_mtp_mode
+    from args, user_args, args_written, and args_derived, and aiw-runtime.json must
+    include per-tag scoped settings so side installs cannot cross-pollinate families."""
+    from app.ai.providers import strata_manager
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    install_dir = tmp_path / "install"
+    launch_dir = tmp_path / "state" / "strata" / "launch"
+    install_dir.mkdir(parents=True)
+    launch_dir.mkdir(parents=True)
+
+    polluted_args = [
+        "--pack",
+        "/data/Strata-data/packs/qwen4-35b-a3b-ud-iq4_xs",
+        "--turbo-ssd",
+        "--vision-device",
+        "gpu",
+        "--conversation-cache-mib",
+        "4096",
+    ]
+    polluted_cfg = {
+        "exe": "component:strata-q4-lite",
+        "args": list(polluted_args),
+        "user_args": ["--turbo-ssd", "--vision-device", "gpu"],
+        "args_written": list(polluted_args),
+        "args_derived": list(polluted_args),
+        "ling32_mtp_mode": "on",
+    }
+    qwen_path = install_dir / "strata-qwen4-35b-a3b-ud-iq4_xs.json"
+    qwen_launch = launch_dir / "docker-qwen4-35b-a3b-ud-iq4_xs.json"
+    qwen_path.write_text(json.dumps(polluted_cfg), encoding="utf-8")
+    qwen_launch.write_text(json.dumps(polluted_cfg), encoding="utf-8")
+
+    # Desired currently points to Ling-3.2-Air while Qwen4 is also installed.
+    (tmp_path / "aiw.env").write_text(
+        "FAMILY=ling-3.2-air\nMODEL=SQ-96\nSETUP_ID=ling-3.2-air-SQ-96\nCONTEXT=131072\nVISION=yes\n",
+        encoding="utf-8",
+    )
+    strata_manager.write_runtime(ling32_turbo_ssd=True, ling32_vision_device="cpu")
+    rt_body = json.loads((tmp_path / "aiw-runtime.json").read_text(encoding="utf-8"))
+    assert "by_tag" in rt_body
+    qwen_scoped = rt_body["by_tag"]["qwen4-35b-a3b-ud-iq4_xs"]
+    assert qwen_scoped["config_args"]["--turbo-ssd"] is None
+    assert qwen_scoped["config_args"]["--vision-device"] is None
+    assert qwen_scoped["config_keys"]["ling32_mtp_mode"] is None
+    ling_scoped = rt_body["by_tag"]["ling-3.2-air-sq-96"]
+    assert ling_scoped["config_args"]["--turbo-ssd"] is True
+    assert ling_scoped["config_args"]["--vision-device"] == "cpu"
+
+    changed = strata_manager.apply_runtime_keys()
+    assert "qwen4-35b-a3b-UD-IQ4_XS" in changed
+    for path in (qwen_path, qwen_launch):
+        cleaned = json.loads(path.read_text(encoding="utf-8"))
+        assert "ling32_mtp_mode" not in cleaned
+        for field in ("args", "user_args", "args_written", "args_derived"):
+            argv = cleaned.get(field) or []
+            assert "--turbo-ssd" not in argv, f"--turbo-ssd leaked in {path.name}:{field}"
+            assert "--vision-device" not in argv, f"--vision-device leaked in {path.name}:{field}"

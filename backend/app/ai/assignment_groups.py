@@ -164,7 +164,7 @@ def prune_dead_keys(keys: list[str]) -> tuple[list[str], list[str]]:
             dropped.append(key)
             continue
         try:
-            state = model_availability(cap.provider, cap.provider_model)
+            state = model_availability(cap.provider, cap.provider_model, catalog_key=key)
         except Exception as exc:  # noqa: BLE001
             logger.debug("prune_probe_failed", key=key, error=str(exc))
             kept.append(key)
@@ -180,7 +180,7 @@ def _set_primary(task: AITask, model_key: str) -> None:
     validation are enforced and the lifecycle cache is invalidated.
     """
     current = get_routing_for(task)
-    tail = [m for m in current.models if m != model_key]
+    tail = list(dict.fromkeys(m for m in current.models if m != model_key))
     primary_is_local = _is_local_key(model_key)
     # Общее правило с `providers_api._assign_task`: две копии этой логики уже
     # разошлись однажды — здесь фильтр был, там нет, и слот `cad_text_ocr`,
@@ -373,15 +373,18 @@ def set_agent_group(group: AgentGroup) -> AgentGroup:
     patch: dict = {}
     if group.agent_model:
         provider = group.agent_provider or "ollama"
+        resolved_key = _catalog_key_for(group.agent_model, provider)
         patch.update(
             provider=provider,
             model=group.agent_model,
             orchestrator_provider=provider,
             orchestrator_model=group.agent_model,
+            orchestrator_model_key=resolved_key,
             worker_provider=provider,
             worker_model=group.agent_model,
             auditor_provider=provider,
             auditor_model=group.agent_model,
+            auditor_model_key=resolved_key,
         )
     if patch:
         update_builtin_agent_config(BuiltinAgentConfigUpdate(**patch))

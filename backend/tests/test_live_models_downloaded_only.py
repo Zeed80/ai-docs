@@ -303,3 +303,150 @@ def test_strata_collect_disk_and_quants_reports_per_quant_context_choices(tmp_pa
     assert by_id["qwen4-35b-a3b-UD-IQ3_XXS"]["context_choices"] == list(
         strata_manager.QWEN4_GGUF_CONTEXTS
     )
+
+
+@pytest.mark.asyncio
+async def test_strata_vs_maya_collision_resolves_official_strata_and_hides_uninstalled_maya(
+    monkeypatch,
+):
+    """Alphabetically earlier strata_maya_qwen4_35b_a3b must never hijack agent slots,
+    live_models, slot_candidates, _loaded_node_for, or loop_supported capability lookup
+    when only official Strata qwen4-35b-a3b-UD-IQ4_XS is installed."""
+    from app.ai import agent_config as ac
+    from app.ai import gpu_runtime
+    from app.ai.model_registry import resolve_catalog_key, resolve_model_capability
+
+    # Insertion order intentionally mirrors Postgres alphabetical ordering (maya before qwen4).
+    registry = ModelRegistry(
+        providers={},
+        models={
+            "strata_maya_qwen4_35b_a3b": _cap(
+                "strata_maya_qwen4_35b_a3b",
+                ProviderKind.STRATA,
+                "qwen4-35b-a3b",
+                status=ModelStatus.PRODUCTION,
+            ).model_copy(update={"loop_supported": False}),
+            "strata_qwen4_35b_a3b": _cap(
+                "strata_qwen4_35b_a3b",
+                ProviderKind.STRATA,
+                "qwen4-35b-a3b",
+                status=ModelStatus.PRODUCTION,
+            ).model_copy(update={"loop_supported": True}),
+        },
+        routes={},
+    )
+    _patch_common(
+        monkeypatch,
+        registry=registry,
+        installed_quants=["qwen4-35b-a3b-UD-IQ4_XS"],
+    )
+    monkeypatch.setattr(gpu_runtime, "strata_engine", lambda: "strata")
+    monkeypatch.setattr(
+        pa.provider_registry,
+        "catalog_availability",
+        lambda _models: {},
+    )
+    cfg = ac.BuiltinAgentConfig(
+        provider="strata",
+        model="qwen4-35b-a3b",
+        orchestrator_provider="strata",
+        orchestrator_model="qwen4-35b-a3b",
+        compression_provider="strata",
+        compression_model="qwen4-35b-a3b",
+        auditor_provider="strata",
+        auditor_model="qwen4-35b-a3b",
+        main_model="strata_qwen4_35b_a3b",
+    )
+    monkeypatch.setattr(ac, "get_builtin_agent_config", lambda: cfg)
+
+    # Restore real _slot_current_model for agent slots to exercise _key_for_raw.
+    monkeypatch.setattr(
+        pa,
+        "_slot_current_model",
+        lambda slot, reg: (
+            pa._key_for_raw(
+                reg,
+                cfg.orchestrator_model,
+                provider=cfg.orchestrator_provider,
+                preferred_key=cfg.orchestrator_model_key or cfg.main_model,
+            )
+            if slot == "agent_orchestrator"
+            else (
+                pa._key_for_raw(
+                    reg,
+                    cfg.compression_model,
+                    provider=cfg.compression_provider,
+                    preferred_key=cfg.compression_model_key or cfg.main_model,
+                )
+                if slot == "agent_compression"
+                else (
+                    pa._key_for_raw(
+                        reg,
+                        cfg.auditor_model,
+                        provider=cfg.auditor_provider,
+                        preferred_key=cfg.auditor_model_key or cfg.main_model,
+                    )
+                    if slot == "agent_auditor"
+                    else None
+                )
+            )
+        ),
+    )
+
+    assert (
+        resolve_catalog_key(registry, "qwen4-35b-a3b", provider="strata") == "strata_qwen4_35b_a3b"
+    )
+    resolved_cap = resolve_model_capability(registry, "qwen4-35b-a3b", provider="strata")
+    assert resolved_cap is not None and resolved_cap.loop_supported is True
+
+    autoswitch_idx = pa._installed_autoswitch_models()
+    assert pa._loaded_node_for(registry.models["strata_qwen4_35b_a3b"], autoswitch_idx) is not None
+    assert pa._loaded_node_for(registry.models["strata_maya_qwen4_35b_a3b"], autoswitch_idx) is None
+
+    live = await pa.live_models(db=_DummyDB())
+    assert {item.key for item in live} == {"strata_qwen4_35b_a3b"}
+
+    cands = await pa.slot_candidates("agent_orchestrator")
+    assert {c.key for c in cands} == {"strata_qwen4_35b_a3b"}
+
+
+def test_invoice_ocr_fallback_and_primary_deduplicate_tail(monkeypatch):
+    """Repeatedly switching main_model across ocr_fast + ocr_large must not accumulate duplicates."""
+    from app.ai import assignment_groups as ag
+    from app.ai import task_routing as tr
+    from app.ai.schemas import AITask
+    from app.ai.task_routing import TaskRouting
+
+    state = {
+        AITask.INVOICE_OCR: TaskRouting(
+            task=AITask.INVOICE_OCR,
+            models=[
+                "ollama_qwen4_256k_latest",
+                "ollama_qwen4_256k_latest",
+                "strata_swift_1_5",
+                "strata_swift_1_5",
+            ],
+            local_only=True,
+        )
+    }
+    monkeypatch.setattr(tr, "get_routing_for", lambda task: state[task])
+    monkeypatch.setattr(
+        tr, "save_task_routing", lambda task, routing: state.__setitem__(task, routing)
+    )
+    monkeypatch.setattr(ag, "get_routing_for", lambda task: state[task])
+    monkeypatch.setattr(
+        ag, "save_task_routing", lambda task, routing: state.__setitem__(task, routing)
+    )
+    monkeypatch.setattr(ag, "_is_local_key", lambda _k: True)
+    monkeypatch.setattr(ag, "policy_filtered_tail", lambda _t, _m, tail: tail)
+    monkeypatch.setattr(ag, "prune_dead_keys", lambda tail: (tail, []))
+
+    ag._set_primary(AITask.INVOICE_OCR, "strata_qwen4_35b_a3b")
+    pa._set_ocr_fallback("strata_qwen4_35b_a3b")
+    assert state[AITask.INVOICE_OCR].models == [
+        "strata_qwen4_35b_a3b",
+        "strata_qwen4_35b_a3b",
+        "ollama_qwen4_256k_latest",
+        "strata_swift_1_5",
+    ]
+    assert pa._get_ocr_fallback() == "strata_qwen4_35b_a3b"

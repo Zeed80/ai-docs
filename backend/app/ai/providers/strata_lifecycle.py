@@ -489,33 +489,37 @@ apply_runtime_json() {
   # (idle unload, ComfyUI hand-off, parallel), "config_args" engine flags
   # (conversation cache); null removes. Setup keeps both on later passes
   # (keys it does not own; hand-added args as "user_args").
-  "$PY" - "$cfg" "/data/state/strata/launch/${PRESET}.json" <<'PY'
+  "$PY" - "$cfg" "/data/state/strata/launch/${PRESET}.json" "$tag" <<'PY'
 import json, pathlib, sys
 launch_cfg = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else pathlib.Path("/data/state/strata/launch/docker.json")
+tag = sys.argv[3] if len(sys.argv) > 3 else ""
 for cfg in (pathlib.Path(sys.argv[1]), launch_cfg):
     rt = pathlib.Path("/data/aiw-runtime.json")
     if cfg.exists() and rt.exists():
         body = json.loads(rt.read_text())
-        keys = body.get("config_keys") or {}
-        flags = body.get("config_args") or {}
+        scoped = (body.get("by_tag") or {}).get(tag) or body
+        keys = scoped.get("config_keys") or {}
+        flags = scoped.get("config_args") or {}
         c = json.loads(cfg.read_text())
         for k, v in keys.items():
             if v is None:
                 c.pop(k, None)
             else:
                 c[k] = v
-        for field in ("args", "user_args"):
+        for field in ("args", "user_args", "args_written", "args_derived"):
+            if field in ("args_written", "args_derived") and not isinstance(c.get(field), list):
+                continue
             argv = list(c.get(field) or [])
             for flag, v in flags.items():
                 while flag in argv:
                     i = argv.index(flag)
                     has_val = i + 1 < len(argv) and not str(argv[i + 1]).startswith("--")
                     del argv[i:i + (2 if has_val else 1)]
-                # Managed values belong in args only: launch merges user_args
-                # back into args, so storing a value in both duplicates the flag.
-                if v is True and field == "args":
+                # Managed values belong in args (and existing launch snapshots so
+                # Strata's arg_layers does not re-capture them as user_args).
+                if v is True and field != "user_args":
                     argv.append(flag)
-                elif v not in (None, False) and field == "args":
+                elif v not in (None, False) and field != "user_args":
                     argv += [flag, str(v)]
             # The launch state keeps old options in user_args and merges them
             # back into args. Clean both or a removed flag returns on next start.
