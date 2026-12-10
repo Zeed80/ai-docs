@@ -354,12 +354,24 @@ export const drawingsApi = {
     file: File,
     documentId?: string,
     drawingNumber?: string,
+    opts?: {
+      vectorize?: boolean;
+      vectorizeMethod?: string;
+      sheetFormat?: string;
+      pdfDpi?: number;
+    },
   ): Promise<{ drawing_id: string; task_id?: string; message: string }> {
     const fd = new FormData();
     fd.append("file", file);
     const params = new URLSearchParams();
     if (documentId) params.set("document_id", documentId);
     if (drawingNumber) params.set("drawing_number", drawingNumber);
+    if (opts?.vectorize) {
+      params.set("vectorize", "true");
+      if (opts.vectorizeMethod) params.set("vectorize_method", opts.vectorizeMethod);
+      if (opts.sheetFormat) params.set("sheet_format", opts.sheetFormat);
+      if (opts.pdfDpi) params.set("pdf_dpi", String(opts.pdfDpi));
+    }
     return apiBase.postForm(`/api/drawings?${params}`, fd);
   },
 

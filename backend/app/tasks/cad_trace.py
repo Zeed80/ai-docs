@@ -3649,6 +3649,9 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
 
         from app.ai.cad_digitization_type import resolve_digitization_type
 
+        requested_vectorize_method = str(
+            params.get("requested_vectorize_method") or params.get("vectorize_method") or "trace"
+        )
         vectorize_method = str(params.get("vectorize_method") or "trace")
         digitization_type = resolve_digitization_type(
             str(params.get("digitization_type") or "auto")
@@ -3674,6 +3677,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
         if not source_paths and not description_mode:
             return await _fail("Для оцифровки нужен исходный скан/фото.")
         content = download_file(source_paths[0]) if source_paths else b""
+        raw_source = content
         source_sha256 = hashlib.sha256(
             content if content else description.encode("utf-8")
         ).hexdigest()
@@ -3687,6 +3691,155 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 "kind": "description" if description_mode else "image",
             },
         )
+
+        async def _sync_vectorize_result_to_document(
+            resolved_method: str,
+            summary_payload: dict[str, Any],
+        ) -> None:
+            """Back-sync finished CAD vectorization links/specs to source Document & Drawing."""
+            from app.db.models import Document as _DocModel
+            from app.db.models import Drawing as _DrwModel
+
+            async with factory() as _sdb:
+                _gen_row = await _sdb.get(ImageGeneration, gen_uuid)
+                if _gen_row is None:
+                    return
+                _meta_update = {
+                    "status": "done",
+                    "generation_id": str(gen_uuid),
+                    "resolved_method": resolved_method,
+                    "dxf_ready": True,
+                    **{
+                        k: v
+                        for k, v in summary_payload.items()
+                        if k
+                        in (
+                            "entities_total",
+                            "sheet_format",
+                            "solid_3d_built",
+                            "stamp_hints",
+                            "source_mode",
+                        )
+                    },
+                }
+                if _gen_row.source_document_id is not None:
+                    _doc_row = await _sdb.get(_DocModel, _gen_row.source_document_id)
+                    if _doc_row is not None:
+                        _doc_row.metadata_ = _json_sanitize(
+                            {
+                                **(_doc_row.metadata_ or {}),
+                                "cad_generation_id": str(gen_uuid),
+                                "cad_vectorization": _meta_update,
+                            }
+                        )
+                _drw_id_raw = (_gen_row.params or {}).get("drawing_id")
+                if _drw_id_raw:
+                    try:
+                        _drw_row = await _sdb.get(_DrwModel, uuid.UUID(str(_drw_id_raw)))
+                        if _drw_row is not None:
+                            _drw_meta = dict(_drw_row.metadata_ or {})
+                            _drw_meta["cad_generation_id"] = str(gen_uuid)
+                            _drw_meta["cad_vectorization"] = _meta_update
+                            if summary_payload.get("views_spec"):
+                                _drw_meta["views_spec"] = summary_payload["views_spec"]
+                            _drw_row.metadata_ = _json_sanitize(_drw_meta)
+                    except Exception as _sync_exc:  # noqa: BLE001
+                        logger.debug("vectorize_drawing_sync_failed", error=str(_sync_exc))
+                await _sdb.commit()
+
+        # Adaptive `auto` mode:
+        #   Variant 1: native vector PDF -> lossless direct PDF -> CadIR / DXF / SVG (<0.3s CPU)
+        #   Variant 2: raster image or scanned PDF -> `views` (full part/assembly params + 2D/3D)
+        if vectorize_method == "auto":
+            if raw_source.startswith(b"%PDF"):
+                from app.ai.cad_recognize.pdf_vector_extractor import (
+                    extract_cad_ir_from_vector_pdf,
+                    inspect_pdf_vector_page,
+                )
+
+                _page_idx = int(params.get("pdf_page", 0))
+                _pdf_dpi = int(params.get("pdf_dpi", 300))
+                _inspection = inspect_pdf_vector_page(raw_source, page_index=_page_idx)
+                if _inspection.is_vector_drawing:
+                    await _record(
+                        "pipeline.route",
+                        "completed",
+                        (
+                            f"Обнаружен векторный PDF ({_inspection.primitive_count} примитивов, "
+                            f"{_inspection.text_span_count} надписей) — прямой экспорт в CAD IR / DXF"
+                        ),
+                        {"from_method": "auto", "to_method": "pdf_vector"},
+                    )
+                    vec_ir, rendered_png, pdf_vec_report = extract_cad_ir_from_vector_pdf(
+                        raw_source,
+                        page_index=_page_idx,
+                        dpi=_pdf_dpi,
+                        source_sha256=source_sha256,
+                        sheet_format_hint=params.get("sheet_format") or None,
+                    )
+                    norm_src_path = f"studio/{owner_sub}/cad/{generation_id}/source_pdf_page.png"
+                    try:
+                        upload_file(rendered_png, norm_src_path, content_type="image/png")
+                    except Exception as _up_exc:  # noqa: BLE001
+                        logger.warning("pdf_vector_source_png_upload_failed", error=str(_up_exc))
+                        norm_src_path = ""
+                    async with factory() as db:
+                        gen = await db.get(ImageGeneration, gen_uuid)
+                        if gen is None:
+                            return await _fail("Запись прогона не найдена")
+                        gen.params = _json_sanitize(
+                            {
+                                **(gen.params or {}),
+                                "vectorize_method": "pdf_vector",
+                                "requested_vectorize_method": "auto",
+                                "pdf_vector_report": pdf_vec_report,
+                                **(
+                                    {"normalized_source_path": norm_src_path}
+                                    if norm_src_path
+                                    else {}
+                                ),
+                            }
+                        )
+                        await cad_ir_store.save_revision(
+                            db,
+                            gen,
+                            vec_ir,
+                            origin="auto",
+                            created_by=owner_sub,
+                            keep_raster=None,
+                            draw_text=True,
+                        )
+                        gen.status = ImageGenStatus.done
+                        job = await studio_queue.job_for_generation(db, gen_uuid)
+                        await studio_queue.mark_job_done(db, job)
+                        await db.commit()
+                    await _sync_vectorize_result_to_document("pdf_vector", pdf_vec_report)
+                    await _record(
+                        "pipeline",
+                        "completed",
+                        (
+                            f"Векторный PDF конвертирован в CAD: {pdf_vec_report['entities_total']} сущностей "
+                            f"(отрезков: {pdf_vec_report['segments']}, текстов: {pdf_vec_report['texts']})"
+                        ),
+                        {"terminal": True, **pdf_vec_report},
+                    )
+                    return {"pdf_vector": True, **pdf_vec_report}
+                await _record(
+                    "pipeline.route",
+                    "completed",
+                    "PDF является сканом без векторных примитивов — переключено на разбор по видам (views)",
+                    {"from_method": "auto", "to_method": "views"},
+                )
+                vectorize_method = "views"
+            else:
+                await _record(
+                    "pipeline.route",
+                    "completed",
+                    "Растровый чертёж — переключено на разбор по видам (views) с извлечением параметров детали/3D",
+                    {"from_method": "auto", "to_method": "views"},
+                )
+                vectorize_method = "views"
+
         if content.startswith(b"%PDF"):
             try:
                 content = _pdf_page_to_png(
@@ -4323,6 +4476,16 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 logger.warning(
                     "cad_views_model_unavailable", generation_id=generation_id, error=str(exc)[:240]
                 )
+                if requested_vectorize_method == "auto":
+                    await _record(
+                        "pipeline.route",
+                        "completed",
+                        f"Модель views недоступна ({exc}) — резервная плоская 2D-векторизация (flat_svg)",
+                        {"from_method": "views", "to_method": "flat_svg"},
+                    )
+                    res_flat = await _execute_flat_svg()
+                    await _sync_vectorize_result_to_document("flat_svg", res_flat)
+                    return res_flat
                 return await _fail(f"Метод «по видам»: модель чтения чертежа недоступна — {exc}")
             except Exception as exc:  # noqa: BLE001 — новый метод не валит прогон молча
                 logger.exception("cad_views_failed", generation_id=generation_id)

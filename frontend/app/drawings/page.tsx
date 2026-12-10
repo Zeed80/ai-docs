@@ -6,6 +6,10 @@ import clsx from "clsx";
 import type { Drawing, DrawingStatus } from "@/lib/drawings-api";
 import { drawingsApi } from "@/lib/drawings-api";
 import { tz } from "@/lib/user-time";
+import {
+  ACCEPT_DRAWING_FILES,
+  extractDroppedFilesFromDataTransfer,
+} from "@/lib/upload-formats";
 
 const STATUS_LABELS: Record<DrawingStatus, string> = {
   uploaded: "Загружен",
@@ -49,6 +53,11 @@ export default function DrawingsPage() {
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
+  const [vectorizeOnUpload, setVectorizeOnUpload] = useState(true);
   const [page, setPage] = useState(1);
   const [statusFilter, setStatusFilter] = useState<DrawingStatus | "">("");
   const [search, setSearch] = useState("");
@@ -82,22 +91,45 @@ export default function DrawingsPage() {
     load();
   }, [page, statusFilter, search]);
 
-  const handleUpload = async (files: FileList | null) => {
-    if (!files?.length) return;
+  const handleUpload = async (files: FileList | File[] | null) => {
+    const list = files ? Array.from(files) : [];
+    if (!list.length) return;
     setUploading(true);
+    setUploadProgress({ done: 0, total: list.length });
     try {
-      for (const file of Array.from(files)) {
-        await drawingsApi.upload(file);
-      }
+      const queue = [...list];
+      let done = 0;
+      const CONCURRENCY = 3;
+      const workers = Array.from(
+        { length: Math.min(CONCURRENCY, queue.length) },
+        async () => {
+          while (queue.length > 0) {
+            const file = queue.shift();
+            if (!file) break;
+            await drawingsApi.upload(file, undefined, undefined, {
+              vectorize: vectorizeOnUpload,
+              vectorizeMethod: "auto",
+            });
+            done += 1;
+            setUploadProgress({ done, total: list.length });
+          }
+        },
+      );
+      await Promise.all(workers);
       await load();
     } finally {
       setUploading(false);
+      setUploadProgress(null);
     }
   };
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
-    handleUpload(e.dataTransfer.files);
+    void extractDroppedFilesFromDataTransfer(e.dataTransfer).then(
+      ({ files }) => {
+        if (files.length) void handleUpload(files);
+      },
+    );
   };
 
   const toggleSelect = (id: string) => {
@@ -195,6 +227,19 @@ export default function DrawingsPage() {
             </button>
           )}
 
+          {/* Vectorize toggle */}
+          <label
+            className="flex cursor-pointer items-center gap-1.5 rounded border border-emerald-700/60 bg-emerald-950/40 px-2.5 py-1.5 text-xs text-emerald-200"
+            title="Векторный PDF → 2D DXF напрямую; растровый чертёж → разбор по видам + параметры ТП + 3D"
+          >
+            <input
+              type="checkbox"
+              checked={vectorizeOnUpload}
+              onChange={(e) => setVectorizeOnUpload(e.target.checked)}
+            />
+            <span>В вектор (DXF / 3D)</span>
+          </label>
+
           {/* Upload button */}
           <button
             onClick={() => fileRef.current?.click()}
@@ -206,15 +251,20 @@ export default function DrawingsPage() {
             ) : (
               "↑"
             )}
-            Загрузить
+            {uploadProgress
+              ? `Загрузка ${uploadProgress.done}/${uploadProgress.total}`
+              : "Загрузить"}
           </button>
           <input
             ref={fileRef}
             type="file"
             multiple
-            accept=".dxf,.dwg,.pdf,.step,.stp,.iges,.igs,.svg,.png,.jpg,.jpeg,.tiff,.tif,.bmp,.webp,.gif"
+            accept={ACCEPT_DRAWING_FILES}
             className="hidden"
-            onChange={(e) => handleUpload(e.target.files)}
+            onChange={(e) => {
+              void handleUpload(e.target.files);
+              e.target.value = "";
+            }}
           />
         </div>
       </div>

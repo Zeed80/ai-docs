@@ -94,3 +94,23 @@ def extension_of(filename: str | None) -> str:
     """Lowercase extension including the dot, or "" when there is none."""
     name = filename or ""
     return "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
+
+
+ARCHIVE_UNPACK_EXTENSIONS: frozenset[str] = frozenset(
+    {".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".7z"}
+)
+
+RASTER_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".gif"}
+)
+
+VECTORIZABLE_DRAWING_EXTENSIONS: frozenset[str] = RASTER_IMAGE_EXTENSIONS | frozenset({".pdf"})
+
+TABULAR_SPEC_EXTENSIONS: frozenset[str] = frozenset(
+    {".xlsx", ".xls", ".xlsm", ".ods", ".csv", ".tsv"}
+)
+
+
+def is_vectorizable_drawing_filename(filename: str | None) -> bool:
+    """Return True when the file is a raster image or PDF eligible for CAD vectorization."""
+    return extension_of(filename) in VECTORIZABLE_DRAWING_EXTENSIONS

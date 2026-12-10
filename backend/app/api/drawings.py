@@ -72,14 +72,23 @@ _FEATURE_LOAD_OPTIONS = [
     summary="Skill: drawing.upload — Upload drawing file and enqueue analysis.",
 )
 async def upload_drawing(
-    file: Annotated[UploadFile, File(description="DXF, DWG, PDF, STEP, IGES")],
+    file: Annotated[
+        UploadFile, File(description="DXF, DWG, PDF, STEP, IGES, PNG, JPG, TIFF, BMP, WEBP")
+    ],
     document_id: uuid.UUID | None = Query(None),
     drawing_number: str | None = Query(None),
     is_confidential: bool = Query(
         True, description="Конфиденциальный документ — только локальные модели"
     ),
+    vectorize: bool = Query(
+        False, description="Векторизовать растровый/PDF чертёж в CAD (DXF / 3D по видам)"
+    ),
+    vectorize_method: str = Query("auto", description="auto | flat_svg | views | trace"),
+    sheet_format: str | None = Query(None),
+    pdf_dpi: int = Query(300, ge=72, le=600),
     db: AsyncSession = Depends(get_db),
 ) -> DrawingUploadResponse:
+    from app.domain.file_types import is_vectorizable_drawing_filename
     from app.services.drawing_service import create_and_analyze_drawing
 
     file_bytes = await file.read()
@@ -97,6 +106,32 @@ async def upload_drawing(
         allow_cloud=False,
         max_views=6,
     )
+
+    if vectorize and is_vectorizable_drawing_filename(filename):
+        storage_path = (drawing.metadata_ or {}).get("storage_path")
+        if storage_path:
+            try:
+                from app.services.drawing_vectorize_bridge import (
+                    enqueue_drawing_vectorization_async,
+                )
+
+                await enqueue_drawing_vectorization_async(
+                    db,
+                    storage_path=storage_path,
+                    filename=filename,
+                    owner_sub="drawing_upload",
+                    source_document_id=document_id,
+                    drawing_id=drawing.id,
+                    vectorize_method=vectorize_method or "auto",
+                    sheet_format=sheet_format,
+                    pdf_dpi=pdf_dpi,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "drawing_upload_vectorize_enqueue_failed",
+                    drawing_id=str(drawing.id),
+                    error=str(exc),
+                )
 
     return DrawingUploadResponse(
         drawing_id=drawing.id,

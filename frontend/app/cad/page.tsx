@@ -26,6 +26,7 @@ import {
   supports3dDigitization,
 } from "@/lib/cad-digitization";
 import { fetchUpscaleSettings } from "@/lib/cad-upscale";
+import { ACCEPT_CAD_SCAN_FILES } from "@/lib/upload-formats";
 
 type SheetFormat = "A4" | "A3" | "A2" | "A1";
 function docTitle(g: Generation): string {
@@ -64,6 +65,7 @@ export default function CadListPage() {
   // Растеризация PDF была зашита числом 300. Плотному A1 этого мало: мелкие
   // выноски сливаются, и лист, который читается глазом, не читается моделью.
   const [pdfDpi, setPdfDpi] = useState<number>(300);
+  const [pdfPageInput, setPdfPageInput] = useState<number>(1);
   const [digitizeSheetFormat, setDigitizeSheetFormat] = useState<
     "" | SheetFormat
   >("");
@@ -149,55 +151,50 @@ export default function CadListPage() {
   );
 
   const onDigitize = useCallback(
-    async (file: File) => {
-      // The main entry point for «оцифруй detal_126.png»: upload the scan/
-      // photo and launch vectorize; the editor page polls until it lands.
+    async (files: FileList | File[]) => {
+      const list = Array.from(files);
+      if (!list.length) return;
       setBusy(true);
       setError(null);
       try {
-        let pdfPage = 0;
-        if (
-          file.type === "application/pdf" ||
-          file.name.toLowerCase().endsWith(".pdf")
-        ) {
-          const raw = window.prompt(t("pdf_page_prompt"), "1");
-          if (raw === null) {
-            setBusy(false);
-            return;
-          }
-          const parsed = Number(raw);
-          if (!Number.isInteger(parsed) || parsed < 1) {
-            throw new Error(t("pdf_page_invalid"));
-          }
-          pdfPage = parsed - 1;
+        const pdfPage = Math.max(0, Math.floor(Number(pdfPageInput) || 1) - 1);
+        let lastGenId: string | null = null;
+        for (const file of list) {
+          const path = await uploadSource(file);
+          const gen = await generate({
+            operation: "vectorize",
+            prompt: file.name,
+            source_image_paths: [path],
+            params: {
+              quality_mode: "exact_or_refuse",
+              digitization_type: digitizationType,
+              digitization_profile:
+                profileForDigitizationType(digitizationType),
+              vectorize_method: effectiveMethod,
+              source_filename: file.name,
+              pdf_page: pdfPage,
+              pdf_dpi: pdfDpi,
+              ...(effectiveMethod === "views" && upscaleRun !== null
+                ? { auto_upscale: upscaleRun }
+                : {}),
+              ...(digitizeSheetFormat
+                ? { sheet_format: digitizeSheetFormat }
+                : {}),
+              ...(effectiveMethod === "views" &&
+              buildingPlan &&
+              Number(storeyHeight) > 0
+                ? { storey_height_mm: Number(storeyHeight) }
+                : {}),
+            },
+          });
+          lastGenId = gen.id;
         }
-        const path = await uploadSource(file);
-        const gen = await generate({
-          operation: "vectorize",
-          prompt: file.name,
-          source_image_paths: [path],
-          params: {
-            quality_mode: "exact_or_refuse",
-            digitization_type: digitizationType,
-            digitization_profile: profileForDigitizationType(digitizationType),
-            vectorize_method: effectiveMethod,
-            source_filename: file.name,
-            pdf_page: pdfPage,
-            pdf_dpi: pdfDpi,
-            ...(effectiveMethod === "views" && upscaleRun !== null
-              ? { auto_upscale: upscaleRun }
-              : {}),
-            ...(digitizeSheetFormat
-              ? { sheet_format: digitizeSheetFormat }
-              : {}),
-            ...(effectiveMethod === "views" &&
-            buildingPlan &&
-            Number(storeyHeight) > 0
-              ? { storey_height_mm: Number(storeyHeight) }
-              : {}),
-          },
-        });
-        router.push(`/cad/${gen.id}`);
+        if (list.length === 1 && lastGenId) {
+          router.push(`/cad/${lastGenId}`);
+        } else {
+          await load();
+          setBusy(false);
+        }
       } catch (e) {
         setError(String((e as Error).message || e));
         setBusy(false);
@@ -207,12 +204,13 @@ export default function CadListPage() {
       digitizationType,
       digitizeSheetFormat,
       pdfDpi,
+      pdfPageInput,
       effectiveMethod,
       upscaleRun,
       buildingPlan,
       storeyHeight,
       router,
-      t,
+      load,
     ],
   );
 
@@ -370,6 +368,23 @@ export default function CadListPage() {
               </option>
             ))}
           </select>
+          <label
+            className="flex items-center gap-1 rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-300"
+            title={t("pdf_page_prompt")}
+          >
+            <span>{t("pdf_page_label")}</span>
+            <input
+              type="number"
+              min={1}
+              max={999}
+              value={pdfPageInput}
+              onChange={(e) =>
+                setPdfPageInput(Math.max(1, Number(e.target.value) || 1))
+              }
+              aria-label={t("pdf_page_label")}
+              className="w-12 rounded border border-white/15 bg-zinc-900 px-1 py-0.5 text-center text-zinc-100"
+            />
+          </label>
           <button
             type="button"
             disabled={busy}
@@ -381,12 +396,13 @@ export default function CadListPage() {
           <input
             ref={scanRef}
             type="file"
-            accept=".png,.jpg,.jpeg,.webp,.pdf"
+            multiple
+            accept={ACCEPT_CAD_SCAN_FILES}
             className="hidden"
             onChange={(e) => {
-              const file = e.target.files?.[0];
+              const selected = e.target.files;
+              if (selected?.length) void onDigitize(selected);
               e.target.value = "";
-              if (file) void onDigitize(file);
             }}
           />
           <button

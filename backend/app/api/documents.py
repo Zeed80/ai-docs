@@ -99,7 +99,7 @@ DRAWING_AUTO_ROUTE_EXTENSIONS = {"dwg", "dxf", "step", "stp", "iges", "igs", "sv
 # ── Fast type detection (no AI, instant) ─────────────────────────────────────
 
 _EXT_TO_DOC_TYPE: dict[str, str] = {
-    # Technical drawings (unambiguous)
+    # Technical drawings & 3D CAD (unambiguous)
     ".dwg": "drawing",
     ".dxf": "drawing",
     ".svg": "drawing",
@@ -107,14 +107,21 @@ _EXT_TO_DOC_TYPE: dict[str, str] = {
     ".stp": "drawing",
     ".iges": "drawing",
     ".igs": "drawing",
+    ".ifc": "drawing",
+    ".stl": "drawing",
+    ".brep": "drawing",
+    ".brp": "drawing",
+    ".fcstd": "drawing",
     # Spreadsheet-based financials
     ".xlsx": "invoice",
     ".xls": "invoice",
     ".xlsm": "invoice",
+    ".ods": "invoice",
     # Office documents
     ".docx": "letter",
     ".doc": "letter",
     ".odt": "letter",
+    ".rtf": "letter",
     # Email
     ".eml": "letter",
     ".msg": "letter",
@@ -734,6 +741,229 @@ async def import_web_url(
     )
 
 
+def _extract_archive_entries_sync(
+    content: bytes,
+    archive_name: str,
+    ext: str,
+    max_files: int,
+    max_total_bytes: int,
+) -> list[tuple[str, bytes]]:
+    """Safely extract allowed child files from .zip/.tar/.tgz/.gz/.bz2/.xz/.7z archives.
+
+    Runs in a worker thread via asyncio.to_thread. Rejects path traversal, symlinks,
+    nested archives, and oversized payloads.
+    """
+    import bz2
+    import gzip
+    import io as _io
+    import lzma
+    import shutil
+    import subprocess
+    import tarfile
+    import tempfile
+    import zipfile
+
+    from app.domain.file_types import ARCHIVE_UNPACK_EXTENSIONS as _ARCH_EXTS
+    from app.domain.file_types import DEFAULT_ALLOWED_EXTENSIONS as _ALLOWED_EXTS
+
+    entries: list[tuple[str, bytes]] = []
+    total_bytes = 0
+
+    def _safe_name(raw_name: str) -> str | None:
+        if not raw_name or "__MACOSX" in raw_name or raw_name.startswith("/"):
+            return None
+        if ".." in Path(raw_name).parts:
+            return None
+        base_name = Path(raw_name).name
+        if not base_name or base_name.startswith("."):
+            return None
+        child_ext = Path(base_name).suffix.lower()
+        if child_ext in _ARCH_EXTS or child_ext not in _ALLOWED_EXTS:
+            return None
+        return base_name
+
+    if ext == ".zip":
+        with zipfile.ZipFile(_io.BytesIO(content)) as zf:
+            for info in zf.infolist():
+                if len(entries) >= max_files:
+                    break
+                if info.is_dir():
+                    continue
+                base_name = _safe_name(info.filename)
+                if not base_name:
+                    continue
+                if info.file_size <= 0 or total_bytes + info.file_size > max_total_bytes:
+                    continue
+                data = zf.read(info)
+                if not data or total_bytes + len(data) > max_total_bytes:
+                    continue
+                total_bytes += len(data)
+                entries.append((base_name, data))
+        return entries
+
+    if ext in {".tar", ".tgz", ".gz", ".bz2", ".xz"}:
+        # First try tarfile (handles .tar, .tgz, .tar.gz, .tar.bz2, .tar.xz).
+        try:
+            with tarfile.open(fileobj=_io.BytesIO(content), mode="r:*") as tf:
+                for member in tf.getmembers():
+                    if len(entries) >= max_files:
+                        break
+                    if not member.isfile():
+                        continue
+                    base_name = _safe_name(member.name)
+                    if not base_name:
+                        continue
+                    if member.size <= 0 or total_bytes + member.size > max_total_bytes:
+                        continue
+                    fobj = tf.extractfile(member)
+                    if fobj is None:
+                        continue
+                    data = fobj.read(max_total_bytes - total_bytes + 1)
+                    if not data or total_bytes + len(data) > max_total_bytes:
+                        continue
+                    total_bytes += len(data)
+                    entries.append((base_name, data))
+            return entries
+        except tarfile.TarError:
+            pass
+
+        # Single compressed file fallback (e.g. invoice.xml.gz, spec.csv.bz2).
+        inner_name = Path(archive_name).stem
+        base_name = _safe_name(inner_name)
+        if base_name and ext in {".gz", ".bz2", ".xz"}:
+            decompress_fn = {
+                ".gz": gzip.decompress,
+                ".bz2": bz2.decompress,
+                ".xz": lzma.decompress,
+            }[ext]
+            data = decompress_fn(content)
+            if 0 < len(data) <= max_total_bytes:
+                entries.append((base_name, data))
+        return entries
+
+    if ext == ".7z":
+        try:
+            import py7zr
+
+            with tempfile.TemporaryDirectory(prefix="ingest_7z_") as tmpdir:
+                with py7zr.SevenZipFile(_io.BytesIO(content), mode="r") as z7:
+                    z7.extractall(path=tmpdir)
+                for path in sorted(Path(tmpdir).rglob("*")):
+                    if len(entries) >= max_files:
+                        break
+                    if not path.is_file() or path.is_symlink():
+                        continue
+                    rel = str(path.relative_to(tmpdir))
+                    base_name = _safe_name(rel)
+                    if not base_name:
+                        continue
+                    size = path.stat().st_size
+                    if size <= 0 or total_bytes + size > max_total_bytes:
+                        continue
+                    data = path.read_bytes()
+                    total_bytes += len(data)
+                    entries.append((base_name, data))
+            return entries
+        except ImportError:
+            pass
+
+        bin_7z = shutil.which("7z") or shutil.which("7za")
+        if bin_7z:
+            with tempfile.TemporaryDirectory(prefix="ingest_7z_cli_") as tmpdir:
+                src = Path(tmpdir) / "input.7z"
+                out_dir = Path(tmpdir) / "out"
+                out_dir.mkdir()
+                src.write_bytes(content)
+                proc = subprocess.run(
+                    [bin_7z, "x", "-y", f"-o{out_dir}", str(src)],
+                    capture_output=True,
+                    timeout=60,
+                )
+                if proc.returncode == 0:
+                    for path in sorted(out_dir.rglob("*")):
+                        if len(entries) >= max_files:
+                            break
+                        if not path.is_file() or path.is_symlink():
+                            continue
+                        rel = str(path.relative_to(out_dir))
+                        base_name = _safe_name(rel)
+                        if not base_name:
+                            continue
+                        size = path.stat().st_size
+                        if size <= 0 or total_bytes + size > max_total_bytes:
+                            continue
+                        data = path.read_bytes()
+                        total_bytes += len(data)
+                        entries.append((base_name, data))
+    return entries
+
+
+async def _create_spec_table_from_upload(
+    *,
+    db: AsyncSession,
+    doc: Document,
+    content: bytes,
+    owner_sub: str,
+) -> uuid.UUID | None:
+    """Create a live workspace UserTable from an uploaded spreadsheet/CSV (best-effort)."""
+    import asyncio
+    import csv
+    import io as _io
+
+    from app.db.models import UserTable, UserTableRow
+
+    ext = Path(doc.file_name or "").suffix.lower()
+    raw_bytes = content
+    if not raw_bytes and doc.storage_path:
+        from app.storage import download_file
+
+        raw_bytes = await asyncio.to_thread(download_file, doc.storage_path)
+    if not raw_bytes:
+        return None
+
+    rows: list[list[str]] = []
+    if ext in {".csv", ".tsv"}:
+        from app.ai.universal_file_reader import decode_text_bytes
+
+        text = decode_text_bytes(raw_bytes)
+        delim = "\t" if ext == ".tsv" else (";" if text.count(";") > text.count(",") else ",")
+        reader = csv.reader(_io.StringIO(text), delimiter=delim)
+        for idx, row in enumerate(reader):
+            if idx >= 500:
+                break
+            if any(cell.strip() for cell in row):
+                rows.append([cell.strip() for cell in row])
+    else:
+        try:
+            import aidocs_fastcore
+
+            _sheets, rs_rows, _total = aidocs_fastcore.read_spreadsheet_rows(
+                raw_bytes, None, 1, 500
+            )
+            rows = [[str(c).strip() for c in r] for r in rs_rows if any(str(c).strip() for c in r)]
+        except Exception as exc:
+            logger.debug("spec_table_fastcore_fallback", error=str(exc))
+
+    if len(rows) < 2:
+        return None
+
+    headers = [h or f"Колонка {i + 1}" for i, h in enumerate(rows[0])]
+    columns = [{"key": f"c{i}", "label": h, "type": "text"} for i, h in enumerate(headers)]
+    table = UserTable(
+        name=Path(doc.file_name or "Таблица").stem[:120],
+        description=f"Импортировано из документа {doc.file_name}",
+        columns=columns,
+        created_by=owner_sub,
+    )
+    db.add(table)
+    await db.flush()
+    for r_idx, row in enumerate(rows[1:500]):
+        data = {f"c{i}": (row[i] if i < len(row) else "") for i in range(len(headers))}
+        db.add(UserTableRow(table_id=table.id, position=r_idx, data=data))
+    await db.flush()
+    return table.id
+
+
 @router.post("/ingest", response_model=DocumentIngestResponse)
 async def ingest_document(
     file: UploadFile = File(...),
@@ -741,15 +971,70 @@ async def ingest_document(
     chat_session_id: uuid.UUID | None = Query(None),
     requested_doc_type: DocumentType | None = Query(None),
     auto_process: bool = Query(True),
-    auto_verify: bool = Query(False),
+    auto_verify: bool | None = Query(None),
     manual_doc_type_override: bool = Query(False),
     project: str | None = Query(None, description="Project name to bind (get-or-create)"),
     site_object: str | None = Query(None, description="Object/site name to bind (get-or-create)"),
+    unpack_archives: bool = Query(
+        True, description="Unpack archive/email attachments into linked child documents"
+    ),
+    vectorize_drawing: bool = Query(
+        False, description="Auto-run CAD vectorization for raster/PDF drawings"
+    ),
+    vectorize_method: str = Query(
+        "auto",
+        description="Vectorization mode: auto (vector PDF->2D DXF, raster->views+3D) | flat_svg | views | trace",
+    ),
+    sheet_format: str | None = Query(None, description="Optional GOST sheet format hint: A4..A0"),
+    pdf_dpi: int = Query(300, ge=72, le=600),
+    pdf_pages: str | None = Query(
+        None, description="Optional 1-based page or range, e.g. '1' or '1-3' or 'all'"
+    ),
+    auto_upscale: bool | None = Query(None),
+    run_ntd_check: bool = Query(
+        False, description="Run GOST/NTD compliance check after extraction"
+    ),
+    check_prices: bool = Query(
+        False, description="Run price/catalog anomaly check on extracted invoice"
+    ),
+    create_spec_table: bool = Query(
+        False, description="Create a live Spec-table for uploaded spreadsheet/CSV"
+    ),
+    supplier_id: uuid.UUID | None = Query(
+        None, description="Optional supplier UUID for supplier_catalog ingestion"
+    ),
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
 ):
     """Skill: doc.ingest — Accept file, store, create Document record."""
+    import asyncio
     import tempfile
+
+    from fastapi.params import Param as _FastApiParam
+
+    # Unwrap FastAPI Query(...) defaults when ingest_document is called directly from Python
+    # (e.g., import_web_url / import_browser_artifact).
+    def _unwrap(val, default):
+        return default if isinstance(val, _FastApiParam) else val
+
+    chat_session_id = _unwrap(chat_session_id, None)
+    requested_doc_type = _unwrap(requested_doc_type, None)
+    auto_process = _unwrap(auto_process, True)
+    auto_verify = _unwrap(auto_verify, None)
+    manual_doc_type_override = _unwrap(manual_doc_type_override, False)
+    project = _unwrap(project, None)
+    site_object = _unwrap(site_object, None)
+    unpack_archives = _unwrap(unpack_archives, True)
+    vectorize_drawing = _unwrap(vectorize_drawing, False)
+    vectorize_method = _unwrap(vectorize_method, "auto")
+    sheet_format = _unwrap(sheet_format, None)
+    pdf_dpi = _unwrap(pdf_dpi, 300)
+    pdf_pages = _unwrap(pdf_pages, None)
+    auto_upscale = _unwrap(auto_upscale, None)
+    run_ntd_check = _unwrap(run_ntd_check, False)
+    check_prices = _unwrap(check_prices, False)
+    create_spec_table = _unwrap(create_spec_table, False)
+    supplier_id = _unwrap(supplier_id, None)
 
     # Stream upload in 4 MB chunks into a spooled temp file while computing SHA-256
     # and enforcing the configurable upload cap (0 = unlimited).
@@ -805,11 +1090,11 @@ async def ingest_document(
         spool.seek(0)
         content = spool.read()
 
-    # ClamAV antivirus scan (skipped gracefully if clamd not available or file exceeds clamd stream cap)
+    # ClamAV antivirus scan (offloaded to thread pool so event loop stays responsive)
     if file_size <= _INLINE_LIMIT:
         from app.security.clamav import scan_bytes
 
-        scan = scan_bytes(content)
+        scan = await asyncio.to_thread(scan_bytes, content)
         if not scan.is_clean:
             spool.close()
             raise HTTPException(
@@ -853,8 +1138,6 @@ async def ingest_document(
     )
 
     # Store to MinIO (streaming for large files so RAM is not doubled)
-    import asyncio
-
     storage_path = f"documents/{file_hash[:2]}/{file_hash[2:4]}/{file_hash}"
     try:
         from app.storage import upload_file, upload_stream
@@ -916,16 +1199,36 @@ async def ingest_document(
 
     initial_status = DocumentStatus.ingested if is_allowed else DocumentStatus.suspicious
     initial_metadata: dict | None = None
-    if (requested_doc_type and manual_doc_type_override) or auto_verify:
-        initial_metadata = {}
-        if requested_doc_type and manual_doc_type_override:
-            initial_metadata["manual_doc_type_override"] = manual_doc_type_override
-        if auto_verify:
-            initial_metadata["auto_verify"] = True
-    if effective_source and not initial_metadata:
-        initial_metadata = {}
-    if effective_source and initial_metadata is not None:
-        initial_metadata["doc_type_source"] = effective_source
+    meta_draft: dict = {}
+    if requested_doc_type and manual_doc_type_override:
+        meta_draft["manual_doc_type_override"] = True
+    # Preserve explicit True OR False from UI; omit only when caller did not pass auto_verify (None).
+    if auto_verify is not None:
+        meta_draft["auto_verify"] = bool(auto_verify)
+    if effective_source:
+        meta_draft["doc_type_source"] = effective_source
+    if vectorize_drawing:
+        meta_draft["vectorize_drawing"] = True
+        meta_draft["vectorize_method"] = vectorize_method or "auto"
+        meta_draft["pdf_dpi"] = pdf_dpi
+        if sheet_format:
+            meta_draft["sheet_format"] = sheet_format
+        if pdf_pages:
+            meta_draft["pdf_pages"] = pdf_pages
+        if auto_upscale is not None:
+            meta_draft["auto_upscale"] = bool(auto_upscale)
+    if run_ntd_check:
+        meta_draft["run_ntd_check"] = True
+    if check_prices:
+        meta_draft["check_prices"] = True
+    if create_spec_table:
+        meta_draft["create_spec_table"] = True
+    if supplier_id is not None:
+        meta_draft["supplier_id"] = str(supplier_id)
+    if not unpack_archives:
+        meta_draft["unpack_archives"] = False
+    if meta_draft:
+        initial_metadata = meta_draft
 
     doc = Document(
         file_name=file.filename or "unknown",
@@ -1057,9 +1360,30 @@ async def ingest_document(
     logger.info("document_ingested", doc_id=str(doc.id), file_name=doc.file_name)
 
     file_ext_lower = Path(doc.file_name or "").suffix.lower()
+    child_document_ids: list[uuid.UUID] = []
+    created_drawing_id: uuid.UUID | None = None
+    created_cad_generation_id: uuid.UUID | None = None
+    created_spec_table_id: uuid.UUID | None = None
+    archive_unpacked_container = False
+
+    # Inherited batch metadata propagated to child documents extracted from archives/emails
+    inherited_child_meta: dict = {}
+    for opt_key in (
+        "auto_verify",
+        "vectorize_drawing",
+        "vectorize_method",
+        "sheet_format",
+        "pdf_dpi",
+        "pdf_pages",
+        "auto_upscale",
+        "run_ntd_check",
+        "check_prices",
+    ):
+        if doc.metadata_ and opt_key in doc.metadata_:
+            inherited_child_meta[opt_key] = doc.metadata_[opt_key]
 
     # .eml / .msg → split out embedded attachments as linked child documents
-    if file_ext_lower in {".eml", ".msg"}:
+    if unpack_archives and file_ext_lower in {".eml", ".msg"}:
         try:
             children = await _ingest_eml_attachments(
                 db,
@@ -1069,18 +1393,27 @@ async def ingest_document(
                 department_id=doc.department_id,
             )
             if children:
-                await db.commit()
-                from app.tasks.extraction import process_document as _process_doc
-
                 for child in children:
-                    try:
-                        _process_doc.delay(str(child.id))
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(
-                            "eml_attachment_queue_failed",
-                            doc_id=str(child.id),
-                            error=str(exc),
-                        )
+                    if project_id and not child.project_id:
+                        child.project_id = project_id
+                    if object_id and not child.object_id:
+                        child.object_id = object_id
+                    if inherited_child_meta:
+                        child.metadata_ = {**(child.metadata_ or {}), **inherited_child_meta}
+                    child_document_ids.append(child.id)
+                await db.commit()
+                if auto_process:
+                    from app.tasks.extraction import process_document as _process_doc
+
+                    for child in children:
+                        try:
+                            _process_doc.delay(str(child.id))
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "eml_attachment_queue_failed",
+                                doc_id=str(child.id),
+                                error=str(exc),
+                            )
                 logger.info(
                     "eml_attachments_ingested",
                     doc_id=str(doc.id),
@@ -1090,113 +1423,146 @@ async def ingest_document(
             await db.rollback()
             logger.warning("eml_attachment_split_failed", doc_id=str(doc.id), error=str(exc))
 
-    # .zip → safely unpack archive entries as linked child documents
-    if file_ext_lower == ".zip":
-        try:
-            import io as _io
-            import mimetypes as _mimetypes
-            import zipfile as _zipfile
+    # Archives (.zip, .tar, .tgz, .gz, .bz2, .xz, .7z) → safely unpack entries as linked child documents
+    from app.domain.file_types import ARCHIVE_UNPACK_EXTENSIONS as _ARCHIVE_EXTS
 
-            from app.domain.file_types import DEFAULT_ALLOWED_EXTENSIONS as _ALLOWED_EXTS
+    if unpack_archives and file_ext_lower in _ARCHIVE_EXTS:
+        try:
+            import mimetypes as _mimetypes
+
             from app.storage import upload_file as _upload_file
 
             max_files = 100
             max_total_bytes = max(512, settings.max_upload_size_mb or 512) * 1024 * 1024
-            total_bytes = 0
-            zip_children: list[Document] = []
-
             if not content and doc.storage_path:
                 from app.storage import download_file as _download_file
 
                 content = await asyncio.to_thread(_download_file, doc.storage_path)
-            with _zipfile.ZipFile(_io.BytesIO(content)) as zf:
-                for info in zf.infolist():
-                    if len(zip_children) >= max_files:
-                        break
-                    if info.is_dir():
-                        continue
-                    raw_name = info.filename
-                    # Skip macOS metadata / hidden files / zip-slip attempts
-                    if (
-                        "__MACOSX" in raw_name
-                        or raw_name.startswith("/")
-                        or ".." in Path(raw_name).parts
-                    ):
-                        continue
-                    base_name = Path(raw_name).name
-                    if not base_name or base_name.startswith("."):
-                        continue
-                    child_ext = Path(base_name).suffix.lower()
-                    if child_ext == ".zip" or child_ext not in _ALLOWED_EXTS:
-                        continue
-                    if info.file_size <= 0 or total_bytes + info.file_size > max_total_bytes:
-                        continue
-                    child_bytes = zf.read(info)
-                    total_bytes += len(child_bytes)
-                    child_hash = hashlib.sha256(child_bytes).hexdigest()
-                    existing_child = (
-                        await db.execute(select(Document).where(Document.file_hash == child_hash))
-                    ).scalar_one_or_none()
-                    if existing_child:
-                        continue
-                    child_mime = _mimetypes.guess_type(base_name)[0] or "application/octet-stream"
-                    child_id = uuid.uuid4()
-                    child_path = f"documents/{child_id}/{base_name}"
-                    _upload_file(child_bytes, child_path, content_type=child_mime)
-                    child_doc = Document(
-                        id=child_id,
-                        file_name=base_name,
-                        file_hash=child_hash,
-                        file_size=len(child_bytes),
-                        mime_type=child_mime,
-                        storage_path=child_path,
-                        source_channel=doc.source_channel,
-                        owner_sub=doc.owner_sub,
-                        department_id=doc.department_id,
-                        status=DocumentStatus.ingested,
-                        metadata_={"extracted_from_zip": str(doc.id)},
-                    )
-                    db.add(child_doc)
-                    db.add(
-                        DocumentLink(
-                            document_id=child_id,
-                            linked_entity_type="document",
-                            linked_entity_id=doc.id,
-                            link_type="attachment",
-                        )
-                    )
-                    zip_children.append(child_doc)
 
-            if zip_children:
+            extracted_entries = await asyncio.to_thread(
+                _extract_archive_entries_sync,
+                content,
+                doc.file_name or "",
+                file_ext_lower,
+                max_files,
+                max_total_bytes,
+            )
+
+            archive_children: list[Document] = []
+            for base_name, child_bytes in extracted_entries:
+                child_hash = hashlib.sha256(child_bytes).hexdigest()
+                existing_child = (
+                    await db.execute(select(Document).where(Document.file_hash == child_hash))
+                ).scalar_one_or_none()
+                if existing_child:
+                    child_document_ids.append(existing_child.id)
+                    continue
+                child_mime = _mimetypes.guess_type(base_name)[0] or "application/octet-stream"
+                child_id = uuid.uuid4()
+                child_path = f"documents/{child_hash[:2]}/{child_hash[2:4]}/{child_hash}"
+                try:
+                    await asyncio.to_thread(
+                        _upload_file, child_bytes, child_path, content_type=child_mime
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "archive_child_upload_failed",
+                        parent_doc_id=str(doc.id),
+                        file_name=base_name,
+                        error=str(exc),
+                    )
+                child_fast_type, child_fast_source = _quick_detect_doc_type(base_name, child_mime)
+                child_meta = {
+                    "extracted_from_archive": str(doc.id),
+                    "extracted_from_zip": str(doc.id),
+                    **inherited_child_meta,
+                }
+                if child_fast_source:
+                    child_meta["doc_type_source"] = child_fast_source
+                child_doc = Document(
+                    id=child_id,
+                    file_name=base_name,
+                    file_hash=child_hash,
+                    file_size=len(child_bytes),
+                    mime_type=child_mime,
+                    storage_path=child_path,
+                    source_channel=doc.source_channel,
+                    owner_sub=doc.owner_sub,
+                    department_id=doc.department_id,
+                    project_id=project_id,
+                    object_id=object_id,
+                    doc_type=child_fast_type,
+                    doc_type_confidence=0.9 if child_fast_type else None,
+                    status=DocumentStatus.ingested,
+                    metadata_=child_meta,
+                )
+                db.add(child_doc)
+                db.add(
+                    DocumentLink(
+                        document_id=child_id,
+                        linked_entity_type="document",
+                        linked_entity_id=doc.id,
+                        link_type="attachment",
+                    )
+                )
+                archive_children.append(child_doc)
+                child_document_ids.append(child_id)
+
+            if archive_children or child_document_ids:
+                archive_unpacked_container = True
                 doc.status = DocumentStatus.approved
                 doc.metadata_ = {
                     **(doc.metadata_ or {}),
-                    "zip_extracted_count": len(zip_children),
+                    "zip_extracted_count": len(archive_children),
+                    "archive_extracted_count": len(archive_children),
                 }
+                if processing_job is not None:
+                    processing_job.status = "done"
+                    processing_job.current_step = "done"
+                    processing_job.finished_at = datetime.now(UTC)
+                    processing_job.pipeline_steps = [
+                        {**step, "status": "done"}
+                        if step.get("key") in {"store", "memory_seed"}
+                        else {**step, "status": "skipped"}
+                        for step in (processing_job.pipeline_steps or [])
+                    ]
                 await db.commit()
-                from app.tasks.extraction import process_document as _process_doc
+                if auto_process and archive_children:
+                    from app.tasks.extraction import process_document as _process_doc
 
-                for child in zip_children:
-                    try:
-                        _process_doc.delay(str(child.id))
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(
-                            "zip_child_queue_failed", doc_id=str(child.id), error=str(exc)
-                        )
-                logger.info("zip_entries_ingested", doc_id=str(doc.id), count=len(zip_children))
+                    for child in archive_children:
+                        try:
+                            _process_doc.delay(str(child.id))
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "archive_child_queue_failed", doc_id=str(child.id), error=str(exc)
+                            )
+                    pipeline_queued = True
+                logger.info(
+                    "archive_entries_ingested",
+                    doc_id=str(doc.id),
+                    ext=file_ext_lower,
+                    count=len(archive_children),
+                )
         except Exception as exc:  # noqa: BLE001
             await db.rollback()
-            logger.warning("zip_unpack_failed", doc_id=str(doc.id), error=str(exc))
+            logger.warning(
+                "archive_unpack_failed", doc_id=str(doc.id), ext=file_ext_lower, error=str(exc)
+            )
 
-    # Only unambiguous vector/CAD formats auto-route to drawing analysis (see
-    # DRAWING_AUTO_ROUTE_EXTENSIONS). Raster/PDF go through normal classification.
+    # Only unambiguous vector/CAD formats auto-route to drawing creation (see
+    # DRAWING_AUTO_ROUTE_EXTENSIONS). When auto_process=True, process_document ->
+    # extract_drawing_document owns the single GPU analysis run (avoid double VLM run).
     fmt = file_ext_lower.lstrip(".")
     if fmt in DRAWING_AUTO_ROUTE_EXTENSIONS:
         try:
             from app.services.drawing_service import create_and_analyze_drawing
-            from app.storage import download_file
 
-            file_bytes = download_file(doc.storage_path) if doc.storage_path else b""
+            file_bytes = content
+            if not file_bytes and doc.storage_path:
+                from app.storage import download_file
+
+                file_bytes = await asyncio.to_thread(download_file, doc.storage_path)
             drawing, drawing_task_id = await create_and_analyze_drawing(
                 file_bytes=file_bytes,
                 filename=doc.file_name or "",
@@ -1207,17 +1573,70 @@ async def ingest_document(
                 allow_cloud=False,
                 max_views=6,
                 created_by="document_ingest",
+                existing_storage_path=doc.storage_path,
+                enqueue_analysis=not auto_process,
             )
+            created_drawing_id = drawing.id
             logger.info(
-                "drawing_analysis_auto_queued",
+                "drawing_record_created_on_ingest",
                 doc_id=str(doc.id),
                 drawing_id=str(drawing.id),
                 task_id=drawing_task_id,
+                enqueued=not auto_process,
             )
         except Exception as e:
             logger.warning("drawing_auto_queue_failed", doc_id=str(doc.id), error=str(e))
 
-    if auto_process:
+    # Optional live Spec-table creation for uploaded spreadsheets/CSV
+    from app.domain.file_types import TABULAR_SPEC_EXTENSIONS as _TABULAR_EXTS
+
+    if create_spec_table and file_ext_lower in _TABULAR_EXTS:
+        try:
+            spec_id = await _create_spec_table_from_upload(
+                db=db,
+                doc=doc,
+                content=content,
+                owner_sub=current_user.sub,
+            )
+            if spec_id is not None:
+                created_spec_table_id = spec_id
+                doc.metadata_ = {**(doc.metadata_ or {}), "spec_table_id": str(spec_id)}
+                await db.commit()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ingest_spec_table_failed", doc_id=str(doc.id), error=str(exc))
+
+    # When user pinned type=drawing and enabled vectorize_drawing on a raster/PDF,
+    # kick off CAD vectorization immediately so UI receives cad_generation_id right away.
+    from app.domain.file_types import is_vectorizable_drawing_filename as _is_vec_drawing
+
+    if (
+        vectorize_drawing
+        and effective_doc_type == "drawing"
+        and manual_doc_type_override
+        and _is_vec_drawing(doc.file_name)
+    ):
+        try:
+            from app.services.drawing_vectorize_bridge import enqueue_drawing_vectorization_async
+
+            gen, _task_id = await enqueue_drawing_vectorization_async(
+                db,
+                storage_path=doc.storage_path,
+                filename=doc.file_name or "drawing",
+                owner_sub=current_user.sub,
+                source_document_id=doc.id,
+                drawing_id=created_drawing_id,
+                vectorize_method=vectorize_method or "auto",
+                sheet_format=sheet_format,
+                pdf_dpi=pdf_dpi,
+                pdf_pages=pdf_pages,
+                auto_upscale=auto_upscale,
+            )
+            if gen is not None:
+                created_cad_generation_id = gen.id
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ingest_vectorize_enqueue_failed", doc_id=str(doc.id), error=str(exc))
+
+    if auto_process and not archive_unpacked_container:
         # Auto-trigger extraction pipeline
         try:
             from app.tasks.extraction import process_document
@@ -1242,10 +1661,10 @@ async def ingest_document(
                 await db.commit()
             logger.warning("extraction_queue_failed", doc_id=str(doc.id), error=str(e))
 
-    # Embedding is triggered at the END of extract_invoice (after OCR completes) to avoid
-    # loading both the OCR model and the embedding model simultaneously.
-    # Only schedule here when the extraction pipeline is NOT running.
-    if not auto_process:
+    # Embedding is triggered at the END of extraction to avoid loading both OCR and
+    # embedding models simultaneously. Schedule here when extraction does not run
+    # (auto_process=False or unpacked archive container whose children run instead).
+    if not auto_process or archive_unpacked_container:
         try:
             from app.tasks.embedding import embed_document
 
@@ -1264,6 +1683,10 @@ async def ingest_document(
         created_at=doc.created_at,
         detected_type=effective_doc_type,
         detected_type_source=effective_source,
+        child_document_ids=child_document_ids,
+        drawing_id=created_drawing_id,
+        cad_generation_id=created_cad_generation_id,
+        spec_table_id=created_spec_table_id,
     )
 
 

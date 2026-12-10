@@ -166,6 +166,7 @@ def classify_document(self, document_id: str, force: bool = False, priority: boo
                 )
                 _finish_job(job, "done")
                 db.commit()
+                _dispatch_post_classify_side_effects(doc, doc_type)
             logger.info(
                 "classify_skipped_manual_override",
                 document_id=document_id,
@@ -182,14 +183,21 @@ def classify_document(self, document_id: str, force: bool = False, priority: boo
         db.commit()
 
         # ── Early detection: drawing formats are unambiguous by extension ─────
-        _drawing_extensions = frozenset({"dxf", "dwg", "step", "stp", "iges", "slddrw", "ipt"})
+        _drawing_extensions = frozenset(
+            {"dxf", "dwg", "step", "stp", "iges", "igs", "slddrw", "ipt"}
+        )
         _file_ext = doc.file_name.rsplit(".", 1)[-1].lower() if "." in doc.file_name else ""
         if _file_ext in _drawing_extensions:
             doc_type = "drawing"
             confidence = 1.0
+        elif _try_classify_fns_upd_xml(doc):
+            doc_type = "invoice"
+            confidence = 1.0
+            logger.info("classify_fast_path_fns_upd_xml", document_id=document_id)
         else:
-            # Get PDF/text content for AI classification
-            text = _get_document_text(doc)
+            # Fast 1-page / text-layer retrieval for classification (avoids 15-page VLM OCR
+            # before we even know the document type).
+            text = _get_classification_text(doc)
             if not text:
                 logger.warning("classify_no_text", document_id=document_id)
                 doc.status = DocumentStatus.needs_review
@@ -286,6 +294,7 @@ def classify_document(self, document_id: str, force: bool = False, priority: boo
                 )
                 _finish_job(job, "done")
                 db.commit()
+                _dispatch_post_classify_side_effects(doc, doc_type)
 
             return {
                 "document_id": document_id,
@@ -328,57 +337,87 @@ def extract_invoice(self, document_id: str) -> dict:
         doc.status = DocumentStatus.extracting
         db.commit()
 
-        text = _get_document_text(doc)
-        if not text:
-            needs_ocr = (
-                doc.mime_type.startswith("image/")
-                or doc.mime_type == "application/pdf"
-                or (doc.file_name or "").lower().endswith(".pdf")
-            )
-            if needs_ocr:
-                chain = _resolve_ocr_model_chain()
-                if chain:
-                    error = (
-                        "OCR завершился без результата: все локальные vision-модели "
-                        f"({', '.join(m for m, _ in chain)}) не ответили или вернули пустой текст. "
-                        "Проверьте доступность Ollama/llamacpp и повторите позже."
-                    )
-                else:
-                    error = (
-                        "Документ требует OCR, но ни одна vision-модель не настроена. "
-                        "Настройте Ollama vision-модель или llamacpp-модель с vision=true "
-                        "в разделе Настройки → Модели."
-                    )
-            else:
-                error = "No text extracted from document"
-            doc.status = DocumentStatus.needs_review
-            _set_job_step(job, "extraction", "failed", error=error)
-            _finish_job(job, "failed", error=error)
-            db.commit()
-            return {"error": error}
+        # Deterministic Rust fast-path for FNS UPD XML (0 GPU LLM calls, 100% precision)
+        _upd_parsed = (doc.metadata_ or {}).get("fns_upd_parsed")
+        if not _upd_parsed and (
+            (doc.file_name or "").lower().endswith(".xml") or "xml" in (doc.mime_type or "").lower()
+        ):
+            _raw_xml = _download_document(doc)
+            if _raw_xml:
+                from app.ai.parsers import parse_document as _parse_doc_xml
 
-        start_time = time.time()
+                _parsed_xml = _parse_doc_xml(_raw_xml, doc.file_name, doc.mime_type)
+                if _parsed_xml.parser_name == "fns_upd_xml_rs" and _parsed_xml.meta.get("upd"):
+                    _upd_parsed = _parsed_xml.meta["upd"]
 
-        try:
-            from app.ai.router import ai_router
-            from app.tasks.gpu_lock import gpu_single_flight
-
-            with gpu_single_flight(f"extract:{document_id}"):
-                _touch_job(db, job)  # reset watchdog timer: GPU acquired, inference starts now
-                extracted = _run_async(ai_router.extract_invoice(text))
-
+        _extraction_model_override: str | None = None
+        if isinstance(_upd_parsed, dict) and (
+            _upd_parsed.get("number") or _upd_parsed.get("items")
+        ):
+            start_time = time.time()
+            extracted = _convert_fns_upd_to_extracted_invoice(_upd_parsed)
+            text = _upd_parsed.get("formatted_text") or ""
             processing_time_ms = int((time.time() - start_time) * 1000)
+            _extraction_model_override = "fns_upd_xml_rs"
+            logger.info(
+                "extract_invoice_fns_upd_fast_path",
+                document_id=document_id,
+                invoice_number=extracted.get("invoice_number"),
+                lines=len(extracted.get("lines") or []),
+                processing_ms=processing_time_ms,
+            )
+        else:
+            text = _get_document_text(doc)
+            if not text:
+                needs_ocr = (
+                    doc.mime_type.startswith("image/")
+                    or doc.mime_type == "application/pdf"
+                    or (doc.file_name or "").lower().endswith(".pdf")
+                )
+                if needs_ocr:
+                    chain = _resolve_ocr_model_chain()
+                    if chain:
+                        error = (
+                            "OCR завершился без результата: все локальные vision-модели "
+                            f"({', '.join(m for m, _ in chain)}) не ответили или вернули пустой текст. "
+                            "Проверьте доступность Ollama/llamacpp и повторите позже."
+                        )
+                    else:
+                        error = (
+                            "Документ требует OCR, но ни одна vision-модель не настроена. "
+                            "Настройте Ollama vision-модель или llamacpp-модель с vision=true "
+                            "в разделе Настройки → Модели."
+                        )
+                else:
+                    error = "No text extracted from document"
+                doc.status = DocumentStatus.needs_review
+                _set_job_step(job, "extraction", "failed", error=error)
+                _finish_job(job, "failed", error=error)
+                db.commit()
+                return {"error": error}
 
-            _recover_mandatory_fields_from_text(text, extracted)
+            start_time = time.time()
 
-        except Exception as e:
-            logger.error("extract_error", document_id=document_id, error=str(e))
-            doc.status = DocumentStatus.needs_review
-            _set_job_step(job, "extraction", "failed", error=str(e))
-            _finish_job(job, "failed", error=str(e))
-            db.commit()
-            self.retry(countdown=30, exc=e)
-            return {"error": str(e)}
+            try:
+                from app.ai.router import ai_router
+                from app.tasks.gpu_lock import gpu_single_flight
+
+                with gpu_single_flight(f"extract:{document_id}"):
+                    _touch_job(db, job)  # reset watchdog timer: GPU acquired, inference starts now
+                    extracted = _run_async(ai_router.extract_invoice(text))
+
+                processing_time_ms = int((time.time() - start_time) * 1000)
+
+                _recover_mandatory_fields_from_text(text, extracted)
+
+            except Exception as e:
+                logger.error("extract_error", document_id=document_id, error=str(e))
+                doc.status = DocumentStatus.needs_review
+                _set_job_step(job, "extraction", "failed", error=str(e))
+                _finish_job(job, "failed", error=str(e))
+                db.commit()
+                self.retry(countdown=30, exc=e)
+                return {"error": str(e)}
 
         # Validate arithmetic
         from app.ai.confidence import (
@@ -557,9 +596,12 @@ def extract_invoice(self, document_id: str) -> dict:
 
         _ocr_cfg = _get_ocr()
         _prompt_hash = _hashlib.sha1((_EXT_PROMPT + _ocr_cfg.model).encode()).hexdigest()[:8]
+        _effective_model_name = (
+            _extraction_model_override or f"{_ocr_cfg.provider}/{_ocr_cfg.model}@{_prompt_hash}"
+        )
         extraction = DocumentExtraction(
             document_id=doc.id,
-            model_name=f"{_ocr_cfg.provider}/{_ocr_cfg.model}@{_prompt_hash}",
+            model_name=_effective_model_name,
             raw_output=extracted,
             structured_data=extracted,
             overall_confidence=overall_confidence,
@@ -986,6 +1028,53 @@ def _build_drawing_extraction_fields(
             None,
         )
 
+    # 4. Extended tech-process (GOST ESTD) & 3D/assembly parameters
+    _drawing_kind_labels = {
+        "part": "Деталь",
+        "assembly": "Сборочный чертёж (СБ)",
+        "weldment": "Сварной узел",
+        "sheet_metal": "Листовая деталь",
+        "construction": "Строительный чертёж",
+        "scheme": "Схема",
+    }
+    dkind = getattr(analysis, "drawing_kind", None)
+    if dkind:
+        _add(
+            "drawing.drawing_kind",
+            _drawing_kind_labels.get(str(dkind).lower(), str(dkind)),
+            base_conf,
+            None,
+        )
+    if getattr(analysis, "heat_treatment", None):
+        _add("drawing.heat_treatment", str(analysis.heat_treatment), base_conf, None)
+    if getattr(analysis, "coating", None):
+        _add("drawing.coating", str(analysis.coating), base_conf, None)
+    if getattr(analysis, "general_tolerance_class", None):
+        _add("drawing.general_tolerance", str(analysis.general_tolerance_class), base_conf, None)
+    datum_bases = getattr(analysis, "datum_bases", None) or []
+    if datum_bases:
+        _add("drawing.datum_bases", ", ".join(str(b) for b in datum_bases[:10]), base_conf, None)
+    if getattr(analysis, "sheet_thickness_mm", None) or getattr(analysis, "bend_count", None):
+        sm_parts: list[str] = []
+        if getattr(analysis, "sheet_thickness_mm", None):
+            sm_parts.append(f"s={analysis.sheet_thickness_mm:g} мм")
+        if getattr(analysis, "bend_count", None):
+            sm_parts.append(f"гибов: {analysis.bend_count}")
+        if getattr(analysis, "bend_radius_mm", None):
+            sm_parts.append(f"R={analysis.bend_radius_mm:g} мм")
+        _add("drawing.sheet_metal_params", ", ".join(sm_parts), base_conf, None)
+    weld_joints = getattr(analysis, "weld_joints", None) or []
+    if weld_joints:
+        _add("drawing.weld_joints", "; ".join(str(w) for w in weld_joints[:8]), base_conf, None)
+    bom_items = getattr(analysis, "bom_items", None) or []
+    if bom_items:
+        bom_preview = [
+            f"{item.position}. {item.name} ({item.quantity} шт.)" for item in bom_items[:10]
+        ]
+        if len(bom_items) > 10:
+            bom_preview.append(f"+ ещё {len(bom_items) - 10}")
+        _add("drawing.bom_summary", "; ".join(bom_preview), base_conf, None)
+
     return fields
 
 
@@ -1239,6 +1328,9 @@ def extract_drawing_document(self, document_id: str) -> dict:
 
         iso = classify_iso_material(analysis.material, analysis.hardness_hrc)
         clarification = build_clarification_assessment(analysis, iso)
+        from app.domain.drawing_process_planner import build_cad_3d_spec_from_analysis
+
+        cad_3d_spec = build_cad_3d_spec_from_analysis(analysis)
         field_tuples = _build_drawing_extraction_fields(
             analysis,
             iso,
@@ -1252,6 +1344,7 @@ def extract_drawing_document(self, document_id: str) -> dict:
 
         structured_payload = {
             "drawing": analysis.model_dump(),
+            "cad_3d_spec": cad_3d_spec,
             "iso_material": (
                 {"group": iso.group, "label": iso.label} if analysis.material else None
             ),
@@ -1301,19 +1394,67 @@ def extract_drawing_document(self, document_id: str) -> dict:
         _doc_meta = dict(doc.metadata_ or {})
         if drawing_id is not None:
             _doc_meta["drawing_id"] = str(drawing_id)
+            try:
+                from app.db.models import Drawing as _DrwModel
+
+                _drw_row = db.get(_DrwModel, drawing_id)
+                if _drw_row is not None:
+                    _drw_row.metadata_ = {
+                        **(_drw_row.metadata_ or {}),
+                        "cad_3d_spec": cad_3d_spec,
+                        "drawing_kind": getattr(analysis, "drawing_kind", "part"),
+                    }
+            except Exception as _drw_exc:
+                logger.debug("drawing_cad_3d_spec_sync_failed", error=str(_drw_exc))
         _doc_meta["drawing_passport"] = {
+            "drawing_kind": getattr(analysis, "drawing_kind", "part"),
             "part_name": analysis.part_name,
             "designation": analysis.designation,
             "material": analysis.material,
             "mass_kg": analysis.mass_kg,
             "scale": analysis.scale,
             "surfaces_count": len(analysis.surfaces or []),
+            "cad_3d_spec_ready": bool(cad_3d_spec.get("model_3d_ready")),
+            "tech_process_ready": bool(cad_3d_spec.get("tech_process_ready")),
         }
         doc.metadata_ = _doc_meta
         doc.status = DocumentStatus.needs_review
         _set_job_step(job, "memory_graph", "skipped")
         _finish_job(job, "done")
         db.commit()
+
+        # Auto-enqueue CAD vectorization if user enabled vectorize_drawing and it wasn't queued yet
+        if (
+            raster_or_pdf
+            and _doc_meta.get("vectorize_drawing")
+            and not _doc_meta.get("cad_generation_id")
+            and doc.storage_path
+        ):
+            try:
+                from app.services.drawing_vectorize_bridge import (
+                    enqueue_drawing_vectorization_sync,
+                )
+
+                enqueue_drawing_vectorization_sync(
+                    db,
+                    storage_path=doc.storage_path,
+                    filename=doc.file_name or "drawing",
+                    owner_sub=doc.owner_sub or "system",
+                    source_document_id=doc.id,
+                    drawing_id=drawing_id,
+                    vectorize_method=str(_doc_meta.get("vectorize_method") or "auto"),
+                    sheet_format=_doc_meta.get("sheet_format"),
+                    pdf_dpi=int(_doc_meta.get("pdf_dpi") or 300),
+                    pdf_pages=_doc_meta.get("pdf_pages"),
+                    auto_upscale=_doc_meta.get("auto_upscale"),
+                    seed_cad_3d_spec=cad_3d_spec,
+                )
+            except Exception as _vec_exc:
+                logger.warning(
+                    "extract_drawing_vectorize_enqueue_failed",
+                    document_id=document_id,
+                    error=str(_vec_exc),
+                )
 
         try:
             from app.tasks.embedding import embed_document
@@ -1352,16 +1493,201 @@ def process_document(document_id: str, force: bool = False, priority: bool = Fal
     return classify_document(document_id, force, priority)
 
 
+def _dispatch_post_classify_side_effects(doc: Document, doc_type: str) -> None:
+    """Ensure documents that skip structured extraction still get Qdrant embeddings & catalog routing."""
+    try:
+        from app.tasks.embedding import embed_document
+
+        embed_document.delay(str(doc.id))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("embed_queue_failed_post_classify", document_id=str(doc.id), error=str(exc))
+
+    meta = doc.metadata_ or {}
+    if doc_type == "supplier_catalog" and meta.get("supplier_id") and doc.storage_path:
+        try:
+            from app.tasks.drawing_analysis import ingest_supplier_catalog
+
+            ingest_supplier_catalog.delay(
+                str(meta["supplier_id"]),
+                str(doc.storage_path),
+                doc.file_name or "catalog",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "supplier_catalog_queue_failed",
+                document_id=str(doc.id),
+                error=str(exc),
+            )
+
+
+def _try_classify_fns_upd_xml(doc: Document) -> bool:
+    """Fast-path: detect FNS UPD XML via Rust aidocs_fastcore without any LLM call."""
+    fname = (doc.file_name or "").lower()
+    mime = (doc.mime_type or "").lower()
+    if not (fname.endswith(".xml") or "xml" in mime):
+        return False
+    content = _download_document(doc)
+    if not content:
+        return False
+    from app.ai.parsers import parse_document
+
+    parsed = parse_document(content, doc.file_name, doc.mime_type)
+    if parsed.parser_name == "fns_upd_xml_rs" and isinstance(parsed.meta.get("upd"), dict):
+        doc.metadata_ = {
+            **(doc.metadata_ or {}),
+            "fns_upd_parsed": parsed.meta["upd"],
+            "doc_type_source": "fns_upd_xml",
+        }
+        return True
+    return False
+
+
+def _to_float_or_none(value) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(str(value).replace(" ", "").replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+
+
+def _convert_fns_upd_to_extracted_invoice(upd: dict) -> dict:
+    """Convert Rust aidocs_fastcore.parse_fns_upd_xml output into canonical extract_invoice dict."""
+    currency_raw = str(upd.get("currency_code") or upd.get("currency") or "RUB").strip().upper()
+    currency_map = {"643": "RUB", "810": "RUB", "840": "USD", "978": "EUR", "156": "CNY"}
+    currency = currency_map.get(currency_raw, currency_raw or "RUB")
+
+    seller = upd.get("seller") or {}
+    buyer = upd.get("buyer") or {}
+    totals = upd.get("totals") or {}
+    raw_items = upd.get("items") or upd.get("lines") or []
+
+    lines: list[dict] = []
+    for idx, item in enumerate(raw_items, start=1):
+        qty = _to_float_or_none(item.get("quantity")) or 1.0
+        unit_price = _to_float_or_none(item.get("unit_price") or item.get("price"))
+        amount_wo_vat = _to_float_or_none(item.get("amount_without_vat") or item.get("amount"))
+        total_w_vat = _to_float_or_none(item.get("amount_with_vat") or item.get("total_with_vat"))
+        vat_rate_raw = str(item.get("vat_rate") or "").strip()
+        vat_rate = _to_float_or_none(vat_rate_raw.replace("%", ""))
+        line_vat = None
+        if amount_wo_vat is not None and total_w_vat is not None:
+            line_vat = round(total_w_vat - amount_wo_vat, 2)
+        lines.append(
+            {
+                "line_number": int(item.get("line_no") or idx),
+                "article": item.get("sku") or item.get("code") or item.get("article") or None,
+                "description": str(item.get("name") or item.get("description") or "").strip(),
+                "unit": str(
+                    item.get("unit") or item.get("unit_code") or item.get("okei") or "шт"
+                ).strip(),
+                "quantity": qty,
+                "unit_price": unit_price,
+                "amount": amount_wo_vat if amount_wo_vat is not None else total_w_vat,
+                "vat_rate": vat_rate,
+                "vat_amount": line_vat,
+                "total_with_vat": total_w_vat if total_w_vat is not None else amount_wo_vat,
+            }
+        )
+
+    subtotal = _to_float_or_none(totals.get("amount_without_vat"))
+    vat_amount = _to_float_or_none(totals.get("vat_amount"))
+    total_amount = _to_float_or_none(totals.get("amount_with_vat"))
+    if total_amount is None and subtotal is not None:
+        total_amount = round(subtotal + (vat_amount or 0.0), 2)
+
+    return {
+        "invoice_number": str(upd.get("number") or "").strip() or None,
+        "invoice_date": str(upd.get("date") or "").strip() or None,
+        "currency": currency,
+        "supplier": {
+            "name": seller.get("name") or None,
+            "inn": seller.get("inn") or None,
+            "kpp": seller.get("kpp") or None,
+        },
+        "buyer": {
+            "name": buyer.get("name") or None,
+            "inn": buyer.get("inn") or None,
+            "kpp": buyer.get("kpp") or None,
+        },
+        "subtotal": subtotal,
+        "vat_amount": vat_amount,
+        "total_amount": total_amount,
+        "lines": lines,
+        "field_confidences": {
+            "invoice_number": 0.99,
+            "invoice_date": 0.99,
+            "supplier.name": 0.99,
+            "supplier.inn": 0.99,
+            "buyer.name": 0.99,
+            "buyer.inn": 0.99,
+            "total_amount": 0.99,
+            "vat_amount": 0.99,
+        },
+    }
+
+
+def _get_classification_text(doc: Document) -> str:
+    """Fast text retrieval for classify_document: avoids OCR-ing all 15 pages of a scanned PDF."""
+    from app.ai.parsers import parse_document
+
+    content = _download_document(doc)
+    if not content:
+        return ""
+
+    parsed = parse_document(content, doc.file_name, doc.mime_type)
+    if parsed.text.strip():
+        return parsed.text
+
+    if not parsed.needs_ocr:
+        return parsed.text
+
+    is_pdf = doc.mime_type == "application/pdf" or (doc.file_name or "").lower().endswith(".pdf")
+    if not is_pdf:
+        return _get_document_text(doc)
+
+    # Check full OCR cache first, then page-1 classification OCR cache.
+    full_cache_path = f"{doc.storage_path}.ocr.txt" if getattr(doc, "storage_path", None) else None
+    page1_cache_path = (
+        f"{doc.storage_path}.page1.ocr.txt" if getattr(doc, "storage_path", None) else None
+    )
+    for cpath in (full_cache_path, page1_cache_path):
+        if not cpath:
+            continue
+        try:
+            from app.storage import download_file
+
+            cached_bytes = download_file(cpath)
+            if cached_bytes:
+                cached_text = cached_bytes.decode("utf-8", errors="replace")
+                if cached_text.strip():
+                    return cached_text
+        except Exception as exc:
+            logger.debug("classify_ocr_cache_miss", path=cpath, error=str(exc))
+
+    # OCR ONLY page 1 to determine document type quickly.
+    text = _ocr_pdf_content(content, doc, page_indices=[0])
+    if text and text.strip() and page1_cache_path:
+        try:
+            from app.storage import upload_file
+
+            upload_file(
+                text.encode("utf-8"),
+                page1_cache_path,
+                content_type="text/plain; charset=utf-8",
+            )
+        except Exception as exc:
+            logger.warning("page1_ocr_cache_save_failed", document_id=str(doc.id), error=str(exc))
+    return text
+
+
 def _get_document_text(doc: Document) -> str:
-    """Get text via the parser registry; fall back to VLM OCR when needed.
+    """Get text via the parser registry; run hybrid/full VLM OCR when pages lack a text layer.
 
-    Text-bearing formats (PDF text layer, DOCX, XLSX, EML, DXF/DWG, STEP, plain
-    text) are handled by :func:`app.ai.parsers.parse_document`. Images and
-    scanned PDFs (no text layer) are flagged ``needs_ocr`` and routed to the
-    local VLM OCR fallback below.
-
-    If OCR returns empty on first attempt (model cold start), waits 10 s and
-    retries once.
+    Text-bearing formats (PDF text layer, DOCX, XLSX, ODS, RTF, EML, DXF/DWG, STEP, plain
+    text) are handled by :func:`app.ai.parsers.parse_document`. Hybrid PDFs (some text pages
+    + some scanned pages) OCR only the missing scanned pages and merge them in page order.
+    Images and fully scanned PDFs are routed to the local VLM OCR fallback below.
     """
     import time
 
@@ -1372,6 +1698,56 @@ def _get_document_text(doc: Document) -> str:
         return ""
 
     parsed = parse_document(content, doc.file_name, doc.mime_type)
+
+    # Hybrid PDF: merge existing text-layer pages with VLM OCR for scanned pages only.
+    missing_pages = (parsed.meta or {}).get("ocr_missing_pages") or []
+    if parsed.text.strip() and missing_pages:
+        hybrid_cache = (
+            f"{doc.storage_path}.hybrid.ocr.txt" if getattr(doc, "storage_path", None) else None
+        )
+        if hybrid_cache:
+            try:
+                from app.storage import download_file
+
+                cached_bytes = download_file(hybrid_cache)
+                if cached_bytes:
+                    cached_text = cached_bytes.decode("utf-8", errors="replace")
+                    if cached_text.strip():
+                        return cached_text
+            except Exception as exc:
+                logger.debug("hybrid_ocr_cache_miss", path=hybrid_cache, error=str(exc))
+
+        ocr_missing = _ocr_pdf_content(content, doc, page_indices=missing_pages)
+        if ocr_missing.strip():
+            # Splice text pages and OCR pages in ascending page order.
+            page_map: dict[int, str] = {
+                int(k): v for k, v in ((parsed.meta or {}).get("page_texts") or {}).items()
+            }
+            import re as _re
+
+            for block in _re.split(r"(?=\[Страница \d+\])", ocr_missing):
+                m = _re.match(r"\[Страница (\d+)\]\s*(.*)", block.strip(), flags=_re.DOTALL)
+                if m and m.group(2).strip():
+                    page_map[int(m.group(1)) - 1] = m.group(2).strip()
+            merged = "\n\n".join(
+                f"[Страница {idx + 1}]\n{page_map[idx]}" for idx in sorted(page_map)
+            )
+            if hybrid_cache and merged.strip():
+                try:
+                    from app.storage import upload_file
+
+                    upload_file(
+                        merged.encode("utf-8"),
+                        hybrid_cache,
+                        content_type="text/plain; charset=utf-8",
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "hybrid_ocr_cache_save_failed", document_id=str(doc.id), error=str(exc)
+                    )
+            return merged
+        return parsed.text
+
     if parsed.text.strip():
         return parsed.text
 
@@ -1396,8 +1772,8 @@ def _get_document_text(doc: Document) -> str:
                         chars=len(cached_text),
                     )
                     return cached_text
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("ocr_text_cache_miss", path=cache_path, error=str(exc))
 
     # OCR fallback — strictly local VLM (see _ocr_*_content).
     is_pdf = doc.mime_type == "application/pdf" or (doc.file_name or "").lower().endswith(".pdf")
@@ -1729,13 +2105,17 @@ def _ocr_image_content(content: bytes, mime_type: str, doc: Document) -> str:
     return text
 
 
-def _ocr_pdf_content(content: bytes, doc: Document) -> str:
+def _ocr_pdf_content(
+    content: bytes,
+    doc: Document,
+    *,
+    page_indices: list[int] | None = None,
+) -> str:
     """OCR a scanned PDF page-by-page with the local vision model chain.
 
-    Renders up to ``settings.ocr_max_pages`` pages, preprocesses each
-    (CLAHE/deskew), OCRs each page in its own VLM call, then concatenates with
-    ``[Страница N]`` markers. Per-page calls avoid table/field jumbling that
-    occurs when many pages are sent in a single request.
+    When ``page_indices`` (0-based) is provided, only those pages are rendered and OCR'd.
+    Reuses ``.page1.ocr.txt`` when available so page 1 is never OCR'd twice across
+    classification and full extraction.
     """
     chain = _resolve_ocr_model_chain()
     if not chain:
@@ -1750,25 +2130,55 @@ def _ocr_pdf_content(content: bytes, doc: Document) -> str:
 
         max_pages = getattr(settings, "ocr_max_pages", 15)
         scale = getattr(settings, "ocr_render_scale", 2.5)
-        page_images: list[bytes] = []
+        cached_page1_text: str | None = None
+        if (page_indices is None or (len(page_indices) > 1 and 0 in page_indices)) and getattr(
+            doc, "storage_path", None
+        ):
+            try:
+                from app.storage import download_file
+
+                raw_p1 = download_file(f"{doc.storage_path}.page1.ocr.txt")
+                if raw_p1:
+                    txt_p1 = raw_p1.decode("utf-8", errors="replace").strip()
+                    if txt_p1:
+                        cached_page1_text = txt_p1
+            except Exception as exc:
+                logger.debug("page1_ocr_reuse_miss", document_id=str(doc.id), error=str(exc))
+
+        selected_pages: list[tuple[int, bytes | None]] = []
         with fitz.open(stream=content, filetype="pdf") as pdf:
-            n_pages = min(len(pdf), max_pages)
-            for i in range(n_pages):
-                pixmap = pdf[i].get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
-                page_images.append(_preprocess_ocr_page(pixmap.tobytes("png")))
-        if not page_images:
+            total = len(pdf)
+            if page_indices is not None:
+                indices = [i for i in sorted(set(page_indices)) if 0 <= i < total][:max_pages]
+            else:
+                indices = list(range(min(total, max_pages)))
+            for i in indices:
+                if i == 0 and cached_page1_text:
+                    selected_pages.append((i, None))
+                else:
+                    pixmap = pdf[i].get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+                    selected_pages.append((i, _preprocess_ocr_page(pixmap.tobytes("png"))))
+        if not selected_pages:
             return ""
         logger.info(
             "pdf_ocr_start",
             document_id=str(doc.id),
-            pages=len(page_images),
+            pages=len(selected_pages),
             candidates=len(chain),
         )
         parts: list[str] = []
-        for idx, image_bytes in enumerate(page_images, start=1):
+        for idx, image_bytes in selected_pages:
+            if idx == 0 and image_bytes is None and cached_page1_text:
+                if cached_page1_text.startswith("[Страница 1]"):
+                    parts.append(cached_page1_text)
+                else:
+                    parts.append(f"[Страница 1]\n{cached_page1_text}")
+                continue
+            if image_bytes is None:
+                continue
             page_text = _ocr_image_with_chain(image_bytes, chain)
             if page_text.strip():
-                parts.append(f"[Страница {idx}]\n{page_text.strip()}")
+                parts.append(f"[Страница {idx + 1}]\n{page_text.strip()}")
         text = "\n\n".join(parts)
         logger.info("pdf_ocr_done", document_id=str(doc.id), text_len=len(text))
         return text

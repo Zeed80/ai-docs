@@ -38,6 +38,10 @@ class DocumentIngestResponse(BaseModel):
     # Fast type hint returned immediately — before AI classification
     detected_type: str | None = None
     detected_type_source: str | None = None  # "extension" | "mime" | "ai" | "manual"
+    child_document_ids: list[uuid.UUID] = Field(default_factory=list)
+    drawing_id: uuid.UUID | None = None
+    cad_generation_id: uuid.UUID | None = None
+    spec_table_id: uuid.UUID | None = None
 
     model_config = {"from_attributes": True}
 

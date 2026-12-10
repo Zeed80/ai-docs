@@ -207,7 +207,26 @@ export const documents = {
   ingest: (
     file: File,
     sourceChannel = "upload",
-    opts?: { chatSessionId?: string; requestedDocType?: string },
+    opts?: {
+      chatSessionId?: string;
+      requestedDocType?: string;
+      manualDocTypeOverride?: boolean;
+      autoProcess?: boolean;
+      autoVerify?: boolean;
+      project?: string;
+      siteObject?: string;
+      unpackArchives?: boolean;
+      vectorizeDrawing?: boolean;
+      vectorizeMethod?: string;
+      sheetFormat?: string;
+      pdfDpi?: number;
+      pdfPages?: string;
+      autoUpscale?: boolean;
+      runNtdCheck?: boolean;
+      checkPrices?: boolean;
+      createSpecTable?: boolean;
+      supplierId?: string;
+    },
   ) => {
     const formData = new FormData();
     formData.append("file", file);
@@ -215,6 +234,29 @@ export const documents = {
     if (opts?.chatSessionId) params.set("chat_session_id", opts.chatSessionId);
     if (opts?.requestedDocType)
       params.set("requested_doc_type", opts.requestedDocType);
+    if (opts?.manualDocTypeOverride !== undefined)
+      params.set("manual_doc_type_override", String(opts.manualDocTypeOverride));
+    if (opts?.autoProcess !== undefined)
+      params.set("auto_process", String(opts.autoProcess));
+    if (opts?.autoVerify !== undefined)
+      params.set("auto_verify", String(opts.autoVerify));
+    if (opts?.project) params.set("project", opts.project);
+    if (opts?.siteObject) params.set("site_object", opts.siteObject);
+    if (opts?.unpackArchives !== undefined)
+      params.set("unpack_archives", String(opts.unpackArchives));
+    if (opts?.vectorizeDrawing) {
+      params.set("vectorize_drawing", "true");
+      if (opts.vectorizeMethod) params.set("vectorize_method", opts.vectorizeMethod);
+      if (opts.sheetFormat) params.set("sheet_format", opts.sheetFormat);
+      if (opts.pdfDpi) params.set("pdf_dpi", String(opts.pdfDpi));
+      if (opts.pdfPages) params.set("pdf_pages", opts.pdfPages);
+      if (opts.autoUpscale !== undefined)
+        params.set("auto_upscale", String(opts.autoUpscale));
+    }
+    if (opts?.runNtdCheck) params.set("run_ntd_check", "true");
+    if (opts?.checkPrices) params.set("check_prices", "true");
+    if (opts?.createSpecTable) params.set("create_spec_table", "true");
+    if (opts?.supplierId) params.set("supplier_id", opts.supplierId);
     return fetch(`${API_BASE}/api/documents/ingest?${params.toString()}`, {
       method: "POST",
       body: formData,
@@ -226,6 +268,16 @@ export const documents = {
       return r.json();
     });
   },
+
+  importUrl: (url: string, title?: string, requestedDocType?: string) =>
+    request<{ id: string; file_name: string; status: string }>("/api/documents/import-url", {
+      method: "POST",
+      body: JSON.stringify({
+        url,
+        ...(title ? { title } : {}),
+        ...(requestedDocType ? { requested_doc_type: requestedDocType } : {}),
+      }),
+    }),
 
   link: (
     id: string,

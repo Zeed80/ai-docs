@@ -27,8 +27,10 @@ async def create_and_analyze_drawing(
     max_views: int = 6,
     force_drawing_type: str | None = None,
     created_by: str = "user",
+    existing_storage_path: str | None = None,
+    enqueue_analysis: bool = True,
 ) -> tuple[Any, str | None]:
-    """Create Drawing record, upload to MinIO, enqueue analysis.
+    """Create Drawing record, upload to MinIO (unless existing_storage_path given), enqueue analysis.
 
     Returns (drawing, task_id).
     Raises nothing — logs warnings on MinIO/Celery failure.
@@ -46,8 +48,10 @@ async def create_and_analyze_drawing(
     db.add(drawing)
     await db.flush()  # get drawing.id
 
-    # Upload to MinIO
-    storage_path = await _upload_drawing_to_minio(file_bytes, filename, str(drawing.id))
+    # Reuse existing MinIO path when linked from Document ingest to avoid duplicate storage upload.
+    storage_path = existing_storage_path or await _upload_drawing_to_minio(
+        file_bytes, filename, str(drawing.id)
+    )
     if storage_path:
         drawing.metadata_ = {
             **(drawing.metadata_ or {}),
@@ -60,27 +64,28 @@ async def create_and_analyze_drawing(
     await db.commit()
     await db.refresh(drawing)
 
-    # Enqueue Celery analysis
+    # Enqueue Celery analysis unless caller owns pipeline dispatch (e.g., process_document).
     task_id: str | None = None
-    try:
-        from app.tasks.drawing_analysis import analyze_drawing
+    if enqueue_analysis:
+        try:
+            from app.tasks.drawing_analysis import analyze_drawing
 
-        task = analyze_drawing.delay(
-            str(drawing.id), None, allow_cloud, max_views, force_drawing_type
-        )
-        task_id = task.id
-        drawing.celery_task_id = task_id
-        await db.commit()
-        logger.info(
-            "drawing_analysis_enqueued",
-            drawing_id=str(drawing.id),
-            task_id=task_id,
-            filename=filename,
-        )
-    except Exception as exc:
-        logger.warning(
-            "drawing_analysis_enqueue_failed", drawing_id=str(drawing.id), error=str(exc)
-        )
+            task = analyze_drawing.delay(
+                str(drawing.id), None, allow_cloud, max_views, force_drawing_type
+            )
+            task_id = task.id
+            drawing.celery_task_id = task_id
+            await db.commit()
+            logger.info(
+                "drawing_analysis_enqueued",
+                drawing_id=str(drawing.id),
+                task_id=task_id,
+                filename=filename,
+            )
+        except Exception as exc:
+            logger.warning(
+                "drawing_analysis_enqueue_failed", drawing_id=str(drawing.id), error=str(exc)
+            )
 
     return drawing, task_id
 

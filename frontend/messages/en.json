@@ -1292,6 +1292,7 @@
     "profile_pid": "P&ID (experimental)",
     "digitization_sheet_format": "Source sheet format",
     "sheet_format_unknown": "Sheet format: unknown",
+    "pdf_page_label": "PDF page",
     "pdf_page_prompt": "PDF page number to digitize:",
     "pdf_page_invalid": "PDF page must be an integer starting at 1",
     "import_dxf": "Import DXF",

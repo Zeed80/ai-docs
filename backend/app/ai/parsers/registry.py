@@ -25,6 +25,47 @@ TEXT_EXTENSIONS = {".txt", ".md", ".csv", ".json", ".xml", ".log"}
 DOCX_EXTENSIONS = {".docx"}
 DOC_EXTENSIONS = {".doc"}
 ODT_EXTENSIONS = {".odt"}
+ODS_EXTENSIONS = {".ods"}
+ODP_EXTENSIONS = {".odp"}
+RTF_EXTENSIONS = {".rtf"}
+PPT_EXTENSIONS = {".ppt"}
+PARQUET_EXTENSIONS = {".parquet"}
+BREP_EXTENSIONS = {".brep", ".brp"}
+FCSTD_EXTENSIONS = {".fcstd"}
+MESH_3D_EXTENSIONS = {".glb", ".gltf", ".obj", ".ply"}
+UNIVERSAL_DELEGATE_EXTENSIONS = {
+    ".pptx",
+    ".tsv",
+    ".html",
+    ".htm",
+    ".stl",
+    ".ifc",
+    ".igs",
+    ".iges",
+    ".nc",
+    ".gcode",
+    ".mpf",
+    ".tap",
+    ".cnc",
+    ".iso",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".py",
+    ".sql",
+    ".tex",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".bz2",
+    ".xz",
+    ".zip",
+    ".7z",
+    ".rar",
+    ".svg",
+}
 XLSX_EXTENSIONS = {".xlsx", ".xlsm"}
 XLS_EXTENSIONS = {".xls"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".gif"}
@@ -93,10 +134,20 @@ def parse_document(
         return _parse_doc(content)
     if ext in ODT_EXTENSIONS or "opendocument.text" in mime:
         return _parse_odt(content)
+    if ext in ODS_EXTENSIONS or "opendocument.spreadsheet" in mime:
+        return _parse_ods(content)
+    if ext in ODP_EXTENSIONS or "opendocument.presentation" in mime:
+        return _parse_odp(content)
+    if ext in RTF_EXTENSIONS or "rtf" in mime:
+        return _parse_rtf(content)
+    if ext in PPT_EXTENSIONS or mime == "application/vnd.ms-powerpoint":
+        return _parse_ppt(content)
     if ext in XLSX_EXTENSIONS or "spreadsheetml" in mime:
         return _parse_xlsx(content)
     if ext in XLS_EXTENSIONS or mime == "application/vnd.ms-excel":
         return _parse_xls(content)
+    if ext in PARQUET_EXTENSIONS:
+        return _parse_parquet(content)
 
     # Email.
     if ext in EMAIL_EXTENSIONS or mime == "message/rfc822":
@@ -104,13 +155,25 @@ def parse_document(
     if ext in MSG_EXTENSIONS or "ms-outlook" in mime:
         return _parse_msg(content)
 
-    # CAD.
+    # CAD & 3D engineering models.
     if ext in DXF_EXTENSIONS:
         return _parse_dxf(content)
     if ext in DWG_EXTENSIONS:
         return _parse_dwg(content)
     if ext in STEP_EXTENSIONS or "step" in mime:
         return _parse_step(content)
+    if ext in BREP_EXTENSIONS:
+        return _parse_brep(content)
+    if ext in FCSTD_EXTENSIONS:
+        return _parse_fcstd(content)
+    if ext in MESH_3D_EXTENSIONS:
+        return _parse_3d_mesh(content, ext)
+
+    # Engineering, presentation, CNC, config, HTML, archive formats via universal reader.
+    if ext in UNIVERSAL_DELEGATE_EXTENSIONS:
+        delegated = _parse_via_universal_reader(content, filename, mime_type)
+        if delegated is not None:
+            return delegated
 
     # Images — defer to OCR.
     if ext in IMAGE_EXTENSIONS or mime.startswith("image/"):
@@ -136,12 +199,19 @@ def parse_document(
 
 
 def _safe_decode(content: bytes) -> str:
+    """Decode text bytes with UTF-8 / UTF-16 / Windows-1251 / Latin-1 detection."""
     try:
-        return content.decode("utf-8")
-    except UnicodeDecodeError:
-        return content.decode("utf-8", errors="replace")
+        from app.ai.universal_file_reader import decode_text_bytes
+
+        return decode_text_bytes(content)
     except Exception:
-        return ""
+        try:
+            return content.decode("utf-8")
+        except UnicodeDecodeError:
+            try:
+                return content.decode("cp1251")
+            except UnicodeDecodeError:
+                return content.decode("utf-8", errors="replace")
 
 
 def _looks_textual(text: str) -> bool:
@@ -176,18 +246,90 @@ def _parse_plain_text(content: bytes, ext: str) -> ParsedDocument:
 
 
 def _parse_pdf(content: bytes) -> ParsedDocument:
-    """Extract the PDF text layer via PyMuPDF; flag for OCR when empty."""
-    try:
-        from app.ai.pdf_processor import extract_pdf
+    """Extract PDF text layer per-page via PyMuPDF; detect scanned, hybrid, and vector pages."""
+    import re as _re
 
-        data = extract_pdf(content, render_pages=False)
-        text = data.full_text or ""
-        if text.strip():
+    try:
+        import fitz
+
+        scanned_pages: list[int] = []
+        vector_drawing_pages: list[int] = []
+        page_texts: dict[str, str] = {}
+        ordered_parts: list[str] = []
+
+        with fitz.open(stream=content, filetype="pdf") as pdf:
+            total_pages = len(pdf)
+            for idx in range(total_pages):
+                page = pdf[idx]
+                raw_text = (page.get_text("text") or "").strip()
+                compact_len = len(_re.sub(r"\s+", "", raw_text))
+                page_area = max(float(page.rect.get_area()), 1.0)
+
+                try:
+                    drawings = page.get_drawings()
+                    n_drawings = len(drawings)
+                except Exception:
+                    n_drawings = 0
+
+                raster_area = 0.0
+                has_images = False
+                try:
+                    imgs = page.get_images(full=True)
+                    has_images = bool(imgs)
+                    for img in imgs:
+                        xref = img[0]
+                        for rect in page.get_image_rects(xref):
+                            raster_area += max(float(rect.get_area()), 0.0)
+                except Exception:
+                    raster_area = 0.0
+                raster_ratio = min(1.0, raster_area / page_area)
+
+                if n_drawings >= 25 and raster_ratio < 0.60:
+                    vector_drawing_pages.append(idx)
+
+                # A page with < 30 non-whitespace chars and an embedded raster image
+                # (or no text & no vector primitives) needs OCR.
+                is_scanned_page = (compact_len < 30 and (has_images or n_drawings < 15)) or (
+                    compact_len == 0
+                )
+                if is_scanned_page:
+                    scanned_pages.append(idx)
+                else:
+                    page_texts[str(idx)] = raw_text
+                    if total_pages > 1:
+                        ordered_parts.append(f"[Страница {idx + 1}]\n{raw_text}")
+                    else:
+                        ordered_parts.append(raw_text)
+
+        is_hybrid = bool(scanned_pages) and bool(page_texts)
+        is_vector_pdf = bool(vector_drawing_pages) and not scanned_pages
+        meta: dict = {
+            "total_pages": total_pages,
+            "scanned_pages": scanned_pages,
+            "vector_drawing_pages": vector_drawing_pages,
+            "is_vector_pdf": is_vector_pdf,
+            "is_hybrid_pdf": is_hybrid,
+            "page_texts": page_texts,
+        }
+        if is_hybrid:
+            meta["ocr_missing_pages"] = list(scanned_pages)
+
+        if page_texts:
             return ParsedDocument(
-                text=text, parser_name="pdf_text_layer", page_count=data.page_count
+                text="\n\n".join(ordered_parts),
+                parser_name="pdf_hybrid" if is_hybrid else "pdf_text_layer",
+                needs_ocr=False,
+                page_count=total_pages,
+                meta=meta,
             )
-        # Text layer empty → scanned PDF → OCR fallback.
-        return ParsedDocument(parser_name="pdf_scanned", needs_ocr=True, page_count=data.page_count)
+
+        # Text layer empty or scanner-watermark only → scanned PDF → OCR fallback.
+        return ParsedDocument(
+            parser_name="pdf_scanned",
+            needs_ocr=True,
+            page_count=total_pages,
+            meta=meta,
+        )
     except Exception as exc:
         logger.warning("pdf_parse_failed", error=str(exc))
         # Cannot read text layer — still let the caller try OCR.
@@ -614,3 +756,521 @@ def _parse_msg(content: bytes) -> ParsedDocument:
     except Exception as exc:
         logger.warning("msg_parse_failed", error=str(exc))
         return ParsedDocument(parser_name="msg_failed")
+
+
+def _parse_via_universal_reader(
+    content: bytes,
+    filename: str | None,
+    mime_type: str | None,
+) -> ParsedDocument | None:
+    """Delegate extended engineering/office/archive/CNC formats to universal_file_reader."""
+    try:
+        from app.ai.universal_file_reader import extract_universal_document_text
+
+        result = extract_universal_document_text(
+            content,
+            file_name=filename or "",
+            mime_type=mime_type,
+        )
+        if result is not None and result.text.strip():
+            return ParsedDocument(
+                text=result.text,
+                parser_name=result.source,
+                page_count=result.pages_total,
+                meta=dict(result.metadata or {}),
+            )
+    except Exception as exc:
+        logger.warning("universal_reader_delegate_failed", filename=filename, error=str(exc))
+    return None
+
+
+def _parse_ods(content: bytes) -> ParsedDocument:
+    """Parse OpenDocument Spreadsheet (.ods) via Rust calamine or native XML fallback."""
+    try:
+        import aidocs_fastcore
+
+        text, page_count, sheets = aidocs_fastcore.read_spreadsheet_preview(content, None, 3000)
+        if text and text.strip():
+            return ParsedDocument(
+                text=text,
+                parser_name="ods_rs",
+                page_count=page_count,
+                meta={"sheets": sheets},
+            )
+    except Exception as exc:
+        logger.debug("ods_rs_fallback", error=str(exc))
+
+    try:
+        import xml.etree.ElementTree as ET
+        import zipfile
+
+        with zipfile.ZipFile(io.BytesIO(content)) as zf:
+            xml_bytes = zf.read("content.xml")
+        root = ET.fromstring(xml_bytes)
+        sections: list[str] = []
+        sheet_names: list[str] = []
+        for elem in root.iter():
+            tag = elem.tag.rsplit("}", 1)[-1]
+            if tag != "table":
+                continue
+            sheet_name = next(
+                (v for k, v in elem.attrib.items() if k.endswith("}name") or k == "name"),
+                f"Sheet{len(sheet_names) + 1}",
+            )
+            sheet_names.append(sheet_name)
+            rows_txt: list[str] = [f"[Sheet: {sheet_name}]"]
+            for row in elem:
+                if row.tag.rsplit("}", 1)[-1] != "table-row":
+                    continue
+                vals: list[str] = []
+                for cell in row:
+                    ctag = cell.tag.rsplit("}", 1)[-1]
+                    if ctag not in ("table-cell", "covered-table-cell"):
+                        continue
+                    rep_str = next(
+                        (
+                            v
+                            for k, v in cell.attrib.items()
+                            if k.endswith("}number-columns-repeated")
+                        ),
+                        "1",
+                    )
+                    try:
+                        rep = min(int(rep_str), 32)
+                    except ValueError:
+                        rep = 1
+                    cell_text = " ".join(
+                        "".join(p.itertext()).strip()
+                        for p in cell
+                        if p.tag.rsplit("}", 1)[-1] == "p"
+                    ).strip()
+                    if cell_text:
+                        vals.extend([cell_text] * rep)
+                    elif rep <= 8:
+                        vals.extend([""] * rep)
+                while vals and not vals[-1]:
+                    vals.pop()
+                if any(vals):
+                    rows_txt.append(" | ".join(vals))
+                if len(rows_txt) >= 3000:
+                    break
+            if len(rows_txt) > 1:
+                sections.append("\n".join(rows_txt))
+        return ParsedDocument(
+            text="\n\n".join(sections),
+            parser_name="ods_xml",
+            page_count=len(sheet_names) or None,
+            meta={"sheets": sheet_names},
+        )
+    except Exception as exc:
+        logger.warning("ods_parse_failed", error=str(exc))
+        return ParsedDocument(parser_name="ods_failed")
+
+
+def _parse_odp(content: bytes) -> ParsedDocument:
+    """Parse OpenDocument Presentation (.odp) via zipfile + content.xml."""
+    try:
+        import xml.etree.ElementTree as ET
+        import zipfile
+
+        with zipfile.ZipFile(io.BytesIO(content)) as zf:
+            xml_bytes = zf.read("content.xml")
+        root = ET.fromstring(xml_bytes)
+        slides: list[str] = []
+        slide_idx = 0
+        for elem in root.iter():
+            tag = elem.tag.rsplit("}", 1)[-1]
+            if tag == "page":
+                slide_idx += 1
+                lines: list[str] = []
+                for sub in elem.iter():
+                    if sub.tag.rsplit("}", 1)[-1] in ("p", "h"):
+                        txt = "".join(sub.itertext()).strip()
+                        if txt:
+                            lines.append(txt)
+                if lines:
+                    slides.append(f"[Слайд {slide_idx}]\n" + "\n".join(lines))
+        if not slides:
+            fallback = [
+                "".join(e.itertext()).strip()
+                for e in root.iter()
+                if e.tag.rsplit("}", 1)[-1] in ("p", "h") and "".join(e.itertext()).strip()
+            ]
+            return ParsedDocument(text="\n".join(fallback), parser_name="odp_xml")
+        return ParsedDocument(
+            text="\n\n".join(slides),
+            parser_name="odp_xml",
+            page_count=slide_idx or None,
+        )
+    except Exception as exc:
+        logger.warning("odp_parse_failed", error=str(exc))
+        return ParsedDocument(parser_name="odp_failed")
+
+
+def _parse_rtf(content: bytes) -> ParsedDocument:
+    """Deterministic RTF text extractor with CP1251 hex escapes and Unicode \\uN support."""
+    import re as _re
+
+    try:
+        raw = content.decode("latin-1", errors="ignore")
+        cpg_match = _re.search(r"\\ansicpg(\d+)", raw[:2000])
+        codepage = f"cp{cpg_match.group(1)}" if cpg_match else "cp1251"
+        uc_skip = 1
+
+        skip_destinations = {
+            "fonttbl",
+            "colortbl",
+            "stylesheet",
+            "info",
+            "pict",
+            "object",
+            "header",
+            "footer",
+            "themedata",
+            "colorschememapping",
+            "datastore",
+            "latentstyles",
+            "xmlnstbl",
+            "listtable",
+            "listoverridetable",
+            "rsidtbl",
+        }
+        out: list[str] = []
+        hex_buf = bytearray()
+        stack: list[tuple[int, bool]] = []
+        ignorable = False
+        i = 0
+        n = len(raw)
+
+        def _flush_hex() -> None:
+            if hex_buf:
+                try:
+                    out.append(hex_buf.decode(codepage, errors="replace"))
+                except LookupError:
+                    out.append(hex_buf.decode("cp1251", errors="replace"))
+                hex_buf.clear()
+
+        while i < n:
+            ch = raw[i]
+            if ch == "{":
+                _flush_hex()
+                stack.append((uc_skip, ignorable))
+                i += 1
+            elif ch == "}":
+                _flush_hex()
+                if stack:
+                    uc_skip, ignorable = stack.pop()
+                i += 1
+            elif ch in ("\r", "\n"):
+                i += 1
+            elif ch == "\\":
+                i += 1
+                if i >= n:
+                    break
+                nxt = raw[i]
+                if nxt == "'":
+                    if i + 2 < n:
+                        try:
+                            bval = int(raw[i + 1 : i + 3], 16)
+                            if not ignorable:
+                                hex_buf.append(bval)
+                        except ValueError:
+                            pass
+                        i += 3
+                    else:
+                        i += 1
+                elif nxt == "*":
+                    _flush_hex()
+                    ignorable = True
+                    i += 1
+                elif nxt in ("\\", "{", "}"):
+                    _flush_hex()
+                    if not ignorable:
+                        out.append(nxt)
+                    i += 1
+                elif nxt == "~":
+                    _flush_hex()
+                    if not ignorable:
+                        out.append(" ")
+                    i += 1
+                elif nxt in ("-", "_"):
+                    _flush_hex()
+                    if not ignorable:
+                        out.append("-")
+                    i += 1
+                elif nxt.isalpha():
+                    _flush_hex()
+                    j = i
+                    while j < n and raw[j].isalpha():
+                        j += 1
+                    word = raw[i:j]
+                    k = j
+                    if k < n and raw[k] == "-":
+                        k += 1
+                    while k < n and raw[k].isdigit():
+                        k += 1
+                    param = raw[j:k]
+                    i = k + 1 if k < n and raw[k] == " " else k
+                    if word in skip_destinations:
+                        ignorable = True
+                    elif word == "uc" and param:
+                        try:
+                            uc_skip = max(0, int(param))
+                        except ValueError:
+                            pass
+                    elif not ignorable:
+                        if word in ("par", "line", "row"):
+                            out.append("\n")
+                        elif word in ("tab", "cell"):
+                            out.append(" | ")
+                        elif word == "u" and param:
+                            try:
+                                code = int(param)
+                                if code < 0:
+                                    code += 65536
+                                out.append(chr(code))
+                            except (ValueError, OverflowError):
+                                pass
+                            # Skip fallback replacement characters after \uN.
+                            skipped = 0
+                            while skipped < uc_skip and i < n:
+                                if raw[i] == "\\" and i + 3 < n and raw[i + 1] == "'":
+                                    i += 4
+                                else:
+                                    i += 1
+                                skipped += 1
+                else:
+                    i += 1
+            else:
+                _flush_hex()
+                if not ignorable:
+                    out.append(ch)
+                i += 1
+
+        _flush_hex()
+        text = _re.sub(r"\n{3,}", "\n\n", "".join(out)).strip()
+        if text:
+            return ParsedDocument(text=text, parser_name="rtf")
+    except Exception as exc:
+        logger.warning("rtf_parse_failed", error=str(exc))
+    return ParsedDocument(parser_name="rtf_failed")
+
+
+def _parse_ppt(content: bytes) -> ParsedDocument:
+    """Parse legacy PowerPoint (.ppt) via LibreOffice headless or OLE2 text atoms."""
+    import shutil
+    import struct
+    import subprocess
+    import tempfile
+
+    try:
+        soffice = shutil.which("soffice") or shutil.which("libreoffice")
+        if soffice:
+            with tempfile.TemporaryDirectory(prefix="ppt_parse_") as tmpdir:
+                src = Path(tmpdir) / "input.ppt"
+                src.write_bytes(content)
+                proc = subprocess.run(
+                    [
+                        soffice,
+                        "--headless",
+                        "--convert-to",
+                        "txt:Text",
+                        "--outdir",
+                        tmpdir,
+                        str(src),
+                    ],
+                    capture_output=True,
+                    timeout=60,
+                )
+                txt_path = Path(tmpdir) / "input.txt"
+                if proc.returncode == 0 and txt_path.exists():
+                    txt = txt_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if txt:
+                        return ParsedDocument(text=txt, parser_name="libreoffice_ppt")
+    except Exception as exc:
+        logger.debug("ppt_libreoffice_failed", error=str(exc))
+
+    try:
+        import olefile
+
+        with olefile.OleFileIO(io.BytesIO(content)) as ole:
+            if ole.exists("PowerPoint Document"):
+                stream = ole.openstream("PowerPoint Document").read()
+                chunks: list[str] = []
+                pos = 0
+                slen = len(stream)
+                while pos + 8 <= slen:
+                    ver_inst, rec_type, rec_len = struct.unpack_from("<HHI", stream, pos)
+                    pos += 8
+                    if rec_len > slen - pos:
+                        break
+                    if rec_type == 0x0FA0:  # TextCharsAtom (UTF-16LE)
+                        txt = (
+                            stream[pos : pos + rec_len].decode("utf-16-le", errors="ignore").strip()
+                        )
+                        if txt:
+                            chunks.append(txt)
+                    elif rec_type == 0x0FA8:  # TextBytesAtom (Latin-1/CP1251)
+                        txt = stream[pos : pos + rec_len].decode("cp1251", errors="ignore").strip()
+                        if txt:
+                            chunks.append(txt)
+                    if (ver_inst & 0x000F) != 0x000F:
+                        pos += rec_len
+                if chunks:
+                    return ParsedDocument(text="\n".join(chunks), parser_name="olefile_ppt")
+    except Exception as exc:
+        logger.warning("ppt_parse_failed", error=str(exc))
+    return ParsedDocument(parser_name="ppt_failed")
+
+
+def _parse_parquet(content: bytes) -> ParsedDocument:
+    """Parse Apache Parquet (.parquet) schema and preview rows via pyarrow when available."""
+    try:
+        import pyarrow.parquet as pq
+
+        pf = pq.ParquetFile(io.BytesIO(content))
+        schema_names = list(pf.schema_arrow.names)
+        num_rows = pf.metadata.num_rows if pf.metadata else 0
+        lines = [
+            f"Parquet таблица ({num_rows} строк, {len(schema_names)} колонок): {', '.join(schema_names)}"
+        ]
+        if num_rows > 0:
+            batch = next(pf.iter_batches(batch_size=50), None)
+            if batch is not None:
+                rows = batch.to_pylist()
+                lines.append(" | ".join(schema_names))
+                for row in rows[:50]:
+                    lines.append(" | ".join(str(row.get(col, "")) for col in schema_names))
+        return ParsedDocument(
+            text="\n".join(lines),
+            parser_name="parquet",
+            meta={"rows": num_rows, "columns": schema_names},
+        )
+    except Exception as exc:
+        logger.debug("parquet_pyarrow_unavailable", error=str(exc))
+    if content[:4] == b"PAR1" and content[-4:] == b"PAR1":
+        return ParsedDocument(
+            text=f"Apache Parquet файл ({len(content)} байт). Для полного анализа используйте workbench.run_python.",
+            parser_name="parquet_header",
+        )
+    return ParsedDocument(parser_name="parquet_failed")
+
+
+def _parse_brep(content: bytes) -> ParsedDocument:
+    """Extract OpenCascade ASCII B-Rep (.brep/.brp) header and topology summary."""
+    text_content = _safe_decode(content)
+    lines = text_content.splitlines()
+    header = lines[0].strip() if lines else ""
+    if "DBRep_DrawableShape" not in header and "CASCADE Topology" not in text_content[:500]:
+        return ParsedDocument(
+            text=f"OpenCascade B-Rep файл ({len(content)} байт).",
+            parser_name="brep_stub",
+        )
+    counts = {
+        "vertices": sum(1 for ln in lines if ln.startswith("Ve ")),
+        "edges": sum(1 for ln in lines if ln.startswith("Ed ")),
+        "faces": sum(1 for ln in lines if ln.startswith("Fa ")),
+        "solids": sum(1 for ln in lines if ln.startswith("So ")),
+    }
+    summary = (
+        f"OpenCascade B-Rep 3D-модель ({header})\n"
+        f"Топология: тел={counts['solids']}, граней={counts['faces']}, "
+        f"рёбер={counts['edges']}, вершин={counts['vertices']}."
+    )
+    return ParsedDocument(text=summary, parser_name="brep", meta=counts)
+
+
+def _parse_fcstd(content: bytes) -> ParsedDocument:
+    """Extract FreeCAD (.fcstd) Document.xml object tree and labels."""
+    try:
+        import xml.etree.ElementTree as ET
+        import zipfile
+
+        with zipfile.ZipFile(io.BytesIO(content)) as zf:
+            xml_bytes = zf.read("Document.xml")
+        root = ET.fromstring(xml_bytes)
+        objects: list[str] = []
+        for obj in root.findall(".//Objects/Object"):
+            otype = obj.attrib.get("type", "")
+            oname = obj.attrib.get("name", "")
+            if oname:
+                objects.append(f"- {oname} ({otype})")
+        labels: list[str] = []
+        for prop in root.findall(".//Property[@name='Label']/String"):
+            val = prop.attrib.get("value", "").strip()
+            if val:
+                labels.append(val)
+        parts = [f"FreeCAD проект (.fcstd), объектов: {len(objects)}"]
+        if labels:
+            parts.append("Наименования деталей/узлов: " + ", ".join(dict.fromkeys(labels))[:500])
+        if objects:
+            parts.append("\n".join(objects[:60]))
+        return ParsedDocument(
+            text="\n".join(parts),
+            parser_name="fcstd",
+            meta={"object_count": len(objects), "labels": labels[:60]},
+        )
+    except Exception as exc:
+        logger.warning("fcstd_parse_failed", error=str(exc))
+        return ParsedDocument(parser_name="fcstd_failed")
+
+
+def _parse_3d_mesh(content: bytes, ext: str) -> ParsedDocument:
+    """Extract metadata summary from 3D mesh formats (.glb, .gltf, .obj, .ply)."""
+    import struct
+
+    try:
+        if ext == ".glb" and len(content) >= 20 and content[:4] == b"glTF":
+            _magic, version, _total_len = struct.unpack_from("<4sII", content, 0)
+            chunk_len, chunk_type = struct.unpack_from("<I4s", content, 12)
+            if chunk_type == b"JSON" and 20 + chunk_len <= len(content):
+                gltf = json.loads(content[20 : 20 + chunk_len].decode("utf-8", errors="replace"))
+                return _summarize_gltf_dict(gltf, f"glTF Binary v{version}")
+        if ext == ".gltf":
+            gltf = json.loads(_safe_decode(content))
+            return _summarize_gltf_dict(gltf, "glTF JSON")
+        if ext == ".obj":
+            lines = _safe_decode(content).splitlines()
+            v_cnt = sum(1 for ln in lines if ln.startswith("v "))
+            f_cnt = sum(1 for ln in lines if ln.startswith("f "))
+            objs = [ln[2:].strip() for ln in lines if ln.startswith(("o ", "g "))][:30]
+            txt = f"Wavefront OBJ 3D-сетка: вершин={v_cnt}, граней={f_cnt}."
+            if objs:
+                txt += "\nОбъекты: " + ", ".join(objs)
+            return ParsedDocument(
+                text=txt,
+                parser_name="obj_mesh",
+                meta={"vertices": v_cnt, "faces": f_cnt, "objects": objs},
+            )
+        if ext == ".ply":
+            head = content[:4096].decode("ascii", errors="ignore")
+            header_end = head.find("end_header")
+            header_txt = head[:header_end] if header_end != -1 else head
+            return ParsedDocument(
+                text=f"PLY 3D-сетка ({len(content)} байт):\n{header_txt.strip()}",
+                parser_name="ply_mesh",
+            )
+    except Exception as exc:
+        logger.warning("mesh_3d_parse_failed", ext=ext, error=str(exc))
+    return ParsedDocument(
+        text=f"3D-файл {ext} ({len(content)} байт).",
+        parser_name=f"mesh_{ext.lstrip('.')}",
+    )
+
+
+def _summarize_gltf_dict(gltf: dict, label: str) -> ParsedDocument:
+    meshes = [m.get("name") or f"mesh_{i}" for i, m in enumerate(gltf.get("meshes") or [])]
+    nodes = [nd.get("name") for nd in (gltf.get("nodes") or []) if nd.get("name")]
+    materials = [m.get("name") for m in (gltf.get("materials") or []) if m.get("name")]
+    parts = [
+        f"{label} 3D-модель: мешей={len(meshes)}, узлов={len(gltf.get('nodes') or [])}, материалов={len(gltf.get('materials') or [])}"
+    ]
+    if nodes:
+        parts.append("Узлы: " + ", ".join(nodes[:40]))
+    if materials:
+        parts.append("Материалы: " + ", ".join(materials[:20]))
+    return ParsedDocument(
+        text="\n".join(parts),
+        parser_name="gltf",
+        meta={"meshes": len(meshes), "nodes": nodes[:40], "materials": materials[:20]},
+    )

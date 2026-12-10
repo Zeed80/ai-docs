@@ -32,14 +32,33 @@ class ExtractedSurface(BaseModel):
     name: str = "Поверхность"
     surface_type: str = "external_cylinder"
     diameter_mm: float | None = None
+    end_diameter_mm: float | None = None
     depth_mm: float | None = None
     width_mm: float | None = None
     length_mm: float | None = None
+    axial_z_mm: float | None = None
+    center_x_mm: float | None = None
+    center_y_mm: float | None = None
+    pcd_mm: float | None = None
+    angle_deg: float | None = None
+    through: bool | None = None
+    chamfer_mm: float | None = None
+    fillet_radius_mm: float | None = None
+    datum_ref: str | None = None
     roughness_ra: float | None = None
     tolerance: str | None = None
     thread_spec: str | None = None
     quantity: int = 1
     gdt_notes: str | None = None
+
+
+class AssemblyBomItem(BaseModel):
+    position: int = 1
+    designation: str | None = None
+    name: str = "Деталь"
+    quantity: int = 1
+    material_or_standard: str | None = None
+    item_kind: str = "part"  # part | subassembly | standard | material
 
 
 class DrawingTitleBlockPass(BaseModel):
@@ -50,12 +69,19 @@ class DrawingTitleBlockPass(BaseModel):
     mass_kg: float | None = None
     scale: str | None = None
     hardness_hrc: float | None = None
+    heat_treatment: str | None = None
+    coating: str | None = None
+    general_tolerance_class: str | None = None
     general_roughness_ra: float | None = None
     technical_requirements: list[str] = Field(default_factory=list)
     notes: str = ""
 
 
 class DrawingVisionAnalysis(BaseModel):
+    drawing_kind: str = Field(
+        default="part",
+        description="part | assembly | weldment | sheet_metal | construction | scheme",
+    )
     part_name: str = "Деталь по чертежу"
     designation: str | None = None
     material: str | None = None
@@ -63,6 +89,10 @@ class DrawingVisionAnalysis(BaseModel):
     mass_kg: float | None = None
     scale: str | None = None
     hardness_hrc: float | None = None
+    heat_treatment: str | None = None
+    coating: str | None = None
+    general_tolerance_class: str | None = None
+    datum_bases: list[str] = Field(default_factory=list)
     part_class: str = Field(
         default="rotational",
         description="rotational (вал/втулка/фланец/кольцо) | prismatic (корпус/плита/кронштейн) | sheet",
@@ -72,9 +102,14 @@ class DrawingVisionAnalysis(BaseModel):
     overall_diameter_mm: float | None = None
     overall_width_mm: float | None = None
     overall_height_mm: float | None = None
+    sheet_thickness_mm: float | None = None
+    bend_count: int | None = None
+    bend_radius_mm: float | None = None
     general_roughness_ra: float | None = None
     blank_recommendation: str | None = None
     technical_requirements: list[str] = Field(default_factory=list)
+    weld_joints: list[str] = Field(default_factory=list)
+    bom_items: list[AssemblyBomItem] = Field(default_factory=list)
     surfaces: list[ExtractedSurface] = Field(default_factory=list)
     confidence: str = "medium"
     orientation_applied: str = "0"
@@ -102,6 +137,9 @@ _TITLE_BLOCK_ZOOM_PROMPT = """Ты — эксперт ЕСКД / ГОСТ 2.104 
   "mass_kg": число массы в кг или null,
   "scale": "масштаб (например 1:1) или null",
   "hardness_hrc": число твёрдости HRC из техтребований или null,
+  "heat_treatment": "термообработка из ТТ (например: Закалка ТВЧ 42...46 HRC, Цементация h=0.8) или null",
+  "coating": "покрытие из ТТ (например: Хим.Окс.прм, Ц9.хр, Ан.Окс) или null",
+  "general_tolerance_class": "неуказанные предельные отклонения (например: H14, h14, ±IT14/2 ГОСТ 30893.1-m) или null",
   "general_roughness_ra": общая шероховатость Ra или null,
   "technical_requirements": ["список видимых пунктов ТТ"],
   "notes": "что удалось прочитать уверенно, а что неразборчиво"
@@ -116,6 +154,7 @@ _DRAWING_VLM_PROMPT = """Ты — главный технолог машинос
 
 Верни ТОЛЬКО валидный JSON следующей структуры (без markdown-обёрток и лишнего текста):
 {
+  "drawing_kind": "part | assembly | weldment | sheet_metal | construction | scheme",
   "part_name": "название детали (например: Корпус / Вал ступенчатый / Втулка / Фланец)",
   "designation": "обозначение из штампа или null",
   "material": "марка материала из штампа (например: СЧ18-36 ГОСТ 1412-70, Сталь 45, 40Х, 12Х18Н10Т, Д16Т) или null",
@@ -123,23 +162,51 @@ _DRAWING_VLM_PROMPT = """Ты — главный технолог машинос
   "mass_kg": число массы в кг или null,
   "scale": "масштаб или null",
   "hardness_hrc": число твёрдости HRC из техтребований или null,
+  "heat_treatment": "термообработка (закалка, отпуск, цементация, нормализация) или null",
+  "coating": "покрытие (Хим.Окс.прм, Ц9.хр, окраска) или null",
+  "general_tolerance_class": "неуказанные допуски (H14, h14, ±IT14/2, ГОСТ 30893.1-m) или null",
+  "datum_bases": ["список обозначений технологических баз на чертеже: А, Б, В"],
   "part_class": "rotational" (тело вращения: вал, втулка, фланец, ось, шкив) или "prismatic" (корпус, плита, кронштейн, планка, литой тройник) или "sheet",
   "blank_type": "отливка | прокат | поковка | штамповка | лист | null",
   "overall_length_mm": число (наибольший габарит L) или null,
   "overall_diameter_mm": число (наружный диаметр для тел вращения) или null,
   "overall_width_mm": число или null,
   "overall_height_mm": число или null,
+  "sheet_thickness_mm": толщина листа s в мм (для листовых деталей) или null,
+  "bend_count": число гибов (для листовых деталей) или null,
+  "bend_radius_mm": внутренний радиус гиба в мм или null,
   "general_roughness_ra": общая шероховатость Ra (в правом верхнем углу) или null,
   "blank_recommendation": "рекомендуемая заготовка с учётом материала и формы (для чугуна СЧ/ВЧ — Отливка ГОСТ 26645, для стали — круг/плита с припуском) или null",
   "technical_requirements": ["список видимых технических требований (неуказанные радиусы, термообработка, покрытие, неуказанные допуски)"],
+  "weld_joints": ["обозначения сварных швов ГОСТ 5264/14771 (если сварной узел), например: ГОСТ 5264-80-Т1-Δ5"],
+  "bom_items": [
+    {
+      "position": 1,
+      "designation": "обозначение позиции спецификации или null",
+      "name": "наименование детали/стандартного изделия",
+      "quantity": 1,
+      "material_or_standard": "материал или ГОСТ стандарта",
+      "item_kind": "part | subassembly | standard | material"
+    }
+  ],
   "surfaces": [
     {
-      "name": "краткое название поверхности (например: Наружная резьба M36x2, Внутреннее отверстие Ø28 Rz20, Штуцер Ø30/Ø22, 2 отв. Ø12)",
+      "name": "краткое название поверхности (например: Наружная резьба M36x2, Внутреннее отверстие Ø28 Rz20, Штуцер Ø30/Ø22, 4 отв. Ø12 на Ø90)",
       "surface_type": "одно из: hole | blind_hole | through_hole | thread_internal | thread_external | plane | pocket | slot | groove | external_cylinder | internal_cylinder | chamfer",
       "diameter_mm": число или null,
+      "end_diameter_mm": конечный диаметр (для конусов) или null,
       "depth_mm": число или null,
       "width_mm": число или null,
       "length_mm": число или null,
+      "axial_z_mm": осевая координата Z начала ступени от левого торца (для тел вращения) или null,
+      "center_x_mm": координата X центра отверстия/паза (для корпусных/плит) или null,
+      "center_y_mm": координата Y центра отверстия/паза или null,
+      "pcd_mm": диаметр окружности центров отверстий (делительный диаметр фланца) или null,
+      "angle_deg": угол фаски/конуса/расположения в градусах или null,
+      "through": true (сквозное) | false (глухое) | null,
+      "chamfer_mm": размер фаски в мм или null,
+      "fillet_radius_mm": радиус скругления/галтели в мм или null,
+      "datum_ref": "обозначение базы (А, Б, В) или null",
       "roughness_ra": число Ra (если на чертеже Rz20, переводи Rz/4 ≈ 5.0; если 2,5 — это Ra 2.5) или null,
       "tolerance": "допуск/квалитет (H7, h6, ±0.05) или null",
       "thread_spec": "обозначение резьбы (M36x2, M24x2, M10x1.5, G1/2) или null",
@@ -200,6 +267,234 @@ def clean_extracted_material(
             desig = None
 
     return mat, "high", desig
+
+
+def build_cad_3d_spec_from_analysis(analysis: DrawingVisionAnalysis) -> dict[str, Any]:
+    """Synthesize a unified 3D CAD + GOST ESTD manufacturing spec from DrawingVisionAnalysis.
+
+    Bridges VLM drawing extraction directly to:
+      1) 3D EMG / B-Rep construction (`main_view` outer/bore sections for rotational parts,
+         `body` plate/prismatic profile + holes/pockets/bends, or `assembly` BOM + welds);
+      2) GOST ESTD route & operation card planning (`manufacturing_process_inputs`).
+    """
+    surfaces = list(analysis.surfaces or [])
+    drawing_kind = (analysis.drawing_kind or "part").lower()
+    part_class = (analysis.part_class or "rotational").lower()
+
+    overall_dims = {
+        "length_mm": analysis.overall_length_mm,
+        "diameter_mm": analysis.overall_diameter_mm,
+        "width_mm": analysis.overall_width_mm,
+        "height_mm": analysis.overall_height_mm,
+        "sheet_thickness_mm": analysis.sheet_thickness_mm,
+    }
+
+    spec: dict[str, Any] = {
+        "drawing_kind": drawing_kind,
+        "part_class": part_class,
+        "part_name": analysis.part_name,
+        "designation": analysis.designation,
+        "material": analysis.material,
+        "mass_kg": analysis.mass_kg,
+        "scale": analysis.scale,
+        "overall_dimensions_mm": {k: v for k, v in overall_dims.items() if v is not None},
+    }
+
+    model_3d_ready = False
+    if drawing_kind in ("assembly", "weldment"):
+        spec["assembly"] = {
+            "bom_items": [item.model_dump() for item in (analysis.bom_items or [])],
+            "weld_joints": list(analysis.weld_joints or []),
+        }
+        model_3d_ready = bool(analysis.bom_items)
+    elif part_class == "rotational" and drawing_kind != "sheet_metal":
+        outer: list[dict[str, Any]] = []
+        bore: list[dict[str, Any]] = []
+        bolt_holes: list[dict[str, Any]] = []
+        ordered = sorted(
+            enumerate(surfaces),
+            key=lambda pair: (
+                pair[1].axial_z_mm if pair[1].axial_z_mm is not None else float(pair[0]) * 1000.0
+            ),
+        )
+        for _idx, s in ordered:
+            stype = (s.surface_type or "").lower()
+            if stype in ("external_cylinder", "thread_external") and s.diameter_mm:
+                sec: dict[str, Any] = {
+                    "diameter_mm": float(s.diameter_mm),
+                    "length_mm": float(s.length_mm or s.depth_mm or 10.0),
+                }
+                if s.axial_z_mm is not None:
+                    sec["axial_z_mm"] = float(s.axial_z_mm)
+                if s.end_diameter_mm and abs(s.end_diameter_mm - s.diameter_mm) > 0.05:
+                    sec["taper"] = {
+                        "kind": "end_diameter",
+                        "end_diameter_mm": float(s.end_diameter_mm),
+                    }
+                if s.thread_spec or stype == "thread_external":
+                    sec["thread"] = {
+                        "designation": s.thread_spec or f"M{s.diameter_mm:g}",
+                        "nominal_diameter_mm": float(s.diameter_mm),
+                        "internal": False,
+                    }
+                if s.chamfer_mm:
+                    sec["chamfer_mm"] = float(s.chamfer_mm)
+                if s.tolerance:
+                    sec["tolerance"] = s.tolerance
+                if s.roughness_ra is not None:
+                    sec["roughness_ra"] = float(s.roughness_ra)
+                outer.append(sec)
+            elif (
+                stype in ("internal_cylinder", "thread_internal", "through_hole", "blind_hole")
+                and s.diameter_mm
+                and not s.pcd_mm
+            ):
+                bsec: dict[str, Any] = {
+                    "diameter_mm": float(s.diameter_mm),
+                    "length_mm": float(
+                        s.depth_mm or s.length_mm or analysis.overall_length_mm or 10.0
+                    ),
+                }
+                if s.through is not None:
+                    bsec["through"] = bool(s.through)
+                if s.thread_spec or stype == "thread_internal":
+                    bsec["thread"] = {
+                        "designation": s.thread_spec or f"M{s.diameter_mm:g}",
+                        "nominal_diameter_mm": float(s.diameter_mm),
+                        "internal": True,
+                    }
+                if s.tolerance:
+                    bsec["tolerance"] = s.tolerance
+                bore.append(bsec)
+            elif s.pcd_mm and s.diameter_mm:
+                qty = max(1, int(s.quantity or 1))
+                radius = float(s.pcd_mm) / 2.0
+                start_deg = float(s.angle_deg or 0.0)
+                for k in range(qty):
+                    ang = math.radians(start_deg + (360.0 * k / qty))
+                    bolt_holes.append(
+                        {
+                            "center_x_mm": round(radius * math.cos(ang), 3),
+                            "center_y_mm": round(radius * math.sin(ang), 3),
+                            "diameter_mm": float(s.diameter_mm),
+                            "depth_mm": float(s.depth_mm) if s.depth_mm else None,
+                            "through": s.through
+                            if s.through is not None
+                            else (stype == "through_hole"),
+                            "pcd_mm": float(s.pcd_mm),
+                        }
+                    )
+
+        if not outer and analysis.overall_diameter_mm and analysis.overall_length_mm:
+            outer.append(
+                {
+                    "diameter_mm": float(analysis.overall_diameter_mm),
+                    "length_mm": float(analysis.overall_length_mm),
+                }
+            )
+        spec["main_view"] = {
+            "outer": outer,
+            "bore": bore,
+            **({"bolt_circle_holes": bolt_holes} if bolt_holes else {}),
+        }
+        model_3d_ready = bool(outer)
+    else:
+        holes: list[dict[str, Any]] = []
+        pockets: list[dict[str, Any]] = []
+        for s in surfaces:
+            stype = (s.surface_type or "").lower()
+            if stype in ("hole", "through_hole", "blind_hole", "thread_internal") and s.diameter_mm:
+                if s.pcd_mm and (s.quantity or 1) > 1:
+                    qty = max(1, int(s.quantity))
+                    rad = float(s.pcd_mm) / 2.0
+                    start_deg = float(s.angle_deg or 0.0)
+                    for k in range(qty):
+                        ang = math.radians(start_deg + (360.0 * k / qty))
+                        holes.append(
+                            {
+                                "center_x_mm": round(rad * math.cos(ang), 3),
+                                "center_y_mm": round(rad * math.sin(ang), 3),
+                                "diameter_mm": float(s.diameter_mm),
+                                "depth_mm": float(s.depth_mm) if s.depth_mm else None,
+                                "thread_spec": s.thread_spec,
+                                "through": s.through
+                                if s.through is not None
+                                else (stype == "through_hole"),
+                            }
+                        )
+                else:
+                    holes.append(
+                        {
+                            "center_x_mm": float(s.center_x_mm or 0.0),
+                            "center_y_mm": float(s.center_y_mm or 0.0),
+                            "diameter_mm": float(s.diameter_mm),
+                            "depth_mm": float(s.depth_mm) if s.depth_mm else None,
+                            "quantity": int(s.quantity or 1),
+                            "thread_spec": s.thread_spec,
+                            "through": s.through
+                            if s.through is not None
+                            else (stype == "through_hole"),
+                        }
+                    )
+            elif stype in ("pocket", "slot", "groove"):
+                pockets.append(
+                    {
+                        "name": s.name,
+                        "kind": stype,
+                        "width_mm": float(s.width_mm) if s.width_mm else None,
+                        "length_mm": float(s.length_mm) if s.length_mm else None,
+                        "depth_mm": float(s.depth_mm) if s.depth_mm else None,
+                        "center_x_mm": float(s.center_x_mm) if s.center_x_mm is not None else None,
+                        "center_y_mm": float(s.center_y_mm) if s.center_y_mm is not None else None,
+                    }
+                )
+        thickness = analysis.sheet_thickness_mm or analysis.overall_height_mm
+        body_type = (
+            "sheet_metal"
+            if (drawing_kind == "sheet_metal" or part_class == "sheet")
+            else "prismatic"
+        )
+        spec["body"] = {
+            "type": body_type,
+            "length_mm": analysis.overall_length_mm,
+            "width_mm": analysis.overall_width_mm,
+            "thickness_mm": thickness,
+            "holes": holes,
+            "pockets": pockets,
+            **(
+                {
+                    "bends": {
+                        "count": analysis.bend_count,
+                        "radius_mm": analysis.bend_radius_mm,
+                    }
+                }
+                if (analysis.bend_count or analysis.bend_radius_mm)
+                else {}
+            ),
+        }
+        model_3d_ready = bool(
+            analysis.overall_length_mm and (analysis.overall_width_mm or thickness)
+        )
+
+    spec["manufacturing_process_inputs"] = {
+        "blank_type": analysis.blank_type or analysis.blank_recommendation,
+        "heat_treatment": analysis.heat_treatment,
+        "hardness_hrc": analysis.hardness_hrc,
+        "coating": analysis.coating,
+        "general_tolerance_class": analysis.general_tolerance_class,
+        "general_roughness_ra": analysis.general_roughness_ra,
+        "datum_bases": list(analysis.datum_bases or []),
+        "requires_thermal_op": bool(analysis.heat_treatment or analysis.hardness_hrc),
+        "requires_coating_op": bool(analysis.coating),
+        "requires_welding_op": bool(analysis.weld_joints or drawing_kind == "weldment"),
+        "requires_assembly_op": bool(analysis.bom_items or drawing_kind == "assembly"),
+        "requires_sheet_bending_op": bool(analysis.bend_count and analysis.bend_count > 0),
+    }
+    spec["model_3d_ready"] = model_3d_ready
+    spec["tech_process_ready"] = bool(
+        analysis.material and (surfaces or analysis.bom_items or analysis.overall_length_mm)
+    )
+    return spec
 
 
 def _extract_json_block(raw: str) -> dict[str, Any]:

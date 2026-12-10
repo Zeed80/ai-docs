@@ -2,6 +2,7 @@
 
 import { getApiBaseUrl } from "@/lib/api-base";
 import { apiFetch } from "@/lib/auth";
+import { ACCEPT_ALL_DOCUMENTS } from "@/lib/upload-formats";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { tz } from "@/lib/user-time";
@@ -71,7 +72,8 @@ export default function CaseCockpitPage() {
 
   const [caseData, setCaseData] = useState<CaseDetail | null>(null);
   const [loading, setLoading] = useState(true);
-  const [fileToAdd, setFileToAdd] = useState<File | null>(null);
+  const [filesToAdd, setFilesToAdd] = useState<File[]>([]);
+  const [vectorizeDrawings, setVectorizeDrawings] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [decidingId, setDecidingId] = useState<string | null>(null);
@@ -90,36 +92,65 @@ export default function CaseCockpitPage() {
   }, [load]);
 
   async function handleAddDocument() {
-    if (!fileToAdd) return;
+    if (!filesToAdd.length) return;
     setUploading(true);
     setUploadError(null);
+    const warnings: string[] = [];
     try {
-      const form = new FormData();
-      form.append("file", fileToAdd);
-      const uploadRes = await apiFetch(`${API}/api/documents/ingest`, {
-        method: "POST",
-        body: form,
-      });
-      if (!uploadRes.ok) {
-        const err = await uploadRes.json().catch(() => ({}));
-        setUploadError(err.detail ?? "Ошибка загрузки файла");
-        return;
+      for (const file of filesToAdd) {
+        const form = new FormData();
+        form.append("file", file);
+        const params = new URLSearchParams({ source_channel: "upload" });
+        if (vectorizeDrawings) {
+          params.set("vectorize_drawing", "true");
+          params.set("vectorize_method", "auto");
+        }
+        const uploadRes = await apiFetch(
+          `${API}/api/documents/ingest?${params.toString()}`,
+          {
+            method: "POST",
+            body: form,
+          },
+        );
+        if (!uploadRes.ok && uploadRes.status !== 202) {
+          const err = await uploadRes.json().catch(() => ({}));
+          warnings.push(`${file.name}: ${err.detail ?? "Ошибка загрузки"}`);
+          continue;
+        }
+        const uploaded = await uploadRes.json();
+        if (uploadRes.status === 202 || uploaded.quarantined) {
+          warnings.push(
+            `${file.name}: помещён в карантин (${uploaded.reason ?? "расширение запрещено"})`,
+          );
+          continue;
+        }
+        const docIdsToLink: string[] = [];
+        const primaryId = uploaded.id ?? uploaded.document_id;
+        if (primaryId) docIdsToLink.push(String(primaryId));
+        if (Array.isArray(uploaded.child_document_ids)) {
+          for (const cid of uploaded.child_document_ids) {
+            if (cid) docIdsToLink.push(String(cid));
+          }
+        }
+        for (const docId of docIdsToLink) {
+          const addRes = await apiFetch(`${API}/api/cases/${caseId}/documents`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ document_id: docId }),
+          });
+          if (!addRes.ok) {
+            const err = await addRes.json().catch(() => ({}));
+            warnings.push(
+              `${file.name}: ${err.detail ?? "Ошибка привязки к делу"}`,
+            );
+          }
+        }
       }
-      const uploaded = await uploadRes.json();
-      const docId: string = uploaded.id ?? uploaded.document_id;
 
-      const addRes = await apiFetch(`${API}/api/cases/${caseId}/documents`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ document_id: docId }),
-      });
-      if (!addRes.ok) {
-        const err = await addRes.json().catch(() => ({}));
-        setUploadError(err.detail ?? "Ошибка добавления документа");
-        return;
+      if (warnings.length) {
+        setUploadError(warnings.join("; "));
       }
-
-      setFileToAdd(null);
+      setFilesToAdd([]);
       if (fileRef.current) fileRef.current.value = "";
       await load();
     } finally {
@@ -232,15 +263,31 @@ export default function CaseCockpitPage() {
           <input
             ref={fileRef}
             type="file"
-            onChange={(e) => setFileToAdd(e.target.files?.[0] ?? null)}
+            multiple
+            accept={ACCEPT_ALL_DOCUMENTS}
+            onChange={(e) =>
+              setFilesToAdd(e.target.files ? Array.from(e.target.files) : [])
+            }
             className="text-xs text-slate-400 file:mr-2 file:text-xs file:bg-slate-700 file:text-slate-200 file:border-0 file:px-3 file:py-1.5 file:rounded file:cursor-pointer"
           />
+          <label className="flex cursor-pointer items-center gap-1.5 text-xs text-emerald-300">
+            <input
+              type="checkbox"
+              checked={vectorizeDrawings}
+              onChange={(e) => setVectorizeDrawings(e.target.checked)}
+            />
+            <span>Чертежи — в вектор</span>
+          </label>
           <button
             onClick={handleAddDocument}
-            disabled={!fileToAdd || uploading}
+            disabled={!filesToAdd.length || uploading}
             className="px-4 py-1.5 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
           >
-            {uploading ? "Загружаю..." : "Добавить документ"}
+            {uploading
+              ? "Загружаю..."
+              : filesToAdd.length > 1
+                ? `Добавить (${filesToAdd.length})`
+                : "Добавить документ"}
           </button>
         </div>
         {uploadError && <p className="text-xs text-red-400">{uploadError}</p>}

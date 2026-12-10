@@ -1292,6 +1292,7 @@
     "profile_pid": "P&ID (экспериментально)",
     "digitization_sheet_format": "Формат исходного листа",
     "sheet_format_unknown": "Формат листа: неизвестен",
+    "pdf_page_label": "Стр. PDF",
     "pdf_page_prompt": "Номер страницы PDF для оцифровки:",
     "pdf_page_invalid": "Номер страницы PDF должен быть целым числом от 1",
     "import_dxf": "Импорт DXF",

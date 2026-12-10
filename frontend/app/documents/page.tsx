@@ -23,6 +23,15 @@ import {
   type PipelineStep,
 } from "@/components/pipeline";
 import { tz } from "@/lib/user-time";
+import {
+  ACCEPT_ALL_DOCUMENTS,
+  computeFileSha256Hex,
+  extractDroppedFilesFromDataTransfer,
+  isRasterImageExt,
+  isVectorizableDrawingExt,
+  rotateImageFile90,
+  smartGuessDocType,
+} from "@/lib/upload-formats";
 
 const API = getApiBaseUrl();
 const MAX_UPLOAD_MB = 2048;
@@ -130,10 +139,21 @@ type PendingFileStatus =
 interface PendingFile {
   id: string;
   file: File;
-  /** Type guessed from file extension — shown immediately */
+  /** Type guessed from file extension or filename — shown immediately */
   guessedType: string;
+  guessSource?: "extension" | "filename" | null;
   /** Type the user confirmed (starts as guessedType, editable) */
   confirmedType: string;
+  /** True when user explicitly picked a type for this specific file */
+  userOverrodeType?: boolean;
+  /** Per-file override for raster/PDF drawing vectorization */
+  vectorize?: boolean;
+  /** Optional 1-based PDF page spec (e.g. '1', '1-3', 'all') */
+  pdfPages?: string;
+  /** Local SHA-256 hex digest for instant in-batch duplicate detection */
+  sha256?: string;
+  /** Object URL thumbnail for raster images */
+  previewUrl?: string;
   status: PendingFileStatus;
   /** Upload progress 0–100 (only during "uploading") */
   progress?: number;
@@ -142,6 +162,9 @@ interface PendingFile {
   detectedTypeSource?: string;
   detail?: string;
   documentId?: string;
+  cadGenerationId?: string;
+  drawingId?: string;
+  childCount?: number;
   /** ID of the original document if this is a duplicate */
   duplicateOf?: string;
 }
@@ -183,6 +206,7 @@ const DOC_TYPES = [
   { value: "commercial_offer", label: "КП" },
   { value: "act", label: "Акт" },
   { value: "waybill", label: "Накладная" },
+  { value: "supplier_catalog", label: "Каталог поставщика" },
   { value: "other", label: "Другое" },
 ];
 
@@ -358,6 +382,53 @@ export default function DocumentsPage() {
     "upload.manualType",
     false,
   );
+  const [uploadProject, setUploadProject] = useLocalStorage(
+    "upload.project",
+    "",
+  );
+  const [uploadSiteObject, setUploadSiteObject] = useLocalStorage(
+    "upload.siteObject",
+    "",
+  );
+  const [vectorizeDrawings, setVectorizeDrawings] = useLocalStorage(
+    "upload.vectorizeDrawings",
+    false,
+  );
+  const [vectorizeMethod, setVectorizeMethod] = useLocalStorage(
+    "upload.vectorizeMethod",
+    "auto",
+  );
+  const [sheetFormat, setSheetFormat] = useLocalStorage(
+    "upload.sheetFormat",
+    "",
+  );
+  const [pdfDpi, setPdfDpi] = useLocalStorage("upload.pdfDpi", 300);
+  const [autoUpscale, setAutoUpscale] = useLocalStorage(
+    "upload.autoUpscale",
+    false,
+  );
+  const [unpackArchives, setUnpackArchives] = useLocalStorage(
+    "upload.unpackArchives",
+    true,
+  );
+  const [runNtdCheck, setRunNtdCheck] = useLocalStorage(
+    "upload.runNtdCheck",
+    false,
+  );
+  const [checkPrices, setCheckPrices] = useLocalStorage(
+    "upload.checkPrices",
+    false,
+  );
+  const [createSpecTable, setCreateSpecTable] = useLocalStorage(
+    "upload.createSpecTable",
+    false,
+  );
+  const [autoStartUpload, setAutoStartUpload] = useLocalStorage(
+    "upload.autoStartUpload",
+    false,
+  );
+  const [importUrlValue, setImportUrlValue] = useState("");
+  const [importingUrl, setImportingUrl] = useState(false);
   const dragCounterRef = useRef(0);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -686,9 +757,15 @@ export default function DocumentsPage() {
     await loadDependencies(selectedId);
   }
 
-  /** Add files to the upload queue with extension-based type pre-detection. */
-  async function addFilesToQueue(files: FileList | File[] | null) {
+  /** Add files to the upload queue with extension/filename pre-detection & SHA-256 dedup. */
+  async function addFilesToQueue(
+    files: FileList | File[] | null,
+    suggestedProject?: string | null,
+  ) {
     if (!files?.length) return;
+    if (suggestedProject && !uploadProject.trim()) {
+      setUploadProject(suggestedProject);
+    }
     if (typeof navigator !== "undefined" && !navigator.onLine) {
       for (const file of Array.from(files)) {
         await enqueueUpload(file);
@@ -700,17 +777,31 @@ export default function DocumentsPage() {
       return;
     }
     const entries: PendingFile[] = Array.from(files).map((file) => {
-      const guessed = guessDocType(file.name);
-      // If batch type is manually locked, use it; otherwise use per-file guess
+      const { docType: guessed, source: guessSource } = smartGuessDocType(
+        file.name,
+      );
+      // If batch type is manually locked, use it; otherwise use per-file smart guess
       const confirmed =
         manualUploadType && uploadDocType ? uploadDocType : guessed;
+      const previewUrl =
+        typeof URL !== "undefined" &&
+        isRasterImageExt(file.name) &&
+        file.size > 0 &&
+        file.size <= 32 * 1024 * 1024
+          ? URL.createObjectURL(file)
+          : undefined;
+      const canVec = isVectorizableDrawingExt(file.name);
+      const defaultVec =
+        canVec && (vectorizeDrawings || confirmed === "drawing");
       // Client-side size validation — fail fast without hitting the server
       if (file.size > MAX_UPLOAD_BYTES) {
         return {
           id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
           file,
           guessedType: guessed,
+          guessSource,
           confirmedType: confirmed,
+          previewUrl,
           status: "error" as PendingFileStatus,
           detail: `Файл слишком большой: ${(file.size / (1024 * 1024)).toFixed(1)} МБ (лимит ${MAX_UPLOAD_MB} МБ)`,
         };
@@ -720,6 +811,7 @@ export default function DocumentsPage() {
           id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
           file,
           guessedType: guessed,
+          guessSource,
           confirmedType: confirmed,
           status: "error" as PendingFileStatus,
           detail: "Пустой файл",
@@ -729,25 +821,142 @@ export default function DocumentsPage() {
         id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
         file,
         guessedType: guessed,
+        guessSource,
         confirmedType: confirmed,
+        vectorize: defaultVec,
+        previewUrl,
         status: "pending" as PendingFileStatus,
       };
     });
     setPendingFiles((prev) => [...prev, ...entries]);
     // Switch to upload tab so user sees the queue
     setTab("upload");
+
+    // Asynchronous in-batch SHA-256 deduplication (no server round-trip for duplicate drops)
+    const validEntries = entries.filter((e) => e.status === "pending");
+    if (validEntries.length > 0) {
+      const hashes = await Promise.all(
+        validEntries.map(async (e) => ({
+          id: e.id,
+          sha: await computeFileSha256Hex(e.file),
+        })),
+      );
+      const hashMap = new Map(
+        hashes.filter((h) => h.sha).map((h) => [h.id, h.sha as string]),
+      );
+      if (hashMap.size > 0) {
+        setPendingFiles((prev) => {
+          const seen = new Set<string>();
+          return prev.map((item) => {
+            const sha = item.sha256 ?? hashMap.get(item.id);
+            if (!sha) return item;
+            if (seen.has(sha) && item.status === "pending") {
+              return {
+                ...item,
+                sha256: sha,
+                status: "duplicate" as PendingFileStatus,
+                detail: "дубль в очереди",
+              };
+            }
+            seen.add(sha);
+            return item.sha256 ? item : { ...item, sha256: sha };
+          });
+        });
+      }
+    }
+
+    if (autoStartUpload && validEntries.length > 0) {
+      void uploadPendingFiles(validEntries);
+    }
   }
 
   function removeFromQueue(id: string) {
-    setPendingFiles((prev) =>
-      prev.filter((f) => !(f.id === id && f.status !== "uploading")),
-    );
+    setPendingFiles((prev) => {
+      const target = prev.find((f) => f.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((f) => !(f.id === id && f.status !== "uploading"));
+    });
   }
 
   function setQueueFileType(id: string, type: string) {
     setPendingFiles((prev) =>
-      prev.map((f) => (f.id === id ? { ...f, confirmedType: type } : f)),
+      prev.map((f) => {
+        if (f.id !== id) return f;
+        const nextVec =
+          type === "drawing" && isVectorizableDrawingExt(f.file.name)
+            ? true
+            : f.vectorize;
+        return {
+          ...f,
+          confirmedType: type,
+          userOverrodeType: Boolean(type),
+          vectorize: nextVec,
+        };
+      }),
     );
+  }
+
+  function setQueueFileVectorize(id: string, value: boolean) {
+    setPendingFiles((prev) =>
+      prev.map((f) => (f.id === id ? { ...f, vectorize: value } : f)),
+    );
+  }
+
+  function setQueueFilePdfPages(id: string, pages: string) {
+    setPendingFiles((prev) =>
+      prev.map((f) => (f.id === id ? { ...f, pdfPages: pages } : f)),
+    );
+  }
+
+  async function rotateQueueFile(id: string) {
+    const target = pendingFiles.find((f) => f.id === id && f.status === "pending");
+    if (!target || !isRasterImageExt(target.file.name)) return;
+    try {
+      const rotated = await rotateImageFile90(target.file);
+      const nextUrl = URL.createObjectURL(rotated);
+      if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      setPendingFiles((prev) =>
+        prev.map((f) =>
+          f.id === id ? { ...f, file: rotated, previewUrl: nextUrl } : f,
+        ),
+      );
+    } catch {
+      // Rotation failed on unsupported image codec; keep original file
+    }
+  }
+
+  async function handleImportUrl() {
+    const trimmed = importUrlValue.trim();
+    if (!trimmed) return;
+    setImportingUrl(true);
+    setMessage(null);
+    try {
+      const res = await mutFetch(`${API}/api/documents/import-url`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: trimmed,
+          ...(uploadDocType ? { requested_doc_type: uploadDocType } : {}),
+          auto_process: autoProcess,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(String(err.detail ?? `HTTP ${res.status}`));
+      }
+      const data = await res.json();
+      setImportUrlValue("");
+      setMessageType("success");
+      setMessage(`Импортировано по ссылке: ${data.file_name ?? trimmed}`);
+      await loadWorkspace();
+    } catch (err) {
+      setMessageType("error");
+      setMessage(
+        err instanceof Error ? err.message : "Не удалось импортировать ссылку",
+      );
+    } finally {
+      setImportingUrl(false);
+    }
   }
 
   function clearDoneFromQueue() {
@@ -773,13 +982,34 @@ export default function DocumentsPage() {
   }> {
     const docType =
       manualUploadType && uploadDocType ? uploadDocType : entry.confirmedType;
+    const isPinnedType = Boolean(
+      docType && (manualUploadType || entry.userOverrodeType),
+    );
+    const shouldVectorize =
+      isVectorizableDrawingExt(entry.file.name) &&
+      Boolean(entry.vectorize ?? vectorizeDrawings);
     const params = new URLSearchParams({
       source_channel: uploadSourceChannel || "upload",
       auto_process: String(autoProcess),
       auto_verify: String(autoVerify && autoProcess),
-      manual_doc_type_override: String(Boolean(docType && manualUploadType)),
+      manual_doc_type_override: String(isPinnedType),
+      unpack_archives: String(unpackArchives),
     });
     if (docType) params.set("requested_doc_type", docType);
+    if (uploadProject.trim()) params.set("project", uploadProject.trim());
+    if (uploadSiteObject.trim())
+      params.set("site_object", uploadSiteObject.trim());
+    if (shouldVectorize) {
+      params.set("vectorize_drawing", "true");
+      params.set("vectorize_method", vectorizeMethod || "auto");
+      if (sheetFormat) params.set("sheet_format", sheetFormat);
+      if (pdfDpi) params.set("pdf_dpi", String(pdfDpi));
+      if (entry.pdfPages?.trim()) params.set("pdf_pages", entry.pdfPages.trim());
+      if (autoUpscale) params.set("auto_upscale", "true");
+    }
+    if (runNtdCheck) params.set("run_ntd_check", "true");
+    if (checkPrices) params.set("check_prices", "true");
+    if (createSpecTable) params.set("create_spec_table", "true");
 
     const form = new FormData();
     form.append("file", entry.file);
@@ -844,6 +1074,7 @@ export default function DocumentsPage() {
     let totalQuarantined = 0;
     let totalDuplicates = 0;
     let totalDone = 0;
+    let hasCadOrArchiveLinks = false;
 
     // Process one file and update its queue entry
     async function processOne(entry: PendingFile) {
@@ -910,6 +1141,17 @@ export default function DocumentsPage() {
       } else if (ok) {
         totalDone++;
         if (payload.id) uploadedIds.push(String(payload.id));
+        const cadGenId = payload.cad_generation_id
+          ? String(payload.cad_generation_id)
+          : undefined;
+        const drwId = payload.drawing_id
+          ? String(payload.drawing_id)
+          : undefined;
+        const childIds = Array.isArray(payload.child_document_ids)
+          ? payload.child_document_ids
+          : [];
+        if (cadGenId) hasCadOrArchiveLinks = true;
+        if (childIds.length > 0) hasCadOrArchiveLinks = true;
         setPendingFiles((prev) =>
           prev.map((f) =>
             f.id === entry.id
@@ -917,9 +1159,13 @@ export default function DocumentsPage() {
                   ...f,
                   status: "done",
                   progress: undefined,
-                  detail: payload.pipeline_queued
-                    ? "пайплайн запущен"
-                    : "сохранён",
+                  detail: cadGenId
+                    ? "векторизация запущена"
+                    : childIds.length > 0
+                      ? `распаковано файлов: ${childIds.length}`
+                      : payload.pipeline_queued
+                        ? "пайплайн запущен"
+                        : "сохранён",
                   detectedType: payload.detected_type
                     ? String(payload.detected_type)
                     : undefined,
@@ -927,6 +1173,9 @@ export default function DocumentsPage() {
                     ? String(payload.detected_type_source)
                     : undefined,
                   documentId: payload.id ? String(payload.id) : undefined,
+                  cadGenerationId: cadGenId,
+                  drawingId: drwId,
+                  childCount: childIds.length || undefined,
                 }
               : f,
           ),
@@ -975,10 +1224,13 @@ export default function DocumentsPage() {
     setMessageType(totalErrors > 0 ? "error" : "success");
     setMessage(parts.join(" · ") || "Готово");
     await Promise.all([loadWorkspace(), loadPipelineCurrent()]);
-    if (uploadedIds.length && totalErrors === 0) {
+    if (uploadedIds.length && totalErrors === 0 && !hasCadOrArchiveLinks) {
       setSelectedIds(new Set(uploadedIds));
       setSelectedId(uploadedIds[uploadedIds.length - 1]);
       setTab(autoProcess ? "queue" : "registry");
+    } else if (uploadedIds.length) {
+      setSelectedIds(new Set(uploadedIds));
+      setSelectedId(uploadedIds[uploadedIds.length - 1]);
     }
   }
 
@@ -1266,6 +1518,20 @@ export default function DocumentsPage() {
               autoProcess={autoProcess}
               autoVerify={autoVerify}
               manualUploadType={manualUploadType}
+              uploadProject={uploadProject}
+              uploadSiteObject={uploadSiteObject}
+              vectorizeDrawings={vectorizeDrawings}
+              vectorizeMethod={vectorizeMethod}
+              sheetFormat={sheetFormat}
+              pdfDpi={pdfDpi}
+              autoUpscale={autoUpscale}
+              unpackArchives={unpackArchives}
+              runNtdCheck={runNtdCheck}
+              checkPrices={checkPrices}
+              createSpecTable={createSpecTable}
+              autoStartUpload={autoStartUpload}
+              importUrlValue={importUrlValue}
+              importingUrl={importingUrl}
               pendingFiles={pendingFiles}
               fileInputRef={fileInputRef}
               onDrag={setDragging}
@@ -1278,9 +1544,28 @@ export default function DocumentsPage() {
               onAutoProcess={setAutoProcess}
               onAutoVerify={setAutoVerify}
               onManualUploadType={setManualUploadType}
-              onAddFiles={addFilesToQueue}
+              onUploadProject={setUploadProject}
+              onUploadSiteObject={setUploadSiteObject}
+              onVectorizeDrawings={setVectorizeDrawings}
+              onVectorizeMethod={setVectorizeMethod}
+              onSheetFormat={setSheetFormat}
+              onPdfDpi={setPdfDpi}
+              onAutoUpscale={setAutoUpscale}
+              onUnpackArchives={setUnpackArchives}
+              onRunNtdCheck={setRunNtdCheck}
+              onCheckPrices={setCheckPrices}
+              onCreateSpecTable={setCreateSpecTable}
+              onAutoStartUpload={setAutoStartUpload}
+              onImportUrlValue={setImportUrlValue}
+              onImportUrl={() => void handleImportUrl()}
+              onAddFiles={(files, suggestedProject) =>
+                void addFilesToQueue(files, suggestedProject)
+              }
               onRemoveFile={removeFromQueue}
               onSetFileType={setQueueFileType}
+              onSetFileVectorize={setQueueFileVectorize}
+              onSetFilePdfPages={setQueueFilePdfPages}
+              onRotateFile={(id) => void rotateQueueFile(id)}
               onUpload={() => void uploadPendingFiles()}
               onClearDone={clearDoneFromQueue}
               onClearAll={clearAllQueue}
@@ -1554,6 +1839,20 @@ function UploadPanel({
   autoProcess,
   autoVerify,
   manualUploadType,
+  uploadProject,
+  uploadSiteObject,
+  vectorizeDrawings,
+  vectorizeMethod,
+  sheetFormat,
+  pdfDpi,
+  autoUpscale,
+  unpackArchives,
+  runNtdCheck,
+  checkPrices,
+  createSpecTable,
+  autoStartUpload,
+  importUrlValue,
+  importingUrl,
   pendingFiles,
   fileInputRef,
   onDrag,
@@ -1563,9 +1862,26 @@ function UploadPanel({
   onAutoProcess,
   onAutoVerify,
   onManualUploadType,
+  onUploadProject,
+  onUploadSiteObject,
+  onVectorizeDrawings,
+  onVectorizeMethod,
+  onSheetFormat,
+  onPdfDpi,
+  onAutoUpscale,
+  onUnpackArchives,
+  onRunNtdCheck,
+  onCheckPrices,
+  onCreateSpecTable,
+  onAutoStartUpload,
+  onImportUrlValue,
+  onImportUrl,
   onAddFiles,
   onRemoveFile,
   onSetFileType,
+  onSetFileVectorize,
+  onSetFilePdfPages,
+  onRotateFile,
   onUpload,
   onClearDone,
   onClearAll,
@@ -1578,6 +1894,20 @@ function UploadPanel({
   autoProcess: boolean;
   autoVerify: boolean;
   manualUploadType: boolean;
+  uploadProject: string;
+  uploadSiteObject: string;
+  vectorizeDrawings: boolean;
+  vectorizeMethod: string;
+  sheetFormat: string;
+  pdfDpi: number;
+  autoUpscale: boolean;
+  unpackArchives: boolean;
+  runNtdCheck: boolean;
+  checkPrices: boolean;
+  createSpecTable: boolean;
+  autoStartUpload: boolean;
+  importUrlValue: string;
+  importingUrl: boolean;
   pendingFiles: PendingFile[];
   fileInputRef: RefObject<HTMLInputElement | null>;
   onDrag: (value: boolean) => void;
@@ -1587,9 +1917,26 @@ function UploadPanel({
   onAutoProcess: (value: boolean) => void;
   onAutoVerify: (value: boolean) => void;
   onManualUploadType: (value: boolean) => void;
-  onAddFiles: (files: FileList | File[]) => void;
+  onUploadProject: (value: string) => void;
+  onUploadSiteObject: (value: string) => void;
+  onVectorizeDrawings: (value: boolean) => void;
+  onVectorizeMethod: (value: string) => void;
+  onSheetFormat: (value: string) => void;
+  onPdfDpi: (value: number) => void;
+  onAutoUpscale: (value: boolean) => void;
+  onUnpackArchives: (value: boolean) => void;
+  onRunNtdCheck: (value: boolean) => void;
+  onCheckPrices: (value: boolean) => void;
+  onCreateSpecTable: (value: boolean) => void;
+  onAutoStartUpload: (value: boolean) => void;
+  onImportUrlValue: (value: string) => void;
+  onImportUrl: () => void;
+  onAddFiles: (files: FileList | File[], suggestedProject?: string | null) => void;
   onRemoveFile: (id: string) => void;
   onSetFileType: (id: string, type: string) => void;
+  onSetFileVectorize: (id: string, value: boolean) => void;
+  onSetFilePdfPages: (id: string, pages: string) => void;
+  onRotateFile: (id: string) => void;
   onUpload: () => void;
   onClearDone: () => void;
   onClearAll: () => void;
@@ -1609,12 +1956,12 @@ function UploadPanel({
   const doneCount = uploadedCount + quarantinedCount + duplicateCount;
 
   return (
-    <section className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,1fr)_360px]">
+    <section className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,1fr)_380px]">
       <input
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".pdf,.zip,.dwg,.dxf,.svg,.png,.jpg,.jpeg,.tiff,.tif,.bmp,.webp,.gif,.docx,.doc,.odt,.xlsx,.xls,.xlsm,.csv,.json,.xml,.txt,.md,.eml,.msg,.step,.stp,.iges,.igs"
+        accept={ACCEPT_ALL_DOCUMENTS}
         className="hidden"
         onChange={(event) => {
           if (event.target.files) onAddFiles(event.target.files);
@@ -1634,11 +1981,12 @@ function UploadPanel({
           onDragLeave={() => onDrag(false)}
           onDrop={(event) => {
             event.preventDefault();
-            // stopPropagation on synthetic event alone is not enough — the native
-            // event still bubbles to document where our global handler fires.
-            // We use data-upload-zone="true" to let the global handler self-skip.
             onDragReset();
-            onAddFiles(event.dataTransfer.files);
+            void extractDroppedFilesFromDataTransfer(event.dataTransfer).then(
+              ({ files, rootFolderName }) => {
+                if (files.length) onAddFiles(files, rootFolderName);
+              },
+            );
           }}
           onClick={() => fileInputRef.current?.click()}
           className={`flex cursor-pointer flex-col items-center justify-center rounded-md border border-dashed px-6 text-center transition ${
@@ -1652,14 +2000,18 @@ function UploadPanel({
           }`}
         >
           <div className="text-sm font-semibold text-slate-300">
-            {uploading ? "Идёт загрузка…" : "Перетащите, выберите файлы или вставьте (Ctrl+V)"}
+            {uploading ? "Идёт загрузка…" : "Перетащите или выберите файлы"}
+          </div>
+          <div className="mt-1 text-xs text-slate-400">
+            можно перетащить папку или вставить скриншот (Ctrl+V)
           </div>
           {pendingFiles.length === 0 && (
-            <div className="mt-1.5 max-w-lg text-xs text-slate-400">
-              PDF, ZIP-архивы, DWG, DXF, SVG, PNG/JPG, DOCX/DOC/ODT, XLSX/XLS, EML/MSG, TXT, STEP
+            <div className="mt-2 max-w-lg text-xs text-slate-400">
+              Все 74 формата: PDF, сканы (PNG/JPG/TIFF/BMP/WEBP), CAD и 3D (DWG/DXF/STEP/IGES/IFC/STL/BREP/FCStd),
+              ЧПУ (NC/G-code), офис (DOCX/DOC/ODT/RTF/XLSX/ODS/PPTX), ЭДО XML УПД, архивы (ZIP/7Z/TAR/GZ), EML/MSG
               <br />
-              <span className="text-blue-500">
-                ZIP распаковывается автоматически · DWG/DXF → анализ чертежа
+              <span className="text-blue-400">
+                XML УПД → мгновенно без LLM · Векторный PDF → 2D DXF · Растр чертежа → виды, параметры ТП и 3D
               </span>
             </div>
           )}
@@ -1716,9 +2068,19 @@ function UploadPanel({
                     key={pf.id}
                     className="flex items-start gap-2 px-3 py-2.5"
                   >
-                    {/* Status icon */}
-                    <div className="mt-0.5 w-4 shrink-0 text-center text-sm">
-                      {pendingFileStatusIcon(pf.status)}
+                    {/* Status icon / thumbnail */}
+                    <div className="mt-0.5 flex shrink-0 items-center gap-1.5">
+                      <div className="w-4 text-center text-sm">
+                        {pendingFileStatusIcon(pf.status)}
+                      </div>
+                      {pf.previewUrl && (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={pf.previewUrl}
+                          alt=""
+                          className="h-9 w-9 rounded border border-slate-700 object-cover"
+                        />
+                      )}
                     </div>
 
                     {/* File info */}
@@ -1732,13 +2094,14 @@ function UploadPanel({
                         </span>
                       </div>
 
-                      {/* Type row */}
+                      {/* Type & contextual "В вектор" row */}
                       <div className="mt-1 flex flex-wrap items-center gap-1.5">
                         {pf.status === "pending" ||
                         pf.status === "uploading" ? (
                           <>
                             {/* Editable type selector */}
                             <select
+                              aria-label={`Тип документа для ${pf.file.name}`}
                               value={pf.confirmedType}
                               disabled={
                                 pf.status === "uploading" ||
@@ -1755,14 +2118,60 @@ function UploadPanel({
                                 </option>
                               ))}
                             </select>
-                            {/* Source badge — shown only when guessed from extension */}
+                            {/* Source badge — shown when guessed from extension or filename */}
                             {pf.guessedType &&
                               pf.guessedType === pf.confirmedType &&
-                              typeSourceBadge("extension", pf.guessedType)}
+                              !pf.userOverrodeType &&
+                              typeSourceBadge(
+                                pf.guessSource ?? "extension",
+                                pf.guessedType,
+                              )}
+                            {/* Contextual "В вектор" toggle for raster/PDF drawings */}
+                            {isVectorizableDrawingExt(pf.file.name) &&
+                              (pf.confirmedType === "drawing" ||
+                                uploadDocType === "drawing" ||
+                                vectorizeDrawings) && (
+                                <label
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded border border-emerald-700/60 bg-emerald-950/40 px-1.5 py-0.5 text-xs text-emerald-300"
+                                  title="Векторный PDF → 2D DXF напрямую; растр/скан → разбор по видам + параметры ТП + 3D"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(
+                                      pf.vectorize ?? vectorizeDrawings,
+                                    )}
+                                    disabled={pf.status === "uploading"}
+                                    onChange={(e) =>
+                                      onSetFileVectorize(
+                                        pf.id,
+                                        e.target.checked,
+                                      )
+                                    }
+                                  />
+                                  <span>В вектор</span>
+                                </label>
+                              )}
+                            {pf.file.name.toLowerCase().endsWith(".pdf") &&
+                              Boolean(pf.vectorize ?? vectorizeDrawings) &&
+                              (pf.confirmedType === "drawing" ||
+                                uploadDocType === "drawing" ||
+                                vectorizeDrawings) && (
+                                <input
+                                  type="text"
+                                  value={pf.pdfPages ?? ""}
+                                  disabled={pf.status === "uploading"}
+                                  onChange={(e) =>
+                                    onSetFilePdfPages(pf.id, e.target.value)
+                                  }
+                                  placeholder="Стр: 1 / 1-3 / все"
+                                  aria-label={`Страницы PDF для ${pf.file.name}`}
+                                  className="w-28 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-200 placeholder-slate-500"
+                                />
+                              )}
                           </>
                         ) : (
                           <>
-                            {/* After upload: show confirmed + detected */}
+                            {/* After upload: show confirmed + detected + direct CAD/doc links */}
                             <span className="text-xs text-slate-400">
                               {typeLabel}
                             </span>
@@ -1786,6 +2195,22 @@ function UploadPanel({
                                 pf.detectedTypeSource,
                                 pf.detectedType ?? "",
                               )}
+                            {pf.cadGenerationId && (
+                              <Link
+                                href={`/cad/${pf.cadGenerationId}`}
+                                className="rounded bg-emerald-700/80 px-1.5 py-0.5 text-xs font-medium text-white hover:bg-emerald-600"
+                              >
+                                Открыть в CAD →
+                              </Link>
+                            )}
+                            {pf.documentId && (
+                              <Link
+                                href={`/documents?id=${pf.documentId}`}
+                                className="rounded border border-slate-700 px-1.5 py-0.5 text-xs text-slate-300 hover:bg-slate-800"
+                              >
+                                Карточка →
+                              </Link>
+                            )}
                           </>
                         )}
                       </div>
@@ -1831,6 +2256,17 @@ function UploadPanel({
 
                     {/* Action buttons */}
                     <div className="ml-1 flex shrink-0 items-center gap-1">
+                      {pf.status === "pending" &&
+                        isRasterImageExt(pf.file.name) && (
+                          <button
+                            type="button"
+                            onClick={() => onRotateFile(pf.id)}
+                            className="text-slate-400 hover:text-sky-400"
+                            title="Повернуть на 90°"
+                          >
+                            ↻
+                          </button>
+                        )}
                       {pf.status === "error" && (
                         <button
                           onClick={() => onRetryFile(pf.id)}
@@ -1955,6 +2391,181 @@ function UploadPanel({
             </span>
           </span>
         </label>
+
+        {/* Project / Site object binding */}
+        <div className="mt-4 grid grid-cols-2 gap-2 border-t border-slate-800 pt-3">
+          <label className="block text-xs text-slate-400">
+            Проект
+            <input
+              type="text"
+              value={uploadProject}
+              onChange={(e) => onUploadProject(e.target.value)}
+              placeholder="Напр. Заказ-2026"
+              className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500"
+            />
+          </label>
+          <label className="block text-xs text-slate-400">
+            Объект / Цех
+            <input
+              type="text"
+              value={uploadSiteObject}
+              onChange={(e) => onUploadSiteObject(e.target.value)}
+              placeholder="Цех №2"
+              className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500"
+            />
+          </label>
+        </div>
+
+        {/* Drawings & CAD vectorization block */}
+        <div className="mt-4 rounded-md border border-emerald-900/50 bg-emerald-950/20 p-3">
+          <label className="flex items-start gap-2 text-sm text-emerald-200">
+            <input
+              type="checkbox"
+              checked={vectorizeDrawings}
+              onChange={(e) => onVectorizeDrawings(e.target.checked)}
+              className="mt-0.5"
+              suppressHydrationWarning
+            />
+            <span>
+              <span className="font-medium">В вектор (растровые и PDF чертежи)</span>
+              <span className="mt-0.5 block text-xs text-slate-400">
+                Векторный PDF → 2D DXF за &lt;1с; растр → виды, параметры ТП и 3D-модель
+              </span>
+            </span>
+          </label>
+          {vectorizeDrawings && (
+            <div className="mt-2.5 space-y-2 border-t border-emerald-900/40 pt-2.5 text-xs">
+              <label className="block text-slate-400">
+                Режим оцифровки
+                <select
+                  value={vectorizeMethod}
+                  onChange={(e) => onVectorizeMethod(e.target.value)}
+                  className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+                >
+                  <option value="auto">
+                    Авто (PDF-вектор → 2D DXF · Растр → Виды + ТП + 3D)
+                  </option>
+                  <option value="flat_svg">
+                    Только быстрый 2D-контур (DXF / SVG)
+                  </option>
+                  <option value="views">
+                    Разбор по видам + параметры ТП + 3D-модель
+                  </option>
+                </select>
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block text-slate-400">
+                  Формат листа
+                  <select
+                    value={sheetFormat}
+                    onChange={(e) => onSheetFormat(e.target.value)}
+                    className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+                  >
+                    <option value="">Авто</option>
+                    <option value="A4">A4</option>
+                    <option value="A3">A3</option>
+                    <option value="A2">A2</option>
+                    <option value="A1">A1</option>
+                    <option value="A0">A0</option>
+                  </select>
+                </label>
+                <label className="block text-slate-400">
+                  DPI для PDF
+                  <select
+                    value={pdfDpi}
+                    onChange={(e) => onPdfDpi(Number(e.target.value))}
+                    className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+                  >
+                    <option value={150}>150 DPI</option>
+                    <option value={300}>300 DPI</option>
+                    <option value={600}>600 DPI</option>
+                  </select>
+                </label>
+              </div>
+              <label className="flex items-center gap-2 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={autoUpscale}
+                  onChange={(e) => onAutoUpscale(e.target.checked)}
+                />
+                Апскейл мелких размеров и шрифта
+              </label>
+            </div>
+          )}
+        </div>
+
+        {/* Smart contextual options for archives / NTD / prices / tables */}
+        <div className="mt-4 space-y-2 border-t border-slate-800 pt-3 text-xs text-slate-300">
+          <p className="font-medium text-slate-400">Умная обработка</p>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={unpackArchives}
+              onChange={(e) => onUnpackArchives(e.target.checked)}
+              suppressHydrationWarning
+            />
+            Распаковывать архивы и вложения (ZIP/7Z/TAR/EML)
+          </label>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={runNtdCheck}
+              onChange={(e) => onRunNtdCheck(e.target.checked)}
+              suppressHydrationWarning
+            />
+            Проверить по базе ГОСТ / НТД
+          </label>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={checkPrices}
+              onChange={(e) => onCheckPrices(e.target.checked)}
+              suppressHydrationWarning
+            />
+            Сверить цены с историей и каталогом
+          </label>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={createSpecTable}
+              onChange={(e) => onCreateSpecTable(e.target.checked)}
+              suppressHydrationWarning
+            />
+            Создать Spec-таблицу (Excel / ODS / CSV)
+          </label>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={autoStartUpload}
+              onChange={(e) => onAutoStartUpload(e.target.checked)}
+              suppressHydrationWarning
+            />
+            Загружать сразу при выборе файлов
+          </label>
+        </div>
+
+        {/* Import from URL */}
+        <div className="mt-4 border-t border-slate-800 pt-3">
+          <p className="text-xs font-medium text-slate-400">Импорт по ссылке (URL)</p>
+          <div className="mt-1.5 flex gap-1.5">
+            <input
+              type="url"
+              value={importUrlValue}
+              onChange={(e) => onImportUrlValue(e.target.value)}
+              placeholder="https://..."
+              aria-label="URL документа для импорта"
+              className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100 placeholder-slate-500"
+            />
+            <button
+              type="button"
+              disabled={importingUrl || !importUrlValue.trim()}
+              onClick={onImportUrl}
+              className="rounded bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+            >
+              {importingUrl ? "…" : "Импорт"}
+            </button>
+          </div>
+        </div>
 
         {/* Legend */}
         <div className="mt-5 border-t border-slate-800 pt-4">
