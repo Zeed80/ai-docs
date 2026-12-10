@@ -29,6 +29,6 @@ export const config = {
   // Exclude static assets and the PDF.js worker (root-level public file) so the
   // viewer can load the worker without an auth redirect.
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|public/|fonts/|icons/|api/|pdf.worker.min.mjs|manifest.json|sw.js).*)",
+    "/((?!_next/static|_next/image|favicon.ico|public/|fonts/|icons/|wasm/|api/|pdf.worker.min.mjs|manifest.json|sw.js).*)",
   ],
 };

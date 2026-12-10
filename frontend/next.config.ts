@@ -4,11 +4,13 @@ import { withSentryConfig } from "@sentry/nextjs";
 
 const withNextIntl = createNextIntlPlugin("./i18n/request.ts");
 
-// CSP: 'unsafe-inline' needed for Next.js inline styles; 'unsafe-eval' only for dev HMR.
+// CSP: 'unsafe-inline' needed for Next.js inline styles; 'wasm-unsafe-eval' enables
+// browser WebAssembly (CAD geometry accelerator) without permitting JS eval();
+// 'unsafe-eval' stays strictly dev-only for HMR.
 const isProd = process.env.NODE_ENV === "production";
 const scriptSrc = isProd
-  ? "script-src 'self' 'unsafe-inline'"
-  : "script-src 'self' 'unsafe-inline' 'unsafe-eval'";
+  ? "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'"
+  : "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'";
 
 const csp = [
   "default-src 'self'",

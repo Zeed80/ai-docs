@@ -71,9 +71,8 @@ import {
   entityLabel,
   isUnresolvedCritical,
   parseCoordinate,
-  selectByRect,
-  snapPoint,
 } from "@/components/cad/geometry";
+import { CadSpatialAccelerator, initCadWasm } from "@/lib/cad-wasm-accel";
 import { ASSURANCE_COLOR } from "@/components/cad/geometry";
 import { tz } from "@/lib/user-time";
 
@@ -156,6 +155,13 @@ const COMMAND_TOOLS: Record<string, Tool> = {
 
 export default function CadWorkspace({ gen, onChanged }: Props) {
   const t = useTranslations("studio");
+  const cadAccelRef = useRef<CadSpatialAccelerator | null>(null);
+  if (!cadAccelRef.current) {
+    cadAccelRef.current = new CadSpatialAccelerator();
+  }
+  useEffect(() => {
+    void initCadWasm();
+  }, []);
   const [ir, setIr] = useState<CadIr | null>(null);
   const [revision, setRevision] = useState<number>(0);
   const [busy, setBusy] = useState(false);
@@ -647,8 +653,10 @@ export default function CadWorkspace({ gen, onChanged }: Props) {
     }
     if (tool === "polyline") {
       const anchor = polylinePoints[polylinePoints.length - 1] ?? null;
-      const pp = useSnap
-        ? snapPoint(ir, raw.x, raw.y, anchor, tol, { osnap, ortho })
+      const accel = cadAccelRef.current;
+      accel?.ensureSynced(ir.entities);
+      const pp = useSnap && accel
+        ? accel.snap(ir, raw.x, raw.y, anchor, tol, { osnap, ortho })
         : raw;
       if (polylinePoints.length >= 2) {
         const first = polylinePoints[0];
@@ -669,11 +677,13 @@ export default function CadWorkspace({ gen, onChanged }: Props) {
           return;
         }
       }
-      setPolylinePoints([...polylinePoints, pp]);
+      setPolylinePoints([...polylinePoints, { x: pp.x, y: pp.y }]);
       return;
     }
-    const p = useSnap
-      ? snapPoint(ir, raw.x, raw.y, draftStart, tol, { osnap, ortho })
+    const accel = cadAccelRef.current;
+    accel?.ensureSynced(ir.entities);
+    const p = useSnap && accel
+      ? accel.snap(ir, raw.x, raw.y, draftStart, tol, { osnap, ortho })
       : raw;
     if (tool === "text") {
       const text =
@@ -1960,21 +1970,26 @@ export default function CadWorkspace({ gen, onChanged }: Props) {
               const threshold = activeViewBox.width / 100;
               if (moved > threshold) {
                 const crossing = marquee.end.x < marquee.start.x;
-                const ids = selectByRect(
-                  ir.entities.filter(
-                    (e) =>
-                      visibleLayers.has(e.line_class) &&
-                      !frozenLayers.has(e.line_class) &&
-                      !lockedLayers.has(e.line_class),
-                  ),
-                  {
-                    x0: marquee.start.x,
-                    y0: marquee.start.y,
-                    x1: marquee.end.x,
-                    y1: marquee.end.y,
-                  },
-                  crossing,
+                const pickable = ir.entities.filter(
+                  (e) =>
+                    visibleLayers.has(e.line_class) &&
+                    !frozenLayers.has(e.line_class) &&
+                    !lockedLayers.has(e.line_class),
                 );
+                const accel = cadAccelRef.current;
+                accel?.ensureSynced(pickable);
+                const ids = accel
+                  ? accel.selectRect(
+                      pickable,
+                      {
+                        x0: marquee.start.x,
+                        y0: marquee.start.y,
+                        x1: marquee.end.x,
+                        y1: marquee.end.y,
+                      },
+                      crossing,
+                    )
+                  : [];
                 setSelection((current) => {
                   const next = marquee.shift
                     ? new Set(current)

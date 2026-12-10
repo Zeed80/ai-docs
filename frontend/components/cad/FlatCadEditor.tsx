@@ -21,7 +21,11 @@ import {
   sourceUrl,
 } from "@/lib/studio-api";
 import EntityShape from "@/components/cad/EntityShape";
-import { selectByRect, snapPoint } from "@/components/cad/geometry";
+import {
+  CadSpatialAccelerator,
+  initCadWasm,
+  isCadWasmReady,
+} from "@/lib/cad-wasm-accel";
 
 type FlatTool = "select" | "pan" | "line" | "rect" | "circle" | "text";
 
@@ -90,7 +94,19 @@ export default function FlatCadEditor({
 
   // Viewport: pan + zoom (screen = world * zoom + pan)
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({
+    w: 1200,
+    h: 800,
+  });
+  const [wasmReady, setWasmReady] = useState<boolean>(() => isCadWasmReady());
+  const [turboCanvas, setTurboCanvas] = useState<boolean>(false);
+  const [lastSnapUs, setLastSnapUs] = useState<number>(0);
+  const accelRef = useRef<CadSpatialAccelerator | null>(null);
+  if (!accelRef.current) {
+    accelRef.current = new CadSpatialAccelerator();
+  }
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<Pt>({ x: 0, y: 0 });
   const [panDrag, setPanDrag] = useState<{
@@ -126,6 +142,33 @@ export default function FlatCadEditor({
     },
     [imgW, imgH],
   );
+
+  // Load Rust->WASM CAD spatial & tessellation accelerator once
+  useEffect(() => {
+    let alive = true;
+    void initCadWasm().then((ok) => {
+      if (alive && ok) setWasmReady(true);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // Track container viewport size for frustum culling & turbo canvas backing store
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const syncSize = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        setViewportSize({ w: Math.round(r.width), h: Math.round(r.height) });
+      }
+    };
+    syncSize();
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   // Load CadIR
   useEffect(() => {
@@ -413,6 +456,55 @@ export default function FlatCadEditor({
     return ir.entities.filter((e) => !hiddenLayers.has(e.line_class));
   }, [hiddenLayers, ir]);
 
+  // Auto-enable WASM turbo canvas batching on dense sheets (>= 800 primitives)
+  useEffect(() => {
+    if (wasmReady && visibleEntities.length >= 800) {
+      setTurboCanvas(true);
+    }
+  }, [visibleEntities.length, wasmReady]);
+
+  // Keep WASM spatial hash index synchronized with visible entities
+  useEffect(() => {
+    if (!wasmReady) return;
+    accelRef.current?.rebuild(visibleEntities);
+  }, [visibleEntities, wasmReady]);
+
+  const worldViewport = useMemo(() => {
+    const pad = 64 / Math.max(0.1, zoom);
+    return {
+      x0: -pan.x / zoom - pad,
+      y0: -pan.y / zoom - pad,
+      x1: (viewportSize.w - pan.x) / zoom + pad,
+      y1: (viewportSize.h - pan.y) / zoom + pad,
+    };
+  }, [pan.x, pan.y, viewportSize.h, viewportSize.w, zoom]);
+
+  const svgEntities = useMemo(() => {
+    let list = visibleEntities;
+    if (wasmReady && list.length > 300 && accelRef.current) {
+      accelRef.current.ensureSynced(visibleEntities);
+      list = accelRef.current.cullViewport(
+        visibleEntities,
+        worldViewport,
+        zoom,
+        selectedIds,
+      );
+    }
+    if (turboCanvas && wasmReady) {
+      // Bulk unselected line/arc/circle/polyline geometry renders on the WASM <canvas>;
+      // keep selected entities and text/dimensions/hatch/annotations interactive in SVG.
+      return list.filter(
+        (e) =>
+          selectedIds.has(e.id) ||
+          (e.type !== "segment" &&
+            e.type !== "circle" &&
+            e.type !== "arc" &&
+            e.type !== "polyline"),
+      );
+    }
+    return list;
+  }, [selectedIds, turboCanvas, visibleEntities, wasmReady, worldViewport, zoom]);
+
   const selectedEntities = useMemo(() => {
     if (!ir || selectedIds.size === 0) return [];
     return ir.entities.filter((e) => selectedIds.has(e.id));
@@ -425,12 +517,19 @@ export default function FlatCadEditor({
     (raw: Pt): Pt => {
       if (!ir) return raw;
       const radius = 12 / Math.max(0.2, zoom);
-      return snapPoint(ir, raw.x, raw.y, draftStart, radius, {
-        osnap: true,
-        ortho: shiftPressed,
-      });
+      const accel = accelRef.current;
+      if (accel) {
+        accel.ensureSynced(visibleEntities);
+        const res = accel.snap(ir, raw.x, raw.y, draftStart, radius, {
+          osnap: true,
+          ortho: shiftPressed,
+        });
+        setLastSnapUs(res.elapsedUs);
+        return { x: res.x, y: res.y };
+      }
+      return raw;
     },
-    [draftStart, ir, shiftPressed, zoom],
+    [draftStart, ir, shiftPressed, visibleEntities, zoom],
   );
 
   const orthoConstrain = useCallback(
@@ -592,17 +691,24 @@ export default function FlatCadEditor({
 
       if ((tool === "line" || tool === "rect" || tool === "circle") && ir) {
         const radius = 12 / Math.max(0.2, zoom);
-        const sn = snapPoint(ir, world.x, world.y, draftStart, radius, {
-          osnap: true,
-          ortho: shiftPressed,
-        });
-        const moved = Math.hypot(sn.x - world.x, sn.y - world.y) > 0.5;
-        setSnapPreview(moved ? sn : null);
+        const accel = accelRef.current;
+        if (accel) {
+          accel.ensureSynced(visibleEntities);
+          const sn = accel.snap(ir, world.x, world.y, draftStart, radius, {
+            osnap: true,
+            ortho: shiftPressed,
+          });
+          setLastSnapUs(sn.elapsedUs);
+          const moved = Math.hypot(sn.x - world.x, sn.y - world.y) > 0.5;
+          setSnapPreview(moved ? { x: sn.x, y: sn.y } : null);
+        } else {
+          setSnapPreview(null);
+        }
       } else {
         setSnapPreview(null);
       }
     },
-    [boxSelect, clientToWorld, draftStart, dragMove, ir, panDrag, shiftPressed, tool, zoom],
+    [boxSelect, clientToWorld, draftStart, dragMove, ir, panDrag, shiftPressed, tool, visibleEntities, zoom],
   );
 
   const onCanvasPointerUp = useCallback(() => {
@@ -632,11 +738,11 @@ export default function FlatCadEditor({
       setBoxSelect(null);
       if (x1 - x0 > 4 && y1 - y0 > 4) {
         const crossing = boxSelect.end.x < boxSelect.start.x;
-        const hits = selectByRect(
-          visibleEntities,
-          { x0, y0, x1, y1 },
-          crossing,
-        );
+        const accel = accelRef.current;
+        accel?.ensureSynced(visibleEntities);
+        const hits = accel
+          ? accel.selectRect(visibleEntities, { x0, y0, x1, y1 }, crossing)
+          : [];
         setSelectedIds((prev) => {
           const next = new Set(prev);
           hits.forEach((id) => next.add(id));
@@ -829,6 +935,45 @@ export default function FlatCadEditor({
       >,
     [],
   );
+
+  // Render WASM-tessellated geometry onto the high-speed <canvas> layer in turbo mode
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+    const bw = Math.max(1, Math.round(viewportSize.w * dpr));
+    const bh = Math.max(1, Math.round(viewportSize.h * dpr));
+    if (canvas.width !== bw || canvas.height !== bh) {
+      canvas.width = bw;
+      canvas.height = bh;
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, bw, bh);
+    if (!turboCanvas || !wasmReady || !accelRef.current) return;
+    accelRef.current.ensureSynced(visibleEntities);
+    accelRef.current.tessellateToCanvas(
+      ctx,
+      worldViewport,
+      zoom,
+      pan,
+      layerColorByClass,
+      hiddenLayers,
+      dpr,
+    );
+  }, [
+    hiddenLayers,
+    layerColorByClass,
+    pan,
+    turboCanvas,
+    viewportSize.h,
+    viewportSize.w,
+    visibleEntities,
+    wasmReady,
+    worldViewport,
+    zoom,
+  ]);
 
   if (loading) {
     return (
@@ -1074,9 +1219,14 @@ export default function FlatCadEditor({
               : "cursor-crosshair"
         }`}
       >
+        <canvas
+          ref={canvasRef}
+          className="pointer-events-none absolute inset-0 h-full w-full"
+          style={{ display: turboCanvas && wasmReady ? "block" : "none" }}
+        />
         <svg
           ref={svgRef}
-          className="h-full w-full"
+          className="relative h-full w-full"
           onPointerDown={onCanvasPointerDown}
           onPointerMove={onCanvasPointerMove}
           onPointerUp={onCanvasPointerUp}
@@ -1143,8 +1293,8 @@ export default function FlatCadEditor({
                 />
               ))}
 
-            {/* Vector entities */}
-            {visibleEntities.map((entity) => {
+            {/* Vector entities (frustum-culled & WASM-accelerated) */}
+            {svgEntities.map((entity) => {
               const isSelected = selectedIds.has(entity.id);
               const shiftTransform =
                 isSelected && dragMove
@@ -1365,6 +1515,32 @@ export default function FlatCadEditor({
           </span>
           <span>Объектов: {ir?.entities.length ?? 0}</span>
           <span>Рев. {revision}</span>
+          <span
+            className="rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300"
+            title={
+              wasmReady
+                ? `Rust/WASM пространственный индекс · привязка ${lastSnapUs} мкс`
+                : "JS фолбэк геометрии"
+            }
+          >
+            {wasmReady
+              ? `WASM CAD · ${visibleEntities.length} прим.${lastSnapUs > 0 ? ` · ${lastSnapUs} мкс` : ""}`
+              : "JS CAD"}
+          </span>
+          {wasmReady && (
+            <button
+              type="button"
+              onClick={() => setTurboCanvas((v) => !v)}
+              className={`rounded border px-1.5 py-0.5 text-[10px] transition-colors ${
+                turboCanvas
+                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                  : "border-zinc-700 bg-zinc-800/80 text-zinc-400 hover:text-zinc-200"
+              }`}
+              title="Аппаратная пакетная отрисовка сегментов/дуг/окружностей на Canvas2D через Rust/WASM"
+            >
+              {turboCanvas ? "Турбо-холст: ВКЛ" : "Турбо-холст: ВЫКЛ"}
+            </button>
+          )}
           {flatReport?.recall_4px !== undefined && (
             <span className="text-emerald-400">
               Покрытие: {Math.round(flatReport.recall_4px * 100)}%

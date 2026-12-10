@@ -159,4 +159,5 @@ backend/app/ai/generated_skills/*.py
 
 # Rust build artifacts (Packages R1-R3)
 backend/rust/**/target/
+frontend/rust/**/target/
 infra/*/target/
