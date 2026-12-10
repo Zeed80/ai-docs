@@ -57,9 +57,9 @@ export default function CasesPage() {
     <div className="p-6 max-w-4xl mx-auto">
       <div className="flex items-center justify-between mb-5">
         <div>
-          <h1 className="text-xl font-bold text-slate-100">Кейсы</h1>
+          <h1 className="text-xl font-bold text-slate-100">Дела</h1>
           <p className="text-xs text-slate-400 mt-0.5">
-            Рабочие задания — группировка документов, согласований и аудита
+            Рабочие дела и комплекты закупки — документы, согласования и аудит
           </p>
         </div>
       </div>
@@ -75,7 +75,13 @@ export default function CasesPage() {
                 : "bg-slate-800 text-slate-400 hover:text-slate-200"
             }`}
           >
-            {s === null ? "Все" : s}
+            {s === null
+              ? "Все"
+              : s === "open"
+                ? "Открыто"
+                : s === "in_progress"
+                  ? "В работе"
+                  : "Закрыто"}
           </button>
         ))}
       </div>
@@ -87,9 +93,9 @@ export default function CasesPage() {
       ) : cases.length === 0 ? (
         <div className="py-16 text-center">
           <div className="text-4xl text-slate-700 mb-3">📋</div>
-          <p className="text-slate-400 text-sm">Нет кейсов.</p>
+          <p className="text-slate-400 text-sm">Нет открытых дел.</p>
           <p className="text-slate-400 text-xs mt-1">
-            Создайте кейс на главной странице.
+            Создайте дело на главной странице или из входящего документа.
           </p>
         </div>
       ) : (

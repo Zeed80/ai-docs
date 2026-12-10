@@ -7,6 +7,8 @@ from qdrant_client import QdrantClient
 from qdrant_client.models import (
     CreateAlias,
     CreateAliasOperation,
+    DeleteAlias,
+    DeleteAliasOperation,
     Distance,
     FieldCondition,
     Filter,
@@ -98,7 +100,7 @@ def ensure_collection_alias(
     *,
     client: QdrantClient | None = None,
 ) -> bool:
-    """Point a Qdrant alias to target_collection without touching concrete collections."""
+    """Atomically point a Qdrant alias to target_collection without touching concrete collections."""
     if alias_name == target_collection:
         return False
     client = client or get_client()
@@ -114,17 +116,32 @@ def ensure_collection_alias(
         return False
     if alias_name in concrete:
         return False
+
+    existing_target: str | None = None
     try:
-        client.update_collection_aliases(
-            change_aliases_operations=[
-                CreateAliasOperation(
-                    create_alias=CreateAlias(
-                        collection_name=target_collection,
-                        alias_name=alias_name,
-                    )
-                )
-            ]
+        for item in client.get_aliases().aliases:
+            if item.alias_name == alias_name:
+                existing_target = item.collection_name
+                break
+    except Exception:  # noqa: BLE001 — fallback to direct CreateAliasOperation
+        existing_target = None
+
+    if existing_target == target_collection:
+        return True
+
+    ops: list = []
+    if existing_target is not None:
+        ops.append(DeleteAliasOperation(delete_alias=DeleteAlias(alias_name=alias_name)))
+    ops.append(
+        CreateAliasOperation(
+            create_alias=CreateAlias(
+                collection_name=target_collection,
+                alias_name=alias_name,
+            )
         )
+    )
+    try:
+        client.update_collection_aliases(change_aliases_operations=ops)
         return True
     except Exception as exc:  # noqa: BLE001
         logger.warning(
@@ -134,6 +151,193 @@ def ensure_collection_alias(
             error=str(exc),
         )
         return False
+
+
+SCOPED_VECTOR_SCOPES = (
+    "documents",
+    "recipe_triggers",
+    "connector_triggers",
+    "correction_triggers",
+)
+TRIGGER_VECTOR_SCOPES = (
+    "recipe_triggers",
+    "connector_triggers",
+    "correction_triggers",
+)
+FIXED_VECTOR_COLLECTIONS = (
+    COLLECTION_DRAWINGS,
+    COLLECTION_DRAWING_FEATURES,
+    COLLECTION_TOOL_CATALOG,
+    COLLECTION_TOOL_CATALOG_VISUAL,
+)
+
+
+def _collection_points_count(client: QdrantClient, name: str) -> int:
+    try:
+        info = client.get_collection(name)
+        return int(getattr(info, "points_count", 0) or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _infer_collection_scope(name: str) -> str | None:
+    if name in FIXED_VECTOR_COLLECTIONS or name in SCOPED_VECTOR_SCOPES:
+        return name
+    for scope in SCOPED_VECTOR_SCOPES:
+        if name.startswith(f"{scope}__"):
+            return scope
+    return None
+
+
+def inspect_qdrant_vector_health(*, client: QdrantClient | None = None) -> dict:
+    """Inspect Qdrant collections and aliases against the active embedding profile."""
+    from app.ai.embeddings import embedding_collection_name, get_active_embedding_profile
+
+    client = client or get_client()
+    prof = get_active_embedding_profile()
+    active_targets = {
+        scope: embedding_collection_name(
+            scope=scope,
+            model_key=prof.model_key,
+            dimension=prof.dimension,
+            distance_metric=prof.distance_metric,
+        )
+        for scope in SCOPED_VECTOR_SCOPES
+    }
+    concrete = sorted(c.name for c in client.get_collections().collections)
+    aliases: dict[str, str] = {}
+    try:
+        for item in client.get_aliases().aliases:
+            aliases[item.alias_name] = item.collection_name
+    except Exception:  # noqa: BLE001
+        aliases = {}
+
+    collections_info: list[dict] = []
+    split_scopes: set[str] = set()
+    for name in concrete:
+        scope = _infer_collection_scope(name)
+        pts = _collection_points_count(client, name)
+        vsize = _collection_vector_size(client, name)
+        has_sparse = _collection_has_sparse_bm25(client, name)
+        if scope in FIXED_VECTOR_COLLECTIONS:
+            is_active = True
+            is_orphan = False
+        elif scope in SCOPED_VECTOR_SCOPES:
+            is_active = name == active_targets[scope]
+            is_orphan = not is_active
+            if is_orphan and pts > 0:
+                split_scopes.add(scope)
+        else:
+            is_active = True
+            is_orphan = False
+        collections_info.append(
+            {
+                "name": name,
+                "scope": scope,
+                "points_count": pts,
+                "vector_size": vsize,
+                "has_sparse_bm25": has_sparse,
+                "is_active_target": is_active,
+                "is_inactive_orphan": is_orphan,
+            }
+        )
+
+    return {
+        "active_profile": {
+            "model_key": prof.model_key,
+            "provider_model": prof.provider_model,
+            "dimension": prof.dimension,
+            "distance_metric": prof.distance_metric,
+            "collection_name": prof.collection_name,
+        },
+        "active_targets": active_targets,
+        "aliases": aliases,
+        "collections": collections_info,
+        "split_scopes": sorted(split_scopes),
+    }
+
+
+def sync_qdrant_aliases_and_hygiene(
+    *,
+    prune_empty_inactive: bool = True,
+    prune_inactive_triggers: bool = False,
+    client: QdrantClient | None = None,
+) -> dict:
+    """Sync `<scope>_active` aliases to the active embedding profile and safely prune orphans.
+
+    Safety invariant: NEVER deletes a non-empty `documents__*` collection.
+    """
+    client = client or get_client()
+    before = inspect_qdrant_vector_health(client=client)
+    concrete_map = {c["name"]: c for c in before["collections"]}
+    active_targets: dict[str, str] = before["active_targets"]
+    aliases_synced: dict[str, str] = {}
+
+    # 1. Ensure `<scope>_active` (and `<scope>` when not a concrete name) for scoped collections
+    for scope, target in active_targets.items():
+        if target in concrete_map:
+            if ensure_collection_alias(f"{scope}_active", target, client=client):
+                aliases_synced[f"{scope}_active"] = target
+            if scope not in concrete_map:
+                if ensure_collection_alias(scope, target, client=client):
+                    aliases_synced[scope] = target
+
+    # 2. Ensure `<fixed>_active` for fixed-name collections
+    for fixed in FIXED_VECTOR_COLLECTIONS:
+        if fixed in concrete_map:
+            if ensure_collection_alias(f"{fixed}_active", fixed, client=client):
+                aliases_synced[f"{fixed}_active"] = fixed
+
+    # 3. Safely prune inactive orphan collections
+    deleted_collections: list[str] = []
+    skipped_non_empty: list[str] = []
+    for col in before["collections"]:
+        if not col["is_inactive_orphan"]:
+            continue
+        name = col["name"]
+        scope = col["scope"]
+        pts = int(col["points_count"])
+
+        should_delete = False
+        if pts == 0 and prune_empty_inactive:
+            should_delete = True
+        elif (
+            pts > 0
+            and prune_inactive_triggers
+            and scope in TRIGGER_VECTOR_SCOPES
+            and active_targets.get(scope) in concrete_map
+        ):
+            should_delete = True
+        elif pts > 0:
+            skipped_non_empty.append(name)
+
+        if not should_delete:
+            continue
+
+        try:
+            client.delete_collection(name)
+            deleted_collections.append(name)
+            logger.info(
+                "qdrant_orphan_collection_pruned",
+                collection=name,
+                scope=scope,
+                points_count=pts,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "qdrant_orphan_collection_prune_failed",
+                collection=name,
+                error=str(exc),
+            )
+
+    after = inspect_qdrant_vector_health(client=client)
+    return {
+        "active_profile": after["active_profile"],
+        "aliases_synced": aliases_synced,
+        "deleted_collections": deleted_collections,
+        "skipped_non_empty_collections": skipped_non_empty,
+        "health": after,
+    }
 
 
 def resolve_scoped_collection(

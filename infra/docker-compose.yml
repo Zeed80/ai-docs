@@ -1,8 +1,15 @@
-x-backend-image: &backend-image
+# INF-01: Single shared backend image built once by `backend`; all 5 Celery
+# lanes reuse the exact same local image tag (`pull_policy: never`) instead of
+# spawning 6 parallel Dockerfiles builds on `docker compose up -d --build`.
+x-backend-build-image: &backend-build-image
   image: ai-workspace-backend:${IMAGE_TAG:-local}
   build:
     context: ../backend
     dockerfile: Dockerfile
+
+x-backend-image: &backend-image
+  image: ai-workspace-backend:${IMAGE_TAG:-local}
+  pull_policy: never
 
 x-backend-env: &backend-env
   POSTGRES_HOST: postgres
@@ -1032,7 +1039,7 @@ services:
       - docker_control
 
   backend:
-    <<: *backend-image
+    <<: *backend-build-image
     environment:
       <<: *backend-env
       LLAMACPP_MODELS_DIR: /llamacpp-models

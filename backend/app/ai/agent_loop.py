@@ -26,12 +26,8 @@ from app.domain.work_budget_usage import RECEIPT_PROVIDERS, capture_ollama_usage
 
 logger = structlog.get_logger()
 
-# Public cross-module contract (A3): everything else in this file is private
-# to agent_loop.py — orchestrator.py, scenario_runner.py and flow_awareness.py
-# import only these names, no other `_`-prefixed symbol. Before adding a new
-# cross-module import, either it belongs here (rename, drop the leading
-# underscore, add it below) or the caller shouldn't be reaching this deep into
-# agent_loop's internals in the first place.
+# Public cross-module contract (A3): everything else in this file is private to
+# agent_loop.py — callers should only import the symbols listed in `__all__`.
 __all__ = [
     "AgentSession",
     "execute_skill",

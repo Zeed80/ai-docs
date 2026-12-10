@@ -24,6 +24,8 @@ from app.ai.gateway_config import gateway_config
 from app.ai.model_registry import ModelRegistry
 from app.ai.policy_engine import is_full_access_mode
 from app.ai.schemas import AITask, Modality
+from app.auth.jwt import require_role
+from app.auth.models import UserInfo, UserRole
 from app.config import settings
 from app.db.models import MemoryEmbeddingRecord
 from app.db.session import get_db
@@ -577,6 +579,13 @@ async def reindex_vector_stores(db: AsyncSession = Depends(get_db)) -> VectorRei
     except Exception as exc:  # noqa: BLE001
         errors.append(f"connectors: {str(exc)[:200]}")
 
+    try:
+        from app.vector.qdrant_store import sync_qdrant_aliases_and_hygiene
+
+        sync_qdrant_aliases_and_hygiene(prune_empty_inactive=True, prune_inactive_triggers=False)
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"vector_hygiene: {str(exc)[:200]}")
+
     return VectorReindexResult(
         model_key=profile.model_key,
         dimension=profile.dimension,
@@ -592,6 +601,57 @@ async def reindex_vector_stores(db: AsyncSession = Depends(get_db)) -> VectorRei
             + (f" Ошибки: {'; '.join(errors)}" if errors else "")
         ),
     )
+
+
+class VectorHygieneRequest(BaseModel):
+    reindex_triggers: bool = True
+    prune_empty_inactive: bool = True
+    prune_inactive_triggers: bool = False
+
+
+@router.get("/vector-health")
+async def get_vector_health() -> dict:
+    """Inspect live Qdrant collections, aliases, and split scopes vs active embedding profile."""
+    from app.vector.qdrant_store import inspect_qdrant_vector_health
+
+    return inspect_qdrant_vector_health()
+
+
+@router.post("/vector-hygiene")
+async def run_vector_hygiene(
+    req: VectorHygieneRequest = VectorHygieneRequest(),
+    db: AsyncSession = Depends(get_db),
+    _admin: UserInfo = Depends(require_role(UserRole.admin)),
+) -> dict:
+    """Sync Qdrant active-profile aliases, optionally reindex triggers, and prune safe orphans."""
+    from app.ai import connectors as connectors_module
+    from app.ai import recipes as recipes_module
+    from app.vector.qdrant_store import sync_qdrant_aliases_and_hygiene
+
+    errors: list[str] = []
+    recipe_triggers = 0
+    connector_triggers = 0
+    if req.reindex_triggers:
+        try:
+            recipe_triggers = (await recipes_module.reindex_all_triggers(db))["triggers_indexed"]
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"recipes: {str(exc)[:200]}")
+        try:
+            connector_triggers = (await connectors_module.reindex_all_triggers(db))[
+                "triggers_indexed"
+            ]
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"connectors: {str(exc)[:200]}")
+
+    allow_trigger_prune = req.prune_inactive_triggers and not errors
+    report = sync_qdrant_aliases_and_hygiene(
+        prune_empty_inactive=req.prune_empty_inactive,
+        prune_inactive_triggers=allow_trigger_prune,
+    )
+    report["recipe_triggers_reindexed"] = recipe_triggers
+    report["connector_triggers_reindexed"] = connector_triggers
+    report["errors"] = errors
+    return report
 
 
 @router.get("/models/capabilities")
