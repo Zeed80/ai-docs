@@ -111,6 +111,10 @@ const NAV_GROUPS: readonly SettingsNavGroup[] = [
         label: "Инструменты и MCP",
         matchPrefixes: ["/settings/tools", "/settings/skills"],
       },
+      {
+        href: "/settings/wasm-plugins",
+        label: "Плагины (.wasm)",
+      },
       { href: "/settings/memory", label: "Память и граф" },
     ],
   },

@@ -1251,8 +1251,8 @@ capabilities:
             create_tooling_deficit_request [GATE]: body {process_plan_ids: [plan_id], tooling_item_ids: [id], batch_size, title}.
             generate_cnc_programs: entity_id (plan_id), body {dialect: "auto"|"fanuc"|"siemens"|"haas"|"heidenhain"|"baltsystem", overwrite: bool} — автогенерация УП ЧПУ (G-code + таблица корректоров T01..Tn).
             delete_process_plan [GATE]: entity_id (plan_id) — каскадное удаление техпроцесса (требует подтверждения владельца).
-            wasm_plugin_list: список встроенных детерминированных Rust->WASM калькуляторов (схемы входов и SHA-256).
-            wasm_plugin_run: body {plugin: "gost_tolerance_fit"|"cutting_regimes"|"cnc_gcode_linter"|"metal_blank_mass", input: {...}} (или поля входа на верхнем уровне body). ВСЕГДА используй wasm_plugin_run для точных инженерных расчётов по ГОСТ/ЧПУ/массе вместо расчёта в уме: gost_tolerance_fit (допуски/посадки ГОСТ 25346), cutting_regimes (обороты/подача/мощность резания), cnc_gcode_linter (проверка G-code УП), metal_blank_mass (масса заготовки, стружка и КИМ).
+            wasm_plugin_list: список встроенных и пользовательских детерминированных Rust->WASM модулей (схемы входов, категории и SHA-256).
+            wasm_plugin_run: body {plugin: "gost_tolerance_fit"|"cutting_regimes"|"cnc_gcode_linter"|"metal_blank_mass"|"cnc_postprocessor"|"<custom>", input: {...}} (или поля входа на верхнем уровне body). ВСЕГДА используй wasm_plugin_run для точных инженерных расчётов и ЧПУ вместо расчёта в уме: gost_tolerance_fit (допуски/посадки ГОСТ 25346), cutting_regimes (обороты/подача/мощность резания), cnc_gcode_linter (проверка G-code УП), metal_blank_mass (масса заготовки, стружка и КИМ), cnc_postprocessor (генерация УП ЧПУ для Fanuc/Siemens 840D/Heidenhain TNC/Балт-Систем NC-210), а также загруженные пользовательские .wasm модули.
       required: [action]
 
   - name: engineering

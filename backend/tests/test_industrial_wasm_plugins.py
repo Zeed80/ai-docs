@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import shutil
 from pathlib import Path
 
@@ -17,10 +18,41 @@ from app.domain.industrial_wasm_pack import (
     PINNED_SHA256,
     UnknownWasmPluginError,
     WasmPluginInputError,
+    delete_custom_industrial_plugin,
     list_industrial_plugins,
+    register_custom_industrial_plugin,
     run_industrial_plugin,
+    validate_custom_wasm_module,
 )
-from app.domain.wasm_plugins import WasmPluginError
+from app.domain.wasm_plugins import WasmPluginError, compile_wat
+
+_CUSTOM_ECHO_WAT = """
+(module
+  (memory (export "memory") 1)
+  (global $heap (mut i32) (i32.const 1024))
+  (func (export "alloc") (param $size i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $heap))
+    (global.set $heap (i32.add (global.get $heap) (local.get $size)))
+    (local.get $ptr)
+  )
+  (func (export "run") (param $ptr i32) (param $len i32) (result i64)
+    (i64.or
+      (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+      (i64.extend_i32_u (local.get $len))
+    )
+  )
+)
+"""
+
+_WASI_IMPORT_WAT = """
+(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "alloc") (param i32) (result i32) (i32.const 0))
+  (func (export "run") (param i32 i32) (result i64) (i64.const 0))
+)
+"""
 
 
 def _make_test_app() -> FastAPI:
@@ -30,17 +62,22 @@ def _make_test_app() -> FastAPI:
     return app
 
 
-def test_list_industrial_plugins_all_available_and_pinned():
+def test_list_industrial_plugins_all_available_and_pinned(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setenv("WASM_CUSTOM_PLUGINS_DIR", str(tmp_path))
     plugins = list_industrial_plugins()
-    assert len(plugins) == 4
+    assert len(plugins) == 5
     names = {p["name"] for p in plugins}
     assert names == {
         "gost_tolerance_fit",
         "cutting_regimes",
         "cnc_gcode_linter",
         "metal_blank_mass",
+        "cnc_postprocessor",
     }
     for p in plugins:
+        assert p["source"] == "builtin"
         assert p["available"] is True
         assert p["size_bytes"] > 10_000
         assert p["sha256"] == PINNED_SHA256[p["name"]]
@@ -290,15 +327,20 @@ def test_unknown_plugin_raises():
 
 
 @pytest.mark.asyncio
-async def test_wasm_plugins_rest_api_endpoints_and_422():
+async def test_wasm_plugins_rest_api_endpoints_and_422(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setenv("WASM_CUSTOM_PLUGINS_DIR", str(tmp_path))
     app = _make_test_app()
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         r_list = await client.get("/api/wasm-plugins")
         assert r_list.status_code == 200
         body = r_list.json()
-        assert body["total"] == 4
-        assert len(body["plugins"]) == 4
+        assert body["total"] == 5
+        assert body["builtin_count"] == 5
+        assert body["custom_count"] == 0
+        assert len(body["plugins"]) == 5
 
         # Nested {"plugin": ..., "input": {...}}
         r_run = await client.post(
@@ -354,3 +396,154 @@ def test_capability_catalog_and_main_mount():
     openapi_paths = app.openapi()["paths"]
     assert "/api/wasm-plugins" in openapi_paths
     assert "/api/wasm-plugins/run" in openapi_paths
+    assert "/api/wasm-plugins/validate" in openapi_paths
+    assert "/api/wasm-plugins/custom" in openapi_paths
+
+
+def test_cnc_postprocessor_all_controllers_and_fanuc_linter_roundtrip():
+    base_ops = [
+        {
+            "kind": "facing",
+            "tool_number": 1,
+            "spindle_rpm": 2800,
+            "feed_mm_min": 600,
+            "depth_mm": 1.5,
+            "x0": 0.0,
+            "y0": 0.0,
+            "x1": 60.0,
+            "y1": 40.0,
+            "stepover_mm": 20.0,
+        },
+        {
+            "kind": "drilling",
+            "tool_number": 2,
+            "spindle_rpm": 1800,
+            "feed_mm_min": 180,
+            "depth_mm": 12.0,
+            "peck_mm": 4.0,
+            "retract_mm": 2.0,
+            "holes": [{"x": 15.0, "y": 15.0}, {"x": 45.0, "y": 25.0}],
+        },
+    ]
+    expected_markers = {
+        "fanuc": ("O1042", "G98 G83", "M30"),
+        "siemens_840d": (";%_N_1042_MPF", "CYCLE83(", "M30"),
+        "heidenhain_tnc": ("0 BEGIN PGM 1042 MM", "CYCL DEF 200 DRILLING", "END PGM 1042 MM"),
+        "baltsystem_nc210": ("(UAO,1)", "T1.1 M6", "M30"),
+    }
+    fanuc_gcode = ""
+    for controller, markers in expected_markers.items():
+        res = run_industrial_plugin(
+            "cnc_postprocessor",
+            {
+                "controller": controller,
+                "program_name": "1042",
+                "part_name": "FLANGE_DN50",
+                "safe_z_mm": 25.0,
+                "operations": base_ops,
+            },
+        )
+        assert res["ok"] is True
+        out = res["result"]
+        assert out["controller"] == controller
+        assert out["tools_used"] == ["T01", "T02"]
+        assert out["line_count"] >= 10
+        assert out["estimated_cycle_time_min"] > 0
+        for marker in markers:
+            assert marker in out["gcode"], f"Missing {marker!r} in {controller} output"
+        if controller == "fanuc":
+            fanuc_gcode = out["gcode"]
+
+    # Pipe Fanuc postprocessor output directly into cnc_gcode_linter -> must pass with zero errors
+    lint = run_industrial_plugin("cnc_gcode_linter", {"gcode": fanuc_gcode, "safe_z_mm": 0.0})
+    assert lint["result"]["valid"] is True
+    assert lint["result"]["errors"] == []
+
+
+@pytest.mark.asyncio
+async def test_custom_wasm_plugin_lifecycle_validation_tamper_and_api(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    monkeypatch.setenv("WASM_CUSTOM_PLUGINS_DIR", str(tmp_path))
+    echo_wasm = compile_wat(_CUSTOM_ECHO_WAT)
+    wasi_wasm = compile_wat(_WASI_IMPORT_WAT)
+
+    # WASI/host imports must be rejected
+    with pytest.raises(WasmPluginError):
+        validate_custom_wasm_module(wasi_wasm, {"a": 1})
+
+    # Built-in name collision must be rejected
+    with pytest.raises(WasmPluginInputError, match="Cannot override built-in"):
+        register_custom_industrial_plugin(
+            name="cnc_postprocessor",
+            title="Spoof",
+            description="Should fail",
+            wasm_bytes=echo_wasm,
+        )
+
+    app = _make_test_app()
+    transport = httpx.ASGITransport(app=app)
+    b64_echo = base64.b64encode(echo_wasm).decode("ascii")
+    b64_wasi = base64.b64encode(wasi_wasm).decode("ascii")
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Dry-run validate WASI module -> valid: False (HTTP 200 diagnostic)
+        r_bad = await client.post("/api/wasm-plugins/validate", json={"wasm_base64": b64_wasi})
+        assert r_bad.status_code == 200
+        assert r_bad.json()["valid"] is False
+
+        # Dry-run validate clean echo module -> valid: True
+        r_ok = await client.post(
+            "/api/wasm-plugins/validate",
+            json={"wasm_base64": b64_echo, "example_input": {"ping": 42}},
+        )
+        assert r_ok.status_code == 200
+        v_body = r_ok.json()
+        assert v_body["valid"] is True
+        assert v_body["dry_run_output"] == {"ping": 42}
+
+        # Register custom plugin
+        r_reg = await client.post(
+            "/api/wasm-plugins/custom",
+            json={
+                "name": "custom_shop_post",
+                "title": "Кастомный постпроцессор цеха №2",
+                "description": "Тестовый WASM-модуль",
+                "category": "cnc_postprocessor",
+                "standard": "Внутренний стандарт",
+                "wasm_base64": b64_echo,
+                "example_input": {"hello": "cnc"},
+            },
+        )
+        assert r_reg.status_code == 200
+        reg_plugin = r_reg.json()["plugin"]
+        assert reg_plugin["source"] == "custom"
+        assert reg_plugin["pinned_sha256"] == v_body["sha256"]
+
+        # List shows 5 builtin + 1 custom = 6
+        r_list = await client.get("/api/wasm-plugins")
+        assert r_list.json()["total"] == 6
+        assert r_list.json()["custom_count"] == 1
+
+        # Execute custom plugin via named route
+        r_exec = await client.post(
+            "/api/wasm-plugins/custom_shop_post/run",
+            json={"input": {"part": "SHAFT-01"}},
+        )
+        assert r_exec.status_code == 200
+        assert r_exec.json()["source"] == "custom"
+        assert r_exec.json()["result"] == {"part": "SHAFT-01"}
+
+        # Tamper with stored .wasm blob -> SHA-256 mismatch rejected
+        blob = tmp_path / f"{reg_plugin['pinned_sha256']}.wasm"
+        blob.write_bytes(blob.read_bytes() + b"\x00")
+        pack._VERIFIED_WASM_CACHE.clear()
+        with pytest.raises(WasmPluginError, match="wasm_sha256_mismatch"):
+            run_industrial_plugin("custom_shop_post", {"part": "SHAFT-01"})
+
+        # Delete custom plugin cleans up registry and blob
+        r_del = await client.delete("/api/wasm-plugins/custom/custom_shop_post")
+        assert r_del.status_code == 200
+        assert not blob.exists()
+        assert delete_custom_industrial_plugin("custom_shop_post") is False

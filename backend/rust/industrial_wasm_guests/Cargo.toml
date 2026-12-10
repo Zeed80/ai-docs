@@ -5,6 +5,7 @@ members = [
     "cutting_regimes",
     "cnc_gcode_linter",
     "metal_blank_mass",
+    "cnc_postprocessor",
 ]
 
 [workspace.package]

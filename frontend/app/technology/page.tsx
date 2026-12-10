@@ -596,8 +596,15 @@ export default function TechnologyPage() {
             Инструмент
           </Link>
           <Link
+            href="/technology/plugins"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 border border-cyan-500/40 text-cyan-200 rounded-lg text-xs font-medium"
+          >
+            <Cpu className="w-3.5 h-3.5 text-cyan-400" />
+            Плагины (.wasm)
+          </Link>
+          <Link
             href="/technology/new"
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-semibold"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg text-xs font-semibold"
           >
             <Plus className="w-3.5 h-3.5" />
             Создать ТП (Мастер)
