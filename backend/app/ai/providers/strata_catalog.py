@@ -441,6 +441,11 @@ def merge_catalogs(
     return merged, counts
 
 
+_CURATED_MAYA_VISION_FAMILY_IDS = frozenset(
+    {"glm53_flash", "deepseek41", "maya_qwen", "maya_ling", "maya_qwen4"}
+)
+
+
 def merge_curated_bundled(
     previous: CatalogInput,
 ) -> tuple[StrataCatalogV1, dict[str, int | bool]]:
@@ -480,6 +485,16 @@ def merge_curated_bundled(
                         }
                     )
                 )
+        elif (
+            family.id in _CURATED_MAYA_VISION_FAMILY_IDS
+            and family.runtime_profile != "unknown"
+            and family.capability
+        ):
+            updated_fam = family.model_copy(deep=True)
+            mods = list(updated_fam.capability.get("modalities") or ["text", "tool_calling"])
+            if "vision" not in mods:
+                updated_fam.capability["modalities"] = sorted({*mods, "vision"})
+            families.append(updated_fam)
         else:
             families.append(family.model_copy(deep=True))
     families.extend(

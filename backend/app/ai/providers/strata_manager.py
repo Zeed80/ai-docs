@@ -960,10 +960,50 @@ def _ds4_pack_has_vision(args: list) -> bool:
         return False
 
 
+_VISION_OFF_VALUES = frozenset({"off", "false", "no", "0"})
+
+
+def _config_explicit_vision_off(cfg: dict, args: list[str]) -> bool:
+    """True when an installed run config explicitly disables vision."""
+    if "--vision" in args:
+        idx = args.index("--vision")
+        if idx + 1 < len(args) and args[idx + 1].strip().lower() in _VISION_OFF_VALUES:
+            return True
+    raw_vision = cfg.get("vision")
+    if raw_vision is False:
+        return True
+    if isinstance(raw_vision, str) and raw_vision.strip().lower() in _VISION_OFF_VALUES:
+        return True
+    if bool(cfg.get("vision_off")):
+        return True
+    inst_vision = (cfg.get("installer") or {}).get("vision")
+    if isinstance(inst_vision, str) and inst_vision.strip().lower() in _VISION_OFF_VALUES:
+        return True
+    return False
+
+
+def _config_has_vision(cfg: dict, args: list[str]) -> bool:
+    """True when an installed Strata or Project Maya config enables image input."""
+    if _config_explicit_vision_off(cfg, args):
+        return False
+    if bool(cfg.get("vision")):
+        return True
+    if "--vision" in args:
+        return True
+    if "--mmproj" in args:
+        idx = args.index("--mmproj")
+        if idx + 1 < len(args):
+            val = args[idx + 1].strip()
+            if val and not val.startswith("--"):
+                return True
+    return _ds4_pack_has_vision(args)
+
+
 def installed_settings(vid: str) -> dict:
     """Context and images an installed variant was set up with (None: unknown)."""
     cfg = _installed_config(vid)
     args = list(cfg.get("args") or [])
+    str_args = [str(a) for a in args]
     context = None
     for flag in ("--max-context", "--ctx"):
         if flag in args:
@@ -975,7 +1015,7 @@ def installed_settings(vid: str) -> dict:
     vision = None
     loop = None
     if cfg:
-        vision = bool(cfg.get("vision")) or "--vision" in args or _ds4_pack_has_vision(args)
+        vision = _config_has_vision(cfg, str_args)
         fam_id = (QUANTS.get(vid) or {}).get("family", "")
         if family_supports_loop(fam_id):
             loop = "--loop-adapter" in args or bool(cfg.get("qwen4_loop"))
@@ -2951,8 +2991,14 @@ async def update_installed_strata(vid: str) -> str:
         loop = None
     storage = quant_storage_disk(vid) or "primary"
     eng = variant_engine(vid)
-    if eng == "maya" and not family_supports_vision(fam_id):
-        vision = False
+    if eng == "maya":
+        if not family_supports_vision(fam_id):
+            vision = False
+        elif not vision:
+            raw_cfg = _installed_config(vid)
+            raw_args = [str(a) for a in (raw_cfg.get("args") or [])]
+            if not _config_explicit_vision_off(raw_cfg, raw_args):
+                vision = True
     env_file = write_install_env(
         vid, context, vision, storage=storage, loop=loop, refresh_files=True
     )

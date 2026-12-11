@@ -323,3 +323,306 @@ def test_maya_prune_old_images_keeps_active_version_and_current(monkeypatch):
     ]
     assert "/images/ai-workspace/project-maya:1.1.93" not in deleted
     assert "/images/ai-workspace/project-maya:current" not in deleted
+
+
+def test_maya_discovery_marks_ling_and_qwen4_multimodal_without_forcing_text_only():
+    from app.ai.providers.strata_catalog import load_bundled_catalog
+    from app.ai.providers.strata_catalog_source import merge_maya_discovery
+
+    base = load_bundled_catalog().model_copy(deep=True)
+    payload = {
+        "families": {
+            "ling": {"model": "Ling-3.2-air", "shown": "Ling-3.2-Air"},
+            "qwen4moe": {"model": "Qwen4-35B-A3B", "shown": "Qwen4-35B-A3B"},
+            "minimax": {"model": "MiniMax-M3.1", "shown": "MiniMax-M3.1"},
+            "ik2": {"model": "Inkling-2-Mini", "shown": "Inkling 2 Mini"},
+        },
+        "catalog": [
+            {
+                "id": "ling-3.2-air-maya-s",
+                "family": "ling",
+                "name": "Ling-3.2-air · Maya-S",
+                "size_gb": 36.9,
+                "note": "NVIDIA; one answer at a time",
+                "by": "Maya",
+            },
+            {
+                "id": "qwen4-fitq-4.0bpw",
+                "family": "qwen4moe",
+                "name": "Qwen4-35B-A3B · FITQ-4.0bpw",
+                "size_gb": 30.2,
+                "note": "FITQ format: its MTP layer and n-gram table are in the one model file",
+                "by": "peasantsmith",
+            },
+            {
+                "id": "minimax-maya-xs",
+                "family": "minimax",
+                "name": "MiniMax M3.1 · Maya-XS",
+                "size_gb": 140.0,
+                "note": "",
+                "by": "Maya",
+            },
+            {
+                "id": "inkling-2-mini-ud-q4_k_xl",
+                "family": "ik2",
+                "name": "Inkling 2 Mini · UD-Q4_K_XL",
+                "size_gb": 18.7,
+                "note": "text only; vision not built",
+                "by": "unsloth",
+            },
+        ],
+        "quants": [],
+    }
+    merged = merge_maya_discovery(base, payload, previous=base)
+    by_id = {f.id: f for f in merged.families}
+    assert "vision" in by_id["maya_ling"].capability["modalities"]
+    assert "vision" in by_id["maya_qwen4"].capability["modalities"]
+    assert "vision" not in by_id["minimax_m31"].capability["modalities"]
+    assert "vision" not in by_id["maya_ik2"].capability["modalities"]
+
+
+def test_merge_curated_bundled_upgrades_persisted_maya_ling_and_qwen4_vision():
+    from app.ai.providers.strata_catalog import (
+        StrataFamily,
+        load_bundled_catalog,
+        merge_curated_bundled,
+    )
+
+    prev = load_bundled_catalog().model_copy(deep=True)
+    for fam_id, cat_key, served, profile in (
+        ("maya_ling", "strata_maya_ling_3_2_air", "ling-3.2-air", "maya_ling"),
+        ("maya_qwen4", "strata_maya_qwen4_35b_a3b", "qwen4-35b-a3b", "maya_qwen4"),
+    ):
+        prev.families.append(
+            StrataFamily(
+                id=fam_id,
+                title=fam_id,
+                about="persisted before fix",
+                tag=f"{served}-",
+                engine="maya",
+                kind="maya",
+                catalog_key=cat_key,
+                served_name=served,
+                runtime_profile=profile,
+                setup_policy="default",
+                disk_layout="maya_shared",
+                upstream_present=True,
+                origin="official",
+                capability={
+                    "status": "production",
+                    "modalities": ["text", "tool_calling"],
+                    "supports_tool_calling": True,
+                    "local_only": True,
+                },
+            )
+        )
+
+    upgraded, counts = merge_curated_bundled(prev)
+    assert counts["changed"] is True
+    by_id = {f.id: f for f in upgraded.families}
+    assert "vision" in by_id["maya_ling"].capability["modalities"]
+    assert "vision" in by_id["maya_qwen4"].capability["modalities"]
+
+
+def test_installed_settings_handles_mmproj_and_explicit_vision_off(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        strata_manager,
+        "_config_path",
+        lambda vid: tmp_path / f"{vid}.json",
+    )
+
+    # Maya Ling with --mmproj -> vision=True
+    (tmp_path / "maya-ling-on.json").write_text(
+        json.dumps(
+            {
+                "exe": "/opt/maya/build/maya-ling",
+                "args": [
+                    "--serve",
+                    "--gguf",
+                    "/data/Strata-data/models/Ling-3.2-air/Ling-3.2-air-Maya-S-IQ2_XXS.gguf",
+                    "--max-context",
+                    "131072",
+                    "--mmproj",
+                    "/data/Strata-data/models/Ling-3.2-air/Ling-3.2-air-mmproj-BF16.gguf",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert strata_manager.installed_settings("maya-ling-on") == {
+        "context": 131072,
+        "vision": True,
+        "loop": None,
+    }
+
+    # Maya Ling without --mmproj -> vision=False
+    (tmp_path / "maya-ling-off.json").write_text(
+        json.dumps(
+            {
+                "exe": "/opt/maya/build/maya-ling",
+                "args": ["--serve", "--max-context", "131072"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert strata_manager.installed_settings("maya-ling-off")["vision"] is False
+
+    # Maya DS4 / Hy4 with explicit --vision off -> vision=False
+    (tmp_path / "maya-ds4-off.json").write_text(
+        json.dumps(
+            {
+                "exe": "/opt/maya/build/maya-ds4",
+                "args": [
+                    "--pack",
+                    "/data/maya/packs/ds4",
+                    "--max-context",
+                    "65536",
+                    "--vision",
+                    "off",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert strata_manager.installed_settings("maya-ds4-off")["vision"] is False
+
+    # Strata with --vision <path> -> vision=True
+    (tmp_path / "strata-ling-on.json").write_text(
+        json.dumps(
+            {
+                "exe": "component:strata-ling32",
+                "args": [
+                    "--ctx",
+                    "131072",
+                    "--vision",
+                    "/data/Strata-data/models/ling-3.2-air/Ling-3.2-Air-Vision.strata",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert strata_manager.installed_settings("strata-ling-on") == {
+        "context": 131072,
+        "vision": True,
+        "loop": None,
+    }
+
+
+def test_maya_entrypoint_honors_reinstall_and_refresh_and_valid_shell():
+    import subprocess
+
+    script = maya_lifecycle.MAYA_ENTRYPOINT_SCRIPT
+    assert '[ "${REINSTALL:-0}" = "1" ]' in script
+    assert '[ "${REFRESH_MODEL_FILES:-0}" = "1" ]' in script
+    assert "unset REINSTALL REFRESH_MODEL_FILES INSTALL_ONLY AIW_ENV_FILE DATA_DIR" in script
+    subprocess.run(["sh", "-n", "-c", script], check=True)
+
+
+@pytest.mark.asyncio
+async def test_update_installed_maya_ling_restores_vision_unless_explicitly_off(
+    tmp_path, monkeypatch
+):
+    import json
+
+    from app.ai.providers import strata_catalog_store
+    from app.ai.providers.strata_catalog import load_bundled_catalog
+    from app.ai.providers.strata_catalog_source import merge_maya_discovery
+
+    base = load_bundled_catalog().model_copy(deep=True)
+    catalog = merge_maya_discovery(
+        base,
+        {
+            "families": {"ling": {"model": "Ling-3.2-air", "shown": "Ling-3.2-Air"}},
+            "catalog": [
+                {
+                    "id": "ling-3.2-air-maya-s",
+                    "family": "ling",
+                    "name": "Ling-3.2-air · Maya-S",
+                    "size_gb": 36.9,
+                    "note": "NVIDIA; one answer at a time",
+                    "by": "Maya",
+                }
+            ],
+            "quants": [],
+        },
+        previous=base,
+    )
+    monkeypatch.setattr(strata_catalog_store, "current_catalog", lambda: catalog)
+
+    data_root = tmp_path / "data"
+    extra_root = tmp_path / "extra"
+    monkeypatch.setattr(strata_manager, "data_dir", lambda: data_root)
+    monkeypatch.setattr(strata_manager, "extra_root", lambda: extra_root)
+    monkeypatch.setattr(strata_manager, "extra_strata_data_dir", lambda: extra_root / "Strata-data")
+    strata_manager.invalidate_status_cache()
+
+    cfg_path = strata_manager._config_path("ling-3.2-air-maya-s")
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "exe": "/opt/maya/build/maya-ling",
+                "args": ["--serve", "--max-context", "131072"],
+                "installer": {"family": "ling", "ling_quant": "maya-s"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    calls: list[tuple[str, str]] = []
+
+    async def _no_installer():
+        return None
+
+    async def _fake_run(vid: str, env_file: str) -> None:
+        calls.append((vid, env_file))
+
+    monkeypatch.setattr(strata_lifecycle, "installer_variant", _no_installer)
+    monkeypatch.setattr(maya_lifecycle, "installer_variant", _no_installer)
+    monkeypatch.setattr(maya_lifecycle, "run_installer", _fake_run)
+
+    # Without explicit vision off: update_installed_strata restores VISION=yes
+    await strata_manager.update_installed_strata("ling-3.2-air-maya-s")
+    env_text = (data_root / strata_manager.INSTALL_ENV_FILE_NAME).read_text(encoding="utf-8")
+    assert "VISION=yes" in env_text
+    assert calls == [("ling-3.2-air-maya-s", "/data/aiw-install.env")]
+
+    # With explicit installer.vision == "off": preserves VISION=no
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "exe": "/opt/maya/build/maya-ling",
+                "args": ["--serve", "--max-context", "131072"],
+                "installer": {"family": "ling", "ling_quant": "maya-s", "vision": "off"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    await strata_manager.update_installed_strata("ling-3.2-air-maya-s")
+    env_text_off = (data_root / strata_manager.INSTALL_ENV_FILE_NAME).read_text(encoding="utf-8")
+    assert "VISION=no" in env_text_off
+
+
+def test_capability_blocker_distinguishes_family_vision_vs_installed_vision(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.api import providers_api as pa
+    from app.api import strata_api
+
+    cap = SimpleNamespace(
+        capabilities_unknown=False,
+        modalities={"text", "vision", "tool_calling"},
+        supports_tool_calling=True,
+    )
+    monkeypatch.setattr(
+        pa, "_registry", lambda: SimpleNamespace(models={"strata_maya_ling_3_2_air": cap})
+    )
+    assert strata_api._capability_blocker("strata_maya_ling_3_2_air", "vision", vision=True) is None
+    msg = strata_api._capability_blocker("strata_maya_ling_3_2_air", "vision", vision=False)
+    assert msg is not None
+    assert "картинками" in msg
+    assert "не подтвердила" not in msg
+    assert "Обновить файлы" in msg

@@ -129,8 +129,14 @@ def _capability_blocker(key: str, modality: str | None, *, vision: bool) -> str 
     cap = pa._registry().models.get(key)
     if cap is None or cap.capabilities_unknown:
         return f"возможности {key} ещё не подтверждены — автоматический перенос запрещён"
-    if modality == "vision" and (not vision or "vision" not in cap.modalities):
-        return "загружаемая семья не подтвердила работу с картинками"
+    if modality == "vision":
+        if "vision" not in cap.modalities:
+            return "загружаемая семья не подтвердила работу с картинками"
+        if not vision:
+            return (
+                "модель установлена без работы с картинками — "
+                "включите «Картинки» в настройках модели или нажмите «Обновить файлы»"
+            )
     if modality == "tool_calling" and cap.supports_tool_calling is not True:
         return "загружаемая семья не подтвердила вызов инструментов"
     if modality == "text" and "text" not in cap.modalities:

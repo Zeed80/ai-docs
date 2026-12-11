@@ -175,6 +175,18 @@ _MAYA_CATALOG_CODE = (
     "    out['catalog'] = model_pull.catalog(Path('/opt/maya'))\n"
     "except Exception:\n"
     "    out['catalog'] = []\n"
+    "out['vision_families'] = []\n"
+    "try:\n"
+    "    import maya\n"
+    "    if getattr(maya, 'ling_vision_model', lambda: None)():\n"
+    "        out['vision_families'].append('ling')\n"
+    "    if getattr(maya, 'qwen_vision_model', lambda: None)():\n"
+    "        out['vision_families'].append('qwen')\n"
+    "    import qwen4moe_setup as _q4s\n"
+    "    if _q4s.serves_pictures(maya.qwen4_engine_flags()):\n"
+    "        out['vision_families'].append('qwen4moe')\n"
+    "except Exception:\n"
+    "    pass\n"
     "print(json.dumps(out, ensure_ascii=False, default=str))\n"
 )
 
@@ -224,7 +236,7 @@ _MAYA_DEFAULT_SIZES: dict[str, tuple[float, float]] = {
     "qwen": (80.0, 64.0),
 }
 
-_MAYA_DEFAULT_VISION_FAMILIES = frozenset({"glm", "deepseek", "qwen"})
+_MAYA_DEFAULT_VISION_FAMILIES = frozenset({"glm", "deepseek", "qwen", "ling", "qwen4moe"})
 
 
 def _infer_dynamic_strata_family(family_id: str, raw_family: dict) -> StrataFamily | None:
@@ -648,12 +660,16 @@ def merge_maya_discovery(
             }
         )
 
-    # Track vision capability per Maya family from upstream notes.
-    family_has_vision: dict[str, bool] = {}
+    # Track vision capability per Maya family from upstream probe + notes.
+    family_has_vision: dict[str, bool] = {
+        str(f).strip().lower(): True
+        for f in (maya_payload.get("vision_families") or [])
+        if str(f).strip()
+    }
     for entry in entries:
         mfam = entry["family"]
         note_l = entry["note"].lower()
-        if "reads pictures" in note_l or "vision" in note_l:
+        if "text only" not in note_l and ("reads pictures" in note_l or "vision" in note_l):
             family_has_vision[mfam] = True
 
     for entry in entries:

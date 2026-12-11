@@ -150,7 +150,7 @@ case "$FAMILY" in
   *) MAYA_ENGINE="maya" ;;
 esac
 cfg="/data/maya/configs/maya-$(printf '%s' "$SETUP_ID" | tr 'A-Z' 'a-z').json"
-if [ "${INSTALL_ONLY:-0}" = "1" ] || [ ! -f "$cfg" ]; then
+if [ "${INSTALL_ONLY:-0}" = "1" ] || [ "${REFRESH_MODEL_FILES:-0}" = "1" ] || [ "${REINSTALL:-0}" = "1" ] || [ ! -f "$cfg" ]; then
   attempt=0
   max_attempts=20
   rc=1
@@ -287,6 +287,7 @@ if cfg.exists() and rt.exists():
             c["args"] = args
     cfg.write_text(json.dumps(c, indent=1), encoding="utf-8")
 PY
+unset REINSTALL REFRESH_MODEL_FILES INSTALL_ONLY AIW_ENV_FILE DATA_DIR
 set -- "$PY" /opt/maya/serve/server.py --engine maya --config "$cfg" --host 0.0.0.0 --port "${PORT:-8080}"
 [ -n "${API_KEY:-}" ] && set -- "$@" --api-key "$API_KEY"
 exec "$@"

@@ -253,6 +253,7 @@ async def ensure_strata_catalog(db: AsyncSession):
         db.add(_new_snapshot(catalog))
         await _publish_families(db, catalog)
         await db.commit()
+        await hydrate_runtime_cache(db)
     else:
         from app.ai.providers.strata_catalog import merge_curated_bundled
 
@@ -262,6 +263,7 @@ async def ensure_strata_catalog(db: AsyncSession):
             db.add(_new_snapshot(upgraded))
             await _publish_families(db, upgraded)
             await db.commit()
+            await hydrate_runtime_cache(db)
             catalog = upgraded
     _cache_catalog(catalog)
     return catalog
