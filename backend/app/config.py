@@ -230,7 +230,8 @@ class Settings(BaseSettings):
     # the strata_data volume (/data/Strata-data/models) for DeepSeek/GLM/MiniMax.
     maya_url: str = "http://maya:8080"
     maya_service_name: str = "maya"
-    maya_host_port: int = 8091
+    # Mutually exclusive with Strata: shares the same published LAN port (8090 / STRATA_PUBLIC_URL).
+    maya_host_port: int = 8090
     maya_cuda_archs: str = "86"
 
     # ComfyUI (image generation / editing — drawings studio). On-prem only.

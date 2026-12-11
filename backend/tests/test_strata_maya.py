@@ -626,3 +626,42 @@ def test_capability_blocker_distinguishes_family_vision_vs_installed_vision(monk
     assert "картинками" in msg
     assert "не подтвердила" not in msg
     assert "Обновить файлы" in msg
+
+
+@pytest.mark.asyncio
+async def test_maya_shares_host_port_8090_and_stops_peer_before_start(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from app.config import settings
+
+    assert settings.strata_host_port == 8090
+    assert settings.maya_host_port == 8090
+
+    events: list[str] = []
+
+    async def _fake_maya_find():
+        return {"Id": "maya-1", "State": "exited"}
+
+    async def _fake_strata_find():
+        return {"Id": "strata-1", "State": "running"}
+
+    async def _fake_strata_action(action: str, timeout: int = 30):
+        events.append(f"strata:{action}")
+
+    class _FakeDocker:
+        async def post(self, path: str, timeout: float = 30.0):
+            events.append(f"docker:post:{path}")
+            return SimpleNamespace(status_code=204, text="")
+
+    @asynccontextmanager
+    async def _fake_docker():
+        yield _FakeDocker()
+
+    monkeypatch.setattr(maya_lifecycle, "find_container", _fake_maya_find)
+    monkeypatch.setattr(strata_manager, "_find_container", _fake_strata_find)
+    monkeypatch.setattr(strata_manager, "_container_action", _fake_strata_action)
+    monkeypatch.setattr(strata_manager, "_docker", _fake_docker)
+
+    await maya_lifecycle.start_server()
+    assert events == ["strata:stop", "docker:post:/containers/maya-1/start"]

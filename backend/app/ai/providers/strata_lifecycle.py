@@ -1615,9 +1615,15 @@ async def _memory_matches(container_id: str) -> bool:
 
 async def start_server() -> None:
     """Start the server; a container with a stale memory limit is recreated first."""
+    from app.ai.providers import maya_lifecycle
+
     c = await strata_manager._find_container()
     if c is None:
         raise StrataError(strata_manager.NOT_INSTALLED)
+    # Strata and Project Maya share the GPU and published LAN port (8090).
+    mc = await maya_lifecycle.find_container()
+    if mc and mc.get("State") == "running":
+        await maya_lifecycle.stop_server()
     if not await _memory_matches(c["Id"]):
         await recreate_server(start=True)
         return
