@@ -1639,7 +1639,10 @@ def _shape_variant_files(
             continue
         entries = _cached_walk_files(directory, dir_files_cache)
         for full, name, _sz in entries:
-            if marker not in name.lower():
+            low = name.lower()
+            if marker not in low and not (
+                model == "qwen4-35b-a3b-UD-Q4_K_XL" and low.startswith("trunk40.gguf")
+            ):
                 continue
             if name in protected:
                 continue
@@ -1673,7 +1676,10 @@ def _shape_variant_size_gb(
             continue
         entries = _cached_walk_files(directory, dir_files_cache)
         for _full, name, sz in entries:
-            if marker not in name.lower():
+            low = name.lower()
+            if marker not in low and not (
+                model == "qwen4-35b-a3b-UD-Q4_K_XL" and low.startswith("trunk40.gguf")
+            ):
                 continue
             if name in protected:
                 continue
@@ -2779,7 +2785,23 @@ async def delete_quant(model: str) -> float:
         except StrataCatalogSourceError as exc:
             raise StrataError(str(exc)) from exc
         _unlink_backup_configs(model)
-        extra_freed = _cleanup_orphaned_family_files(model, active_download=running_dl)
+        extra_freed = 0.0
+        if (
+            _runtime_profile(model) in SHAPE_RUNTIME_PROFILES
+            and model not in installed_quants()
+            and running_dl != model
+        ):
+            for leftover in _shape_variant_files(model, exclude_installed_refs=True):
+                if _is_safe_storage_path(leftover):
+                    try:
+                        extra_freed += leftover.stat().st_size / 1e9
+                    except OSError:
+                        pass
+                    leftover.unlink(missing_ok=True)
+        extra_freed = round(
+            extra_freed + _cleanup_orphaned_family_files(model, active_download=running_dl),
+            1,
+        )
         freed = round(
             float((result.get("plan") or {}).get("gb") or result.get("freed_gb") or 0.0)
             + extra_freed,

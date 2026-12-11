@@ -1051,10 +1051,16 @@ async def test_delete_quant_cleans_orphaned_family_files_only_when_last_variant(
     q4_dir.mkdir(parents=True)
     shared = q4_dir / "mmproj-BF16.gguf"
     shared.write_bytes(b"z" * 1000)
+    trunk_xs = q4_dir / "trunk40-UD-IQ4_XS.gguf"
+    trunk_xs_prep = q4_dir / "trunk40-UD-IQ4_XS.gguf.prepared.json"
+    trunk_xs.write_bytes(b"t" * 2000)
+    trunk_xs_prep.write_text("{}")
 
     await strata_manager.delete_quant("qwen4-35b-a3b-UD-IQ4_XS")
     assert shared.exists()
     assert q4_b.exists()
+    assert not trunk_xs.exists()
+    assert not trunk_xs_prep.exists()
 
 
 @pytest.mark.asyncio
