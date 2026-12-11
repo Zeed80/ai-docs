@@ -541,8 +541,8 @@ if [ "${INSTALL_ONLY:-0}" = "1" ]; then
     ( cd /opt/strata/terminal && env -u PYTHONHOME -u VIRTUAL_ENV STRATA_CONTROL_INSTALL=1 \
         STRATA_INSTALL_DIR=/data/install STRATA_NEED_ENGINE=1 PYTHONNOUSERSITE=1 \
         PYTHONPATH=/opt/strata/terminal "$PY" setup.py --refresh-draft-layer "$cfg" ) || true
-    apply_runtime_json
   fi
+  [ -f "$cfg" ] && apply_runtime_json
   exit 0
 fi
 # A setup pass first when the variant has no run config yet (or REINSTALL,

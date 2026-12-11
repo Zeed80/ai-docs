@@ -714,6 +714,7 @@ async def strata_load(
         strata_manager.write_desired(
             model=vid, context=context, vision=vision, loop=loop, reinstall=setup_pass, ram=plan
         )
+        strata_manager.apply_runtime_keys()
         moved = await _follow(db, user, strata_manager.catalog_key(vid))
         restarted = await strata_manager.restart_if_running()
     except strata_manager.StrataError as exc:
@@ -854,6 +855,7 @@ async def strata_config(
             or (desired["reinstall_pending"] and vid == desired["id"]),
             ram=plan,
         )
+        strata_manager.apply_runtime_keys()
         old_key = strata_manager.catalog_key(desired["id"]) if desired["known"] else None
         if new_key != old_key:
             moved = await _follow(db, user, new_key)
