@@ -284,6 +284,7 @@ QWEN4_EFFORT_CHOICES = ("off", "low", "high", "xhigh")
 QWEN4_MTP_CHOICES = ("auto", "on", "off")
 LING32_MTP_CHOICES = ("auto", "on", "off")
 LING32_VISION_DEVICE_CHOICES = ("auto", "gpu", "cpu")
+LING32_VISION_MAX_PIXELS_CHOICES = (4194304, 2097152, 1000000)
 LING32_THINKING_CHOICES = ("on", "off")
 
 
@@ -363,10 +364,11 @@ DEFAULT_RUNTIME = {
     "qwen4_effort": "high",
     "qwen4_mtp_mode": "auto",
     "qwen4_loop": False,
-    # Ling-3.2-Air specific defaults (MTP draft sidecar, Turbo SSD, Vision device, thinking).
+    # Ling-3.2-Air specific defaults (MTP draft sidecar, Turbo SSD, Vision device/pixels, thinking).
     "ling32_mtp_mode": "auto",
     "ling32_turbo_ssd": True,
     "ling32_vision_device": "auto",
+    "ling32_vision_max_pixels": 4194304,
     "ling32_thinking": "on",
 }
 RESERVE_CHOICES = (0, 4, 8, 12, 16, 24, 32)
@@ -1078,6 +1080,7 @@ def write_runtime(
     ling32_mtp_mode: str | None = None,
     ling32_turbo_ssd: bool | None = None,
     ling32_vision_device: str | None = None,
+    ling32_vision_max_pixels: int | None = None,
     ling32_thinking: str | None = None,
 ) -> dict:
     """Change some runtime settings; None leaves a setting as it is."""
@@ -1153,6 +1156,17 @@ def write_runtime(
                 + ", ".join(LING32_VISION_DEVICE_CHOICES)
             )
         runtime["ling32_vision_device"] = dev
+    if ling32_vision_max_pixels is not None:
+        try:
+            max_px = int(ling32_vision_max_pixels)
+        except (TypeError, ValueError) as exc:
+            raise StrataError("Разрешение Vision должно быть целым числом пикселей") from exc
+        if max_px not in LING32_VISION_MAX_PIXELS_CHOICES:
+            raise StrataError(
+                "Разрешение Vision Ling-3.2-Air должно быть одним из "
+                + ", ".join(map(str, LING32_VISION_MAX_PIXELS_CHOICES))
+            )
+        runtime["ling32_vision_max_pixels"] = max_px
     if ling32_thinking is not None:
         th = str(ling32_thinking).strip().lower()
         if th not in LING32_THINKING_CHOICES:
@@ -1269,6 +1283,9 @@ def _config_keys(runtime: dict, vid: str | None = None) -> dict:
         out["thinking"] = runtime.get("ling32_thinking", "on")
     else:
         out["ling32_mtp_mode"] = None
+    if profile == "inkling_shape":
+        # 0 disables Strata's 0.8 MP CPU picture downscaling cap in serve/inkling_kind.py.
+        out["inkling_image_max_mp"] = 0
     if parallel <= 1 and profile != "hy4_shape":
         out["slot_save_path"] = "/data/slot-cache"
     return out
@@ -1287,11 +1304,25 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
         }
         if profile == "ling32_shape":
             dev = runtime.get("ling32_vision_device", "auto")
+            max_px = int(runtime.get("ling32_vision_max_pixels") or 4194304)
+            vram = _vram_gb()
             args["--turbo-ssd"] = True if runtime.get("ling32_turbo_ssd", True) else None
             args["--vision-device"] = dev if dev in ("gpu", "cpu") else None
+            args["--vision-max-pixels"] = str(max_px)
+            # In pool_mode (<= 32.5 GiB), CUDA Graph capture + MTP snapshot ring grow
+            # VRAM by ~1.6 GiB after startup, starving the lazy-loaded GPU ViT weights
+            # (829 MiB) + 4 MP activations (~900 MiB). Cap --vram-budget-gib so GPU
+            # vision never falls back to CPU with cudaMalloc OOM.
+            args["--vram-budget-gib"] = (
+                f"{round(max(8.0, vram - 4.5), 1):g}"
+                if (dev == "gpu" and 0 < vram <= 32.5)
+                else None
+            )
         else:
             args["--turbo-ssd"] = None
             args["--vision-device"] = None
+            args["--vision-max-pixels"] = None
+            args["--vram-budget-gib"] = None
         return args
     mib = int(runtime["conversation_cache_mib"])
     agent_opt = bool(runtime.get("agent_cache_optimize", True))
@@ -1305,6 +1336,8 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
         "--prompt-cache-spread": True if spread else None,
         "--turbo-ssd": None,
         "--vision-device": None,
+        "--vision-max-pixels": None,
+        "--vram-budget-gib": None,
     }
 
 
@@ -1320,6 +1353,9 @@ def merge_run_config(cfg: dict, keys: dict, args: dict) -> dict:
             new.pop(key, None)
         else:
             new[key] = value
+    if isinstance(new.get("vision"), dict) and "exe" in new["vision"]:
+        vt = max(4096, int(new["vision"].get("max_tokens") or 0))
+        new["vision"] = {**new["vision"], "max_tokens": vt}
     if "slot_save_path" not in keys and keys.get("parallel"):
         new.pop("slot_save_path", None)
     for field in ("args", "user_args", "args_written", "args_derived"):

@@ -84,7 +84,7 @@ def test_ling32_size_on_disk_gb_counts_sq96_vision_and_mtp(tmp_path, monkeypatch
     assert excluded_all is None
 
 
-def test_ling32_config_keys_and_args():
+def test_ling32_config_keys_and_args(monkeypatch):
     runtime = {
         **strata_manager.DEFAULT_RUNTIME,
         "ling32_mtp_mode": "on",
@@ -99,15 +99,42 @@ def test_ling32_config_keys_and_args():
     args = strata_manager._config_args(runtime, "ling-3.2-air-SQ-96")
     assert args["--turbo-ssd"] is True
     assert args["--vision-device"] == "cpu"
+    assert args["--vision-max-pixels"] == "4194304"
+    assert args["--vram-budget-gib"] is None
 
     auto_runtime = {
         **runtime,
         "ling32_turbo_ssd": False,
         "ling32_vision_device": "auto",
+        "ling32_vision_max_pixels": 2097152,
     }
     auto_args = strata_manager._config_args(auto_runtime, "ling-3.2-air-SQ-96")
     assert auto_args["--turbo-ssd"] is None
     assert auto_args["--vision-device"] is None
+    assert auto_args["--vision-max-pixels"] == "2097152"
+    assert auto_args["--vram-budget-gib"] is None
+
+    # GPU vision on <= 32.5 GB cards reserves headroom for CUDA Graph + 4 MP ViT.
+    gpu_runtime = {**runtime, "ling32_vision_device": "gpu"}
+    monkeypatch.setenv("GPU_TOTAL_VRAM_GB", "24")
+    gpu_args_24 = strata_manager._config_args(gpu_runtime, "ling-3.2-air-SQ-96")
+    assert gpu_args_24["--vram-budget-gib"] == "19.5"
+
+    monkeypatch.setenv("GPU_TOTAL_VRAM_GB", "48")
+    gpu_args_48 = strata_manager._config_args(gpu_runtime, "ling-3.2-air-SQ-96")
+    assert gpu_args_48["--vram-budget-gib"] is None
+
+    # strata-vision GGUF configs lift the 300-token CPU default up to 4096 tokens.
+    merged_vis = strata_manager.merge_run_config(
+        {"vision": {"exe": "/opt/strata/strata-vision", "max_tokens": 300}},
+        {},
+        {},
+    )
+    assert merged_vis["vision"]["max_tokens"] == 4096
+
+    # Inkling disables Strata's 0.8 MP CPU picture downscaling cap.
+    ink_keys = strata_manager._config_keys(runtime, "inkling-2-mini-SQ-20")
+    assert ink_keys["inkling_image_max_mp"] == 0
 
 
 def test_apply_ling32_sampling_guards():
@@ -508,13 +535,15 @@ def test_strata_config_strips_ling32_flags_from_qwen4_and_swift_snapshots(tmp_pa
         "--turbo-ssd",
         "--vision-device",
         "gpu",
+        "--vision-max-pixels",
+        "1000000",
         "--conversation-cache-mib",
         "4096",
     ]
     polluted_cfg = {
         "exe": "component:strata-q4-lite",
         "args": list(polluted_args),
-        "user_args": ["--turbo-ssd", "--vision-device", "gpu"],
+        "user_args": ["--turbo-ssd", "--vision-device", "gpu", "--vision-max-pixels", "1000000"],
         "args_written": list(polluted_args),
         "args_derived": list(polluted_args),
         "ling32_mtp_mode": "on",
@@ -535,10 +564,15 @@ def test_strata_config_strips_ling32_flags_from_qwen4_and_swift_snapshots(tmp_pa
     qwen_scoped = rt_body["by_tag"]["qwen4-35b-a3b-ud-iq4_xs"]
     assert qwen_scoped["config_args"]["--turbo-ssd"] is None
     assert qwen_scoped["config_args"]["--vision-device"] is None
+    assert qwen_scoped["config_args"]["--vision-max-pixels"] is None
     assert qwen_scoped["config_keys"]["ling32_mtp_mode"] is None
     ling_scoped = rt_body["by_tag"]["ling-3.2-air-sq-96"]
     assert ling_scoped["config_args"]["--turbo-ssd"] is True
     assert ling_scoped["config_args"]["--vision-device"] == "cpu"
+    assert ling_scoped["config_args"]["--vision-max-pixels"] == "4194304"
+
+    with pytest.raises(strata_manager.StrataError, match="Разрешение Vision"):
+        strata_manager.write_runtime(ling32_vision_max_pixels=123456)
 
     changed = strata_manager.apply_runtime_keys()
     assert "qwen4-35b-a3b-UD-IQ4_XS" in changed
@@ -549,3 +583,6 @@ def test_strata_config_strips_ling32_flags_from_qwen4_and_swift_snapshots(tmp_pa
             argv = cleaned.get(field) or []
             assert "--turbo-ssd" not in argv, f"--turbo-ssd leaked in {path.name}:{field}"
             assert "--vision-device" not in argv, f"--vision-device leaked in {path.name}:{field}"
+            assert "--vision-max-pixels" not in argv, (
+                f"--vision-max-pixels leaked in {path.name}:{field}"
+            )

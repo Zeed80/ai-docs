@@ -882,6 +882,7 @@ class RuntimeIn(BaseModel):
     ling32_mtp_mode: str | None = None
     ling32_turbo_ssd: bool | None = None
     ling32_vision_device: str | None = None
+    ling32_vision_max_pixels: int | None = None
     ling32_thinking: str | None = None
 
 
@@ -909,6 +910,7 @@ async def strata_runtime(body: RuntimeIn) -> dict:
             ling32_mtp_mode=body.ling32_mtp_mode,
             ling32_turbo_ssd=body.ling32_turbo_ssd,
             ling32_vision_device=body.ling32_vision_device,
+            ling32_vision_max_pixels=body.ling32_vision_max_pixels,
             ling32_thinking=body.ling32_thinking,
         )
         strata_manager.apply_runtime_keys()

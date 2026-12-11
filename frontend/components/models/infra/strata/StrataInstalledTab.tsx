@@ -401,6 +401,7 @@ function InstalledModelSettingsPanel({
   const baseQwen4MtpMode = st.runtime.qwen4_mtp_mode ?? "auto";
   const baseLing32MtpMode = st.runtime.ling32_mtp_mode ?? "auto";
   const baseLing32VisionDevice = st.runtime.ling32_vision_device ?? "auto";
+  const baseLing32VisionMaxPixels = st.runtime.ling32_vision_max_pixels ?? 4194304;
   const baseLing32Thinking = st.runtime.ling32_thinking ?? "on";
   const baseLing32TurboSsd = st.runtime.ling32_turbo_ssd ?? true;
 
@@ -419,6 +420,9 @@ function InstalledModelSettingsPanel({
   const [ling32VisionDevice, setLing32VisionDevice] = useState<
     "auto" | "gpu" | "cpu"
   >(baseLing32VisionDevice);
+  const [ling32VisionMaxPixels, setLing32VisionMaxPixels] = useState<number>(
+    baseLing32VisionMaxPixels,
+  );
   const [ling32Thinking, setLing32Thinking] = useState<"on" | "off">(
     baseLing32Thinking,
   );
@@ -433,6 +437,7 @@ function InstalledModelSettingsPanel({
     setQwen4MtpMode(baseQwen4MtpMode);
     setLing32MtpMode(baseLing32MtpMode);
     setLing32VisionDevice(baseLing32VisionDevice);
+    setLing32VisionMaxPixels(baseLing32VisionMaxPixels);
     setLing32Thinking(baseLing32Thinking);
     setLing32TurboSsd(baseLing32TurboSsd);
   }, [
@@ -444,6 +449,7 @@ function InstalledModelSettingsPanel({
     baseQwen4MtpMode,
     baseLing32MtpMode,
     baseLing32VisionDevice,
+    baseLing32VisionMaxPixels,
     baseLing32Thinking,
     baseLing32TurboSsd,
   ]);
@@ -470,6 +476,9 @@ function InstalledModelSettingsPanel({
     }
     if (ling32VisionDevice !== baseLing32VisionDevice) {
       runtimePatch.ling32_vision_device = ling32VisionDevice;
+    }
+    if (ling32VisionMaxPixels !== baseLing32VisionMaxPixels) {
+      runtimePatch.ling32_vision_max_pixels = ling32VisionMaxPixels;
     }
     if (ling32Thinking !== baseLing32Thinking) {
       runtimePatch.ling32_thinking = ling32Thinking;
@@ -668,6 +677,22 @@ function InstalledModelSettingsPanel({
                   cpu (+1.64 ГБ VRAM = +360 слотов экспертов)
                 </option>
                 <option value="gpu">gpu (быстрее для изображений)</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-1.5 text-slate-300">
+              Разрешение Vision
+              <select
+                className={`${select} !w-auto`}
+                value={ling32VisionMaxPixels}
+                onChange={(e) =>
+                  setLing32VisionMaxPixels(Number(e.target.value))
+                }
+              >
+                <option value={4194304}>
+                  4 Мп / 4098 ток. (без урезания)
+                </option>
+                <option value={2097152}>2 Мп (~2048 ток.)</option>
+                <option value={1000000}>1 Мп (~1000 ток., быстрее на CPU)</option>
               </select>
             </label>
             <label className="flex items-center gap-1.5 text-slate-300">

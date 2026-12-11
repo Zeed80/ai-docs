@@ -506,6 +506,9 @@ for cfg in (pathlib.Path(sys.argv[1]), launch_cfg):
                 c.pop(k, None)
             else:
                 c[k] = v
+        if isinstance(c.get("vision"), dict) and "exe" in c["vision"]:
+            vt = max(4096, int(c["vision"].get("max_tokens") or 0))
+            c["vision"] = {**c["vision"], "max_tokens": vt}
         for field in ("args", "user_args", "args_written", "args_derived"):
             if field in ("args_written", "args_derived") and not isinstance(c.get(field), list):
                 continue

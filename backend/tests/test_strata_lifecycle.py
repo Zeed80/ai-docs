@@ -53,6 +53,8 @@ def test_shape_launch_disables_generic_parallel_and_auto_conversation_cache(data
         "--prompt-cache-spread": None,
         "--turbo-ssd": None,
         "--vision-device": None,
+        "--vision-max-pixels": None,
+        "--vram-budget-gib": None,
     }
     assert strata_manager.parallel_choices("inkling-2-mini-SQ-20") == (1, 2, 4, 8, 32, 64)
     assert "hy4-flash|inkling-2-mini|ling-3.2-air) export STRATA_NO_AUTO_CONVERSATION_CACHE=1" in (

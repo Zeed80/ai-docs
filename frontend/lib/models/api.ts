@@ -427,6 +427,7 @@ export const strataRuntime = (body: {
   ling32_mtp_mode?: "auto" | "on" | "off";
   ling32_turbo_ssd?: boolean;
   ling32_vision_device?: "auto" | "gpu" | "cpu";
+  ling32_vision_max_pixels?: number;
   ling32_thinking?: "on" | "off";
 }) =>
   request<{
