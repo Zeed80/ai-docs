@@ -119,15 +119,27 @@ def _frame_lines(ink: Any) -> Any:
     import numpy as np
 
     height, width = ink.shape
-    long_h = cv2.morphologyEx(
-        ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (int(width * 0.2), 1))
+    # Allow slight scan/photo tilt (~1-2 deg) by dilating perpendicularly before
+    # linear opening, then intersecting back with original ink.
+    tol_y = max(2, int(round(height * 0.003)))
+    tol_x = max(2, int(round(width * 0.003)))
+    ink_h = cv2.dilate(ink, np.ones((2 * tol_y + 1, 1), np.uint8))
+    ink_v = cv2.dilate(ink, np.ones((1, 2 * tol_x + 1), np.uint8))
+    long_h = (
+        cv2.morphologyEx(
+            ink_h, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (int(width * 0.2), 1))
+        )
+        & ink
     )
-    long_v = cv2.morphologyEx(
-        ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, int(height * 0.2)))
+    long_v = (
+        cv2.morphologyEx(
+            ink_v, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, int(height * 0.2)))
+        )
+        & ink
     )
     lines = (long_h | long_v).astype(np.uint8)
     count, labels, stats, _ = cv2.connectedComponentsWithStats(
-        cv2.dilate(lines, np.ones((7, 7), np.uint8)), 8
+        cv2.dilate(lines, np.ones((9, 9), np.uint8)), 8
     )
     frames = np.zeros_like(lines)
     for index in range(1, count):
@@ -135,27 +147,54 @@ def _frame_lines(ink: Any) -> Any:
         if w * h < 0.08 * width * height:
             continue
         part = (labels[y : y + h, x : x + w] == index) & (lines[y : y + h, x : x + w] > 0)
-        band = max(8, int(0.02 * min(w, h)))
+        band = max(10, int(0.025 * min(w, h)))
         sides = (
             part[:band].any(axis=0).mean(),
             part[-band:].any(axis=0).mean(),
             part[:, :band].any(axis=1).mean(),
             part[:, -band:].any(axis=1).mean(),
         )
-        if min(sides) >= 0.7:
-            # Только полоса по периметру: длинные кромки вала, касающиеся рамки,
-            # иначе снимались вместе с ней, и вид вала пропадал.
+        n_strong = sum(1 for s in sides if s >= 0.65)
+        if min(sides) >= 0.65 or (n_strong >= 3 and w * h >= 0.45 * width * height):
+            # Perimeter strip only: long shaft edges touching the frame would
+            # otherwise be removed with it.
             rim = np.zeros_like(part)
-            rim[:band], rim[-band:], rim[:, :band], rim[:, -band:] = True, True, True, True
+            if sides[0] >= 0.5:
+                rim[:band] = True
+            if sides[1] >= 0.5:
+                rim[-band:] = True
+            if sides[2] >= 0.5:
+                rim[:, :band] = True
+            if sides[3] >= 0.5:
+                rim[:, -band:] = True
             frames[y : y + h, x : x + w] |= (part & rim).astype(np.uint8)
-    # И линии почти через весь лист (рамка без одной стороны, линейка страницы).
-    very_h = cv2.morphologyEx(
-        ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (int(width * 0.45), 1))
+    # Near-full-sheet lines (open frame, page rule) with tilt tolerance.
+    very_h = (
+        cv2.morphologyEx(
+            ink_h, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (int(width * 0.45), 1))
+        )
+        & ink
     )
-    very_v = cv2.morphologyEx(
-        ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, int(height * 0.45)))
+    very_v = (
+        cv2.morphologyEx(
+            ink_v,
+            cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (1, int(height * 0.45))),
+        )
+        & ink
     )
-    return frames | very_h | very_v
+    # Screen/photo crop bars hugging the outer 8 px edge (>= 25% of side length).
+    edge_px = min(8, max(2, min(height, width) // 100))
+    edge_mask = np.zeros_like(ink)
+    if ink[:edge_px, :].any(axis=0).mean() >= 0.25:
+        edge_mask[:edge_px, :] = ink[:edge_px, :]
+    if ink[-edge_px:, :].any(axis=0).mean() >= 0.25:
+        edge_mask[-edge_px:, :] = ink[-edge_px:, :]
+    if ink[:, :edge_px].any(axis=1).mean() >= 0.25:
+        edge_mask[:, :edge_px] = ink[:, :edge_px]
+    if ink[:, -edge_px:].any(axis=1).mean() >= 0.25:
+        edge_mask[:, -edge_px:] = ink[:, -edge_px:]
+    return frames | very_h | very_v | edge_mask
 
 
 def propose_regions(gray: Any) -> list[tuple[int, int, int, int]]:
@@ -194,7 +233,9 @@ def propose_regions(gray: Any) -> list[tuple[int, int, int, int]]:
         found = []
         for index in range(1, count):
             x, y, w, h, _area = stats[index]
-            if w * h >= min_share * width * height:
+            if w * h >= min_share * width * height and not (
+                w >= 0.92 * width and h >= 0.92 * height
+            ):
                 found.append(
                     (
                         int(x + gap // 2),
@@ -208,14 +249,14 @@ def propose_regions(gray: Any) -> list[tuple[int, int, int, int]]:
     def _merge_collinear(
         items: list[tuple[int, int, int, int]],
     ) -> list[tuple[int, int, int, int]]:
-        """Склеить фрагменты одного вида, разорванного на куски по оси.
+        """Merge collinear fragments of a single broken view along one axis.
 
-        Длинный вал с канавками или разрывами часто распадается на несколько
-        рамок вдоль одной оси (shaft_detail: 9 рамок на один вал). Объединяем
-        соседние блоки, если они сильно перекрываются поперёк и близки вдоль.
+        Requires comparable cross-axis spans (<= 1.75x) and strong mutual
+        overlap (>= 0.60 * max) so a wide main shaft view never snowballs into
+        neighboring sections, detail views, or the title block.
         """
         merged = list(items)
-        max_dist = int(2.5 * gap)
+        max_dist = int(2.2 * gap)
         changed = True
         while changed:
             changed = False
@@ -231,11 +272,22 @@ def propose_regions(gray: Any) -> list[tuple[int, int, int, int]]:
                     ov_x = min(ax1, bx1) - max(ax0, bx0)
                     dx = max(0, max(ax0 - bx1, bx0 - ax1))
                     dy = max(0, max(ay0 - by1, by0 - ay1))
-                    horiz_chain = ov_y >= 0.55 * min(ah, bh) and dx <= max_dist
-                    vert_chain = ov_x >= 0.55 * min(aw, bw) and dy <= max_dist
-                    if horiz_chain or vert_chain:
-                        ax0, ay0 = min(ax0, bx0), min(ay0, by0)
-                        ax1, ay1 = max(ax1, bx1), max(ay1, by1)
+                    horiz_chain = (
+                        ov_y >= 0.60 * max(ah, bh)
+                        and max(ah, bh) <= 1.75 * min(ah, bh)
+                        and dx <= max_dist
+                    )
+                    vert_chain = (
+                        ov_x >= 0.60 * max(aw, bw)
+                        and max(aw, bw) <= 1.75 * min(aw, bw)
+                        and dy <= max_dist
+                    )
+                    nx0, ny0 = min(ax0, bx0), min(ay0, by0)
+                    nx1, ny1 = max(ax1, bx1), max(ay1, by1)
+                    if (horiz_chain or vert_chain) and (nx1 - nx0) * (ny1 - ny0) < (
+                        0.70 * width * height
+                    ):
+                        ax0, ay0, ax1, ay1 = nx0, ny0, nx1, ny1
                         aw, ah = max(1, ax1 - ax0), max(1, ay1 - ay0)
                         merged[i] = (ax0, ay0, ax1, ay1)
                         merged.pop(j)
@@ -322,6 +374,30 @@ def parse_reading(answer: dict[str, Any], boxes: list[tuple[int, int, int, int]]
     if main is not None and not 1 <= main <= len(boxes):
         main = None
     pictures_all = {r.n: r for r in regions if r.role in ("view", "section")}
+    if not pictures_all and kind in ("detail", "detail_set", "other") and regions:
+        # Fallback when VLM labels all proposed boxes as "other" (e.g. a single
+        # region or conservative answer): promote the largest non-annotation
+        # region outside the bottom-right title-block corner so deterministic
+        # builders can validate geometry against sheet labels instead of failing
+        # with "0 views".
+        non_meta = [
+            r
+            for r in regions
+            if r.role not in ("title_block", "specification", "table", "notes", "label")
+        ]
+        if non_meta:
+            max_x = max(r.box[2] for r in regions)
+            max_y = max(r.box[3] for r in regions)
+            non_stamp = [
+                r
+                for r in non_meta
+                if not (len(non_meta) > 1 and r.box[0] > 0.55 * max_x and r.box[1] > 0.65 * max_y)
+            ]
+            pool = non_stamp or non_meta
+            best = max(pool, key=lambda r: (r.box[2] - r.box[0]) * (r.box[3] - r.box[1]))
+            best.role = "view"
+            pictures_all = {best.n: best}
+            main = best.n
     if main is not None and main not in pictures_all:
         # Номер не изображения (подпись, штамп): живой лист вала — «main» указал
         # на подпись, а «главный вид» модель назвала у другой рамки.

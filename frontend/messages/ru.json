@@ -1099,7 +1099,10 @@
       "views_disputed_cancel": "Отмена",
       "views_disputed_rebuilding": "Пересборка 3D-модели и чертежа…",
       "views_features": "Элементов по видам: {count}",
-      "views_notes": "Как читался лист"
+      "views_notes": "Как читался лист",
+      "views_source_sheet": "Исходный чертёж",
+      "views_retry_flat_2d": "Оцифровать как плоский 2D-чертёж",
+      "views_retry_flat_2d_busy": "Запуск 2D-векторизации…"
     },
     "workflow": {
       "loading": "Загрузка воркфлоу…",

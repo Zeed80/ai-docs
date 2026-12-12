@@ -517,6 +517,81 @@ def _parse_path_subpaths(d: str) -> list[tuple[list[tuple[float, float]], bool]]
     return subpaths
 
 
+def _polygon_area_abs(pts: list[tuple[float, float]]) -> float:
+    if len(pts) < 3:
+        return 0.0
+    area = 0.0
+    for (x1, y1), (x2, y2) in zip(pts, [*pts[1:], pts[0]], strict=False):
+        area += x1 * y2 - x2 * y1
+    return abs(area) * 0.5
+
+
+def _point_in_polygon(pt: tuple[float, float], poly: list[tuple[float, float]]) -> bool:
+    x, y = pt
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _emit_compound_hatch(
+    closed_loops: list[list[tuple[float, float]]],
+    entities: list[Entity],
+) -> None:
+    """Group nested closed subpaths of a hatched SVG <path> into HatchRegion(boundary, holes)
+    using even-odd containment so hollow bores/cutouts are never filled solid."""
+    indexed = [
+        (_polygon_area_abs(loop), idx, loop)
+        for idx, loop in enumerate(closed_loops)
+        if len(loop) >= 3 and _polygon_area_abs(loop) >= 4.0
+    ]
+    if not indexed:
+        return
+    indexed.sort(key=lambda item: -item[0])
+    # Determine direct containing parent (smallest enclosing larger loop) and nesting depth.
+    parents: list[int | None] = [None] * len(indexed)
+    depths: list[int] = [0] * len(indexed)
+    for i, (_area_i, _orig_i, loop_i) in enumerate(indexed):
+        # Test centroid and first vertex to robustly detect containment.
+        cx = sum(p[0] for p in loop_i) / len(loop_i)
+        cy = sum(p[1] for p in loop_i) / len(loop_i)
+        probes = (loop_i[0], (cx, cy))
+        best_parent: int | None = None
+        for j in range(i - 1, -1, -1):
+            loop_j = indexed[j][2]
+            if any(_point_in_polygon(pr, loop_j) for pr in probes):
+                best_parent = j
+                break
+        if best_parent is not None:
+            parents[i] = best_parent
+            depths[i] = depths[best_parent] + 1
+
+    # Even depth (0, 2, ...) => outer solid boundary; odd depth (1, 3, ...) => hole of its parent.
+    holes_by_parent: dict[int, list[list[Point]]] = {}
+    for i, (_area_i, _orig_i, loop_i) in enumerate(indexed):
+        if depths[i] % 2 == 1 and parents[i] is not None:
+            holes_by_parent.setdefault(parents[i], []).append(
+                [Point(x=round(x, 2), y=round(y, 2)) for x, y in loop_i]
+            )
+    for i, (_area_i, _orig_i, loop_i) in enumerate(indexed):
+        if depths[i] % 2 == 0:
+            entities.append(
+                HatchRegion(
+                    boundary=[Point(x=round(x, 2), y=round(y, 2)) for x, y in loop_i],
+                    holes=holes_by_parent.get(i, []),
+                    pattern="ansi31",
+                    origin="neural",
+                    assurance="inferred",
+                )
+            )
+
+
 def _dedup_consecutive(
     pts: list[tuple[float, float]], eps: float = 0.25
 ) -> list[tuple[float, float]]:
@@ -571,14 +646,16 @@ def svg_to_cad_ir(
         raw_pts: list[tuple[float, float]],
         closed: bool,
         state: _InheritableState,
-    ) -> None:
+        *,
+        emit_hatch: bool = True,
+    ) -> list[tuple[float, float]]:
         pts_px = _dedup_consecutive([_apply_matrix(state.matrix, x, y) for x, y in raw_pts])
         if len(pts_px) < 2:
-            return
+            return []
         line_class, width_class = _classify_layer(state)
 
         # Emit hatch region when filled with a section-hatching pattern
-        if closed and len(pts_px) >= 3 and _is_hatch_fill(state.fill):
+        if emit_hatch and closed and len(pts_px) >= 3 and _is_hatch_fill(state.fill):
             entities.append(
                 HatchRegion(
                     boundary=[Point(x=round(x, 2), y=round(y, 2)) for x, y in pts_px],
@@ -591,7 +668,7 @@ def svg_to_cad_ir(
         if _is_invisible_stroke(state.stroke) and (
             _is_white_fill(state.fill) or _is_non_hatch_url_fill(state.fill)
         ):
-            return
+            return pts_px
 
         ev: list[str] = []
         mk_start = _marker_kind(state.marker_start)
@@ -615,7 +692,7 @@ def svg_to_cad_ir(
                     evidence=ev,
                 )
             )
-            return
+            return pts_px
 
         entities.append(
             Polyline(
@@ -628,6 +705,7 @@ def svg_to_cad_ir(
                 evidence=ev,
             )
         )
+        return pts_px
 
     def _walk(elem: ET.Element, parent_state: _InheritableState, depth: int = 0) -> None:
         if depth > 24:
@@ -813,8 +891,15 @@ def svg_to_cad_ir(
             d = elem.attrib.get("d", "")
             if not d.strip():
                 return
-            for pts, closed in _parse_path_subpaths(d):
-                _emit_subpath(pts, closed, state)
+            subpaths = _parse_path_subpaths(d)
+            is_hatched = _is_hatch_fill(state.fill)
+            closed_loops: list[list[tuple[float, float]]] = []
+            for pts, closed in subpaths:
+                pts_px = _emit_subpath(pts, closed, state, emit_hatch=not is_hatched)
+                if is_hatched and closed and len(pts_px) >= 3:
+                    closed_loops.append(pts_px)
+            if is_hatched and closed_loops:
+                _emit_compound_hatch(closed_loops, entities)
             return
 
         if tag == "text":

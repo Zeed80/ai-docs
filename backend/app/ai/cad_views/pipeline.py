@@ -2327,10 +2327,10 @@ async def read_region_labels(
             image,
             router=router,
             confidential=confidential,
-            num_predict=600,
+            num_predict=1400,
             schema=LABELS_SCHEMA,
             thinking=False,
-            timeout_seconds=65.0,
+            timeout_seconds=90.0,
         )
         out[primary.n] = [str(t) for t in (answer or {}).get("labels") or [] if str(t).strip()]
         secondary = ordered[1:]
@@ -2345,10 +2345,10 @@ async def read_region_labels(
             contact,
             router=router,
             confidential=confidential,
-            num_predict=850,
+            num_predict=2000,
             schema=LABELS_BATCH_REGIONS_SCHEMA,
             thinking=False,
-            timeout_seconds=75.0,
+            timeout_seconds=110.0,
         )
         by_panel: dict[int, list[str]] = {}
         for item in (batch_ans or {}).get("panels") or []:
@@ -2628,10 +2628,10 @@ async def verify_missing_labels(
         image,
         router=router,
         confidential=confidential,
-        num_predict=650,
+        num_predict=1400,
         schema=VERIFY_MISSING_SCHEMA,
         thinking=False,
-        timeout_seconds=65.0,
+        timeout_seconds=90.0,
     )
     edits: dict[str, str | None] = {}
     missing_set = set(missing)

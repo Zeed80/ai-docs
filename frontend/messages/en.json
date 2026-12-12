@@ -1099,7 +1099,10 @@
       "views_disputed_cancel": "Cancel",
       "views_disputed_rebuilding": "Rebuilding 3D model and sheet…",
       "views_features": "Features from views: {count}",
-      "views_notes": "How the sheet was read"
+      "views_notes": "How the sheet was read",
+      "views_source_sheet": "Source sheet",
+      "views_retry_flat_2d": "Digitize as flat 2D drawing",
+      "views_retry_flat_2d_busy": "Starting 2D vectorization…"
     },
     "workflow": {
       "loading": "Loading workflows…",

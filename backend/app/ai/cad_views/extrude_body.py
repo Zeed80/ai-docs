@@ -99,18 +99,42 @@ def outlines(
         ):
             rings.append((rx + rw / 2.0, ry + rh / 2.0, radius))
     closed_shapes: list[Any] = []
+    # On high-res or SeedVR2-upscaled sheets (e.g. 3240x4358, line=12 px), a
+    # 121x121 non-separable MORPH_ELLIPSE takes 35+ s CPU per call. Downscale
+    # the binary mask for contour closing when line > 4.5 or dim > 2200 and
+    # map detected contours back to full-sheet pixel coordinates.
+    work_scale = (
+        min(1.0, 4.0 / max(line, 1e-3), 2000.0 / max(height, width))
+        if (line > 4.5 or max(height, width) > 2200)
+        else 1.0
+    )
+    if work_scale < 0.95:
+        sw = max(1, int(round(width * work_scale)))
+        sh = max(1, int(round(height * work_scale)))
+        lines_work = cv2.resize(lines, (sw, sh), interpolation=cv2.INTER_NEAREST)
+        line_work = max(1.5, line * work_scale)
+    else:
+        work_scale = 1.0
+        sw, sh = width, height
+        lines_work = lines
+        line_work = line
+    inv_scale = 1.0 / work_scale
     for step in (2, 3, 4, 6, 8, 10):
-        size = int(step * line) | 1
+        size = int(step * line_work) | 1
         closed = cv2.morphologyEx(
-            lines, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+            lines_work,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)),
         )
         contours, hierarchy = cv2.findContours(closed, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
         for index, contour in enumerate(contours):
             if hierarchy[0][index][3] != -1:
                 continue
             area = cv2.contourArea(contour)
-            if area < 0.002 * width * height or area <= 4.0 * cv2.arcLength(contour, True) * line:
+            if area < 0.002 * sw * sh or area <= 4.0 * cv2.arcLength(contour, True) * line_work:
                 continue  # мелочь или незамкнутый контур — один штрих
+            if work_scale < 1.0:
+                contour = np.round(contour.astype(np.float32) * inv_scale).astype(np.int32)
             box = cv2.boundingRect(contour)
             # Та же фигура на большем шаге — уже есть с меньшим.
             if any(_iou(box, cv2.boundingRect(other)) > 0.8 for other in closed_shapes):

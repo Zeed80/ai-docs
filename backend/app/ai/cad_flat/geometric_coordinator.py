@@ -349,7 +349,9 @@ def _regularize_circular_sections_and_bubbles(ir: CadIR, report: CoordinatorRepo
                 break
 
 
-def _promote_dimensions_and_arrows(ir: CadIR, report: CoordinatorReport) -> None:
+def _promote_dimensions_and_arrows(
+    ir: CadIR, ink_mask: np.ndarray | None, report: CoordinatorReport
+) -> None:
     """Promote marker-tagged dimension lines + labels to DimensionEntity, trim extension lines,
     and synthesize closed triangle arrowheads for remaining one-sided marker lines."""
     segments = [e for e in ir.entities if isinstance(e, Segment)]
@@ -485,7 +487,29 @@ def _promote_dimensions_and_arrows(ir: CadIR, report: CoordinatorReport) -> None
         consumed_ids.add(txt.id)
         report.dimensions_promoted += 1
 
-    # Emit closed arrowhead triangles for any remaining marker-tagged Segments or Polylines.
+    # Emit closed arrowhead triangles for any remaining marker-tagged Segments or Polylines,
+    # gated by segment length, local raster ink support, and non-duplication.
+    existing_arrow_tips: list[tuple[float, float]] = []
+    for dim in new_dims:
+        existing_arrow_tips.append((dim.p1.x, dim.p1.y))
+        existing_arrow_tips.append((dim.p2.x, dim.p2.y))
+    has_ink_map = ink_mask is not None and ink_mask.size > 1 and bool(ink_mask.any())
+    ih, iw = ink_mask.shape[:2] if has_ink_map and ink_mask is not None else (0, 0)
+
+    def _tip_allowed(tip: tuple[float, float]) -> bool:
+        tx, ty = tip
+        if any(math.hypot(tx - ex, ty - ey) <= 5.0 for ex, ey in existing_arrow_tips):
+            return False
+        if has_ink_map and ink_mask is not None:
+            ix, iy = int(round(tx)), int(round(ty))
+            x0, x1 = max(0, ix - 6), min(iw, ix + 7)
+            y0, y1 = max(0, iy - 6), min(ih, iy + 7)
+            if x1 <= x0 or y1 <= y0:
+                return False
+            if float(ink_mask[y0:y1, x0:x1].mean()) < 0.12:
+                return False
+        return True
+
     for ent in ir.entities:
         if ent.id in consumed_ids:
             continue
@@ -503,7 +527,7 @@ def _promote_dimensions_and_arrows(ir: CadIR, report: CoordinatorReport) -> None
 
         if ms:
             dx, dy = pts[0][0] - pts[1][0], pts[0][1] - pts[1][1]
-            if math.hypot(dx, dy) >= 2.0:
+            if math.hypot(dx, dy) >= 10.0 and _tip_allowed(pts[0]):
                 alen = 11.0 if ms == "section_arrow" else 8.0
                 tri = arrow_triangle(pts[0], (dx, dy), alen)
                 new_arrows.append(
@@ -516,10 +540,11 @@ def _promote_dimensions_and_arrows(ir: CadIR, report: CoordinatorReport) -> None
                         assurance="constraint_validated",
                     )
                 )
+                existing_arrow_tips.append(pts[0])
                 report.arrows_emitted += 1
         if me:
             dx, dy = pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1]
-            if math.hypot(dx, dy) >= 2.0:
+            if math.hypot(dx, dy) >= 10.0 and _tip_allowed(pts[-1]):
                 alen = 11.0 if me == "section_arrow" else 8.0
                 tri = arrow_triangle(pts[-1], (dx, dy), alen)
                 new_arrows.append(
@@ -532,6 +557,7 @@ def _promote_dimensions_and_arrows(ir: CadIR, report: CoordinatorReport) -> None
                         assurance="constraint_validated",
                     )
                 )
+                existing_arrow_tips.append(pts[-1])
                 report.arrows_emitted += 1
         _strip_markers(ent)
 
@@ -652,7 +678,7 @@ def coordinate_engineering_geometry(
     if sheet_class in ("auto", "mechanical_detail", "mechanical_assembly"):
         _coordinate_coaxial_symmetry(ir, report)
     _regularize_circular_sections_and_bubbles(ir, report)
-    _promote_dimensions_and_arrows(ir, report)
+    _promote_dimensions_and_arrows(ir, ink_mask if gray is not None else None, report)
     if gray is not None:
         _bridge_collinear_pipes(ir, ink_mask, report)
     return report

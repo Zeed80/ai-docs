@@ -233,6 +233,12 @@ export default function CadEditorPage() {
   }, [load]);
 
   const hasModelGraph = Boolean(gen?.params?.engineering_model_graph);
+  const canOpen3dEditor =
+    !isFlatMode &&
+    Boolean(
+      (gen?.params?.solid_3d as { built?: boolean } | undefined)?.built ||
+        hasModelGraph,
+    );
   // UX fix: every mechanical digitization has an EMG graph now (Ф1-2.6 is the
   // production default), so defaulting to "model_graph" here meant EVERY
   // user landed on a raw assertion table (predicate/origin/assurance rows)
@@ -275,7 +281,7 @@ export default function CadEditorPage() {
           </span>
         )}
         <span className="flex-1" />
-        {gen && !isFlatMode && (
+        {gen && canOpen3dEditor && (
           <Link
             href={`/cad/${gen.id}/editor`}
             target="_blank"
@@ -408,6 +414,7 @@ export default function CadEditorPage() {
               ) : gen.params?.views_reading && !gen.params?.rebuilt_from_spec ? (
                 <ViewsResultView
                   generationId={gen.id}
+                  gen={gen}
                   reading={gen.params.views_reading as ViewsReading}
                   solid={
                     gen.params?.solid_3d as

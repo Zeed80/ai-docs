@@ -310,6 +310,196 @@ def _build_text_exclusion_mask(ir: CadIR, w: int, h: int, pad: int = 5) -> np.nd
     return mask > 0
 
 
+def _sample_entity_coords(ent: Entity, step_px: float = 4.0) -> list[tuple[float, float]]:
+    pts: list[tuple[float, float]] = []
+    if isinstance(ent, Segment):
+        dist = math.hypot(ent.p2.x - ent.p1.x, ent.p2.y - ent.p1.y)
+        n = max(2, int(math.ceil(dist / step_px)) + 1)
+        for i in range(n):
+            t = i / (n - 1)
+            pts.append((ent.p1.x + (ent.p2.x - ent.p1.x) * t, ent.p1.y + (ent.p2.y - ent.p1.y) * t))
+    elif isinstance(ent, Polyline):
+        seq = list(ent.points)
+        if ent.closed and len(seq) >= 2:
+            seq.append(seq[0])
+        for a, b in zip(seq, seq[1:], strict=False):
+            dist = math.hypot(b.x - a.x, b.y - a.y)
+            n = max(2, int(math.ceil(dist / step_px)) + 1)
+            for i in range(n):
+                t = i / (n - 1)
+                pts.append((a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+    elif isinstance(ent, Circle):
+        n = max(16, int(math.ceil(2.0 * math.pi * ent.radius / step_px)))
+        for i in range(n):
+            ang = 2.0 * math.pi * i / n
+            pts.append(
+                (
+                    ent.center.x + ent.radius * math.cos(ang),
+                    ent.center.y + ent.radius * math.sin(ang),
+                )
+            )
+    elif isinstance(ent, Arc):
+        span = abs(ent.end_angle - ent.start_angle)
+        n = max(8, int(math.ceil(math.radians(span) * ent.radius / step_px)) + 1)
+        for i in range(n):
+            ang = math.radians(ent.start_angle + (ent.end_angle - ent.start_angle) * (i / (n - 1)))
+            pts.append(
+                (
+                    ent.center.x + ent.radius * math.cos(ang),
+                    ent.center.y + ent.radius * math.sin(ang),
+                )
+            )
+    return pts
+
+
+def _prune_unbacked_neural_entities(ir: CadIR, raw_ink_mask: np.ndarray) -> int:
+    """Remove neural-hallucinated primitives and phantom texts sitting on blank paper
+    (near-zero source ink support)."""
+    if raw_ink_mask is None or float(raw_ink_mask.mean()) <= 0.001:
+        return 0
+    h, w = raw_ink_mask.shape[:2]
+    dt = cv2.distanceTransform((~raw_ink_mask).astype(np.uint8), cv2.DIST_L2, 5)
+    kept: list[Entity] = []
+    pruned = 0
+    for ent in ir.entities:
+        if getattr(ent, "origin", None) != "neural":
+            kept.append(ent)
+            continue
+        if isinstance(ent, TextEntity):
+            if ent.source_region is not None:
+                x0 = max(0, int(math.floor(ent.source_region.x0)) - 6)
+                y0 = max(0, int(math.floor(ent.source_region.y0)) - 6)
+                x1 = min(w, int(math.ceil(ent.source_region.x1)) + 6)
+                y1 = min(h, int(math.ceil(ent.source_region.y1)) + 6)
+            else:
+                est_w = max(14.0, len(ent.text) * ent.height * 0.62)
+                est_h = max(12.0, ent.height * 1.25)
+                cx = ent.position.x - (est_w * 0.5 if ent.anchor == "middle" else 0.0)
+                cy = ent.position.y - est_h * 0.85
+                x0 = max(0, int(math.floor(cx)) - 6)
+                y0 = max(0, int(math.floor(cy)) - 6)
+                x1 = min(w, int(math.ceil(cx + est_w)) + 6)
+                y1 = min(h, int(math.ceil(cy + est_h)) + 6)
+            patch = raw_ink_mask[y0:y1, x0:x1]
+            if patch.size > 0 and int(patch.sum()) < 6 and float(patch.mean()) < 0.008:
+                pruned += 1
+                continue
+            kept.append(ent)
+            continue
+        if isinstance(ent, Segment):
+            if math.hypot(ent.p2.x - ent.p1.x, ent.p2.y - ent.p1.y) < 14.0:
+                kept.append(ent)
+                continue
+        elif isinstance(ent, Polyline):
+            perim = sum(
+                math.hypot(b.x - a.x, b.y - a.y)
+                for a, b in zip(ent.points, ent.points[1:], strict=False)
+            )
+            if perim < 18.0:
+                kept.append(ent)
+                continue
+        elif isinstance(ent, Circle):
+            if ent.radius < 4.0:
+                kept.append(ent)
+                continue
+        elif not isinstance(ent, Arc):
+            kept.append(ent)
+            continue
+
+        pts = _sample_entity_coords(ent)
+        if not pts:
+            kept.append(ent)
+            continue
+        dists = [
+            float(dt[max(0, min(h - 1, int(round(y)))), max(0, min(w - 1, int(round(x))))])
+            for x, y in pts
+        ]
+        d_arr = np.asarray(dists, dtype=np.float32)
+        hit_ratio = float((d_arr <= 5.0).mean())
+        med_d = float(np.median(d_arr))
+        if hit_ratio < 0.20 and med_d > 6.5:
+            pruned += 1
+            continue
+        kept.append(ent)
+    if pruned:
+        ir.entities = kept
+    return pruned
+
+
+def _carve_unhatched_voids_in_hatches(ir: CadIR, ink_mask: np.ndarray) -> int:
+    """Validate HatchRegions against source ink and carve out unhatched hollow bores/channels
+    as HatchRegion.holes so hollow sections never get filled solid."""
+    if ink_mask is None or not ink_mask.any():
+        return 0
+    h, w = ink_mask.shape[:2]
+    ink_u8 = (ink_mask.astype(np.uint8)) * 255
+    # Morphologically close true 45-deg hatch strokes (spacing <= ~14 px) into
+    # solid hatched material while leaving wide hollow bores/channels open.
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    kept: list[Entity] = []
+    carved_total = 0
+    for ent in ir.entities:
+        if not isinstance(ent, HatchRegion) or len(ent.boundary) < 3:
+            kept.append(ent)
+            continue
+        poly = np.array([[int(round(p.x)), int(round(p.y))] for p in ent.boundary], dtype=np.int32)
+        bx, by, bw, bh = cv2.boundingRect(poly)
+        x0, y0 = max(0, bx), max(0, by)
+        x1, y1 = min(w, bx + bw), min(h, by + bh)
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            kept.append(ent)
+            continue
+        local_mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+        cv2.fillPoly(local_mask, [poly - [x0, y0]], 255)
+        for hole in ent.holes:
+            if len(hole) >= 3:
+                hpoly = np.array(
+                    [[int(round(p.x)) - x0, int(round(p.y)) - y0] for p in hole], dtype=np.int32
+                )
+                cv2.fillPoly(local_mask, [hpoly], 0)
+        region_area = int((local_mask > 0).sum())
+        if region_area < 200:
+            kept.append(ent)
+            continue
+        local_ink = ink_u8[y0:y1, x0:x1] & local_mask
+        ink_density = float((local_ink > 0).sum()) / float(region_area)
+        if region_area >= 250 and ink_density < 0.04:
+            # Hallucinated hatch over blank space: drop it.
+            carved_total += 1
+            continue
+        closed_ink = cv2.morphologyEx(local_ink, cv2.MORPH_CLOSE, close_kernel)
+        void_mask = ((local_mask > 0) & (closed_ink == 0)).astype(np.uint8) * 255
+        n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(void_mask, 8)
+        new_holes: list[list[Point]] = list(ent.holes)
+        for cid in range(1, n_cc):
+            vx, vy, vw, vh, varea = (int(v) for v in cc_stats[cid])
+            if varea < 220:
+                continue
+            if varea < 0.08 * region_area and min(vw, vh) < 14:
+                continue
+            comp = (cc_labels[vy : vy + vh, vx : vx + vw] == cid).astype(np.uint8)
+            raw_void_ink = float(((local_ink[vy : vy + vh, vx : vx + vw] > 0) & (comp > 0)).sum())
+            if raw_void_ink / max(1, varea) >= 0.03:
+                continue
+            contours, _ = cv2.findContours(comp * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not contours:
+                continue
+            largest = max(contours, key=cv2.contourArea)
+            approx = cv2.approxPolyDP(largest, 2.0, True).reshape(-1, 2)
+            if len(approx) >= 3:
+                new_holes.append(
+                    [
+                        Point(x=round(float(x0 + vx + px), 1), y=round(float(y0 + vy + py), 1))
+                        for px, py in approx
+                    ]
+                )
+                carved_total += 1
+        ent.holes = new_holes
+        kept.append(ent)
+    ir.entities = kept
+    return carved_total
+
+
 def refine_geometry_against_raster(
     ir: CadIR,
     cleaned_image_bytes: bytes,
@@ -335,8 +525,15 @@ def refine_geometry_against_raster(
     from app.ai.cad_flat.sheet_structure import reconstruct_sheet_structure
     from app.ai.cad_recognize.topology import consolidate_entities
 
-    # 0. Purge short neural glyph scribbles overlapping confirmed TextEntity boxes,
-    #    and erase glyph ink from the working raster while preserving crossing lines.
+    # 0. Prune neural-hallucinated primitives/texts on pure white background
+    #    using the full cleaned sheet ink before text erasure.
+    raw_arr = np.frombuffer(cleaned_image_bytes, dtype=np.uint8)
+    raw_gray = cv2.imdecode(raw_arr, cv2.IMREAD_GRAYSCALE)
+    if raw_gray is not None:
+        _prune_unbacked_neural_entities(ir, raw_gray < 212)
+
+    # 0b. Purge short neural glyph scribbles overlapping confirmed TextEntity boxes,
+    #     and erase glyph ink from the working raster while preserving crossing lines.
     purged_scribbles = purge_vector_glyph_scribbles(ir)
     confirmed_texts = [e for e in ir.entities if isinstance(e, TextEntity)]
     linework_png = erase_text_ink_from_raster(cleaned_image_bytes, confirmed_texts)
@@ -347,6 +544,10 @@ def refine_geometry_against_raster(
         return RefineReport(0, 0, 0, purged_scribbles=purged_scribbles)
     h, w = gray.shape[:2]
     ink_mask = gray < 205
+
+    # 0c. Carve unhatched hollow bores/channels out of solid HatchRegions BEFORE
+    #     building the covered mask so CV recovery can restore inner bore lines.
+    _carve_unhatched_voids_in_hatches(ir, ink_mask)
 
     # 1. Snap existing neural vertices onto source ink
     snapped = _snap_entities_to_ink(ir, ink_mask, max_radius=snap_radius_px)

@@ -1,10 +1,17 @@
 "use client";
 
 import { useState } from "react";
+import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
 
 import CadModelViewer from "@/components/studio/CadModelViewer";
-import { resolveDisputedLabel, solidPreviewUrl } from "@/lib/studio-api";
+import {
+  generate,
+  resolveDisputedLabel,
+  solidPreviewUrl,
+  sourceUrl,
+  type Generation,
+} from "@/lib/studio-api";
 
 /** Итог метода «по видам листа» (CAD_DIGITIZATION_AUDIT.md, раздел 9).
  *
@@ -255,19 +262,61 @@ export default function ViewsReadingPanel({
  *  «загрузка» — результат метода оператор не видел вовсе. */
 export function ViewsResultView({
   generationId,
+  gen,
   reading,
   solid,
   onChanged,
 }: {
   generationId: string;
+  gen?: Generation;
   reading: ViewsReading;
   solid?: { built?: boolean; paths?: Record<string, string> };
   onChanged?: () => void;
 }) {
   const t = useTranslations("studio");
+  const router = useRouter();
+  const [fallbackBusy, setFallbackBusy] = useState(false);
+  const [fallbackError, setFallbackError] = useState<string | null>(null);
   const hasOverlay = Boolean(
     solid?.built && (solid.paths?.overlay || reading.reprojection?.overlay_available),
   );
+  const canRetryFlat2d = Boolean(!solid?.built && gen?.source_image_paths?.length);
+
+  const handleDigitizeFlat2d = async () => {
+    if (!gen?.source_image_paths?.length || fallbackBusy) return;
+    setFallbackBusy(true);
+    setFallbackError(null);
+    try {
+      const prevParams = (gen.params ?? {}) as Record<string, unknown>;
+      const nextGen = await generate({
+        operation: "vectorize",
+        prompt:
+          gen.prompt ||
+          (prevParams.source_filename as string | undefined) ||
+          "2D-чертёж",
+        source_image_paths: gen.source_image_paths,
+        params: {
+          quality_mode: "exact_or_refuse",
+          digitization_type:
+            (prevParams.digitization_type as string | undefined) ?? "auto",
+          digitization_profile:
+            (prevParams.digitization_profile as string | undefined) ?? "auto",
+          vectorize_method: "flat_svg",
+          source_filename: prevParams.source_filename,
+          pdf_page: prevParams.pdf_page ?? 0,
+          pdf_dpi: prevParams.pdf_dpi ?? 300,
+          ...(prevParams.sheet_format
+            ? { sheet_format: prevParams.sheet_format }
+            : {}),
+        },
+      });
+      router.push(`/cad/${nextGen.id}`);
+    } catch (err) {
+      setFallbackError(String((err as Error)?.message || err));
+      setFallbackBusy(false);
+    }
+  };
+
   return (
     <div className="flex flex-col gap-3 pb-24 sm:pb-0">
       <ViewsReadingPanel
@@ -276,6 +325,36 @@ export function ViewsResultView({
         generationId={generationId}
         onResolved={onChanged}
       />
+      {!solid?.built ? (
+        <section className="rounded border border-white/10 bg-zinc-950/60 p-3 text-xs">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-zinc-200">
+              {t("vector.views_source_sheet")}
+            </span>
+            {canRetryFlat2d ? (
+              <button
+                type="button"
+                disabled={fallbackBusy}
+                onClick={() => void handleDigitizeFlat2d()}
+                className="rounded bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+              >
+                {fallbackBusy
+                  ? t("vector.views_retry_flat_2d_busy")
+                  : t("vector.views_retry_flat_2d")}
+              </button>
+            ) : null}
+          </div>
+          {fallbackError ? (
+            <p className="mb-2 text-red-300">{fallbackError}</p>
+          ) : null}
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={sourceUrl(generationId)}
+            alt={t("vector.views_source_sheet")}
+            className="max-h-[520px] w-full rounded border border-white/10 bg-zinc-950 object-contain"
+          />
+        </section>
+      ) : null}
       {hasOverlay ? (
         <section className="rounded border border-white/10 bg-zinc-950/60 p-3 text-xs">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">

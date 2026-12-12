@@ -2297,7 +2297,12 @@ async def resolve_disputed_label(
     from app.ai.cad_views.to_spec import views_to_spec
     from app.services.cad_kernel import CadKernelError, compile_candidate
     from app.storage import download_file, upload_file
-    from app.tasks.cad_trace import _gray_sheet, _json_sanitize, _rebuild_from_spec
+    from app.tasks.cad_trace import (
+        _gray_sheet,
+        _json_sanitize,
+        _persist_direct_views_emg_and_sheet,
+        _rebuild_from_spec,
+    )
 
     gen = await db.get(ImageGeneration, generation_id)
     if not _owns(gen, user):
@@ -2449,6 +2454,29 @@ async def resolve_disputed_label(
                 str(generation_id), revision_origin="human", reading_source="views"
             )
             rebuilt_ok = bool(rebuilt.get("ok"))
+        except Exception:  # noqa: BLE001 — direct views solid is already saved
+            rebuilt_ok = False
+    if not rebuilt_ok:
+        try:
+            from app.db.session import _get_session_factory
+
+            direct_res = await _persist_direct_views_emg_and_sheet(
+                _get_session_factory(),
+                generation_id,
+                solid_3d.get("feature_tree") or {},
+                solid_3d,
+                report,
+                owner_sub=gen.owner_sub,
+                sheet_format=str(params.get("sheet_format") or "").upper() or None,
+                landscape=str(params.get("sheet_orientation") or "landscape").lower() != "portrait",
+                seed_passport=(
+                    params.get("seed_cad_3d_spec")
+                    if isinstance(params.get("seed_cad_3d_spec"), dict)
+                    else None
+                ),
+                revision_origin="human",
+            )
+            rebuilt_ok = bool(direct_res.get("ok"))
         except Exception:  # noqa: BLE001 — direct views solid is already saved
             rebuilt_ok = False
 
@@ -3881,17 +3909,36 @@ async def patch_ir(
     normalized_source = (gen.params or {}).get("normalized_source_path")
     if gen.operation == "vectorize" and normalized_source:
         try:
-            from app.tasks.cad_trace import _assess_export_fidelity, _binarize
-
             source_bytes = download_file(normalized_source)
-            ink, _width, _height = _binarize(source_bytes)
-            _assess_export_fidelity(
-                ir,
-                ink,
-                cad_ir_store._load_keep_raster(gen),
-                int((gen.params or {}).get("render_thin_px") or 1),
-                int((gen.params or {}).get("render_thick_px") or 2),
-            )
+            vec_method = str((gen.params or {}).get("vectorize_method") or "")
+            if vec_method in ("flat_svg", "pdf_vector"):
+                import cv2 as _cv2
+                import numpy as _np
+
+                from app.ai.cad_flat.pipeline import _clean_sheet_for_svg
+                from app.ai.cad_flat.raster_guard import apply_raster_guard
+                from app.ai.cad_ir.svg_render import render_ir_to_svg
+
+                cleaned_bytes = source_bytes
+                if vec_method == "flat_svg":
+                    _dec = _cv2.imdecode(
+                        _np.frombuffer(source_bytes, dtype=_np.uint8), _cv2.IMREAD_COLOR
+                    )
+                    if _dec is not None:
+                        cleaned_bytes = _clean_sheet_for_svg(_dec) or source_bytes
+                apply_raster_guard(ir, cleaned_bytes, render_ir_to_svg(ir))
+            else:
+                from app.tasks.cad_trace import _assess_export_fidelity, _binarize
+
+                ink, _width, _height = _binarize(source_bytes)
+                _assess_export_fidelity(
+                    ir,
+                    ink,
+                    cad_ir_store._load_keep_raster(gen),
+                    int((gen.params or {}).get("render_thin_px") or 1),
+                    int((gen.params or {}).get("render_thick_px") or 2),
+                    draw_text=bool((gen.params or {}).get("render_draw_text", False)),
+                )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "cad_ir_fidelity_refresh_failed",
