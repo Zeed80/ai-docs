@@ -815,6 +815,1031 @@ pub extern "C" fn result_f32_ptr() -> *const f32 {
     SCENE.with(|s| s.borrow().out_f32.as_ptr())
 }
 
+// ── 3D Exact B-Rep Tessellation Clearance & Mass Properties (R5-Web3D) ──────
+
+#[derive(Clone, Copy)]
+struct Vec3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+impl Vec3 {
+    #[inline]
+    fn new(x: f64, y: f64, z: f64) -> Self {
+        Self { x, y, z }
+    }
+    #[inline]
+    fn sub(self, o: Self) -> Self {
+        Self::new(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+    #[inline]
+    fn add(self, o: Self) -> Self {
+        Self::new(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+    #[inline]
+    fn scale(self, s: f64) -> Self {
+        Self::new(self.x * s, self.y * s, self.z * s)
+    }
+    #[inline]
+    fn dot(self, o: Self) -> f64 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+    #[inline]
+    fn cross(self, o: Self) -> Self {
+        Self::new(
+            self.y * o.z - self.z * o.y,
+            self.z * o.x - self.x * o.z,
+            self.x * o.y - self.y * o.x,
+        )
+    }
+    #[inline]
+    fn len_sq(self) -> f64 {
+        self.dot(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Tri3 {
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    min: [f64; 3],
+    max: [f64; 3],
+}
+
+impl Tri3 {
+    fn new(a: Vec3, b: Vec3, c: Vec3) -> Self {
+        Self {
+            a,
+            b,
+            c,
+            min: [
+                a.x.min(b.x).min(c.x),
+                a.y.min(b.y).min(c.y),
+                a.z.min(b.z).min(c.z),
+            ],
+            max: [
+                a.x.max(b.x).max(c.x),
+                a.y.max(b.y).max(c.y),
+                a.z.max(b.z).max(c.z),
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Seg3 {
+    a: Vec3,
+    b: Vec3,
+    min: [f64; 3],
+    max: [f64; 3],
+}
+
+impl Seg3 {
+    fn new(a: Vec3, b: Vec3) -> Self {
+        Self {
+            a,
+            b,
+            min: [a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)],
+            max: [a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)],
+        }
+    }
+}
+
+#[inline]
+fn aabb_dist_sq(min_a: &[f64; 3], max_a: &[f64; 3], min_b: &[f64; 3], max_b: &[f64; 3]) -> f64 {
+    let mut d2 = 0.0;
+    for i in 0..3 {
+        if max_a[i] < min_b[i] {
+            let d = min_b[i] - max_a[i];
+            d2 += d * d;
+        } else if max_b[i] < min_a[i] {
+            let d = min_a[i] - max_b[i];
+            d2 += d * d;
+        }
+    }
+    d2
+}
+
+/// Exact closest point on triangle (a, b, c) to point p (Christer Ericson Voronoi regions).
+fn closest_pt_point_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b.sub(a);
+    let ac = c.sub(a);
+    let ap = p.sub(a);
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+
+    let bp = p.sub(b);
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return a.add(ab.scale(v));
+    }
+
+    let cp = p.sub(c);
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return a.add(ac.scale(w));
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b.add(c.sub(b).scale(w));
+    }
+
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    a.add(ab.scale(v)).add(ac.scale(w))
+}
+
+/// Exact closest points between two 3D line segments (p1..q1) and (p2..q2).
+fn closest_pts_seg_seg(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3, f64) {
+    let d1 = q1.sub(p1);
+    let d2 = q2.sub(p2);
+    let r = p1.sub(p2);
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+    let eps = 1e-12;
+    let (s, t) = if a <= eps && e <= eps {
+        (0.0, 0.0)
+    } else if a <= eps {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = d1.dot(r);
+        if e <= eps {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s_val = if denom != 0.0 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t_val = (b * s_val + f) / e;
+            if t_val < 0.0 {
+                t_val = 0.0;
+                s_val = (-c / a).clamp(0.0, 1.0);
+            } else if t_val > 1.0 {
+                t_val = 1.0;
+                s_val = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s_val, t_val)
+        }
+    };
+    let c1 = p1.add(d1.scale(s));
+    let c2 = p2.add(d2.scale(t));
+    (c1, c2, c1.sub(c2).len_sq())
+}
+
+fn closest_pts_seg_tri(seg: &Seg3, tri: &Tri3) -> (Vec3, Vec3, f64) {
+    let mut best_a = seg.a;
+    let mut best_b = closest_pt_point_triangle(seg.a, tri.a, tri.b, tri.c);
+    let mut best_d2 = best_a.sub(best_b).len_sq();
+
+    let cb = closest_pt_point_triangle(seg.b, tri.a, tri.b, tri.c);
+    let db2 = seg.b.sub(cb).len_sq();
+    if db2 < best_d2 {
+        best_d2 = db2;
+        best_a = seg.b;
+        best_b = cb;
+    }
+
+    // Check segment intersection with triangle plane
+    let ab = tri.b.sub(tri.a);
+    let ac = tri.c.sub(tri.a);
+    let n = ab.cross(ac);
+    let dir = seg.b.sub(seg.a);
+    let denom = n.dot(dir);
+    if denom.abs() > 1e-12 {
+        let t = n.dot(tri.a.sub(seg.a)) / denom;
+        if (0.0..=1.0).contains(&t) {
+            let p = seg.a.add(dir.scale(t));
+            let q = closest_pt_point_triangle(p, tri.a, tri.b, tri.c);
+            let d2 = p.sub(q).len_sq();
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_a = p;
+                best_b = q;
+            }
+        }
+    }
+
+    // Check segment vs each of the 3 triangle edges
+    let edges = [(tri.a, tri.b), (tri.b, tri.c), (tri.c, tri.a)];
+    for &(ea, eb) in &edges {
+        let (pa, pb, d2) = closest_pts_seg_seg(seg.a, seg.b, ea, eb);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_a = pa;
+            best_b = pb;
+        }
+    }
+    (best_a, best_b, best_d2)
+}
+
+fn closest_pts_tri_tri(t1: &Tri3, t2: &Tri3) -> (Vec3, Vec3, f64) {
+    let mut best_a = t1.a;
+    let mut best_b = t2.a;
+    let mut best_d2 = f64::INFINITY;
+
+    // 1. Vertices of t1 onto t2 and vertices of t2 onto t1
+    for &p in &[t1.a, t1.b, t1.c] {
+        let q = closest_pt_point_triangle(p, t2.a, t2.b, t2.c);
+        let d2 = p.sub(q).len_sq();
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_a = p;
+            best_b = q;
+        }
+    }
+    for &q in &[t2.a, t2.b, t2.c] {
+        let p = closest_pt_point_triangle(q, t1.a, t1.b, t1.c);
+        let d2 = p.sub(q).len_sq();
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_a = p;
+            best_b = q;
+        }
+    }
+    if best_d2 <= 1e-18 {
+        return (best_a, best_b, 0.0);
+    }
+
+    // 2. All 9 edge-edge pairs (and edge-pierce checks)
+    let e1 = [(t1.a, t1.b), (t1.b, t1.c), (t1.c, t1.a)];
+    let e2 = [(t2.a, t2.b), (t2.b, t2.c), (t2.c, t2.a)];
+    for &(a0, a1) in &e1 {
+        let s1 = Seg3::new(a0, a1);
+        let (pa, pb, d2) = closest_pts_seg_tri(&s1, t2);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_a = pa;
+            best_b = pb;
+            if best_d2 <= 1e-18 {
+                return (best_a, best_b, 0.0);
+            }
+        }
+    }
+    for &(b0, b1) in &e2 {
+        let s2 = Seg3::new(b0, b1);
+        let (pb, pa, d2) = closest_pts_seg_tri(&s2, t1);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_a = pa;
+            best_b = pb;
+            if best_d2 <= 1e-18 {
+                return (best_a, best_b, 0.0);
+            }
+        }
+    }
+    (best_a, best_b, best_d2)
+}
+
+struct Mesh3dWorkspace {
+    tris_a: Vec<Tri3>,
+    tris_b: Vec<Tri3>,
+    segs_a: Vec<Seg3>,
+    segs_b: Vec<Seg3>,
+    out_3d: [f64; 8],
+}
+
+impl Mesh3dWorkspace {
+    fn new() -> Self {
+        Self {
+            tris_a: Vec::new(),
+            tris_b: Vec::new(),
+            segs_a: Vec::new(),
+            segs_b: Vec::new(),
+            out_3d: [0.0; 8],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.tris_a.clear();
+        self.tris_b.clear();
+        self.segs_a.clear();
+        self.segs_b.clear();
+        self.out_3d = [0.0; 8];
+    }
+
+    fn min_distance(&mut self) -> f64 {
+        let mut best_d2 = f64::INFINITY;
+        let mut best_a = Vec3::new(0.0, 0.0, 0.0);
+        let mut best_b = Vec3::new(0.0, 0.0, 0.0);
+
+        if !self.tris_a.is_empty() && !self.tris_b.is_empty() {
+            for ta in &self.tris_a {
+                for tb in &self.tris_b {
+                    if aabb_dist_sq(&ta.min, &ta.max, &tb.min, &tb.max) >= best_d2 {
+                        continue;
+                    }
+                    let (pa, pb, d2) = closest_pts_tri_tri(ta, tb);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_a = pa;
+                        best_b = pb;
+                        if best_d2 <= 1e-16 {
+                            break;
+                        }
+                    }
+                }
+                if best_d2 <= 1e-16 {
+                    break;
+                }
+            }
+        }
+        if !self.segs_a.is_empty() && !self.tris_b.is_empty() {
+            for sa in &self.segs_a {
+                for tb in &self.tris_b {
+                    if aabb_dist_sq(&sa.min, &sa.max, &tb.min, &tb.max) >= best_d2 {
+                        continue;
+                    }
+                    let (pa, pb, d2) = closest_pts_seg_tri(sa, tb);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_a = pa;
+                        best_b = pb;
+                    }
+                }
+            }
+        }
+        if !self.tris_a.is_empty() && !self.segs_b.is_empty() {
+            for sb in &self.segs_b {
+                for ta in &self.tris_a {
+                    if aabb_dist_sq(&ta.min, &ta.max, &sb.min, &sb.max) >= best_d2 {
+                        continue;
+                    }
+                    let (pb, pa, d2) = closest_pts_seg_tri(sb, ta);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_a = pa;
+                        best_b = pb;
+                    }
+                }
+            }
+        }
+        if !self.segs_a.is_empty() && !self.segs_b.is_empty() {
+            for sa in &self.segs_a {
+                for sb in &self.segs_b {
+                    if aabb_dist_sq(&sa.min, &sa.max, &sb.min, &sb.max) >= best_d2 {
+                        continue;
+                    }
+                    let (pa, pb, d2) = closest_pts_seg_seg(sa.a, sa.b, sb.a, sb.b);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_a = pa;
+                        best_b = pb;
+                    }
+                }
+            }
+        }
+
+        if !best_d2.is_finite() {
+            self.out_3d = [-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            return -1.0;
+        }
+        let dist = best_d2.sqrt();
+        self.out_3d = [
+            dist, best_a.x, best_a.y, best_a.z, best_b.x, best_b.y, best_b.z, 1.0,
+        ];
+        dist
+    }
+
+    fn volume_area(&mut self) -> u32 {
+        let mut vol6 = 0.0_f64;
+        let mut area = 0.0_f64;
+        let mut cx = 0.0_f64;
+        let mut cy = 0.0_f64;
+        let mut cz = 0.0_f64;
+        for t in &self.tris_a {
+            let ab = t.b.sub(t.a);
+            let ac = t.c.sub(t.a);
+            let cr = ab.cross(ac);
+            let tri_area = 0.5 * cr.len_sq().sqrt();
+            area += tri_area;
+            let signed_v6 = t.a.dot(t.b.cross(t.c));
+            vol6 += signed_v6;
+            cx += tri_area * (t.a.x + t.b.x + t.c.x) / 3.0;
+            cy += tri_area * (t.a.y + t.b.y + t.c.y) / 3.0;
+            cz += tri_area * (t.a.z + t.b.z + t.c.z) / 3.0;
+        }
+        let inv_area = if area > 1e-12 { 1.0 / area } else { 0.0 };
+        self.out_3d = [
+            (vol6 / 6.0).abs(),
+            area,
+            cx * inv_area,
+            cy * inv_area,
+            cz * inv_area,
+            0.0,
+            0.0,
+            1.0,
+        ];
+        self.tris_a.len() as u32
+    }
+}
+
+// ── Client-Side 0 ms 2D Sketch Constraint Evaluator & DoF Rank Analyzer ─────
+
+#[derive(Clone, Copy)]
+enum SketchEntity {
+    Seg { x1: f64, y1: f64, x2: f64, y2: f64 },
+    Circ { cx: f64, cy: f64, r: f64 },
+}
+
+#[derive(Clone, Copy)]
+struct SketchConstraintItem {
+    /// 1=coincident, 2=horizontal, 3=vertical, 4=parallel, 5=perpendicular,
+    /// 6=concentric, 7=equal, 8=distance, 9=radius, 10=diameter, 11=angle
+    kind: u32,
+    e1: u32,
+    /// 0=none, 1=p1, 2=p2, 3=center
+    pt1: u32,
+    e2: u32,
+    pt2: u32,
+    target: f64,
+    has_target: bool,
+    tol: f64,
+    driven: bool,
+}
+
+struct SketchWorkspace {
+    entities: HashMap<u32, SketchEntity>,
+    entity_order: Vec<u32>,
+    constraints: Vec<SketchConstraintItem>,
+    out_check_f32: Vec<f32>,
+}
+
+impl SketchWorkspace {
+    fn new() -> Self {
+        Self {
+            entities: HashMap::new(),
+            entity_order: Vec::new(),
+            constraints: Vec::new(),
+            out_check_f32: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entities.clear();
+        self.entity_order.clear();
+        self.constraints.clear();
+        self.out_check_f32.clear();
+    }
+
+    fn evaluate(&mut self, out_summary: &mut [f64; 8]) -> u32 {
+        self.out_check_f32.clear();
+        let mut violated = 0u32;
+
+        let get_pt = |ents: &HashMap<u32, SketchEntity>, eid: u32, pt: u32| -> Option<(f64, f64)> {
+            match (ents.get(&eid)?, pt) {
+                (SketchEntity::Seg { x1, y1, .. }, 1) => Some((*x1, *y1)),
+                (SketchEntity::Seg { x2, y2, .. }, 2) => Some((*x2, *y2)),
+                (SketchEntity::Circ { cx, cy, .. }, 3) => Some((*cx, *cy)),
+                _ => None,
+            }
+        };
+
+        for c in &self.constraints {
+            if c.driven {
+                self.out_check_f32.push(1.0);
+                self.out_check_f32.push(0.0);
+                continue;
+            }
+            let res: Option<f64> = match c.kind {
+                1 => match (
+                    get_pt(&self.entities, c.e1, c.pt1),
+                    get_pt(&self.entities, c.e2, c.pt2),
+                ) {
+                    (Some(a), Some(b)) => Some((a.0 - b.0).hypot(a.1 - b.1)),
+                    _ => None,
+                },
+                2 | 3 => match self.entities.get(&c.e1) {
+                    Some(SketchEntity::Seg { x1, y1, x2, y2 }) => Some(if c.kind == 2 {
+                        (y2 - y1).abs()
+                    } else {
+                        (x2 - x1).abs()
+                    }),
+                    _ => None,
+                },
+                4 | 5 => match (self.entities.get(&c.e1), self.entities.get(&c.e2)) {
+                    (
+                        Some(SketchEntity::Seg {
+                            x1: ax1,
+                            y1: ay1,
+                            x2: ax2,
+                            y2: ay2,
+                        }),
+                        Some(SketchEntity::Seg {
+                            x1: bx1,
+                            y1: by1,
+                            x2: bx2,
+                            y2: by2,
+                        }),
+                    ) => {
+                        let ax = ax2 - ax1;
+                        let ay = ay2 - ay1;
+                        let bx = bx2 - bx1;
+                        let by = by2 - by1;
+                        let denom = (ax.hypot(ay) * bx.hypot(by)).max(1e-12);
+                        Some(if c.kind == 4 {
+                            ((ax * by - ay * bx) / denom).abs()
+                        } else {
+                            ((ax * bx + ay * by) / denom).abs()
+                        })
+                    }
+                    _ => None,
+                },
+                6 => match (self.entities.get(&c.e1), self.entities.get(&c.e2)) {
+                    (
+                        Some(SketchEntity::Circ { cx: ax, cy: ay, .. }),
+                        Some(SketchEntity::Circ { cx: bx, cy: by, .. }),
+                    ) => Some((ax - bx).hypot(ay - by)),
+                    _ => None,
+                },
+                7 => match (self.entities.get(&c.e1), self.entities.get(&c.e2)) {
+                    (
+                        Some(SketchEntity::Seg {
+                            x1: ax1,
+                            y1: ay1,
+                            x2: ax2,
+                            y2: ay2,
+                        }),
+                        Some(SketchEntity::Seg {
+                            x1: bx1,
+                            y1: by1,
+                            x2: bx2,
+                            y2: by2,
+                        }),
+                    ) => Some(((ax2 - ax1).hypot(ay2 - ay1) - (bx2 - bx1).hypot(by2 - by1)).abs()),
+                    (
+                        Some(SketchEntity::Circ { r: ra, .. }),
+                        Some(SketchEntity::Circ { r: rb, .. }),
+                    ) => Some((ra - rb).abs()),
+                    _ => None,
+                },
+                8 if c.has_target => match (
+                    get_pt(&self.entities, c.e1, c.pt1),
+                    get_pt(&self.entities, c.e2, c.pt2),
+                ) {
+                    (Some(a), Some(b)) => Some(((a.0 - b.0).hypot(a.1 - b.1) - c.target).abs()),
+                    _ => None,
+                },
+                9 | 10 if c.has_target => match self.entities.get(&c.e1) {
+                    Some(SketchEntity::Circ { r, .. }) => {
+                        let actual = if c.kind == 9 { *r } else { *r * 2.0 };
+                        Some((actual - c.target).abs())
+                    }
+                    _ => None,
+                },
+                11 if c.has_target => match (self.entities.get(&c.e1), self.entities.get(&c.e2)) {
+                    (
+                        Some(SketchEntity::Seg {
+                            x1: ax1,
+                            y1: ay1,
+                            x2: ax2,
+                            y2: ay2,
+                        }),
+                        Some(SketchEntity::Seg {
+                            x1: bx1,
+                            y1: by1,
+                            x2: bx2,
+                            y2: by2,
+                        }),
+                    ) => {
+                        let ax = ax2 - ax1;
+                        let ay = ay2 - ay1;
+                        let bx = bx2 - bx1;
+                        let by = by2 - by1;
+                        let deg = (ax * by - ay * bx).atan2(ax * bx + ay * by).to_degrees().abs();
+                        Some((deg - c.target).abs())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+
+            match res {
+                Some(r) if r.is_finite() => {
+                    let ok = r <= c.tol;
+                    if !ok {
+                        violated += 1;
+                    }
+                    self.out_check_f32.push(if ok { 1.0 } else { 0.0 });
+                    self.out_check_f32.push(r as f32);
+                }
+                _ => {
+                    violated += 1;
+                    self.out_check_f32.push(0.0);
+                    self.out_check_f32.push(-1.0);
+                }
+            }
+        }
+
+        // Build DoF system over active (non-driven) constraints and involved entities
+        let active: Vec<SketchConstraintItem> = self
+            .constraints
+            .iter()
+            .copied()
+            .filter(|c| !c.driven)
+            .collect();
+        if active.is_empty() {
+            *out_summary = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, violated as f64];
+            return self.constraints.len() as u32;
+        }
+
+        let mut involved: Vec<u32> = Vec::new();
+        for c in &active {
+            if c.e1 != u32::MAX && !involved.contains(&c.e1) {
+                involved.push(c.e1);
+            }
+            if c.e2 != u32::MAX && !involved.contains(&c.e2) {
+                involved.push(c.e2);
+            }
+        }
+
+        let mut var_offsets: HashMap<u32, usize> = HashMap::new();
+        let mut x: Vec<f64> = Vec::new();
+        for &eid in &self.entity_order {
+            if !involved.contains(&eid) {
+                continue;
+            }
+            if let Some(ent) = self.entities.get(&eid) {
+                var_offsets.insert(eid, x.len());
+                match *ent {
+                    SketchEntity::Seg { x1, y1, x2, y2 } => {
+                        x.extend_from_slice(&[x1, y1, x2, y2]);
+                    }
+                    SketchEntity::Circ { cx, cy, r } => {
+                        x.extend_from_slice(&[cx, cy, r]);
+                    }
+                }
+            }
+        }
+
+        let unknowns = x.len();
+        let equations: usize = active
+            .iter()
+            .map(|c| if c.kind == 1 || c.kind == 6 { 2 } else { 1 })
+            .sum();
+
+        let eval_sys = |xv: &[f64], out: &mut Vec<f64>| {
+            out.clear();
+            let pt_v = |eid: u32, pt: u32| -> Option<(f64, f64)> {
+                let off = *var_offsets.get(&eid)?;
+                match (self.entities.get(&eid)?, pt) {
+                    (SketchEntity::Seg { .. }, 1) => Some((xv[off], xv[off + 1])),
+                    (SketchEntity::Seg { .. }, 2) => Some((xv[off + 2], xv[off + 3])),
+                    (SketchEntity::Circ { .. }, 3) => Some((xv[off], xv[off + 1])),
+                    _ => None,
+                }
+            };
+            let seg_v = |eid: u32| -> Option<[f64; 4]> {
+                let off = *var_offsets.get(&eid)?;
+                match self.entities.get(&eid)? {
+                    SketchEntity::Seg { .. } => {
+                        Some([xv[off], xv[off + 1], xv[off + 2], xv[off + 3]])
+                    }
+                    _ => None,
+                }
+            };
+            let circ_v = |eid: u32| -> Option<[f64; 3]> {
+                let off = *var_offsets.get(&eid)?;
+                match self.entities.get(&eid)? {
+                    SketchEntity::Circ { .. } => Some([xv[off], xv[off + 1], xv[off + 2]]),
+                    _ => None,
+                }
+            };
+            for c in &active {
+                match c.kind {
+                    1 => {
+                        if let (Some(a), Some(b)) = (pt_v(c.e1, c.pt1), pt_v(c.e2, c.pt2)) {
+                            out.push(a.0 - b.0);
+                            out.push(a.1 - b.1);
+                        } else {
+                            out.push(1e6);
+                        }
+                    }
+                    2 => {
+                        if let Some(s) = seg_v(c.e1) {
+                            out.push(s[3] - s[1]);
+                        } else {
+                            out.push(1e6);
+                        }
+                    }
+                    3 => {
+                        if let Some(s) = seg_v(c.e1) {
+                            out.push(s[2] - s[0]);
+                        } else {
+                            out.push(1e6);
+                        }
+                    }
+                    4 | 5 | 11 => {
+                        if let (Some(a), Some(b)) = (seg_v(c.e1), seg_v(c.e2)) {
+                            let ax = a[2] - a[0];
+                            let ay = a[3] - a[1];
+                            let bx = b[2] - b[0];
+                            let by = b[3] - b[1];
+                            let scale = (ax.hypot(ay) * bx.hypot(by)).max(1e-9);
+                            if c.kind == 4 {
+                                out.push((ax * by - ay * bx) / scale);
+                            } else if c.kind == 5 {
+                                out.push((ax * bx + ay * by) / scale);
+                            } else if c.has_target {
+                                let deg = (ax * by - ay * bx).atan2(ax * bx + ay * by).to_degrees();
+                                out.push((deg - c.target) / 10.0);
+                            } else {
+                                out.push(1e6);
+                            }
+                        } else {
+                            out.push(1e6);
+                        }
+                    }
+                    6 => {
+                        if let (Some(a), Some(b)) = (circ_v(c.e1), circ_v(c.e2)) {
+                            out.push(a[0] - b[0]);
+                            out.push(a[1] - b[1]);
+                        } else {
+                            out.push(1e6);
+                        }
+                    }
+                    7 => {
+                        if let (Some(a), Some(b)) = (seg_v(c.e1), seg_v(c.e2)) {
+                            out.push(
+                                (a[2] - a[0]).hypot(a[3] - a[1])
+                                    - (b[2] - b[0]).hypot(b[3] - b[1]),
+                            );
+                        } else if let (Some(a), Some(b)) = (circ_v(c.e1), circ_v(c.e2)) {
+                            out.push(a[2] - b[2]);
+                        } else {
+                            out.push(1e6);
+                        }
+                    }
+                    8 if c.has_target => {
+                        if let (Some(a), Some(b)) = (pt_v(c.e1, c.pt1), pt_v(c.e2, c.pt2)) {
+                            out.push((a.0 - b.0).hypot(a.1 - b.1) - c.target);
+                        } else {
+                            out.push(1e6);
+                        }
+                    }
+                    9 | 10 if c.has_target => {
+                        if let Some(ci) = circ_v(c.e1) {
+                            out.push((if c.kind == 9 { ci[2] } else { ci[2] * 2.0 }) - c.target);
+                        } else {
+                            out.push(1e6);
+                        }
+                    }
+                    _ => out.push(1e6),
+                }
+            }
+        };
+
+        let rank = if unknowns > 0 {
+            let mut r0 = Vec::new();
+            let mut rp = Vec::new();
+            eval_sys(&x, &mut r0);
+            let m = r0.len();
+            let mut jac = vec![0.0_f64; m * unknowns];
+            let eps = 1e-6;
+            for j in 0..unknowns {
+                let orig = x[j];
+                x[j] = orig + eps;
+                eval_sys(&x, &mut rp);
+                x[j] = orig;
+                for i in 0..m {
+                    jac[i * unknowns + j] = (rp[i] - r0[i]) / eps;
+                }
+            }
+            // Complete-pivoting Gaussian rank
+            let k_max = m.min(unknowns);
+            let mut rk = 0usize;
+            for k in 0..k_max {
+                let mut max_v = 0.0_f64;
+                let mut pr = k;
+                let mut pc = k;
+                for r in k..m {
+                    for c in k..unknowns {
+                        let v = jac[r * unknowns + c].abs();
+                        if v > max_v {
+                            max_v = v;
+                            pr = r;
+                            pc = c;
+                        }
+                    }
+                }
+                if !max_v.is_finite() || max_v <= 1e-6 {
+                    break;
+                }
+                if pr != k {
+                    for c in k..unknowns {
+                        jac.swap(k * unknowns + c, pr * unknowns + c);
+                    }
+                }
+                if pc != k {
+                    for r in k..m {
+                        jac.swap(r * unknowns + k, r * unknowns + pc);
+                    }
+                }
+                let diag = jac[k * unknowns + k];
+                for r in (k + 1)..m {
+                    let f = jac[r * unknowns + k] / diag;
+                    if f == 0.0 {
+                        continue;
+                    }
+                    for c in (k + 1)..unknowns {
+                        jac[r * unknowns + c] -= f * jac[k * unknowns + c];
+                    }
+                }
+                rk += 1;
+            }
+            rk
+        } else {
+            0
+        };
+
+        let dof = unknowns.saturating_sub(rank);
+        let redundant = rank < equations;
+        // 0=unconstrained, 1=under_constrained, 2=well_constrained, 3=over_constrained
+        let state_code = if dof > 0 {
+            1.0
+        } else if redundant {
+            3.0
+        } else {
+            2.0
+        };
+        *out_summary = [
+            unknowns as f64,
+            equations as f64,
+            rank as f64,
+            dof as f64,
+            state_code,
+            if redundant { 1.0 } else { 0.0 },
+            if violated > 0 { 1.0 } else { 0.0 },
+            violated as f64,
+        ];
+        self.constraints.len() as u32
+    }
+}
+
+thread_local! {
+    static MESH3D: RefCell<Mesh3dWorkspace> = RefCell::new(Mesh3dWorkspace::new());
+    static SKETCH: RefCell<SketchWorkspace> = RefCell::new(SketchWorkspace::new());
+}
+
+#[no_mangle]
+pub extern "C" fn mesh3d_clear() {
+    MESH3D.with(|m| m.borrow_mut().clear());
+}
+
+#[no_mangle]
+pub extern "C" fn mesh3d_push_tri(
+    group: u32,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    x2: f64,
+    y2: f64,
+    z2: f64,
+) {
+    let t = Tri3::new(Vec3::new(x0, y0, z0), Vec3::new(x1, y1, z1), Vec3::new(x2, y2, z2));
+    MESH3D.with(|m| {
+        let mut ws = m.borrow_mut();
+        if group == 0 {
+            ws.tris_a.push(t);
+        } else {
+            ws.tris_b.push(t);
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn mesh3d_push_seg(
+    group: u32,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+) {
+    let s = Seg3::new(Vec3::new(x0, y0, z0), Vec3::new(x1, y1, z1));
+    MESH3D.with(|m| {
+        let mut ws = m.borrow_mut();
+        if group == 0 {
+            ws.segs_a.push(s);
+        } else {
+            ws.segs_b.push(s);
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn mesh3d_min_distance() -> f64 {
+    MESH3D.with(|m| m.borrow_mut().min_distance())
+}
+
+#[no_mangle]
+pub extern "C" fn mesh3d_volume_area() -> u32 {
+    MESH3D.with(|m| m.borrow_mut().volume_area())
+}
+
+#[no_mangle]
+pub extern "C" fn result_3d_f64_ptr() -> *const f64 {
+    MESH3D.with(|m| m.borrow().out_3d.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn sketch_clear() {
+    SKETCH.with(|s| s.borrow_mut().clear());
+}
+
+#[no_mangle]
+pub extern "C" fn sketch_push_segment(id: u32, x1: f64, y1: f64, x2: f64, y2: f64) {
+    SKETCH.with(|s| {
+        let mut ws = s.borrow_mut();
+        if !ws.entities.contains_key(&id) {
+            ws.entity_order.push(id);
+        }
+        ws.entities.insert(id, SketchEntity::Seg { x1, y1, x2, y2 });
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn sketch_push_circle(id: u32, cx: f64, cy: f64, r: f64) {
+    SKETCH.with(|s| {
+        let mut ws = s.borrow_mut();
+        if !ws.entities.contains_key(&id) {
+            ws.entity_order.push(id);
+        }
+        ws.entities.insert(id, SketchEntity::Circ { cx, cy, r });
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn sketch_push_constraint(
+    kind: u32,
+    e1: u32,
+    pt1: u32,
+    e2: u32,
+    pt2: u32,
+    target: f64,
+    has_target: u32,
+    tol: f64,
+    driven: u32,
+) {
+    SKETCH.with(|s| {
+        s.borrow_mut().constraints.push(SketchConstraintItem {
+            kind,
+            e1,
+            pt1,
+            e2,
+            pt2,
+            target,
+            has_target: has_target != 0,
+            tol,
+            driven: driven != 0,
+        });
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn sketch_evaluate() -> u32 {
+    let mut summary = [0.0_f64; 8];
+    let count = SKETCH.with(|s| s.borrow_mut().evaluate(&mut summary));
+    MESH3D.with(|m| {
+        m.borrow_mut().out_3d = summary;
+    });
+    count
+}
+
+#[no_mangle]
+pub extern "C" fn sketch_checks_f32_ptr() -> *const f32 {
+    SKETCH.with(|s| s.borrow().out_check_f32.as_ptr())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,5 +1925,95 @@ mod tests {
         // Tessellation
         let segs = sc.tessellate_visible(-10.0, -10.0, 250.0, 250.0, 1.0, u32::MAX);
         assert!(segs >= 14); // 2 lines + >=12 circle chords
+    }
+
+    #[test]
+    fn mesh3d_clearance_and_volume_area() {
+        let mut ws = Mesh3dWorkspace::new();
+        // Two parallel squares in z=0 and z=12.5 -> exact clearance = 12.5
+        ws.tris_a.push(Tri3::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(10.0, 10.0, 0.0),
+        ));
+        ws.tris_b.push(Tri3::new(
+            Vec3::new(2.0, 2.0, 12.5),
+            Vec3::new(8.0, 2.0, 12.5),
+            Vec3::new(8.0, 8.0, 12.5),
+        ));
+        let d = ws.min_distance();
+        assert!((d - 12.5).abs() < 1e-6);
+
+        // 10 x 20 x 30 box -> volume 6000, surface area 2200
+        ws.clear();
+        let (x, y, z) = (10.0, 20.0, 30.0);
+        let p = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(x, 0.0, 0.0),
+            Vec3::new(x, y, 0.0),
+            Vec3::new(0.0, y, 0.0),
+            Vec3::new(0.0, 0.0, z),
+            Vec3::new(x, 0.0, z),
+            Vec3::new(x, y, z),
+            Vec3::new(0.0, y, z),
+        ];
+        let faces = [
+            (0, 2, 1), (0, 3, 2), // bottom
+            (4, 5, 6), (4, 6, 7), // top
+            (0, 1, 5), (0, 5, 4), // front
+            (2, 3, 7), (2, 7, 6), // back
+            (0, 4, 7), (0, 7, 3), // left
+            (1, 2, 6), (1, 6, 5), // right
+        ];
+        for (a, b, c) in faces {
+            ws.tris_a.push(Tri3::new(p[a], p[b], p[c]));
+        }
+        assert_eq!(ws.volume_area(), 12);
+        assert!((ws.out_3d[0] - 6000.0).abs() < 1e-6);
+        assert!((ws.out_3d[1] - 2200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sketch_wasm_evaluate_and_dof() {
+        let mut sw = SketchWorkspace::new();
+        sw.entity_order.push(1);
+        sw.entities.insert(
+            1,
+            SketchEntity::Seg {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 100.0,
+                y2: 0.0,
+            },
+        );
+        sw.constraints.push(SketchConstraintItem {
+            kind: 2, // horizontal
+            e1: 1,
+            pt1: 0,
+            e2: u32::MAX,
+            pt2: 0,
+            target: 0.0,
+            has_target: false,
+            tol: 1e-3,
+            driven: false,
+        });
+        sw.constraints.push(SketchConstraintItem {
+            kind: 8, // distance
+            e1: 1,
+            pt1: 1,
+            e2: 1,
+            pt2: 2,
+            target: 100.0,
+            has_target: true,
+            tol: 1e-3,
+            driven: false,
+        });
+        let mut summary = [0.0_f64; 8];
+        assert_eq!(sw.evaluate(&mut summary), 2);
+        assert_eq!(summary[0] as usize, 4); // unknowns
+        assert_eq!(summary[1] as usize, 2); // equations
+        assert_eq!(summary[2] as usize, 2); // rank
+        assert_eq!(summary[3] as usize, 2); // dof
+        assert_eq!(summary[6] as usize, 0); // no conflict
     }
 }

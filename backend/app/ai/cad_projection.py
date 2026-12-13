@@ -895,6 +895,7 @@ def dimensions_from_kernel(
                 deviation=semantic.get("deviation"),
                 thread=semantic.get("thread"),
                 tolerance=semantic.get("fit") or semantic.get("deviation"),
+                geometry_expanded=True,
                 **_ORIGIN,
             )
         )

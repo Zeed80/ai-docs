@@ -85,6 +85,8 @@ class Feature3D(BaseModel):
         # cut_prism — полость по разрезу в пределах range_mm.
         "intersect",
         "cut_prism",
+        # Multi-body boolean operations (fuse / cut / common between bodies).
+        "boolean",
     ]
     source_entity_ids: list[str] = Field(default_factory=list)
     # Ф2.6c: which native EMG Feature node(s) (cad_emg_compat.py, ids from

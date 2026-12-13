@@ -1,11 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
-import type { CadIr, IrEntity } from "@/lib/studio-api";
+import type { CadIr, IrConstraint, IrEntity } from "@/lib/studio-api";
 import {
   CadSpatialAccelerator,
+  computeMesh3dMassProperties,
+  evaluateSketchLocalWasm,
   initCadWasmFromBytes,
   isCadWasmReady,
+  measureExact3dClearance,
 } from "@/lib/cad-wasm-accel";
 
 function makeIr(entities: IrEntity[]): CadIr {
@@ -182,5 +185,106 @@ describe("aidocs_cad_wasm browser CAD geometry accelerator", () => {
     }
     const avgMs = (performance.now() - t0) / 100;
     expect(avgMs).toBeLessThan(1.0);
+  });
+
+  it("computes exact 3D mesh-to-mesh clearance and volume/area in WASM", () => {
+    const faceA = {
+      vertices: [
+        [0, 0, 0],
+        [20, 0, 0],
+        [20, 20, 0],
+        [0, 20, 0],
+      ] as [number, number, number][],
+      triangles: [
+        [0, 1, 2],
+        [0, 2, 3],
+      ] as [number, number, number][],
+    };
+    const faceB = {
+      vertices: [
+        [5, 5, 14.25],
+        [15, 5, 14.25],
+        [15, 15, 14.25],
+      ] as [number, number, number][],
+      triangles: [[0, 1, 2]] as [number, number, number][],
+    };
+    const clearance = measureExact3dClearance(faceA, faceB);
+    expect(clearance).not.toBeNull();
+    expect(clearance!.backend).toBe("wasm");
+    expect(clearance!.minDistanceMm).toBeCloseTo(14.25, 4);
+    expect(clearance!.dz).toBeCloseTo(14.25, 4);
+
+    // 10 x 10 x 10 cube -> volume 1000, area 600
+    const cubeVerts: [number, number, number][] = [
+      [0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0],
+      [0, 0, 10], [10, 0, 10], [10, 10, 10], [0, 10, 10],
+    ];
+    const cubeTris: [number, number, number][] = [
+      [0, 2, 1], [0, 3, 2],
+      [4, 5, 6], [4, 6, 7],
+      [0, 1, 5], [0, 5, 4],
+      [2, 3, 7], [2, 7, 6],
+      [0, 4, 7], [0, 7, 3],
+      [1, 2, 6], [1, 6, 5],
+    ];
+    const mass = computeMesh3dMassProperties([{ vertices: cubeVerts, triangles: cubeTris }]);
+    expect(mass).not.toBeNull();
+    expect(mass!.backend).toBe("wasm");
+    expect(mass!.volumeMm3).toBeCloseTo(1000, 3);
+    expect(mass!.areaMm2).toBeCloseTo(600, 3);
+  });
+
+  it("evaluates 2D sketch constraints and DoF locally in WASM", () => {
+    const entities: IrEntity[] = [
+      {
+        id: "s1",
+        type: "segment",
+        p1: { x: 0, y: 0 },
+        p2: { x: 100, y: 0 },
+        line_class: "contour",
+        width_class: "main",
+        assurance: "inferred",
+      } as IrEntity,
+      {
+        id: "c1",
+        type: "circle",
+        center: { x: 50, y: 50 },
+        radius: 10,
+        line_class: "contour",
+        width_class: "main",
+        assurance: "inferred",
+      } as IrEntity,
+    ];
+    const constraints: IrConstraint[] = [
+      {
+        id: "k1",
+        kind: "horizontal",
+        refs: [],
+        entity_ids: ["s1"],
+        value: null,
+        parameter: null,
+        tolerance: 1e-3,
+        enabled: true,
+      },
+      {
+        id: "k2",
+        kind: "diameter",
+        refs: [],
+        entity_ids: ["c1"],
+        value: 20,
+        parameter: null,
+        tolerance: 1e-3,
+        enabled: true,
+      },
+    ];
+    const res = evaluateSketchLocalWasm(entities, constraints);
+    expect(res).not.toBeNull();
+    expect(res!.violated).toBe(0);
+    expect(res!.checks.every((c) => c.ok)).toBe(true);
+    expect(res!.dof.unknowns).toBe(7);
+    expect(res!.dof.equations).toBe(2);
+    expect(res!.dof.rank).toBe(2);
+    expect(res!.dof.dof).toBe(5);
+    expect(res!.dof.state).toBe("under_constrained");
   });
 });

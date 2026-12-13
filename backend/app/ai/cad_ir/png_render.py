@@ -211,6 +211,8 @@ def rasterize_entities(
                 thin_px,
             )
         elif isinstance(entity, DimensionEntity):
+            if getattr(entity, "geometry_expanded", False):
+                continue
             cv2.line(
                 canvas,
                 (int(round(entity.p1.x)), int(round(entity.p1.y))),
@@ -259,6 +261,8 @@ def draw_text_entities(
     # (only when draw_text=True so coverage verification in rasterize_entities is unaffected).
     for entity in entities:
         if isinstance(entity, DimensionEntity):
+            if getattr(entity, "geometry_expanded", False):
+                continue
             for tri in dimension_arrows(entity, scale):
                 pts = np.array([[int(round(x)), int(round(y))] for x, y in tri], dtype=np.int32)
                 cv2.fillPoly(canvas, [pts], 0, cv2.LINE_AA)
@@ -286,6 +290,8 @@ def draw_text_entities(
                 )
             )
         elif isinstance(entity, DimensionEntity):
+            if getattr(entity, "geometry_expanded", False):
+                continue
             lbl = dimension_label(entity)
             if lbl:
                 mx = 0.5 * (entity.p1.x + entity.p2.x)

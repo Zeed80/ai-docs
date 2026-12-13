@@ -32,6 +32,8 @@ def fit_edges_scale(
     linear: list[float],
     diameters: list[float],
     body_extents: list[float] | None = None,
+    *,
+    paper_px_per_mm: float | None = None,
 ) -> tuple[float, list[str]] | None:
     """мм/px по расстояниям между кромками контуров видов и Ø отверстий.
 
@@ -74,7 +76,14 @@ def fit_edges_scale(
     if not labels or not distances:
         return None
     extents = [e for e in (body_extents or []) if e > 5]
-    best: tuple[bool, int, int, float, float, list[str]] | None = None
+    allowed_gost: list[float] = []
+    if paper_px_per_mm and paper_px_per_mm > 0:
+        from app.ai.cad_recognize.verifiers.sheet_scale import _GOST_SCALES
+
+        allowed_gost = [
+            1.0 / (paper_px_per_mm * model / sheet_paper) for model, sheet_paper in _GOST_SCALES
+        ]
+    best: tuple[bool, bool, int, int, float, float, list[str]] | None = None
     for label in labels[:25]:
         for distance in [*distances, *extents]:
             scale = label / distance
@@ -99,12 +108,17 @@ def fit_edges_scale(
             largest = any(
                 abs(d * scale - labels[0]) <= 0.02 * labels[0] for d in [*distances, *extents]
             )
-            key = (largest, body, len(hits), weight)
-            if best is None or key > best[:4]:
-                best = (largest, body, len(hits), weight, scale, sorted(hits))
+            gost_ok = bool(
+                allowed_gost
+                and len(hits) >= 2
+                and any(abs(scale / g - 1.0) <= 0.06 for g in allowed_gost)
+            )
+            key = (largest, gost_ok, body, len(hits), weight)
+            if best is None or key > best[:5]:
+                best = (largest, gost_ok, body, len(hits), weight, scale, sorted(hits))
     if best is None:
         return None
-    return best[4], best[5]
+    return best[5], best[6]
 
 
 def _crop(gray: Any, outline: Any, pad: int) -> tuple[Any, int, int]:
@@ -516,14 +530,56 @@ def build_prismatic(
     # Роли областей модель путает (корпус живьём: план — «other», главным
     # назван кусок вида 60 × 110 px); контуры видов отбираются проекционной
     # связью, из областей отсекается только заведомо не изображение.
+    from app.ai.cad_views.sheet_reading import is_non_geometry_region
+
+    tb_box = None
+    paper_px_per_mm = None
+    try:
+        from app.ai.cad_recognize.verifiers.sheet_scale import locate_title_block
+
+        blk = locate_title_block(gray)
+        if blk is not None:
+            paper_px_per_mm = blk.paper_px_per_mm
+            if getattr(blk, "bbox_px", None):
+                tb_box = tuple(int(v) for v in blk.bbox_px)
+    except Exception:  # noqa: BLE001
+        pass
+
     not_pictures = ("title_block", "specification", "table", "notes", "label", "isometric")
-    boxes = [tuple(r.box) for r in reading.regions if r.role not in not_pictures]
+    boxes = [
+        tuple(r.box)
+        for r in reading.regions
+        if r.role not in not_pictures and not is_non_geometry_region(r, tb_box)
+    ]
     if not boxes:
         return ViewsResult(False, "на листе не найдено изображения детали")
     # Стрелки размеров и цифры у кромок — толстые пятна: размыкание шире.
     # Отверстия крепежа на листе 1:2 — радиус 2,5…3 толщины линии: общий
     # порог (3) пропускал три из четырёх; мелкие проверяются стенками.
     found = outlines(gray, boxes, opening_lines=5.0, hole_min_lines=2.0)
+    # Full-field recovery: if region boxes split or clipped an orthogonal view,
+    # scan the full drawing field (with title block masked white) so aligned
+    # multi-view projections are always discovered together.
+    has_aligned = len(found) >= 2 and any(arrange_views(found[:6], o, None, {}) for o in found[:4])
+    if not has_aligned:
+        import numpy as np
+
+        work_gray = np.asarray(gray).copy()
+        if tb_box is not None:
+            tx0, ty0, tx1, ty1 = tb_box
+            work_gray[max(0, ty0) : ty1, max(0, tx0) : tx1] = 255
+        extra_found = outlines(
+            work_gray,
+            [(0, 0, work_gray.shape[1], work_gray.shape[0])],
+            opening_lines=5.0,
+            hole_min_lines=2.0,
+        )
+        from app.ai.cad_views.extrude_body import _iou
+
+        for cand_o in extra_found:
+            if not any(_iou(cand_o.box, existing.box) > 0.7 for existing in found):
+                found.append(cand_o)
+        found.sort(key=lambda o: -(o.box[2] * o.box[3]))
     if len(found) < 2:
         return ViewsResult(False, "для призматической детали нужно не меньше двух видов")
     main_box = next((r.box for r in reading.regions if r.n == reading.main), None)
@@ -563,7 +619,13 @@ def build_prismatic(
         for side in views:
             left, top, right, bottom = rects[side]
             extents.append(bottom - top if side in ("below", "above") else right - left)
-        fit = fit_edges_scale([main, *views.values()], linear, diameters, extents)
+        fit = fit_edges_scale(
+            [main, *views.values()],
+            linear,
+            diameters,
+            extents,
+            paper_px_per_mm=paper_px_per_mm,
+        )
         if fit is None:
             tried.append(f"контур {main.box[2]}×{main.box[3]} px: надписи не объясняют кромок")
             continue

@@ -178,6 +178,10 @@ class DimensionEntity(_EntityBase):
     thread: str | None = None
     tolerance: str | None = None
     line_class: LineClass = "dim"
+    # True when witness lines, dimension line, arrowheads and TextEntity were
+    # already emitted explicitly alongside this semantic entity (e.g. from
+    # dimensions_from_kernel), so SVG/PNG renderers do not double-draw it.
+    geometry_expanded: bool = False
 
 
 class HatchRegion(_EntityBase):

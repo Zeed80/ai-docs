@@ -103,7 +103,7 @@ def render_ir_to_svg(ir: CadIR) -> bytes:
                 f'font-size="{_fmt(e.height)}" fill="currentColor" stroke="none" '
                 f"{_attrs(e)}{anchor}{transform}>{html.escape(e.text)}</text>"
             )
-        elif isinstance(e, DimensionEntity):
+        elif isinstance(e, DimensionEntity) and not getattr(e, "geometry_expanded", False):
             mx, my = (e.p1.x + e.p2.x) / 2, (e.p1.y + e.p2.y) / 2
             label_text = dimension_label(e)
             is_vert = abs(e.p2.y - e.p1.y) > abs(e.p2.x - e.p1.x)

@@ -69,11 +69,13 @@ export default function CadListPage() {
   const [digitizeSheetFormat, setDigitizeSheetFormat] = useState<
     "" | SheetFormat
   >("");
-  // Single unified 3D mode ("views") and single 2D drawing mode ("flat_svg").
+  // 3D mode defaults to "cad_api" (Hermes-style FreeCAD API constructor),
+  // with optional "views" (CV sheet-views), plus 2D drawing mode ("flat_svg").
   const [build3d, setBuild3d] = useState(true);
+  const [engine3d, setEngine3d] = useState<"cad_api" | "views">("cad_api");
   const canBuild3d = supports3dDigitization(digitizationType);
-  const effectiveMethod: "flat_svg" | "views" =
-    build3d && canBuild3d ? "views" : "flat_svg";
+  const effectiveMethod: "flat_svg" | "views" | "cad_api" =
+    build3d && canBuild3d ? engine3d : "flat_svg";
   // Улучшение грубого листа перед чтением: начальное значение — из настроек
   // (Настройки → Данные); галочка решает для этого прогона. null — настройки
   // не загрузились, решение остаётся серверу.
@@ -174,13 +176,13 @@ export default function CadListPage() {
               source_filename: file.name,
               pdf_page: pdfPage,
               pdf_dpi: pdfDpi,
-              ...(effectiveMethod === "views" && upscaleRun !== null
+              ...(effectiveMethod !== "flat_svg" && upscaleRun !== null
                 ? { auto_upscale: upscaleRun }
                 : {}),
               ...(digitizeSheetFormat
                 ? { sheet_format: digitizeSheetFormat }
                 : {}),
-              ...(effectiveMethod === "views" &&
+              ...(effectiveMethod !== "flat_svg" &&
               buildingPlan &&
               Number(storeyHeight) > 0
                 ? { storey_height_mm: Number(storeyHeight) }
@@ -285,7 +287,18 @@ export default function CadListPage() {
               </button>
             </div>
           )}
-          {effectiveMethod === "views" && upscaleRun !== null && (
+          {canBuild3d && build3d && (
+            <select
+              value={engine3d}
+              onChange={(e) => setEngine3d(e.target.value as "cad_api" | "views")}
+              aria-label={t("vectorize_method")}
+              className="rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
+            >
+              <option value="cad_api">{t("method_cad_api")}</option>
+              <option value="views">{t("method_views")}</option>
+            </select>
+          )}
+          {effectiveMethod !== "flat_svg" && upscaleRun !== null && (
             <label
               className="flex items-center gap-2 rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
               title={t("upscale_run_hint")}
@@ -298,7 +311,7 @@ export default function CadListPage() {
               {t("upscale_run")}
             </label>
           )}
-          {effectiveMethod === "views" && buildingPlan && (
+          {effectiveMethod !== "flat_svg" && buildingPlan && (
             <label
               className="flex items-center gap-2 rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
               title={t("storey_height_hint")}

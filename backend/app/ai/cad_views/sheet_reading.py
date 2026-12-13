@@ -31,6 +31,15 @@ ROLES = (
     "other",
 )
 SHEET_KINDS = ("detail", "detail_set", "assembly", "scheme", "specification", "text", "other")
+PART_ARCHETYPES = (
+    "rotation",
+    "plate",
+    "prismatic",
+    "weldment",
+    "sheet_metal",
+    "assembly",
+    "other",
+)
 
 PROMPT = (
     "Ты — инженер-конструктор, читаешь технический чертёж. На листе рамками с "
@@ -38,7 +47,7 @@ PROMPT = (
     "view — вид детали (главный, сверху, слева, по стрелке);\n"
     "section — разрез; cross_section — сечение; detail_view — выносной элемент;\n"
     "isometric — аксонометрия или 3D-изображение;\n"
-    "title_block — основная надпись (штамп); specification — спецификация или "
+    "title_block — основная надпись (штамп в углу листа); specification — спецификация или "
     "таблица составных частей; table — другая таблица (например, параметры "
     "зубчатого венца); notes — технические требования или текст;\n"
     "label — надпись, которая относится к другой рамке (обозначение «А-А», "
@@ -46,14 +55,16 @@ PROMPT = (
     "Если рамка — лишь часть изображения, которое продолжается в другой рамке, "
     "дай ей ту же роль и в of — номер рамки с основной частью этого изображения.\n"
     "other — прочее (размерная надпись, колонка размеров или выносных линий без "
-    "контура детали, рамка листа). Никогда не называй колонку размеров view или main.\n"
-    "Для видов, разрезов и сечений дай name — как этот вид назвал бы инженер "
-    "(«главный вид», «вид слева», «А-А», «Б (4:1)») — и part — название детали, "
-    "к которой он относится (если на листе несколько деталей — разные названия).\n"
-    "Также: sheet_kind — detail (чертёж одной детали), detail_set (несколько "
-    "деталей), assembly (сборочный чертёж), scheme (схема), specification "
-    "(только спецификация), text; и main — номер рамки главного вида "
-    "(для сборки — главного изображения).\n"
+    "контура детали, рамка листа). Никогда не называй колонку размеров view или main, "
+    "и никогда не пропускай крупную рамку с контуром детали.\n"
+    "Для видов, разрезов и сечений дай name («главный вид», «вид слева», «А-А», «Б (4:1)»), "
+    "part — название детали, и view_scale — если у выносного элемента/вида указан свой масштаб (например «4:1»).\n"
+    "Также укажи: sheet_kind — detail/detail_set/assembly/scheme/specification/text; "
+    "main — номер рамки главного вида; "
+    "part_archetype — rotation (вал/втулка/фланец/колесо с осью вращения), plate (плоская пластина/планка), "
+    "prismatic (корпус/кронштейн/проушина/гайка по нескольким видам), weldment (сварной кронштейн/узел), "
+    "sheet_metal (гнутая листовая), assembly (сборка), other; "
+    "hollow — true, если на разрезе/виде есть внутреннее отверстие или полость вдоль детали.\n"
     "Не придумывай рамок, которых нет. Ответ — ОДНОЙ строкой JSON."
 )
 
@@ -62,6 +73,8 @@ SCHEMA: dict[str, Any] = {
     "properties": {
         "sheet_kind": {"type": "string", "enum": list(SHEET_KINDS)},
         "main": {"type": ["integer", "null"]},
+        "part_archetype": {"type": ["string", "null"], "enum": [*PART_ARCHETYPES, None]},
+        "hollow": {"type": ["boolean", "null"]},
         "regions": {
             "type": "array",
             "items": {
@@ -72,6 +85,7 @@ SCHEMA: dict[str, Any] = {
                     "name": {"type": ["string", "null"]},
                     "part": {"type": ["string", "null"]},
                     "of": {"type": ["integer", "null"]},
+                    "view_scale": {"type": ["string", "null"]},
                 },
                 "required": ["n", "role"],
             },
@@ -91,6 +105,7 @@ class Region:
     name: str | None = None
     part: str | None = None
     of: int | None = None
+    view_scale: str | None = None
 
 
 @dataclass
@@ -99,11 +114,35 @@ class SheetReading:
     main: int | None
     regions: list[Region] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
+    part_archetype: str | None = None
+    hollow: bool | None = None
 
     def views(self) -> list[Region]:
         return [
             r for r in self.regions if r.role in ("view", "section", "cross_section", "detail_view")
         ]
+
+
+def is_non_geometry_region(
+    region: Any,
+    title_block_box: tuple[int, int, int, int] | None = None,
+) -> bool:
+    """Return True if a region is non-geometry metadata (title block, table, notes)
+    or heavily overlaps the detected GOST title block."""
+    if getattr(region, "role", None) in ("title_block", "specification", "table", "notes"):
+        return True
+    if title_block_box is not None:
+        rx0, ry0, rx1, ry1 = region.box
+        tx0, ty0, tx1, ty1 = title_block_box
+        ix = max(0, min(rx1, tx1) - max(rx0, tx0))
+        iy = max(0, min(ry1, ty1) - max(ry0, ty0))
+        inter = ix * iy
+        if inter > 0:
+            r_area = max(1, (rx1 - rx0) * (ry1 - ry0))
+            t_area = max(1, (tx1 - tx0) * (ty1 - ty0))
+            if inter / r_area >= 0.40 or inter / t_area >= 0.55:
+                return True
+    return False
 
 
 def _frame_lines(ink: Any) -> Any:
@@ -224,7 +263,18 @@ def propose_regions(gray: Any) -> list[tuple[int, int, int, int]]:
     thin = float(np.percentile(runs, 30)) if runs else 2.0
     thick = float(np.percentile(runs, 85)) if runs else 4.0
     kernel = max(2, int(round((thin + thick) / 2.0)))
-    main = cv2.morphologyEx(work, cv2.MORPH_OPEN, np.ones((kernel, kernel), np.uint8))
+    # Stroke-width adaptive main-line mask: distance transform separates true
+    # thick contour lines from thin dimension/extension/hatch strokes so dense
+    # multi-view sheets do not weld adjacent views into one sheet-wide box.
+    if thick > thin + 0.8:
+        dist = cv2.distanceTransform(work, cv2.DIST_L2, 3)
+        thick_radius = max(1.15, 0.42 * thick)
+        seeds = (dist >= thick_radius).astype(np.uint8)
+        main = cv2.dilate(seeds, np.ones((3, 3), np.uint8)) & work
+        if int(main.sum()) < int(0.05 * work.sum()):
+            main = cv2.morphologyEx(work, cv2.MORPH_OPEN, np.ones((kernel, kernel), np.uint8))
+    else:
+        main = cv2.morphologyEx(work, cv2.MORPH_OPEN, np.ones((kernel, kernel), np.uint8))
     gap = max(8, int(0.012 * float(np.hypot(height, width))))
 
     def clusters(mask: Any, min_share: float) -> list[tuple[int, int, int, int]]:
@@ -298,6 +348,40 @@ def propose_regions(gray: Any) -> list[tuple[int, int, int, int]]:
         return merged
 
     pictures = _merge_collinear(clusters(main, 0.002))
+    # Decompose oversized multi-view super-clusters (>28% of sheet area) into
+    # individual thick-contour views so VLM labels each view separately instead
+    # of seeing one giant sheet-spanning box.
+    decomposed: list[tuple[int, int, int, int]] = []
+    sheet_area = float(width * height)
+    sub_gap = max(6, int(0.55 * gap))
+    for bx0, by0, bx1, by1 in pictures:
+        if (bx1 - bx0) * (by1 - by0) > 0.28 * sheet_area:
+            sub_mask = main[by0:by1, bx0:bx1]
+            sub_grouped = cv2.dilate(sub_mask, np.ones((sub_gap, sub_gap), np.uint8))
+            scnt, slbl, sstats, _ = cv2.connectedComponentsWithStats(sub_grouped, 8)
+            sub_boxes: list[tuple[int, int, int, int]] = []
+            pad = max(6, sub_gap // 2)
+            for idx in range(1, scnt):
+                sx, sy, sw, sh, _sa = sstats[idx]
+                if sw * sh >= 0.010 * sheet_area and not (
+                    sw >= 0.92 * (bx1 - bx0) and sh >= 0.92 * (by1 - by0)
+                ):
+                    ys, xs = np.nonzero((slbl == idx) & (sub_mask > 0))
+                    if len(xs) == 0:
+                        continue
+                    sub_boxes.append(
+                        (
+                            max(0, int(bx0 + int(xs.min()) - pad)),
+                            max(0, int(by0 + int(ys.min()) - pad)),
+                            min(width, int(bx0 + int(xs.max()) + 1 + pad)),
+                            min(height, int(by0 + int(ys.max()) + 1 + pad)),
+                        )
+                    )
+            if len(sub_boxes) >= 2:
+                decomposed.extend(sub_boxes)
+                continue
+        decomposed.append((bx0, by0, bx1, by1))
+    pictures = decomposed
     rest = work.copy()
     for x0, y0, x1, y1 in pictures:
         rest[max(0, y0 - gap) : y1 + gap, max(0, x0 - gap) : x1 + gap] = 0
@@ -368,11 +452,19 @@ def parse_reading(answer: dict[str, Any], boxes: list[tuple[int, int, int, int]]
                 name=item.get("name") or None,
                 part=item.get("part") or None,
                 of=of,
+                view_scale=item.get("view_scale") or None,
             )
         )
     main = answer.get("main") if isinstance(answer.get("main"), int) else None
     if main is not None and not 1 <= main <= len(boxes):
         main = None
+    # Textbook/manual pages containing an embedded GOST drawing (e.g. title block
+    # or view/section regions) must be digitized as a detail sheet, not skipped as text.
+    if kind == "text" and any(
+        r.role in ("view", "section", "cross_section", "detail_view", "title_block")
+        for r in regions
+    ):
+        kind = "detail"
     pictures_all = {r.n: r for r in regions if r.role in ("view", "section")}
     if not pictures_all and kind in ("detail", "detail_set", "other") and regions:
         # Fallback when VLM labels all proposed boxes as "other" (e.g. a single
@@ -412,7 +504,18 @@ def parse_reading(answer: dict[str, Any], boxes: list[tuple[int, int, int, int]]
         pictures = [r for r in regions if r.role in ("view", "section")]
         if pictures:
             main = max(pictures, key=lambda r: (r.box[2] - r.box[0]) * (r.box[3] - r.box[1])).n
-    return SheetReading(sheet_kind=kind, main=main, regions=regions, raw=answer)
+    archetype = (
+        answer.get("part_archetype") if answer.get("part_archetype") in PART_ARCHETYPES else None
+    )
+    hollow = answer.get("hollow") if isinstance(answer.get("hollow"), bool) else None
+    return SheetReading(
+        sheet_kind=kind,
+        main=main,
+        regions=regions,
+        raw=answer,
+        part_archetype=archetype,
+        hollow=hollow,
+    )
 
 
 async def read_sheet(gray: Any, *, router: Any = None, confidential: bool = True) -> SheetReading:
@@ -430,7 +533,7 @@ async def read_sheet(gray: Any, *, router: Any = None, confidential: bool = True
         overview,
         router=router,
         confidential=confidential,
-        num_predict=3000,
+        num_predict=4096,
         schema=SCHEMA,
         thinking=False,
         timeout_seconds=150.0,

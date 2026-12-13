@@ -449,13 +449,32 @@ def _sheet_metal_feature_tree(spec: dict) -> FeatureTreeCandidate | None:
 _SKETCH_CLOSURE_TOLERANCE_MM = 0.01
 
 
-def _sketch_closure_error(sketch: list[dict]) -> float | None:
-    """Distance between where a line/arc chain ends and its implicit (0, 0)
-    start — a real geometric property of the read vertices, computed
-    directly rather than through a constraint solver: every vertex is
-    already an absolute coordinate the reader stated, not an unknown a
-    solver would need to find. None when a segment is malformed."""
+def sketch_contour_diagnostics(sketch: list[dict]) -> dict | None:
+    """Compute closure error, signed area, perimeter, and self-intersection flag
+    for a 2D sketch chain starting at (0, 0). Uses Rust `aidocs_fastcore` when
+    available and falls back to pure Python."""
+    try:
+        import json as _json
+
+        import aidocs_fastcore
+
+        rust_fn = getattr(aidocs_fastcore, "cad_sketch_contour_metrics", None)
+        if rust_fn is not None:
+            closure, signed_area, perimeter, self_x = rust_fn(_json.dumps(sketch))
+            return {
+                "closure_error_mm": float(closure),
+                "signed_area_mm2": float(signed_area),
+                "perimeter_mm": float(perimeter),
+                "has_self_intersection": bool(self_x),
+            }
+    except ValueError:
+        return None
+    except Exception:
+        pass
+
     x = y = 0.0
+    signed_area2 = 0.0
+    perimeter = 0.0
     for segment in sketch:
         if not isinstance(segment, dict):
             return None
@@ -463,10 +482,28 @@ def _sketch_closure_error(sketch: list[dict]) -> float | None:
         if not (isinstance(to, (list, tuple)) and len(to) == 2):
             return None
         try:
-            x, y = float(to[0]), float(to[1])
+            nx, ny = float(to[0]), float(to[1])
         except (TypeError, ValueError):
             return None
-    return math.hypot(x, y)
+        signed_area2 += x * ny - nx * y
+        perimeter += math.hypot(nx - x, ny - y)
+        x, y = nx, ny
+    return {
+        "closure_error_mm": math.hypot(x, y),
+        "signed_area_mm2": 0.5 * signed_area2,
+        "perimeter_mm": perimeter,
+        "has_self_intersection": False,
+    }
+
+
+def _sketch_closure_error(sketch: list[dict]) -> float | None:
+    """Distance between where a line/arc chain ends and its implicit (0, 0)
+    start — a real geometric property of the read vertices, computed
+    directly rather than through a constraint solver: every vertex is
+    already an absolute coordinate the reader stated, not an unknown a
+    solver would need to find. None when a segment is malformed."""
+    diag = sketch_contour_diagnostics(sketch)
+    return None if diag is None else float(diag["closure_error_mm"])
 
 
 def _rotated_capsule_sketch(

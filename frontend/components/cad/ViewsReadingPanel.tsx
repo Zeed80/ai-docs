@@ -22,11 +22,13 @@ import {
  */
 
 export type ViewsReading = {
-  method?: "views";
+  method?: "views" | "cad_api";
   ok?: boolean;
   reason?: string;
   profile?: {
-    kind?: "extrude" | "prismatic";
+    kind?: "extrude" | "prismatic" | "cad_api";
+    part_name?: string;
+    archetype?: string;
     main_view?: string | number;
     role?: string;
     thickness_mm?: number;
@@ -35,6 +37,27 @@ export type ViewsReading = {
   features?: unknown[];
   scales?: Record<string, number>;
   notes?: string[];
+  cad_api_code?: string;
+  turns?: number;
+  part_info?: {
+    name?: string | null;
+    designation?: string | null;
+    material?: string | null;
+    scale?: string | null;
+    archetype?: string | null;
+    default_roughness?: string | null;
+    mass_kg?: string | null;
+    sheet_format?: string | null;
+  };
+  pmi?: {
+    tolerances?: Array<{ target?: string; tolerance?: string; nominal_mm?: number }>;
+    roughness?: Array<{ value?: string; target?: string | null }>;
+    datums?: Array<{ symbol?: string; target?: string | null }>;
+    gdt?: Array<{ symbol?: string; value?: string; datum?: string | null; target?: string | null; text?: string }>;
+    hardness?: Array<{ text?: string; target?: string | null }>;
+    technical_requirements?: string[];
+    default_roughness?: string | null;
+  };
   coverage?: {
     explained?: string[];
     missing?: string[];
@@ -65,7 +88,8 @@ export default function ViewsReadingPanel({
   const [draftValue, setDraftValue] = useState("");
   const [resolveError, setResolveError] = useState<string | null>(null);
 
-  if (!reading || reading.method !== "views") return null;
+  if (!reading || (reading.method !== "views" && reading.method !== "cad_api")) return null;
+  const isCadApi = reading.method === "cad_api";
   const coverage = reading.coverage ?? {};
   const found = coverage.explained?.length ?? 0;
   const missing = coverage.missing ?? [];
@@ -94,8 +118,14 @@ export default function ViewsReadingPanel({
       setBusyLabel(null);
     }
   };
-  const baseText =
-    reading.profile?.kind === "extrude"
+  const baseText = isCadApi
+    ? `${reading.profile?.part_name || "3D-модель"} (${
+        (reading.profile?.bounds_mm ?? [])
+          .filter((v): v is number => typeof v === "number")
+          .map((v) => Math.round(v * 10) / 10)
+          .join(" × ") || "?"
+      } мм)`
+    : reading.profile?.kind === "extrude"
       ? t("vector.views_base_extrude", {
           thickness: reading.profile?.thickness_mm ?? "?",
         })
@@ -117,7 +147,7 @@ export default function ViewsReadingPanel({
         id="views-reading-title"
         className="mb-1 text-sm font-medium text-zinc-200"
       >
-        {t("vector.views_title")}
+        {isCadApi ? "Построение 3D через CAD API (FreeCAD)" : t("vector.views_title")}
       </h3>
       {reading.ok ? (
         <p className="text-zinc-300">
@@ -239,6 +269,116 @@ export default function ViewsReadingPanel({
           ) : null}
         </div>
       ) : null}
+      {isCadApi &&
+      (reading.part_info?.material ||
+        reading.part_info?.designation ||
+        reading.pmi?.default_roughness ||
+        (reading.pmi?.tolerances?.length ?? 0) > 0 ||
+        (reading.pmi?.roughness?.length ?? 0) > 0 ||
+        (reading.pmi?.gdt?.length ?? 0) > 0 ||
+        (reading.pmi?.hardness?.length ?? 0) > 0 ||
+        (reading.pmi?.technical_requirements?.length ?? 0) > 0) ? (
+        <div className="mt-2 space-y-1.5 rounded border border-white/10 bg-zinc-900/60 p-2">
+          <div className="text-[11px] font-medium text-zinc-200">
+            Инженерные данные, допуски, шероховатость и ТТ (ГОСТ)
+          </div>
+          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-zinc-300">
+            {reading.part_info?.designation ? (
+              <span>Обозначение: <strong>{reading.part_info.designation}</strong></span>
+            ) : null}
+            {reading.part_info?.material ? (
+              <span>Материал: <strong>{reading.part_info.material}</strong></span>
+            ) : null}
+            {reading.part_info?.scale ? (
+              <span>Масштаб: <strong>{reading.part_info.scale}</strong></span>
+            ) : null}
+            {reading.pmi?.default_roughness || reading.part_info?.default_roughness ? (
+              <span>
+                Общая шероховатость:{" "}
+                <strong>{reading.pmi?.default_roughness || reading.part_info?.default_roughness}</strong>
+              </span>
+            ) : null}
+          </div>
+          {(reading.pmi?.tolerances?.length ?? 0) > 0 ? (
+            <div className="flex flex-wrap gap-1">
+              {reading.pmi!.tolerances!.slice(0, 18).map((item, idx) => (
+                <span
+                  key={`tol-${idx}`}
+                  className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-200"
+                >
+                  {item.target ? `${item.target} ` : ""}
+                  {item.tolerance}
+                </span>
+              ))}
+            </div>
+          ) : null}
+          {(reading.pmi?.roughness?.length ?? 0) > 0 ||
+          (reading.pmi?.gdt?.length ?? 0) > 0 ||
+          (reading.pmi?.datums?.length ?? 0) > 0 ||
+          (reading.pmi?.hardness?.length ?? 0) > 0 ? (
+            <div className="flex flex-wrap gap-1">
+              {(reading.pmi?.roughness ?? []).slice(0, 12).map((item, idx) => (
+                <span
+                  key={`ra-${idx}`}
+                  className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-200"
+                >
+                  {item.value}
+                  {item.target ? ` (${item.target})` : ""}
+                </span>
+              ))}
+              {(reading.pmi?.datums ?? []).map((item, idx) => (
+                <span
+                  key={`dat-${idx}`}
+                  className="rounded border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-[10px] text-violet-200"
+                >
+                  База {item.symbol}
+                  {item.target ? ` (${item.target})` : ""}
+                </span>
+              ))}
+              {(reading.pmi?.gdt ?? []).map((item, idx) => (
+                <span
+                  key={`gdt-${idx}`}
+                  className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-200"
+                >
+                  {item.text || `${item.symbol ?? ""} ${item.value ?? ""} ${item.datum ?? ""}`}
+                </span>
+              ))}
+              {(reading.pmi?.hardness ?? []).map((item, idx) => (
+                <span
+                  key={`hrc-${idx}`}
+                  className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-200"
+                >
+                  {item.text}
+                </span>
+              ))}
+            </div>
+          ) : null}
+          {(reading.pmi?.technical_requirements?.length ?? 0) > 0 ? (
+            <details className="text-[11px] text-zinc-300" open>
+              <summary className="cursor-pointer text-zinc-400">
+                Технические требования ({reading.pmi!.technical_requirements!.length})
+              </summary>
+              <ul className="mt-1 space-y-0.5 pl-3 text-[11px] text-zinc-300">
+                {reading.pmi!.technical_requirements!.map((line, idx) => (
+                  <li key={`tt-${idx}`} className="break-words">
+                    {line}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
+        </div>
+      ) : null}
+      {reading.cad_api_code ? (
+        <details className="mt-1.5 text-zinc-400">
+          <summary className="cursor-pointer text-sky-300">
+            Скрипт построения FreeCAD API (CadBuilder)
+          </summary>
+          <pre className="mt-1 max-h-64 overflow-auto rounded border border-white/10 bg-black/50 p-2 font-mono text-[11px] text-zinc-200">
+            {reading.cad_api_code}
+          </pre>
+        </details>
+      ) : null}
       {reading.notes?.length ? (
         <details className="mt-1 text-zinc-500">
           <summary className="cursor-pointer">
@@ -282,7 +422,7 @@ export function ViewsResultView({
   );
   const canRetryFlat2d = Boolean(!solid?.built && gen?.source_image_paths?.length);
 
-  const handleDigitizeFlat2d = async () => {
+  const handleRetryMethod = async (targetMethod: "flat_svg" | "cad_api") => {
     if (!gen?.source_image_paths?.length || fallbackBusy) return;
     setFallbackBusy(true);
     setFallbackError(null);
@@ -293,7 +433,7 @@ export function ViewsResultView({
         prompt:
           gen.prompt ||
           (prevParams.source_filename as string | undefined) ||
-          "2D-чертёж",
+          (targetMethod === "cad_api" ? "3D CAD API" : "2D-чертёж"),
         source_image_paths: gen.source_image_paths,
         params: {
           quality_mode: "exact_or_refuse",
@@ -301,7 +441,7 @@ export function ViewsResultView({
             (prevParams.digitization_type as string | undefined) ?? "auto",
           digitization_profile:
             (prevParams.digitization_profile as string | undefined) ?? "auto",
-          vectorize_method: "flat_svg",
+          vectorize_method: targetMethod,
           source_filename: prevParams.source_filename,
           pdf_page: prevParams.pdf_page ?? 0,
           pdf_dpi: prevParams.pdf_dpi ?? 300,
@@ -332,16 +472,30 @@ export function ViewsResultView({
               {t("vector.views_source_sheet")}
             </span>
             {canRetryFlat2d ? (
-              <button
-                type="button"
-                disabled={fallbackBusy}
-                onClick={() => void handleDigitizeFlat2d()}
-                className="rounded bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
-              >
-                {fallbackBusy
-                  ? t("vector.views_retry_flat_2d_busy")
-                  : t("vector.views_retry_flat_2d")}
-              </button>
+              <div className="flex flex-wrap gap-2">
+                {reading.method !== "cad_api" ? (
+                  <button
+                    type="button"
+                    disabled={fallbackBusy}
+                    onClick={() => void handleRetryMethod("cad_api")}
+                    className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                  >
+                    {fallbackBusy
+                      ? "Запуск CAD API…"
+                      : "Построить через CAD API (FreeCAD)"}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  disabled={fallbackBusy}
+                  onClick={() => void handleRetryMethod("flat_svg")}
+                  className="rounded bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+                >
+                  {fallbackBusy
+                    ? t("vector.views_retry_flat_2d_busy")
+                    : t("vector.views_retry_flat_2d")}
+                </button>
+              </div>
             ) : null}
           </div>
           {fallbackError ? (

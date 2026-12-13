@@ -1330,7 +1330,31 @@ async def _ask(
 
         err_low = str(exc).lower()
         is_cuda_oom = "out of memory" in err_low or "cudamalloc" in err_low
-        if is_cuda_oom and max(getattr(image, "size", (0, 0))) > 1152:
+        is_length_trunc = (
+            "finish_reason=length" in err_low or "structured output was incomplete" in err_low
+        )
+        if is_length_trunc and schema is not None:
+            # Constrained JSON-schema decoding on Strata can enter greedy repetition
+            # loops at temperature=0; retry once without strict json_schema grammar.
+            logger.warning("cad_fragment_length_retry_unconstrained", error=str(exc)[:180])
+            retry_req = request.model_copy(
+                update={
+                    "max_output_tokens": max(int(num_predict), 4096),
+                    "inference_params": {"temperature": 0.1, "num_ctx": 8192},
+                    "metadata": {},
+                }
+            )
+            try:
+                async with asyncio.timeout(timeout_seconds):
+                    response = await router.run(retry_req)
+            except Exception as retry_exc:  # noqa: BLE001
+                exc = retry_exc
+                err_low = str(exc).lower()
+                is_cuda_oom = "out of memory" in err_low or "cudamalloc" in err_low
+            else:
+                is_cuda_oom = False
+                exc = None  # type: ignore[assignment]
+        if exc is not None and is_cuda_oom and max(getattr(image, "size", (0, 0))) > 1152:
             # Retry once with a compact image to avoid VRAM exhaustion on vision rows.
             logger.warning("cad_fragment_oom_retry_downscaled", error=str(exc)[:180])
             small = image.copy()

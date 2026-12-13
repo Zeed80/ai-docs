@@ -1,9 +1,11 @@
 "use client";
 
 import { useRef, useState } from "react";
+import { Eye, EyeOff, Focus } from "lucide-react";
 
 import type { EmgOperationNode } from "@/lib/emg-tree";
 import { kindLabel } from "@/lib/emg-tree";
+import type { CadTopologyBody } from "@/lib/studio-api";
 
 const KIND_ICON: Record<string, string> = {
   extrude: "▭",
@@ -20,6 +22,9 @@ const KIND_ICON: Record<string, string> = {
   groove: "▬",
   keyway: "▤",
   rib: "▮",
+  intersect: "∩",
+  cut_prism: "◫",
+  boolean: "⊕",
   section_outer: "◐",
   section_bore: "◑",
   cross_hole: "◍",
@@ -35,13 +40,68 @@ export interface OperationTreeIssue {
   source: "kernel" | "model_graph";
 }
 
-/** Ф6: inline "delete this operation?" — no modal library in this
- * codebase, matches the confirm-in-place pattern already used elsewhere
- * (e.g. ConstraintsPanel.tsx's own inline affordances). Text differs by
- * whether the operation has a source Feature (read off the drawing) or
- * not (added directly in the editor, featureIds is empty) — deleting a
- * READ operation means asserting "the drawing doesn't actually have
- * this", a stronger claim than removing something a human added by hand. */
+function operationSummary(op: EmgOperationNode): string | null {
+  const byName = new Map(op.params.map((p) => [p.name, p.value]));
+  const num = (k: string) => {
+    const v = byName.get(k);
+    return typeof v === "number" && Number.isFinite(v) ? v : null;
+  };
+  if (op.kind === "revolve") {
+    const pts = byName.get("profile_points");
+    if (Array.isArray(pts) && pts.length >= 2) {
+      const maxD = Math.max(...pts.map((p: { r?: number }) => Number(p?.r ?? 0) * 2));
+      const zs = pts.map((p: { z?: number }) => Number(p?.z ?? 0));
+      const len = Math.max(...zs) - Math.min(...zs);
+      return `Ø${maxD.toFixed(1)} × ${len.toFixed(1)} мм`;
+    }
+  }
+  if (op.kind === "extrude") {
+    const w = num("width_mm");
+    const h = num("height_mm");
+    const d = num("depth_mm");
+    if (w && h && d) return `${Number(w.toFixed(1))}×${Number(h.toFixed(1))}×${Number(d.toFixed(1))}`;
+    if (d) return `h=${Number(d.toFixed(1))} мм`;
+  }
+  if (op.kind === "hole") {
+    const dia = num("diameter_mm");
+    const depth = num("depth_mm");
+    const through = byName.get("through");
+    if (dia) {
+      return `Ø${Number(dia.toFixed(1))}${through === false && depth ? ` × ${Number(depth.toFixed(1))}` : " скв."}`;
+    }
+  }
+  if (op.kind === "chamfer" || op.kind === "fillet") {
+    const sz = num("size_mm");
+    if (sz) return op.kind === "chamfer" ? `${Number(sz.toFixed(1))}×45°` : `R${Number(sz.toFixed(1))}`;
+  }
+  if (op.kind === "boss" || op.kind === "pocket" || op.kind === "rib") {
+    const dia = num("diameter_mm");
+    const w = num("width_mm");
+    const h = num("height_mm");
+    const d = num("depth_mm");
+    if (dia && d) return `Ø${Number(dia.toFixed(1))} × ${Number(d.toFixed(1))}`;
+    if (w && h && d) return `${Number(w.toFixed(1))}×${Number(h.toFixed(1))}×${Number(d.toFixed(1))}`;
+  }
+  if (op.kind === "boolean") {
+    const opName = String(byName.get("operation") ?? "");
+    const labels: Record<string, string> = {
+      fuse: "Объединение",
+      cut: "Вычитание",
+      common: "Пересечение",
+    };
+    return labels[opName] ?? opName;
+  }
+  if (op.kind === "thread") {
+    const spec = byName.get("spec");
+    if (spec) return String(spec);
+  }
+  if (op.kind === "shell") {
+    const th = num("thickness_mm");
+    if (th) return `s=${Number(th.toFixed(1))} мм`;
+  }
+  return null;
+}
+
 function DeleteButton({
   op,
   busy,
@@ -64,27 +124,27 @@ function DeleteButton({
           value={reason}
           autoFocus
           aria-label="Причина удаления операции"
-          placeholder="Причина удаления"
+          placeholder="Причина (необяз.)"
           onChange={(event) => setReason(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Escape") {
               setReason("");
               setConfirming(false);
             }
-            if (event.key === "Enter" && reason.trim()) {
+            if (event.key === "Enter") {
               setConfirming(false);
-              onConfirm(reason.trim());
+              onConfirm(reason.trim() || "Удалено в 3D-редакторе");
               setReason("");
             }
           }}
-          className="w-32 rounded border border-white/10 bg-zinc-950 px-1.5 py-0.5 text-zinc-200 outline-none focus:border-sky-500/60"
+          className="w-24 rounded border border-white/10 bg-zinc-950 px-1.5 py-0.5 text-zinc-200 outline-none focus:border-sky-500/60"
         />
         <button
           type="button"
-          disabled={busy || !reason.trim()}
+          disabled={busy}
           onClick={() => {
             setConfirming(false);
-            onConfirm(reason.trim());
+            onConfirm(reason.trim() || "Удалено в 3D-редакторе");
             setReason("");
           }}
           className="rounded bg-red-500/20 px-1.5 py-0.5 text-red-300 hover:bg-red-500/30 disabled:opacity-40"
@@ -109,8 +169,8 @@ function DeleteButton({
       type="button"
       title={
         op.featureIds.length > 0
-          ? "Эта операция прочитана с чертежа — удаление означает «на чертеже её не должно быть»"
-          : "Удалить добавленную операцию"
+          ? "Удалить операцию (отметить как отсутствующую на чертеже)"
+          : "Удалить операцию"
       }
       onClick={(event) => {
         event.stopPropagation();
@@ -123,11 +183,6 @@ function DeleteButton({
   );
 }
 
-/** The build's own operation sequence, one row per BuildOperation — what
- * the part is actually made of, in the order the kernel applies it. A
- * guessed param anywhere in an operation (or one of the Feature nodes it
- * realizes) marks the row amber, so a person scanning the list sees WHERE
- * to look before they open anything. */
 export default function FeatureTreePanel({
   operations,
   guessedOperationIds,
@@ -136,6 +191,10 @@ export default function FeatureTreePanel({
   onDelete,
   deleteBusyId,
   operationIssues = new Map(),
+  bodies = [],
+  hiddenBodyIndices,
+  onToggleBodyVisibility,
+  onIsolateBody,
 }: {
   operations: EmgOperationNode[];
   guessedOperationIds: Set<string>;
@@ -144,6 +203,10 @@ export default function FeatureTreePanel({
   onDelete?: (id: string, reason: string) => void;
   deleteBusyId?: string | null;
   operationIssues?: Map<string, OperationTreeIssue[]>;
+  bodies?: CadTopologyBody[];
+  hiddenBodyIndices?: Set<number>;
+  onToggleBodyVisibility?: (bodyIndex: number) => void;
+  onIsolateBody?: (bodyIndex: number) => void;
 }) {
   const [filter, setFilter] = useState<
     "all" | "review" | "issues" | "without_guess"
@@ -181,6 +244,60 @@ export default function FeatureTreePanel({
   }
   return (
     <>
+      {bodies.length > 1 && onToggleBodyVisibility && (
+        <section className="border-b border-white/10 p-2">
+          <div className="mb-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wide text-zinc-400">
+            <span>Тела / Компоненты ({bodies.length})</span>
+            {hiddenBodyIndices && hiddenBodyIndices.size > 0 && onIsolateBody && (
+              <button
+                type="button"
+                onClick={() => onIsolateBody(-1)}
+                className="text-[10px] normal-case text-sky-300 hover:underline"
+              >
+                Показать все
+              </button>
+            )}
+          </div>
+          <ul className="space-y-1">
+            {bodies.map((body) => {
+              const hidden = hiddenBodyIndices?.has(body.body_index) ?? false;
+              return (
+                <li
+                  key={body.body_index}
+                  className="flex items-center justify-between gap-1 rounded bg-white/5 px-2 py-1 text-[11px]"
+                >
+                  <span className={hidden ? "text-zinc-500 line-through" : "text-zinc-200"}>
+                    Тело #{body.body_index + 1}
+                    <span className="ml-1.5 font-mono text-[9px] text-zinc-400">
+                      {(body.volume_mm3 / 1000).toFixed(1)} см³
+                    </span>
+                  </span>
+                  <span className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      title={hidden ? "Показать тело" : "Скрыть тело"}
+                      onClick={() => onToggleBodyVisibility(body.body_index)}
+                      className="rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100"
+                    >
+                      {hidden ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                    </button>
+                    {onIsolateBody && (
+                      <button
+                        type="button"
+                        title="Изолировать это тело"
+                        onClick={() => onIsolateBody(body.body_index)}
+                        className="rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-sky-200"
+                      >
+                        <Focus className="h-3 w-3" />
+                      </button>
+                    )}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
       <div
         className="flex flex-wrap gap-1 border-b border-white/10 p-2"
         aria-label="Фильтр дерева построения"
@@ -235,12 +352,9 @@ export default function FeatureTreePanel({
             const active = op.id === selectedId;
             const guessed = guessedOperationIds.has(op.id);
             const issues = operationIssues.get(op.id) ?? [];
+            const summary = operationSummary(op);
             return (
               <li key={op.id} className="group relative">
-                {/* A <div role="button">, not a <button> — DeleteButton below
-                    renders its own real <button>s, and nesting <button> inside
-                    <button> is invalid HTML (the browser would silently close
-                    the outer one early, breaking the row's own click target). */}
                 <div
                   role="button"
                   tabIndex={0}
@@ -280,14 +394,21 @@ export default function FeatureTreePanel({
                       : "text-zinc-300 hover:bg-white/5"
                   }`}
                 >
-                  <span className="w-4 shrink-0 text-center text-zinc-400">
+                  <span className="w-4 shrink-0 text-center text-[10px] text-zinc-500">
                     {index + 1}
                   </span>
                   <span className="w-5 shrink-0 text-center text-sm">
                     {KIND_ICON[op.kind] ?? "•"}
                   </span>
-                  <span className="min-w-0 flex-1 truncate">
-                    {kindLabel(op.kind)}
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate font-medium">
+                      {kindLabel(op.kind)}
+                    </span>
+                    {summary && (
+                      <span className="block truncate font-mono text-[10px] text-zinc-400">
+                        {summary}
+                      </span>
+                    )}
                   </span>
                   {guessed && (
                     <span

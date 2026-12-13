@@ -269,11 +269,22 @@ def side_view_features(
         samples = sorted(2 * outer_at(z0 + (z1 - z0) * k / 20.0) for k in range(21))
         step = snap(samples[10], diameter_labels or [], share=0.03)
         width = 2 * radius * radial_mm_per_px
+        # Physical GOST 23360 / ISO 2491 keyway guard: a shaft keyway never exceeds
+        # 42% of step diameter (parallel lines at 50-80% of Ø are internal bores,
+        # not external slot pockets!).
+        if step <= 0 or width > 0.42 * step:
+            continue
         standard = standard_section(step)
         depth = None
-        if standard is not None and abs(standard[0] - width) <= 0.2 * standard[0]:
+        if standard is not None and abs(standard[0] - width) <= 0.22 * standard[0]:
             width, depth = standard
-        if depth is None:
+        else:
+            # Without a GOST table match, require an explicit linear label on the
+            # sheet confirming the slot width before cutting an external slot.
+            matched_w = snap(width, linear_labels or [], share=0.08)
+            if linear_labels and abs(matched_w - width) <= 1e-9:
+                continue
+            width = matched_w
             depth = round(0.5 * width, 3)
         features.append(
             {
@@ -325,6 +336,62 @@ def side_view_features(
                 "source": "окружность на втором виде",
             }
         )
+    # Open fork / clevis U-slot at either end face (z=0 or z=L) on a matched
+    # orthogonal view: two parallel thick horizontal walls symmetric about axis_y
+    # with empty unhatched space opening to the end face, confirmed by labels.
+    if match_ratio >= 0.45 and linear_labels:
+        part_len = (profile.x1 - profile.x0) * axial_mm_per_px
+        for at_right in (False, True):
+            end_x = v1 if at_right else v0
+            step_d = 2.0 * outer_at(part_len - 1.0 if at_right else 1.0)
+            if step_d <= 2.0:
+                continue
+            max_depth_px = int(min(0.45 * (v1 - v0), max(10, (v1 - v0) // 2)))
+            slot_r_samples: list[float] = []
+            slot_depth_px = 0
+            for dx in range(2, max_depth_px):
+                col = end_x - dx if at_right else end_x + dx
+                if not (0 <= col < thick_horizontal.shape[1]):
+                    break
+                edges = np.diff(np.concatenate([[0], thick_horizontal[:, col], [0]]))
+                centres = [
+                    (a + b - 1) / 2.0
+                    for a, b in zip(np.where(edges == 1)[0], np.where(edges == -1)[0])
+                    if b - a >= 0.6 * line
+                ]
+                outer_px = outer_at(z_of(col)) / max(radial_mm_per_px, 1e-6)
+                up = [axis_y - c for c in centres if line < axis_y - c < outer_px - 1.5 * line]
+                down = [c - axis_y for c in centres if line < c - axis_y < outer_px - 1.5 * line]
+                sym = [r for r in up if any(abs(r - q) <= line for q in down)]
+                if not sym:
+                    break
+                slot_r_samples.append(min(sym))
+                slot_depth_px = dx
+            if len(slot_r_samples) >= max(4, int(3 * line)):
+                w_raw = 2.0 * float(np.median(slot_r_samples)) * radial_mm_per_px
+                d_raw = slot_depth_px * axial_mm_per_px
+                w_snap = snap(w_raw, linear_labels, share=0.08)
+                d_snap = snap(d_raw, linear_labels, share=0.08)
+                if (
+                    abs(w_snap - w_raw) > 1e-9
+                    and abs(d_snap - d_raw) > 1e-9
+                    and 0.12 * step_d <= w_snap <= 0.80 * step_d
+                    and 2.0 <= d_snap <= 0.55 * part_len
+                ):
+                    z_center = part_len - d_snap / 2.0 if at_right else d_snap / 2.0
+                    features.append(
+                        {
+                            "kind": "pocket",
+                            "profile": "rectangle",
+                            "origin_mm": [0.0, round(step_d / 2.0 + 0.5, 3), round(z_center, 3)],
+                            "axis": [0.0, -1.0, 0.0],
+                            "ref": [0.0, 0.0, 1.0],
+                            "width_mm": round(d_snap + 0.5, 3),
+                            "height_mm": round(w_snap, 3),
+                            "depth_mm": round(step_d + 1.0, 3),
+                            "source": "торцевой паз вилки по второму виду",
+                        }
+                    )
     return features
 
 

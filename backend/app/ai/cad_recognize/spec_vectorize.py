@@ -3038,18 +3038,34 @@ def technical_requirements_lines(
     spec: dict, *, text_mm: float = 5.0, column_mm: float = TECHNICAL_REQUIREMENTS_COLUMN_MM
 ) -> list[str]:
     """The heading plus the numbered, wrapped requirement lines."""
+    import re
     import textwrap
 
     lines: list[str] = []
     seen: set[str] = set()
+    raw_reqs = [
+        str(req).strip()
+        for req in (spec.get("technical_requirements") or [])
+        if str(req or "").strip()
+    ]
+    for req in raw_reqs:
+        clean = re.sub(r"^\s*\d+[.)]\s*", "", req).strip()
+        key = clean.casefold()
+        if clean and key not in seen:
+            seen.add(key)
+            lines.append(clean)
     for annotation in spec.get("annotations") or []:
-        text = str((annotation or {}).get("text", "")).strip()
+        if not isinstance(annotation, dict):
+            continue
+        if raw_reqs and str(annotation.get("kind") or "") in ("roughness", "datum", "tolerance"):
+            continue
+        text = str(annotation.get("text", "")).strip()
         key = text.casefold()
         if text and key not in seen:
             seen.add(key)
             lines.append(text)
     material = str((spec.get("title_block") or {}).get("material") or "").strip()
-    if material and material.casefold() not in seen:
+    if material and material.casefold() not in seen and not raw_reqs:
         lines.append(material)
     if not lines:
         return []
@@ -3244,6 +3260,56 @@ def _sheet_frame_entities(
             sheets=str(title.get("sheets") or ""),
         )
     )
+    # Render Technical Requirements directly above the ГОСТ 2.104 title block (55 mm tall)
+    # and general surface roughness in the upper-right frame corner (ГОСТ 2.316).
+    tt_text_mm = 3.5
+    tt_lines = technical_requirements_lines(spec, text_mm=tt_text_mm, column_mm=180.0)
+    if tt_lines:
+        tt_x = max(22.0, paper_w_mm - 5.0 - 183.0) * ppp
+        line_step_mm = tt_text_mm * 1.55
+        tt_y_mm = max(12.0, paper_h_mm - 5.0 - 55.0 - len(tt_lines) * line_step_mm - 9.0)
+        for idx, line in enumerate(tt_lines):
+            entities.append(
+                TextEntity(
+                    position=Point(x=tt_x, y=(tt_y_mm + (idx + 1) * line_step_mm) * ppp),
+                    text=line,
+                    height=tt_text_mm * ppp,
+                    line_class="dim",
+                    width_class="thin",
+                )
+            )
+
+    default_rough = str(spec.get("default_roughness") or "").strip()
+    if not default_rough:
+        for ann in spec.get("annotations") or []:
+            if (
+                isinstance(ann, dict)
+                and ann.get("kind") == "roughness"
+                and "(✓)" in str(ann.get("text") or "")
+            ):
+                default_rough = str(ann.get("text") or "").strip()
+                break
+    if default_rough:
+        rough_label = (
+            default_rough
+            if "(✓)" in default_rough
+            else (
+                f"{default_rough} (✓)"
+                if default_rough.lower().startswith(("ra", "rz"))
+                else f"Ra {default_rough} (✓)"
+            )
+        )
+        entities.append(
+            TextEntity(
+                position=Point(x=(paper_w_mm - 45.0) * ppp, y=14.0 * ppp),
+                text=rough_label,
+                height=4.5 * ppp,
+                anchor="start",
+                line_class="dim",
+                width_class="thin",
+            )
+        )
+
     for entity in entities:
         # These are drafted, not human-approved: keep provenance honest, and
         # tag them so part geometry can be told from sheet furniture.

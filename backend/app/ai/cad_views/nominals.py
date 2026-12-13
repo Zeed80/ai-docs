@@ -34,6 +34,23 @@ def snap_axis(
     перескакивало станцию: «18» от 115 давало 97 вместо уступа 100, и от
     неверной 97 − 18 = 79 съезжала вся цепочка (shaft-6).
     """
+    # Fast-path via native Rust core (`aidocs_fastcore`, Package R5-CAD).
+    try:
+        import aidocs_fastcore
+
+        rust_snap = getattr(aidocs_fastcore, "cad_snap_nominal_axis", None)
+        if rust_snap is not None:
+            pairs = rust_snap(
+                [float(v) for v in values],
+                [float(v) for v in labels],
+                float(tolerance),
+                float(overall) if overall is not None else None,
+                bool(chain),
+            )
+            return {float(k): float(v) for k, v in pairs}
+    except Exception:
+        pass
+
     # Звено цепочки — размер заметно больше допуска: мелкие надписи (фаски,
     # канавки 1,5…3) притягивали станции к любым своим суммам.
     positive = sorted({v for v in labels if v >= 3 * tolerance})
@@ -104,6 +121,16 @@ def snap_diameter(value: float, diameters: list[float], share: float = 0.03) -> 
     канавки с выносного элемента (Ø49,5, Ø24,5, Ø21,7 — d − 2t) ближе к
     замеру, чем номинал ступени Ø50, и ступени вала (ГОСТ 6636 — целые
     миллиметры) привязывались к канавкам (реальные p007, z4-r4)."""
+    # Fast-path via native Rust core (`aidocs_fastcore`, Package R5-CAD).
+    try:
+        import aidocs_fastcore
+
+        rust_diam = getattr(aidocs_fastcore, "cad_snap_nominal_diameter", None)
+        if rust_diam is not None:
+            return float(rust_diam(float(value), [float(d) for d in diameters], float(share)))
+    except Exception:
+        pass
+
     near = [d for d in diameters if abs(d - value) <= share * d]
     if not near:
         return value

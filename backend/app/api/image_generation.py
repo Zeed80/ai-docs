@@ -1584,14 +1584,11 @@ async def correct_generation_model_assertions_batch(
             _apply_compat_spec_update(compatibility, previous, value) or compatibility_updated
         )
 
+    use_graph_rebuild = False
     if body.rebuild and not compatibility_updated:
-        raise HTTPException(
-            422,
-            "Автопересборка доступна только для assertions со значением, зеркалируемым в "
-            "спецификацию (product:legacy-spec, или feature.param.*/feature.location "
-            "с id от assign_stable_feature_ids) — не для feature.kind и не для правок "
-            "BuildOperation без исходной Feature.",
-        )
+        use_graph_rebuild = True
+    if row.graph_id.endswith(":design") or params.get("spec_source") == "views":
+        use_graph_rebuild = True
     if compatibility_updated:
         params["spec_corrected"] = compatibility
         params["spec_correction_event_id"] = correction_event_id
@@ -1628,11 +1625,18 @@ async def correct_generation_model_assertions_batch(
     await db.commit()
     rebuild_task_id = None
     if body.rebuild:
-        from app.tasks.cad_trace import rebuild_from_spec
+        if use_graph_rebuild:
+            from app.tasks.cad_trace import rebuild_from_graph
 
-        rebuild_task_id = rebuild_from_spec.apply_async(
-            args=[str(generation_id), correction_event_id], queue="celery"
-        ).id
+            rebuild_task_id = rebuild_from_graph.apply_async(
+                args=[str(generation_id), user.sub], queue="celery"
+            ).id
+        else:
+            from app.tasks.cad_trace import rebuild_from_spec
+
+            rebuild_task_id = rebuild_from_spec.apply_async(
+                args=[str(generation_id), correction_event_id], queue="celery"
+            ).id
     revised_graph = load_graph(revised_row)
     return _generation_graph_response(gen, revised_row, revised_graph) | {
         "compatibility_spec_updated": compatibility_updated,
@@ -1910,36 +1914,82 @@ _ARTIFACT_MEDIA_TYPES = {
 @router.get("/{generation_id}/solid-preview")
 async def get_solid_preview(
     generation_id: uuid.UUID,
-    kind: Literal["step", "iges", "stl", "topology", "overlay"] = "stl",
+    kind: Literal["step", "iges", "stl", "topology", "overlay", "dxf", "pdf"] = "stl",
     db: AsyncSession = Depends(get_db),
     user: UserInfo = Depends(get_current_user),
 ) -> Response:
-    """Serve the explicitly incomplete 3D draft for visual review.
+    """Serve working 3D/2D CAD files for interactive review and working export.
 
-    This endpoint is intentionally separate from ``/artifact``: preview files
-    may be inspected before approval, but are never release artifacts and must
-    not bypass the accepted-revision gate.
+    Separate from ``/artifact`` (which requires certified release acceptance):
+    working exports are explicitly tagged with ``X-CAD-Artifact-Status`` so
+    engineers can download STEP/STL/IGES/DXF/PDF during active design.
     """
     gen = await db.get(ImageGeneration, generation_id)
     if not _owns(gen, user):
         raise HTTPException(404, "Не найдено")
-    solid = dict((gen.params or {}).get("solid_3d") or {})
-    if not solid.get("built") or gen.accepted:
+    params = dict(gen.params or {})
+    solid = dict(params.get("solid_3d") or {})
+    if kind in ("dxf", "pdf"):
+        path = params.get(f"{kind}_path") or (solid.get("paths") or {}).get(kind)
+        data: bytes | None = None
+        if path:
+            try:
+                data = download_file(path)
+            except Exception:  # noqa: BLE001
+                data = None
+        if data is None:
+            try:
+                _rev, ir = await _load_current_ir(db, gen)
+                if kind == "dxf":
+                    from app.ai.cad_ir.dxf_render import render_ir_to_dxf
+
+                    data = render_ir_to_dxf(ir)
+                else:
+                    from PIL import Image as _PILImage
+
+                    from app.ai.cad_ir.png_render import render_ir_to_png
+
+                    png_bytes = render_ir_to_png(
+                        ir, keep_raster=None, thin_px=2, thick_px=4, draw_text=True
+                    )
+                    img = _PILImage.open(io.BytesIO(png_bytes)).convert("RGB")
+                    pdf_buf = io.BytesIO()
+                    img.save(pdf_buf, format="PDF", resolution=150.0)
+                    data = pdf_buf.getvalue()
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(404, f"Рабочий файл {kind.upper()} ещё не сформирован") from exc
+        return Response(
+            content=data,
+            media_type=_ARTIFACT_MEDIA_TYPES.get(kind, "application/octet-stream"),
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": f'attachment; filename="drawing-{generation_id}.{kind}"',
+                "X-CAD-Artifact-Status": "accepted"
+                if gen.accepted
+                else str(solid.get("build_status") or "working-draft"),
+            },
+        )
+    if not solid.get("built"):
         raise HTTPException(409, "Проверочный 3D-черновик для этой генерации отсутствует.")
-    path = (solid.get("paths") or {}).get(kind)
+    path = (solid.get("paths") or {}).get(kind) or params.get(f"{kind}_path")
     if not path:
         raise HTTPException(404, "Файл проверочного 3D-черновика не найден")
     try:
         data = download_file(path)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(404, "Файл проверочного 3D-черновика недоступен") from exc
+    headers = {
+        "Cache-Control": "no-store",
+        "X-CAD-Artifact-Status": "accepted"
+        if gen.accepted
+        else str(solid.get("build_status") or "built-unverified"),
+    }
+    if kind in ("step", "iges", "stl"):
+        headers["Content-Disposition"] = f'attachment; filename="model-{generation_id}.{kind}"'
     return Response(
         content=data,
         media_type=_ARTIFACT_MEDIA_TYPES[kind],
-        headers={
-            "Cache-Control": "no-store",
-            "X-CAD-Artifact-Status": str(solid.get("build_status") or "built-unverified"),
-        },
+        headers=headers,
     )
 
 
@@ -2505,7 +2555,31 @@ async def rebuild_solid_input(
     db: AsyncSession = Depends(get_db),
     user: UserInfo = Depends(get_current_user),
 ) -> dict:
-    """Recompile the stored/corrected reading without another VLM call."""
+    """Recompile from the active EMG graph (preserving ``:design`` edits and
+    ``views``-native operations) or from the stored/corrected spec.
+    """
+    gen = await db.get(ImageGeneration, generation_id)
+    if not _owns(gen, user):
+        raise HTTPException(404, "Не найдено")
+    params = dict(gen.params or {})
+    emg_ref = (
+        params.get("engineering_model_graph")
+        if isinstance(params.get("engineering_model_graph"), dict)
+        else {}
+    )
+    graph_id = str(emg_ref.get("graph_id") or "")
+    if (
+        graph_id.endswith(":design")
+        or params.get("spec_source") == "views"
+        or (emg_ref and not (params.get("spec_corrected") or params.get("spec")))
+    ):
+        from app.tasks.cad_trace import rebuild_from_graph
+
+        task = rebuild_from_graph.apply_async(args=[str(generation_id), user.sub], queue="celery")
+        return {
+            "generation_id": str(generation_id),
+            "rebuild_task_id": task.id,
+        }
     return await correct_vectorize_spec(
         generation_id,
         SpecCorrectionRequest(rebuild=True),
@@ -2938,29 +3012,92 @@ async def run_full_check(
 
 
 class AddedFeatureRequest(BaseModel):
-    kind: Literal["boss", "pocket", "fillet", "chamfer", "shell", "thread"]
-    profile: Literal["circle", "rectangle", "sketch"] | None = None
+    kind: Literal[
+        "boss",
+        "pocket",
+        "hole",
+        "rib",
+        "fillet",
+        "chamfer",
+        "shell",
+        "thread",
+        "groove",
+        "keyway",
+        "extrude",
+        "revolve",
+        "boolean",
+    ]
+    body_index: int | None = Field(default=None, ge=0, le=63)
+    profile: Literal["circle", "rectangle", "sketch", "slot"] | None = None
     center_x_mm: float | None = Field(default=None, ge=-100_000, le=100_000)
     center_y_mm: float | None = Field(default=None, ge=-100_000, le=100_000)
     depth_mm: float | None = Field(default=None, gt=0, le=100_000)
     diameter_mm: float | None = Field(default=None, gt=0, le=100_000)
     width_mm: float | None = Field(default=None, gt=0, le=100_000)
     height_mm: float | None = Field(default=None, gt=0, le=100_000)
-    # Ф4: a solved sketch's own closed-loop wire (cad_ir.sketch_export's
-    # output) — same format the kernel's _sketch_wire already consumes for
-    # boss/pocket (Ф2.3). Detailed segment-level validity (closure, degenerate
-    # arcs, etc.) is the kernel's own job, same as it already is for
-    # circle/rectangle; this schema only checks presence/shape.
+    length_mm: float | None = Field(default=None, gt=0, le=100_000)
     sketch_profile: list[dict[str, Any]] | None = Field(default=None, min_length=1, max_length=200)
     edge_key: str | None = Field(default=None, min_length=16, max_length=128)
     size_mm: float | None = Field(default=None, gt=0, le=100_000)
-    # D3: shell wall thickness; cosmetic-thread designation per ГОСТ 2.311
     thickness_mm: float | None = Field(default=None, gt=0, le=10_000)
     spec: str | None = Field(default=None, min_length=2, max_length=40)
     pitch_mm: float | None = Field(default=None, gt=0, le=100)
+    on_plane: str | None = None
+    placement: dict[str, Any] | None = None
+    through: bool | None = None
+    axis: Literal["z", "radial", "inclined"] | None = None
+    from_face: Literal["zmin", "zmax"] | None = None
+    axial_position_mm: float | None = Field(default=None, ge=-100_000, le=100_000)
+    axial_start_mm: float | None = Field(default=None, ge=-100_000, le=100_000)
+    angle_deg: float | None = Field(default=None, ge=-360, le=360)
+    root_diameter_mm: float | None = Field(default=None, gt=0, le=100_000)
+    internal: bool | None = None
+    end_type: Literal["closed", "open", "open_left", "open_right"] | None = None
+    profile_points: list[dict[str, float]] | None = Field(
+        default=None, min_length=2, max_length=200
+    )
+    bore_points: list[dict[str, float]] | None = Field(default=None, min_length=2, max_length=200)
+    operation: Literal["fuse", "cut", "common"] | None = None
+    target_body_index: int | None = Field(default=None, ge=0, le=63)
+    tool_body_index: int | None = Field(default=None, ge=0, le=63)
 
     @model_validator(mode="after")
     def validate_profile_dimensions(self) -> AddedFeatureRequest:
+        if self.kind == "boolean":
+            if self.operation is None or self.tool_body_index is None:
+                raise ValueError("boolean требует operation (fuse/cut/common) и tool_body_index")
+            return self
+        if self.kind == "extrude":
+            if self.depth_mm is None:
+                raise ValueError("extrude требует depth_mm")
+            if self.sketch_profile is None and (self.width_mm is None or self.height_mm is None):
+                raise ValueError("extrude требует sketch_profile или width_mm + height_mm")
+            return self
+        if self.kind == "revolve":
+            if not self.profile_points:
+                raise ValueError("revolve требует profile_points")
+            return self
+        if self.kind == "hole":
+            if self.diameter_mm is None:
+                raise ValueError("hole требует diameter_mm")
+            if self.through is False and self.depth_mm is None:
+                raise ValueError("глухое отверстие требует depth_mm")
+            return self
+        if self.kind == "groove":
+            if self.axial_position_mm is None or self.width_mm is None:
+                raise ValueError("groove требует axial_position_mm и width_mm")
+            if self.depth_mm is None and self.root_diameter_mm is None:
+                raise ValueError("groove требует depth_mm или root_diameter_mm")
+            return self
+        if self.kind == "keyway":
+            if (
+                self.axial_start_mm is None
+                or self.length_mm is None
+                or self.width_mm is None
+                or self.depth_mm is None
+            ):
+                raise ValueError("keyway требует axial_start_mm, length_mm, width_mm и depth_mm")
+            return self
         if self.kind == "shell":
             if self.thickness_mm is None:
                 raise ValueError("shell требует thickness_mm")
@@ -2989,6 +3126,10 @@ class AddedFeatureRequest(BaseModel):
             ):
                 raise ValueError("Операция ребра не принимает параметры профиля")
             return self
+        if self.placement is not None:
+            if self.profile is None or self.depth_mm is None:
+                raise ValueError("Операция с 3D-размещением требует profile и depth_mm")
+            return self
         if (
             self.profile is None
             or self.center_x_mm is None
@@ -3008,7 +3149,7 @@ class AddedFeatureRequest(BaseModel):
                 raise ValueError("Прямоугольный профиль требует width_mm и height_mm")
             if self.sketch_profile is not None:
                 raise ValueError("Прямоугольный профиль не принимает sketch_profile")
-        else:  # sketch
+        elif self.profile == "sketch":
             if self.sketch_profile is None:
                 raise ValueError("Эскизный профиль требует sketch_profile")
             if (
@@ -3021,16 +3162,49 @@ class AddedFeatureRequest(BaseModel):
 
 
 class AddNativeFeatureRequest(BaseModel):
-    """Ф2-Ф3 нового CAD-редактора (/root/.claude/plans/starry-mapping-hippo.md):
-    add one human-authored feature on top of the CURRENT EMG graph. The old
-    2D-IR-candidate add-feature endpoint (Cad3dPanel.tsx's
-    POST .../ir/feature-tree-candidates/{index}/step) has been removed
-    (Фаза 3) — this is now the only add-feature path, reusing
-    AddedFeatureRequest's own profile/edge validation unchanged."""
-
     feature: AddedFeatureRequest
-    note: str = Field(min_length=1, max_length=1000)
+    note: str = Field(default="Добавлено в 3D-редакторе", max_length=1000)
     idempotency_key: str = Field(min_length=8, max_length=200)
+
+
+class UpdateNativeFeatureRequest(BaseModel):
+    params: dict[str, Any] = Field(min_length=1)
+    note: str = Field(default="Изменено в 3D-редакторе", max_length=1000)
+    idempotency_key: str = Field(min_length=8, max_length=200)
+
+
+@router.patch("/{generation_id}/model-graph/features/{operation_id}")
+async def update_generation_model_graph_feature(
+    generation_id: uuid.UUID,
+    operation_id: str,
+    body: UpdateNativeFeatureRequest,
+    db: AsyncSession = Depends(get_db),
+    user: UserInfo = Depends(get_current_user),
+) -> dict:
+    """Update parameters of any BuildOperation directly in the active EMG."""
+    gen, row, graph = await _owned_generation_graph(generation_id, db, user)
+    if not any(item.type == "BuildOperation" for item in graph.nodes):
+        raise HTTPException(422, "В графе ещё нет ни одной операции построения")
+
+    from app.tasks.cad_trace import update_operation_in_graph
+
+    task = update_operation_in_graph.apply_async(
+        args=[
+            str(generation_id),
+            operation_id,
+            body.params,
+            body.note.strip() or "Изменено в 3D-редакторе",
+            body.idempotency_key,
+            user.sub,
+            row.revision,
+            row.canonical_sha256,
+        ],
+        queue="celery",
+    )
+    return {
+        "generation_id": str(generation_id),
+        "rebuild_task_id": task.id,
+    }
 
 
 @router.post("/{generation_id}/model-graph/features")
@@ -3076,11 +3250,9 @@ async def add_generation_model_graph_feature(
 
 
 class RemoveNativeFeatureRequest(BaseModel):
-    """Фаза 6 нового CAD-редактора (/root/.claude/plans/starry-mapping-hippo.md):
-    remove one BuildOperation from the current EMG graph by its operation
-    id (the exact id FeatureTreePanel already renders per row)."""
+    """Remove one BuildOperation from the current EMG graph by its operation id."""
 
-    note: str = Field(min_length=1, max_length=1000)
+    note: str = Field(default="Удалено в 3D-редакторе", max_length=1000)
     idempotency_key: str = Field(min_length=8, max_length=200)
 
 
@@ -3153,7 +3325,7 @@ class PatternFeatureRequest(BaseModel):
     only N ordinary boss/pocket/hole features."""
 
     pattern: PatternSpec
-    note: str = Field(min_length=1, max_length=1000)
+    note: str = Field(default="Массив в 3D-редакторе", max_length=1000)
     idempotency_key: str = Field(min_length=8, max_length=200)
 
 
@@ -3195,7 +3367,7 @@ async def pattern_generation_model_graph_feature(
 
 class RestoreDesignRevisionRequest(BaseModel):
     target_revision: int = Field(ge=0)
-    note: str = Field(min_length=1, max_length=1000)
+    note: str = Field(default="Откат/возврат ревизии в 3D-редакторе", max_length=1000)
     idempotency_key: str = Field(min_length=8, max_length=200)
 
 

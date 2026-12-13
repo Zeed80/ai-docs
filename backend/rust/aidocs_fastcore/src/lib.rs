@@ -1,5 +1,6 @@
 //! PyO3 native extension module `aidocs_fastcore` for AI Docs.
 
+pub mod cad_kernel_fast;
 pub mod normalize;
 pub mod pii_vault;
 pub mod tabular;
@@ -212,6 +213,68 @@ fn execute_wasm_plugin(
     .map_err(PyRuntimeError::new_err)
 }
 
+// ── Package R5-CAD: Geometry, Nominal Snapping & 2D Constraint Solver ───────
+
+#[pyfunction]
+#[pyo3(signature = (values, labels, tolerance, overall = None, chain = false))]
+fn cad_snap_nominal_axis(
+    py: Python<'_>,
+    values: Vec<f64>,
+    labels: Vec<f64>,
+    tolerance: f64,
+    overall: Option<f64>,
+    chain: bool,
+) -> Vec<(f64, f64)> {
+    py.allow_threads(move || {
+        cad_kernel_fast::snap_nominal_axis(&values, &labels, tolerance, overall, chain)
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (value, diameters, share = 0.03))]
+fn cad_snap_nominal_diameter(value: f64, diameters: Vec<f64>, share: f64) -> f64 {
+    cad_kernel_fast::snap_nominal_diameter(value, &diameters, share)
+}
+
+#[pyfunction]
+fn cad_sketch_contour_metrics(py: Python<'_>, sketch_json: &str) -> PyResult<(f64, f64, f64, bool)> {
+    let owned = sketch_json.to_string();
+    py.allow_threads(move || cad_kernel_fast::sketch_contour_metrics(&owned))
+        .map_err(PyValueError::new_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (entities_json, constraints_json, parameters_json, max_nfev = 200))]
+fn cad_solve_sketch_constraints(
+    py: Python<'_>,
+    entities_json: &str,
+    constraints_json: &str,
+    parameters_json: &str,
+    max_nfev: usize,
+) -> PyResult<String> {
+    let e = entities_json.to_string();
+    let c = constraints_json.to_string();
+    let p = parameters_json.to_string();
+    py.allow_threads(move || {
+        cad_kernel_fast::solve_sketch_constraints_json(&e, &c, &p, max_nfev)
+    })
+    .map_err(PyValueError::new_err)
+}
+
+#[pyfunction]
+fn cad_analyze_sketch_constraints(
+    py: Python<'_>,
+    entities_json: &str,
+    constraints_json: &str,
+    parameters_json: &str,
+) -> PyResult<String> {
+    let e = entities_json.to_string();
+    let c = constraints_json.to_string();
+    let p = parameters_json.to_string();
+    py.allow_threads(move || cad_kernel_fast::analyze_sketch_constraints_json(&e, &c, &p))
+        .map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn aidocs_fastcore(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(company_core_name, m)?)?;
@@ -227,6 +290,11 @@ fn aidocs_fastcore(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(is_valid_russian_inn, m)?)?;
     m.add_function(wrap_pyfunction!(compile_wat_to_wasm, m)?)?;
     m.add_function(wrap_pyfunction!(execute_wasm_plugin, m)?)?;
+    m.add_function(wrap_pyfunction!(cad_snap_nominal_axis, m)?)?;
+    m.add_function(wrap_pyfunction!(cad_snap_nominal_diameter, m)?)?;
+    m.add_function(wrap_pyfunction!(cad_sketch_contour_metrics, m)?)?;
+    m.add_function(wrap_pyfunction!(cad_solve_sketch_constraints, m)?)?;
+    m.add_function(wrap_pyfunction!(cad_analyze_sketch_constraints, m)?)?;
     m.add_class::<PiiTurnVault>()?;
     m.add_class::<PiiStreamDetokenizer>()?;
     Ok(())

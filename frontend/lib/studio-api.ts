@@ -788,9 +788,17 @@ export function diagnosticsPackageUrl(id: string): string {
 /** Incomplete, non-releasable solid produced only for visual review. */
 export function solidPreviewUrl(
   id: string,
-  kind: "stl" | "step" | "iges" | "topology" | "overlay" = "stl",
+  kind: "stl" | "step" | "iges" | "topology" | "overlay" | "dxf" | "pdf" = "stl",
 ): string {
   return `${BASE}/${id}/solid-preview?kind=${encodeURIComponent(kind)}`;
+}
+
+export function workingExportUrl(
+  id: string,
+  kind: "stl" | "step" | "iges" | "dxf" | "pdf",
+  accepted: boolean,
+): string {
+  return accepted ? artifactUrl(id, kind) : solidPreviewUrl(id, kind);
 }
 
 export async function resolveDisputedLabel(
@@ -822,21 +830,36 @@ export async function resolveDisputedLabel(
 // _topology_mesh for the exact shape.
 export interface CadTopologyFace {
   key: string;
+  body_index?: number;
   vertices: [number, number, number][];
   triangles: [number, number, number][];
 }
 
-// Ф7: per-edge polyline (same content-stable _edge_key fillet/chamfer's
-// edge_key param already accepts) — schema "1.1", additive over "1.0".
 export interface CadTopologyEdge {
   key: string;
+  body_index?: number;
   polyline: [number, number, number][];
+}
+
+export interface CadTopologyBody {
+  body_index: number;
+  centroid: [number, number, number];
+  volume_mm3: number;
+  bounds_mm?: {
+    x_min: number;
+    x_max: number;
+    y_min: number;
+    y_max: number;
+    z_min: number;
+    z_max: number;
+  } | null;
 }
 
 export interface CadTopologyMesh {
   schema: string;
   faces: CadTopologyFace[];
   edges?: CadTopologyEdge[];
+  bodies?: CadTopologyBody[];
 }
 
 /** Compact measured topology descriptors shipped in kernel_report. Unlike
@@ -846,6 +869,9 @@ export interface KernelEdgeDescriptor {
   index: number;
   curve: string;
   length_mm: number;
+  body_index?: number;
+  diameter_mm?: number;
+  center_mm?: { x: number; y: number; z: number };
   vertices: Array<{ x: number; y: number; z: number }>;
 }
 
@@ -854,7 +880,13 @@ export interface KernelFaceDescriptor {
   index: number;
   surface: string;
   area_mm2: number;
+  body_index?: number;
   center_of_mass_mm: { x: number; y: number; z: number };
+  normal?: { x: number; y: number; z: number };
+  u_axis?: { x: number; y: number; z: number };
+  cylinder_diameter_mm?: number;
+  cylinder_axis?: [number, number, number];
+  cylinder_center_mm?: { x: number; y: number; z: number };
 }
 
 // ── CAD IR (vectorize / manual drafting) ─────────────────────────────────────
@@ -1239,6 +1271,7 @@ export interface Solid3dSummary {
     feature_operations?: Record<string, unknown>[];
     feature_results?: Record<string, unknown>[];
     warnings?: string[];
+    bodies?: CadTopologyBody[];
     edges?: KernelEdgeDescriptor[];
     faces?: KernelFaceDescriptor[];
     incremental_build?: {

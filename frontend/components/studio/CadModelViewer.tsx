@@ -5,68 +5,82 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 
-import type { CadTopologyMesh } from "@/lib/studio-api";
+import type { CadTopologyBody, CadTopologyMesh } from "@/lib/studio-api";
 import type { OperationBounds } from "@/lib/emg-tree";
+
+export type CadDisplayStyle = "shaded_edges" | "shaded" | "wireframe" | "xray";
+export type CadProjectionMode = "orthographic" | "perspective";
+
+export interface CadSectionPlane {
+  enabled: boolean;
+  axis: "x" | "y" | "z";
+  /** 0..1 position across model bounding box along axis. */
+  ratio: number;
+  inverted?: boolean;
+}
+
+export interface CadViewCommand {
+  type:
+    | "fit_model"
+    | "fit_selection"
+    | "zoom_in"
+    | "zoom_out"
+    | "view_front"
+    | "view_back"
+    | "view_top"
+    | "view_bottom"
+    | "view_left"
+    | "view_right"
+    | "view_iso";
+  nonce: number;
+}
 
 interface Props {
   url: string;
   loadingLabel: string;
   errorLabel: string;
-  // Ф3.2: per-face tessellation (content-stable face keys, see
-  // _topology_mesh in infra/cad-kernel/server.py). When given and it loads,
-  // the model renders as one mesh PER FACE instead of one merged STL mesh —
-  // same geometry, same look, but now individually raycastable/highlightable.
-  // Absent or failing to load falls back to the plain STL mesh, unchanged.
   topologyUrl?: string;
-  // Controlled selection — a parent panel (a feature-tree row, say) can
-  // drive the highlight without owning the raycasting itself.
   selectedFaceKey?: string | null;
   onFaceSelect?: (faceKey: string | null) => void;
-  // Ф7: same controlled-selection pattern, for edges (fillet/chamfer's
-  // edge_key) — independent of face selection, both can be wired at once
-  // without conflict (see onClick's own two separate raycasts below).
   selectedEdgeKey?: string | null;
   onEdgeSelect?: (edgeKey: string | null) => void;
-  // Ф3.1/B3: kernel-measured per-operation B-Rep delta bounds (mm, model's
-  // own frame — see lib/emg-tree.ts's operationBoundsFromFeatureResults),
-  // keyed by operation id. Purely additive: undefined/empty draws nothing
-  // and changes no existing behaviour.
+  secondaryFaceKey?: string | null;
+  secondaryEdgeKey?: string | null;
   operationBounds?: Map<string, OperationBounds>;
-  // Operation ids to always outline (e.g. "needs review" from
-  // solid_3d.assumptions) — drawn amber, dimmer than the selection.
   flaggedOperationIds?: Set<string>;
-  // The tree's current selection — drawn brighter, on top of a flagged
-  // outline if both apply.
   selectedOperationId?: string | null;
-  // B2: fires when a click's ray hits the model AND the hit point falls
-  // inside exactly one (or, on overlap, the smallest) operation bounding
-  // box — null when the click missed the model or matched no box. Never a
-  // guess: plain axis-aligned containment against measured bounds.
   onOperationClick?: (operationId: string | null) => void;
-  // The host div's own height class — defaults to a fixed preview size
-  // (CadWorkspace.tsx's read-only review embed relies on this; nothing in
-  // its own ancestor chain defines a height for a plain "h-full" to fill).
-  // The ribbon editor's Viewport.tsx passes "h-full" instead: its own
-  // flex-1 ancestor DOES already give this component a real, fillable
-  // height — the fixed size there wasted roughly half the viewport as an
-  // indistinguishable dark gap below a small model (live user report:
-  // "занято пол экрана... непонятный интерфейс").
   heightClassName?: string;
-  // Imperative camera actions are represented as immutable commands so the
-  // surrounding editor can provide ordinary accessible buttons without
-  // reaching into Three.js objects. `nonce` makes repeated equal actions
-  // observable (two consecutive zoom-ins, for example).
   viewCommand?: CadViewCommand;
+  displayStyle?: CadDisplayStyle;
+  projectionMode?: CadProjectionMode;
+  sectionPlane?: CadSectionPlane;
+  hiddenBodyIndices?: Set<number>;
+  explodeFactor?: number;
+  showDatumPlanes?: boolean;
+  onBodiesLoaded?: (bodies: CadTopologyBody[]) => void;
+  onTopologyLoaded?: (mesh: CadTopologyMesh) => void;
 }
 
-export interface CadViewCommand {
-  type: "fit_model" | "fit_selection" | "zoom_in" | "zoom_out";
-  nonce: number;
-}
-
-const BASE_COLOR = 0xd4d4d8;
+const BODY_PALETTE = [
+  0xd4d4d8,
+  0x93c5fd,
+  0x86efac,
+  0xfcd34d,
+  0xf9a8d4,
+  0xc4b5fd,
+  0xfdba74,
+  0x67e8f9,
+];
 const SELECTED_COLOR = 0x38bdf8;
+const SECONDARY_COLOR = 0x34d399;
 const FLAGGED_COLOR = 0xf59e0b;
+const EDGE_BASE_COLOR = 0x27272a;
+const EDGE_XRAY_COLOR = 0x94a3b8;
+
+function bodyBaseColor(bodyIndex: number): number {
+  return BODY_PALETTE[Math.abs(bodyIndex) % BODY_PALETTE.length];
+}
 
 export default function CadModelViewer({
   url,
@@ -77,41 +91,60 @@ export default function CadModelViewer({
   onFaceSelect,
   selectedEdgeKey,
   onEdgeSelect,
+  secondaryFaceKey,
+  secondaryEdgeKey,
   operationBounds,
   flaggedOperationIds,
   selectedOperationId,
   onOperationClick,
   heightClassName = "h-[360px] sm:h-[440px]",
   viewCommand,
+  displayStyle = "shaded_edges",
+  projectionMode = "perspective",
+  sectionPlane,
+  hiddenBodyIndices,
+  explodeFactor = 0,
+  showDatumPlanes = false,
+  onBodiesLoaded,
+  onTopologyLoaded,
 }: Props) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
-  // Exposed so the selectedFaceKey effect (a separate hook, driven by a
-  // prop that can change without re-loading the model) can reach the live
-  // per-face meshes without re-running the whole scene-setup effect.
   const facesRef = useRef<Map<string, THREE.Mesh> | null>(null);
-  // Ф7: same reason, for per-edge lines (fillet/chamfer edge_key).
   const edgesRef = useRef<Map<string, THREE.Line> | null>(null);
-  // Same reason, for the merged-mesh fallback: click hit-testing needs a
-  // raycast target even when no topology loaded (operation bounds don't
-  // need per-face granularity).
+  const cosmeticEdgesRef = useRef<THREE.LineSegments | null>(null);
   const mergedMeshRef = useRef<THREE.Mesh | null>(null);
-  // The centering translation the load effect applies to everything in the
-  // scene — operation bounds arrive in the model's ORIGINAL (uncentered) mm
-  // frame and must be shifted the same way to land on the visible geometry.
+  const datumGroupRef = useRef<THREE.Group | null>(null);
+  const bodiesMetaRef = useRef<CadTopologyBody[]>([]);
   const centerRef = useRef(new THREE.Vector3());
   const boundsGroupRef = useRef<THREE.Group | null>(null);
-  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const perspCameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const orthoCameraRef = useRef<THREE.OrthographicCamera | null>(null);
+  const activeCameraRef = useRef<THREE.Camera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const modelBoxRef = useRef<THREE.Box3 | null>(null);
+  const modelRadiusRef = useRef<number>(1);
+  const clipPlaneRef = useRef<THREE.Plane>(new THREE.Plane(new THREE.Vector3(0, 0, -1), 0));
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+
   const viewCommandRef = useRef(viewCommand);
   viewCommandRef.current = viewCommand;
-  // Every operation's box in SCENE (centered) coordinates, rebuilt whenever
-  // the overlay redraws — click hit-testing reuses these, not just the ones
-  // actually drawn as amber/selected outlines.
+  const projectionModeRef = useRef(projectionMode);
+  projectionModeRef.current = projectionMode;
+  const displayStyleRef = useRef(displayStyle);
+  displayStyleRef.current = displayStyle;
+  const sectionPlaneRef = useRef(sectionPlane);
+  sectionPlaneRef.current = sectionPlane;
+  const hiddenBodiesRef = useRef(hiddenBodyIndices);
+  hiddenBodiesRef.current = hiddenBodyIndices;
+  const explodeFactorRef = useRef(explodeFactor);
+  explodeFactorRef.current = explodeFactor;
+  const onBodiesLoadedRef = useRef(onBodiesLoaded);
+  onBodiesLoadedRef.current = onBodiesLoaded;
+  const onTopologyLoadedRef = useRef(onTopologyLoaded);
+  onTopologyLoadedRef.current = onTopologyLoaded;
+
   const hitBoxesRef = useRef<Map<string, THREE.Box3>>(new Map());
-  // Latest-value ref for props the click handler and the imperative overlay
-  // redraw need without re-running (and re-fetching) the whole load effect.
   const overlayRef = useRef({
     operationBounds,
     flaggedOperationIds,
@@ -125,42 +158,208 @@ export default function CadModelViewer({
     onOperationClick,
   };
 
+  const getActiveCamera = (): THREE.PerspectiveCamera | THREE.OrthographicCamera | null => {
+    if (projectionModeRef.current === "orthographic" && orthoCameraRef.current) {
+      return orthoCameraRef.current;
+    }
+    return perspCameraRef.current;
+  };
+
+  const syncOrthoFrustum = (width: number, height: number, distance: number) => {
+    const ortho = orthoCameraRef.current;
+    const persp = perspCameraRef.current;
+    if (!ortho || !persp) return;
+    const aspect = Math.max(0.01, width / Math.max(1, height));
+    const halfH = Math.max(
+      0.5,
+      distance * Math.tan(THREE.MathUtils.degToRad(persp.fov / 2)),
+    );
+    ortho.left = -halfH * aspect;
+    ortho.right = halfH * aspect;
+    ortho.top = halfH;
+    ortho.bottom = -halfH;
+    ortho.updateProjectionMatrix();
+  };
+
   const applyViewCommand = (command: CadViewCommand | undefined) => {
     if (!command) return;
-    const camera = cameraRef.current;
+    const persp = perspCameraRef.current;
+    const ortho = orthoCameraRef.current;
     const controls = controlsRef.current;
-    if (!camera || !controls) return;
+    const host = hostRef.current;
+    if (!persp || !ortho || !controls || !host) return;
+    const active = getActiveCamera();
+    if (!active) return;
+
     if (command.type === "zoom_in" || command.type === "zoom_out") {
       const factor = command.type === "zoom_in" ? 0.75 : 4 / 3;
-      const offset = camera.position.clone().sub(controls.target);
-      camera.position.copy(controls.target).addScaledVector(offset, factor);
+      if (active instanceof THREE.OrthographicCamera) {
+        active.zoom = Math.max(0.05, Math.min(200, active.zoom / factor));
+        active.updateProjectionMatrix();
+      } else {
+        const offset = active.position.clone().sub(controls.target);
+        active.position.copy(controls.target).addScaledVector(offset, factor);
+      }
       controls.update();
       return;
     }
+
     const selectedId = overlayRef.current.selectedOperationId;
     const targetBox =
       command.type === "fit_selection" && selectedId
         ? hitBoxesRef.current.get(selectedId)
         : modelBoxRef.current;
     if (!targetBox || targetBox.isEmpty()) return;
+
     const center = targetBox.getCenter(new THREE.Vector3());
     const size = targetBox.getSize(new THREE.Vector3());
     const radius = Math.max(size.length() / 2, 0.001);
-    const direction = camera.position.clone().sub(controls.target).normalize();
-    if (direction.lengthSq() === 0) direction.set(1, -1, 0.75).normalize();
-    const verticalFov = THREE.MathUtils.degToRad(camera.fov);
-    const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * camera.aspect);
+
+    const viewDirMap: Record<string, [number, number, number]> = {
+      view_front: [0, -1, 0],
+      view_back: [0, 1, 0],
+      view_right: [1, 0, 0],
+      view_left: [-1, 0, 0],
+      view_top: [0, -0.001, 1],
+      view_bottom: [0, -0.001, -1],
+      view_iso: [1.2, -1.4, 1.05],
+    };
+
+    let direction: THREE.Vector3;
+    const preset = viewDirMap[command.type];
+    if (preset) {
+      direction = new THREE.Vector3(...preset).normalize();
+    } else {
+      direction = active.position.clone().sub(controls.target).normalize();
+      if (direction.lengthSq() === 0) direction.set(1, -1, 0.75).normalize();
+    }
+
+    const verticalFov = THREE.MathUtils.degToRad(persp.fov);
+    const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * persp.aspect);
     const limitingFov = Math.max(0.01, Math.min(verticalFov, horizontalFov));
-    const distance = (radius / Math.sin(limitingFov / 2)) * 1.15;
+    const distance = (radius / Math.sin(limitingFov / 2)) * 1.18;
+
     controls.target.copy(center);
-    camera.position.copy(center).addScaledVector(direction, distance);
+    persp.position.copy(center).addScaledVector(direction, distance);
+    ortho.position.copy(center).addScaledVector(direction, distance);
+    ortho.zoom = 1;
+    syncOrthoFrustum(host.clientWidth, host.clientHeight, distance);
+    persp.updateProjectionMatrix();
     controls.update();
   };
 
-  // Clears and repopulates the outline overlay from overlayRef's current
-  // values — called once the model's center is known (on load) and again
-  // whenever the overlay-relevant props change (the effect below), never
-  // reloading the model itself.
+  const syncMaterialStyles = () => {
+    const style = displayStyleRef.current;
+    const sec = sectionPlaneRef.current;
+    const hidden = hiddenBodiesRef.current;
+    const explode = explodeFactorRef.current;
+    const renderer = rendererRef.current;
+
+    const clipPlanes: THREE.Plane[] = [];
+    if (sec?.enabled && modelBoxRef.current) {
+      const box = modelBoxRef.current;
+      const axis = sec.axis;
+      const minVal = box.min[axis];
+      const maxVal = box.max[axis];
+      const pos = minVal + (maxVal - minVal) * Math.max(0, Math.min(1, sec.ratio));
+      const sign = sec.inverted ? 1 : -1;
+      const normal = new THREE.Vector3(
+        axis === "x" ? sign : 0,
+        axis === "y" ? sign : 0,
+        axis === "z" ? sign : 0,
+      );
+      clipPlaneRef.current.setFromNormalAndCoplanarPoint(
+        normal,
+        new THREE.Vector3(
+          axis === "x" ? pos : 0,
+          axis === "y" ? pos : 0,
+          axis === "z" ? pos : 0,
+        ),
+      );
+      clipPlanes.push(clipPlaneRef.current);
+    }
+    if (renderer) {
+      renderer.localClippingEnabled = clipPlanes.length > 0;
+    }
+
+    // Compute per-body explode translation vector (from assembly centroid to body centroid).
+    const bodies = bodiesMetaRef.current;
+    const bodyOffsets = new Map<number, THREE.Vector3>();
+    if (bodies.length > 1 && explode > 0) {
+      const assemblyCenter = new THREE.Vector3();
+      bodies.forEach((b) => {
+        assemblyCenter.x += b.centroid[0];
+        assemblyCenter.y += b.centroid[1];
+        assemblyCenter.z += b.centroid[2];
+      });
+      assemblyCenter.divideScalar(bodies.length);
+      const spread = modelRadiusRef.current * 0.9 * explode;
+      bodies.forEach((b, idx) => {
+        const dir = new THREE.Vector3(
+          b.centroid[0] - assemblyCenter.x,
+          b.centroid[1] - assemblyCenter.y,
+          b.centroid[2] - assemblyCenter.z,
+        );
+        if (dir.lengthSq() < 1e-4) {
+          dir.set(0, idx % 2 === 0 ? 1 : -1, idx * 0.4);
+        }
+        dir.normalize().multiplyScalar(spread);
+        bodyOffsets.set(b.body_index, dir);
+      });
+    }
+
+    const applySurfaceStyle = (mesh: THREE.Mesh, bodyIndex: number) => {
+      const mat = mesh.material as THREE.MeshStandardMaterial;
+      mat.wireframe = style === "wireframe";
+      mat.transparent = style === "xray";
+      mat.opacity = style === "xray" ? 0.34 : 1.0;
+      mat.depthWrite = style !== "xray";
+      mat.clippingPlanes = clipPlanes;
+      mat.needsUpdate = true;
+      const isHidden = hidden?.has(bodyIndex) ?? false;
+      mesh.visible = !isHidden;
+      const offset = bodyOffsets.get(bodyIndex);
+      if (offset) {
+        mesh.position.copy(offset);
+      } else {
+        mesh.position.set(0, 0, 0);
+      }
+    };
+
+    if (facesRef.current && facesRef.current.size > 0) {
+      facesRef.current.forEach((mesh) => {
+        const bIdx = Number(mesh.userData.bodyIndex ?? 0);
+        applySurfaceStyle(mesh, bIdx);
+      });
+      if (mergedMeshRef.current) mergedMeshRef.current.visible = false;
+    } else if (mergedMeshRef.current) {
+      applySurfaceStyle(mergedMeshRef.current, 0);
+    }
+
+    const showEdges = style === "shaded_edges" || style === "xray" || style === "wireframe";
+    if (edgesRef.current && edgesRef.current.size > 0) {
+      edgesRef.current.forEach((line, key) => {
+        const bIdx = Number(line.userData.bodyIndex ?? 0);
+        const isHidden = hidden?.has(bIdx) ?? false;
+        line.visible = !isHidden && showEdges;
+        const mat = line.material as THREE.LineBasicMaterial;
+        mat.clippingPlanes = clipPlanes;
+        if (key !== selectedEdgeKey && key !== secondaryEdgeKey) {
+          mat.color.set(style === "xray" ? EDGE_XRAY_COLOR : EDGE_BASE_COLOR);
+          mat.opacity = style === "xray" ? 0.85 : 0.72;
+        }
+        const offset = bodyOffsets.get(bIdx);
+        if (offset) line.position.copy(offset);
+        else line.position.set(0, 0, 0);
+      });
+      if (cosmeticEdgesRef.current) cosmeticEdgesRef.current.visible = false;
+    } else if (cosmeticEdgesRef.current) {
+      cosmeticEdgesRef.current.visible = showEdges;
+      const mat = cosmeticEdgesRef.current.material as THREE.LineBasicMaterial;
+      mat.clippingPlanes = clipPlanes;
+    }
+  };
+
   const syncBoundsOverlay = () => {
     const group = boundsGroupRef.current;
     if (!group) return;
@@ -169,8 +368,7 @@ export default function CadModelViewer({
       group.remove(child);
       if (child instanceof THREE.LineSegments) {
         child.geometry.dispose();
-        const material = child.material as THREE.Material;
-        material.dispose();
+        (child.material as THREE.Material).dispose();
       }
     }
     const {
@@ -182,16 +380,8 @@ export default function CadModelViewer({
     const center = centerRef.current;
     bounds?.forEach((box, id) => {
       const box3 = new THREE.Box3(
-        new THREE.Vector3(
-          box.x_min - center.x,
-          box.y_min - center.y,
-          box.z_min - center.z,
-        ),
-        new THREE.Vector3(
-          box.x_max - center.x,
-          box.y_max - center.y,
-          box.z_max - center.z,
-        ),
+        new THREE.Vector3(box.x_min - center.x, box.y_min - center.y, box.z_min - center.z),
+        new THREE.Vector3(box.x_max - center.x, box.y_max - center.y, box.z_max - center.z),
       );
       boxes.set(id, box3);
       const isSelected = id === selected;
@@ -215,80 +405,98 @@ export default function CadModelViewer({
     setState("loading");
     facesRef.current = null;
     edgesRef.current = null;
+    cosmeticEdgesRef.current = null;
     mergedMeshRef.current = null;
+    bodiesMetaRef.current = [];
     centerRef.current.set(0, 0, 0);
     hitBoxesRef.current = new Map();
 
     let frame = 0;
     let disposed = false;
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x18181b);
-    const camera = new THREE.PerspectiveCamera(38, 1, 0.01, 100000);
-    cameraRef.current = camera;
-    camera.up.set(0, 0, 1);
+    scene.background = new THREE.Color(0x14161a);
+
+    const persp = new THREE.PerspectiveCamera(36, 1, 0.01, 100000);
+    persp.up.set(0, 0, 1);
+    perspCameraRef.current = persp;
+
+    const ortho = new THREE.OrthographicCamera(-50, 50, 50, -50, -100000, 100000);
+    ortho.up.set(0, 0, 1);
+    orthoCameraRef.current = ortho;
+
+    activeCameraRef.current =
+      projectionModeRef.current === "orthographic" ? ortho : persp;
+
     const renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: "high-performance",
       preserveDrawingBuffer: true,
     });
+    rendererRef.current = renderer;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.shadowMap.enabled = true;
     renderer.domElement.dataset.testid = "cad-3d-canvas";
     host.appendChild(renderer.domElement);
 
-    const controls = new OrbitControls(camera, renderer.domElement);
+    const controls = new OrbitControls(activeCameraRef.current, renderer.domElement);
     controlsRef.current = controls;
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
     controls.screenSpacePanning = true;
 
-    scene.add(new THREE.HemisphereLight(0xf4f4f5, 0x27272a, 2.4));
-    const key = new THREE.DirectionalLight(0xffffff, 3.2);
+    scene.add(new THREE.HemisphereLight(0xf8fafc, 0x27272a, 2.3));
+    const key = new THREE.DirectionalLight(0xffffff, 2.8);
     key.position.set(4, -3, 6);
     key.castShadow = true;
     scene.add(key);
-    const fill = new THREE.DirectionalLight(0xffe8c7, 1.2);
-    fill.position.set(-4, 2, 1);
+    const fill = new THREE.DirectionalLight(0xdbeafe, 1.3);
+    fill.position.set(-4, 3, 2);
     scene.add(fill);
+    const rim = new THREE.DirectionalLight(0xfef3c7, 0.8);
+    rim.position.set(0, 5, -4);
+    scene.add(rim);
 
     const resize = () => {
       const width = Math.max(1, host.clientWidth);
       const height = Math.max(1, host.clientHeight);
       renderer.setSize(width, height, false);
-      camera.aspect = width / height;
-      camera.updateProjectionMatrix();
+      persp.aspect = width / height;
+      persp.updateProjectionMatrix();
+      const dist = Math.max(
+        1,
+        persp.position.distanceTo(controls.target) || modelRadiusRef.current * 3,
+      );
+      syncOrthoFrustum(width, height, dist);
     };
     const observer = new ResizeObserver(resize);
     observer.observe(host);
     resize();
 
-    // The outline overlay lives for the whole scene lifetime; syncBoundsOverlay
-    // (re)populates it once the center is known and again on prop changes.
     const boundsGroup = new THREE.Group();
     scene.add(boundsGroup);
     boundsGroupRef.current = boundsGroup;
 
-    // Ф3.2/B2: click → raycast against the per-face meshes (when topology
-    // loaded, else the merged mesh) → resolve a stable face_key AND/OR,
-    // via the SAME hit point, whichever operation's measured bounds box
-    // contains it (smallest volume wins on overlap — never a guess).
+    const datumGroup = new THREE.Group();
+    datumGroup.visible = false;
+    scene.add(datumGroup);
+    datumGroupRef.current = datumGroup;
+
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     const onClick = (event: PointerEvent) => {
-      const { onOperationClick } = overlayRef.current;
-      if (!onFaceSelect && !onOperationClick && !onEdgeSelect) return;
+      const { onOperationClick: opClick } = overlayRef.current;
+      if (!onFaceSelect && !opClick && !onEdgeSelect) return;
+      const cam = activeCameraRef.current;
+      if (!cam) return;
       const rect = renderer.domElement.getBoundingClientRect();
       pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
       pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
-      raycaster.setFromCamera(pointer, camera);
-      // Ф7: a fully independent raycast against edge lines only — never
-      // shares a hit with the face/operation resolution below, so wiring
-      // onEdgeSelect changes nothing about existing face/operation click
-      // behaviour when it isn't passed.
+      raycaster.setFromCamera(pointer, cam);
+
       if (onEdgeSelect) {
         const edgeTargets = edgesRef.current
-          ? Array.from(edgesRef.current.values())
+          ? Array.from(edgesRef.current.values()).filter((l) => l.visible)
           : [];
         const edgeHit = edgeTargets.length
           ? raycaster.intersectObjects(edgeTargets, false)[0]
@@ -300,8 +508,8 @@ export default function CadModelViewer({
         );
       }
       const targets: THREE.Object3D[] = facesRef.current
-        ? Array.from(facesRef.current.values())
-        : mergedMeshRef.current
+        ? Array.from(facesRef.current.values()).filter((m) => m.visible)
+        : mergedMeshRef.current && mergedMeshRef.current.visible
           ? [mergedMeshRef.current]
           : [];
       const hit = raycaster.intersectObjects(targets, false)[0];
@@ -312,7 +520,7 @@ export default function CadModelViewer({
             : null;
         onFaceSelect(hitKey);
       }
-      if (onOperationClick) {
+      if (opClick) {
         let bestId: string | null = null;
         let bestVolume = Infinity;
         if (hit) {
@@ -326,7 +534,7 @@ export default function CadModelViewer({
             }
           });
         }
-        onOperationClick(bestId);
+        opClick(bestId);
       }
     };
     renderer.domElement.addEventListener("click", onClick);
@@ -355,20 +563,19 @@ export default function CadModelViewer({
         const edges = new THREE.LineSegments(
           new THREE.EdgesGeometry(geometry, 25),
           new THREE.LineBasicMaterial({
-            color: 0x3f3f46,
+            color: EDGE_BASE_COLOR,
             transparent: true,
             opacity: 0.72,
           }),
         );
         edges.position.set(-center.x, -center.y, -center.z);
         scene.add(edges);
+        cosmeticEdgesRef.current = edges;
 
-        // The merged STL mesh — the default visible surface, and the ONLY
-        // one when no topology is given or it fails to load.
         const mergedMaterial = new THREE.MeshStandardMaterial({
-          color: BASE_COLOR,
-          metalness: 0.18,
-          roughness: 0.52,
+          color: bodyBaseColor(0),
+          metalness: 0.22,
+          roughness: 0.48,
           side: THREE.DoubleSide,
         });
         const mergedGeometry = geometry.clone();
@@ -380,31 +587,49 @@ export default function CadModelViewer({
         mergedMeshRef.current = mergedMesh;
 
         mergedGeometry.computeBoundingSphere();
-        const radius = Math.max(
-          mergedGeometry.boundingSphere?.radius ?? 1,
-          0.001,
-        );
-        // Ф7: THREE.Raycaster's default Line threshold is ~0 — a click
-        // essentially never lands on a mathematically thin line. Scaled to
-        // the model's own size so a click near an edge registers regardless
-        // of how large or tiny the part is.
-        raycaster.params.Line = { threshold: radius * 0.01 };
-        const grid = new THREE.GridHelper(radius * 4, 20, 0x52525b, 0x27272a);
+        const radius = Math.max(mergedGeometry.boundingSphere?.radius ?? 1, 0.001);
+        modelRadiusRef.current = radius;
+        raycaster.params.Line = { threshold: radius * 0.012 };
+
+        const grid = new THREE.GridHelper(radius * 4, 24, 0x3f3f46, 0x22252b);
         grid.rotation.x = Math.PI / 2;
         grid.position.z =
           -bounds.getSize(new THREE.Vector3()).z / 2 - radius * 0.01;
         scene.add(grid);
 
-        camera.near = radius / 100;
-        camera.far = radius * 100;
-        camera.position.set(radius * 1.8, -radius * 2.1, radius * 1.55);
-        camera.updateProjectionMatrix();
+        // Datum workplanes (XY, XZ, YZ) for CAD reference.
+        const planeSize = radius * 2.2;
+        const makeDatum = (color: number, rotX: number, rotY: number) => {
+          const m = new THREE.Mesh(
+            new THREE.PlaneGeometry(planeSize, planeSize),
+            new THREE.MeshBasicMaterial({
+              color,
+              transparent: true,
+              opacity: 0.08,
+              side: THREE.DoubleSide,
+              depthWrite: false,
+            }),
+          );
+          m.rotation.set(rotX, rotY, 0);
+          return m;
+        };
+        datumGroup.add(makeDatum(0x38bdf8, 0, 0)); // XY
+        datumGroup.add(makeDatum(0x4ade80, Math.PI / 2, 0)); // XZ
+        datumGroup.add(makeDatum(0xf87171, 0, Math.PI / 2)); // YZ
+
+        persp.near = radius / 100;
+        persp.far = radius * 100;
+        const initPos = new THREE.Vector3(radius * 1.8, -radius * 2.1, radius * 1.55);
+        persp.position.copy(initPos);
+        ortho.position.copy(initPos);
+        persp.updateProjectionMatrix();
+        syncOrthoFrustum(host.clientWidth, host.clientHeight, initPos.length());
         controls.target.set(0, 0, 0);
         controls.update();
+
         setState("ready");
         syncBoundsOverlay();
-        // A command can arrive while the STL is still loading. Replaying the
-        // latest ref here avoids losing that click to the async load window.
+        syncMaterialStyles();
         applyViewCommand(viewCommandRef.current);
 
         if (!topologyUrl) return;
@@ -420,9 +645,15 @@ export default function CadModelViewer({
               mesh.faces.length === 0
             )
               return;
+            if (Array.isArray(mesh.bodies)) {
+              bodiesMetaRef.current = mesh.bodies;
+              onBodiesLoadedRef.current?.(mesh.bodies);
+            }
+            onTopologyLoadedRef.current?.(mesh);
             const faces = new Map<string, THREE.Mesh>();
             for (const face of mesh.faces) {
               if (!face.vertices?.length || !face.triangles?.length) continue;
+              const bIdx = Number(face.body_index ?? 0);
               const positions = new Float32Array(face.vertices.length * 3);
               face.vertices.forEach(([x, y, z], i) => {
                 positions[i * 3] = x - center.x;
@@ -439,27 +670,25 @@ export default function CadModelViewer({
               const faceMesh = new THREE.Mesh(
                 faceGeometry,
                 new THREE.MeshStandardMaterial({
-                  color: BASE_COLOR,
-                  metalness: 0.18,
-                  roughness: 0.52,
+                  color: bodyBaseColor(bIdx),
+                  metalness: 0.22,
+                  roughness: 0.48,
                   side: THREE.DoubleSide,
                 }),
               );
               faceMesh.userData.faceKey = face.key;
+              faceMesh.userData.bodyIndex = bIdx;
               faceMesh.castShadow = true;
               faceMesh.receiveShadow = true;
-              faceMesh.visible = false; // shown once the whole set is ready
+              faceMesh.visible = false;
               scene.add(faceMesh);
               faces.set(face.key, faceMesh);
             }
-            // Ф7: per-edge lines — independent of the face swap below (an
-            // edge is drawn regardless of whether the per-face set ends up
-            // used), same visual weight as the cosmetic wireframe they
-            // replace so nothing looks different until a click highlights
-            // one.
+
             const edgeLines = new Map<string, THREE.Line>();
             for (const edgeItem of mesh.edges ?? []) {
               if (!edgeItem.polyline || edgeItem.polyline.length < 2) continue;
+              const bIdx = Number(edgeItem.body_index ?? 0);
               const positions = new Float32Array(edgeItem.polyline.length * 3);
               edgeItem.polyline.forEach(([x, y, z], i) => {
                 positions[i * 3] = x - center.x;
@@ -474,39 +703,31 @@ export default function CadModelViewer({
               const edgeLine = new THREE.Line(
                 edgeGeometry,
                 new THREE.LineBasicMaterial({
-                  color: 0x3f3f46,
+                  color: EDGE_BASE_COLOR,
                   transparent: true,
                   opacity: 0.72,
                 }),
               );
               edgeLine.userData.edgeKey = edgeItem.key;
+              edgeLine.userData.bodyIndex = bIdx;
               scene.add(edgeLine);
               edgeLines.set(edgeItem.key, edgeLine);
             }
             if (!disposed && edgeLines.size > 0) {
-              // The cosmetic silhouette (built from the merged STL, no
-              // keys) would otherwise draw every one of these same edges a
-              // second time, indistinguishably — hide it now that the real,
-              // individually-keyed lines are up.
               edges.visible = false;
               edgesRef.current = edgeLines;
             }
             if (disposed || faces.size === 0) return;
-            // Swap: hide the merged mesh, show the per-face set — same
-            // surface, now individually selectable.
             mergedMesh.visible = false;
             faces.forEach((faceMesh) => {
               faceMesh.visible = true;
             });
             facesRef.current = faces;
-            // Test hook: the async topology fetch/swap above has no other
-            // externally observable signal — this lets an e2e test wait
-            // for raycasting to actually be live before clicking.
+            syncMaterialStyles();
             renderer.domElement.dataset.topologyReady = "true";
           })
           .catch(() => {
-            // Topology is a best-effort enhancement — its absence keeps the
-            // plain merged STL mesh already on screen, not an error state.
+            // Topology is best-effort; merged STL remains visible.
           });
       },
       undefined,
@@ -515,7 +736,8 @@ export default function CadModelViewer({
 
     const animate = () => {
       controls.update();
-      renderer.render(scene, camera);
+      const cam = activeCameraRef.current ?? persp;
+      renderer.render(scene, cam);
       frame = window.requestAnimationFrame(animate);
     };
     animate();
@@ -542,53 +764,98 @@ export default function CadModelViewer({
       renderer.dispose();
       renderer.domElement.remove();
       boundsGroupRef.current = null;
-      cameraRef.current = null;
+      datumGroupRef.current = null;
+      perspCameraRef.current = null;
+      orthoCameraRef.current = null;
+      activeCameraRef.current = null;
       controlsRef.current = null;
       modelBoxRef.current = null;
+      rendererRef.current = null;
     };
   }, [url, topologyUrl, onFaceSelect, onEdgeSelect]);
+
+  // Switch between Orthographic and Perspective cameras smoothly without reloading.
+  useEffect(() => {
+    const persp = perspCameraRef.current;
+    const ortho = orthoCameraRef.current;
+    const controls = controlsRef.current;
+    const host = hostRef.current;
+    if (!persp || !ortho || !controls || !host) return;
+    const prev = activeCameraRef.current;
+    const next = projectionMode === "orthographic" ? ortho : persp;
+    if (prev && prev !== next) {
+      next.position.copy(prev.position);
+      next.quaternion.copy(prev.quaternion);
+      const dist = Math.max(1, prev.position.distanceTo(controls.target));
+      if (next instanceof THREE.OrthographicCamera) {
+        next.zoom = 1;
+        syncOrthoFrustum(host.clientWidth, host.clientHeight, dist);
+      } else {
+        persp.updateProjectionMatrix();
+      }
+      activeCameraRef.current = next;
+      controls.object = next;
+      controls.update();
+    }
+  }, [projectionMode]);
+
+  useEffect(() => {
+    if (datumGroupRef.current) {
+      datumGroupRef.current.visible = Boolean(showDatumPlanes);
+    }
+  }, [showDatumPlanes]);
 
   useEffect(() => {
     applyViewCommand(viewCommand);
   }, [viewCommand]);
 
-  // Controlled highlight — separate from the load effect so changing the
-  // selection never re-fetches or re-builds the scene.
+  useEffect(() => {
+    syncMaterialStyles();
+  }, [displayStyle, sectionPlane, hiddenBodyIndices, explodeFactor, selectedEdgeKey, secondaryEdgeKey]);
+
   useEffect(() => {
     const faces = facesRef.current;
     if (!faces) return;
     faces.forEach((mesh, key) => {
       const material = mesh.material as THREE.MeshStandardMaterial;
-      material.color.set(key === selectedFaceKey ? SELECTED_COLOR : BASE_COLOR);
+      const bIdx = Number(mesh.userData.bodyIndex ?? 0);
+      if (key === selectedFaceKey) {
+        material.color.set(SELECTED_COLOR);
+      } else if (key === secondaryFaceKey) {
+        material.color.set(SECONDARY_COLOR);
+      } else {
+        material.color.set(bodyBaseColor(bIdx));
+      }
     });
-  }, [selectedFaceKey]);
+  }, [selectedFaceKey, secondaryFaceKey]);
 
-  // Ф7: same controlled-highlight treatment for the selected edge.
   useEffect(() => {
     const edgeLines = edgesRef.current;
     if (!edgeLines) return;
+    const baseColor = displayStyle === "xray" ? EDGE_XRAY_COLOR : EDGE_BASE_COLOR;
     edgeLines.forEach((line, key) => {
       const material = line.material as THREE.LineBasicMaterial;
-      const isSelected = key === selectedEdgeKey;
-      material.color.set(isSelected ? SELECTED_COLOR : 0x3f3f46);
-      material.opacity = isSelected ? 1 : 0.72;
+      if (key === selectedEdgeKey) {
+        material.color.set(SELECTED_COLOR);
+        material.opacity = 1;
+      } else if (key === secondaryEdgeKey) {
+        material.color.set(SECONDARY_COLOR);
+        material.opacity = 1;
+      } else {
+        material.color.set(baseColor);
+        material.opacity = displayStyle === "xray" ? 0.85 : 0.72;
+      }
     });
-  }, [selectedEdgeKey]);
+  }, [selectedEdgeKey, secondaryEdgeKey, displayStyle]);
 
-  // B3: same "controlled, no reload" treatment for the operation-bounds
-  // overlay — a tree-row click or a new assumptions list must not re-fetch
-  // the model.
   useEffect(() => {
-    // syncBoundsOverlay reads overlayRef.current (kept fresh every render)
-    // rather than these values directly — listed here only to trigger the
-    // redraw at the right time.
     syncBoundsOverlay();
   }, [operationBounds, flaggedOperationIds, selectedOperationId]);
 
   return (
     <div
       ref={hostRef}
-      className={`relative w-full overflow-hidden bg-zinc-900 ${heightClassName}`}
+      className={`relative w-full overflow-hidden bg-[#14161a] ${heightClassName}`}
     >
       {state !== "ready" && (
         <div

@@ -8,6 +8,7 @@ numeric solver sidecar; no heuristic silently moves recognised geometry.
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
 
@@ -286,6 +287,22 @@ def _build_system(ir: CadIR, active: list[GeometricConstraint], *, only: set[str
     return variables, values, residuals
 
 
+def _serialize_ir_for_rust(ir: CadIR) -> tuple[str, str, str]:
+    entities_payload = [
+        entity.model_dump(mode="json") if hasattr(entity, "model_dump") else {}
+        for entity in ir.entities
+    ]
+    constraints_payload = [
+        c.model_dump(mode="json") if hasattr(c, "model_dump") else {} for c in ir.constraints
+    ]
+    params_payload = [{"name": p.name, "value": float(p.value)} for p in ir.parameters]
+    return (
+        json.dumps(entities_payload),
+        json.dumps(constraints_payload),
+        json.dumps(params_payload),
+    )
+
+
 def solve_constraints(ir: CadIR, *, max_nfev: int = 200) -> SolveResult:
     """Numerically satisfy the supported 2D constraints in-place.
 
@@ -297,6 +314,65 @@ def solve_constraints(ir: CadIR, *, max_nfev: int = 200) -> SolveResult:
     active = [c for c in ir.constraints if c.enabled and not c.driven]
     if not active:
         return SolveResult(True, 0.0, 0, "Ограничения отсутствуют", ())
+
+    # Fast-path via native Rust Levenberg-Marquardt solver (`aidocs_fastcore`, R5-CAD).
+    try:
+        import aidocs_fastcore
+
+        rust_solve = getattr(aidocs_fastcore, "cad_solve_sketch_constraints", None)
+        if rust_solve is not None:
+            e_json, c_json, p_json = _serialize_ir_for_rust(ir)
+            raw = rust_solve(e_json, c_json, p_json, int(max_nfev))
+            data = json.loads(raw)
+            if data.get("success") and data.get("updates"):
+                snapshot: dict[str, tuple] = {}
+                for upd in data["updates"]:
+                    entity = ir.entity_by_id(upd["id"])
+                    if not entity:
+                        continue
+                    if isinstance(entity, Segment):
+                        snapshot[entity.id] = (
+                            entity.p1.x,
+                            entity.p1.y,
+                            entity.p2.x,
+                            entity.p2.y,
+                        )
+                        if "p1" in upd and upd["p1"]:
+                            entity.p1.x = float(upd["p1"]["x"])
+                            entity.p1.y = float(upd["p1"]["y"])
+                        if "p2" in upd and upd["p2"]:
+                            entity.p2.x = float(upd["p2"]["x"])
+                            entity.p2.y = float(upd["p2"]["y"])
+                    elif isinstance(entity, (Circle, Arc)):
+                        snapshot[entity.id] = (
+                            entity.center.x,
+                            entity.center.y,
+                            entity.radius,
+                        )
+                        if "center" in upd and upd["center"]:
+                            entity.center.x = float(upd["center"]["x"])
+                            entity.center.y = float(upd["center"]["y"])
+                        if "radius" in upd and upd["radius"] is not None:
+                            entity.radius = max(float(upd["radius"]), 1e-9)
+                checks = tuple(evaluate_constraints(ir))
+                if all(chk.ok for chk in checks):
+                    return SolveResult(
+                        True,
+                        float(data.get("residual", 0.0)),
+                        int(data.get("iterations", 0)),
+                        str(data.get("message", "rust-lm: converged")),
+                        checks,
+                    )
+                # Restore original geometry before falling back to scipy on hard edge cases.
+                for eid, vals in snapshot.items():
+                    entity = ir.entity_by_id(eid)
+                    if isinstance(entity, Segment):
+                        entity.p1.x, entity.p1.y, entity.p2.x, entity.p2.y = vals
+                    elif isinstance(entity, (Circle, Arc)):
+                        entity.center.x, entity.center.y, entity.radius = vals
+    except Exception:
+        pass
+
     try:
         from scipy.optimize import least_squares
     except ImportError as exc:  # pragma: no cover - dependency is production-required
@@ -355,6 +431,26 @@ def analyze_constraints(ir: CadIR) -> DofReport:
         involved.update(r.entity_id for r in c.refs)
     if not active or not involved:
         return DofReport(0, 0, 0, 0, "unconstrained", False, False)
+
+    # Fast-path via native Rust Jacobian-rank DoF analyzer (`aidocs_fastcore`, R5-CAD).
+    try:
+        import aidocs_fastcore
+
+        rust_analyze = getattr(aidocs_fastcore, "cad_analyze_sketch_constraints", None)
+        if rust_analyze is not None:
+            e_json, c_json, p_json = _serialize_ir_for_rust(ir)
+            data = json.loads(rust_analyze(e_json, c_json, p_json))
+            return DofReport(
+                int(data["unknowns"]),
+                int(data["equations"]),
+                int(data["rank"]),
+                int(data["dof"]),
+                str(data["state"]),
+                bool(data["redundant"]),
+                bool(data["conflict"]),
+            )
+    except Exception:
+        pass
 
     variables, values, residuals = _build_system(ir, active, only=involved)
     unknowns = len(variables)

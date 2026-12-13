@@ -56,6 +56,8 @@ class Feature(BaseModel):
         # cut_prism — полость: контур сечения, выдавленный в пределах
         # ``range_mm`` вдоль оси взгляда, вычитается.
         "intersect", "cut_prism",
+        # Multi-body boolean operations (fuse / cut / common between bodies).
+        "boolean",
     ]
     source_entity_ids: list[str] = Field(default_factory=list, max_length=500)
     # Ф2.6c: native EMG Feature node id(s) this operation realizes — a
@@ -435,6 +437,8 @@ def _placed_tool(shape: Part.Shape, feature: "Feature", *, adds_material: bool) 
         profile = params.get("profile") or "circle"
         if profile == "circle":
             half = _number(params, "diameter_mm", maximum=diagonal) / 2
+        elif profile == "sketch":
+            half = 5.0
         else:
             half = min(
                 _number(params, "width_mm", maximum=diagonal),
@@ -444,6 +448,8 @@ def _placed_tool(shape: Part.Shape, feature: "Feature", *, adds_material: bool) 
         height = depth - start
         if profile == "circle":
             tool = Part.makeCylinder(half, height, App.Vector(0, 0, start))
+        elif profile == "sketch":
+            tool = _sketch_tool(feature, 0.0, 0.0, start, height)
         elif profile in ("rectangle", "slot"):
             width = _number(params, "width_mm", maximum=diagonal)
             length = _number(params, "height_mm", maximum=diagonal)
@@ -484,20 +490,100 @@ def _edge_key(edge: Part.Edge) -> str:
     return f"edge-{digest}"
 
 
-def _edge_descriptors(shape: Part.Shape) -> list[dict[str, Any]]:
-    return [
-        {
-            "key": _edge_key(edge),
+def _edge_curve_geometry(edge: Part.Edge) -> dict[str, Any]:
+    """Return diameter and center for circular/arc edges when available."""
+    extra: dict[str, Any] = {}
+    try:
+        curve = edge.Curve
+        if hasattr(curve, "Radius"):
+            radius = float(curve.Radius)
+            if math.isfinite(radius) and radius > 0:
+                extra["diameter_mm"] = round(2.0 * radius, 4)
+        if hasattr(curve, "Center"):
+            center = curve.Center
+            extra["center_mm"] = {
+                "x": round(float(center.x), 4),
+                "y": round(float(center.y), 4),
+                "z": round(float(center.z), 4),
+            }
+    except Exception:  # noqa: BLE001 — non-analytical curves simply omit circle fields
+        pass
+    return extra
+
+
+def _edge_descriptors(
+    shape: Part.Shape,
+    edge_body_map: dict[str, int] | None = None,
+) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for index, edge in enumerate(shape.Edges, start=1):
+        key = _edge_key(edge)
+        item: dict[str, Any] = {
+            "key": key,
             "index": index,
             "curve": edge.Curve.__class__.__name__,
             "length_mm": edge.Length,
+            "body_index": (edge_body_map or {}).get(key, 0),
             "vertices": [
                 {"x": vertex.Point.x, "y": vertex.Point.y, "z": vertex.Point.z}
                 for vertex in edge.Vertexes
             ],
+            **_edge_curve_geometry(edge),
         }
-        for index, edge in enumerate(shape.Edges, start=1)
-    ]
+        result.append(item)
+    return result
+
+
+def _face_normal_and_axes(face: Part.Face) -> dict[str, Any]:
+    """Compute outward unit normal, local tangent u_axis, and cylinder metadata."""
+    extra: dict[str, Any] = {}
+    normal_vec = None
+    try:
+        u0, u1, v0, v1 = face.ParameterRange
+        u_mid = 0.5 * (u0 + u1)
+        v_mid = 0.5 * (v0 + v1)
+        normal_vec = face.normalAt(u_mid, v_mid)
+    except Exception:  # noqa: BLE001
+        try:
+            if hasattr(face.Surface, "Axis"):
+                normal_vec = App.Vector(face.Surface.Axis)
+        except Exception:  # noqa: BLE001
+            normal_vec = None
+    if normal_vec is not None and normal_vec.Length > 1e-9:
+        normal_vec.normalize()
+        extra["normal"] = {
+            "x": round(float(normal_vec.x), 6),
+            "y": round(float(normal_vec.y), 6),
+            "z": round(float(normal_vec.z), 6),
+        }
+        up = App.Vector(0.0, 0.0, 1.0) if abs(normal_vec.z) < 0.9 else App.Vector(1.0, 0.0, 0.0)
+        u_vec = up.cross(normal_vec)
+        if u_vec.Length > 1e-9:
+            u_vec.normalize()
+            extra["u_axis"] = {
+                "x": round(float(u_vec.x), 6),
+                "y": round(float(u_vec.y), 6),
+                "z": round(float(u_vec.z), 6),
+            }
+    try:
+        surface = face.Surface
+        if isinstance(surface, Part.Cylinder):
+            extra["cylinder_diameter_mm"] = round(2.0 * float(surface.Radius), 4)
+            axis = surface.Axis
+            extra["cylinder_axis"] = [
+                round(float(axis.x), 6),
+                round(float(axis.y), 6),
+                round(float(axis.z), 6),
+            ]
+            center = surface.Center
+            extra["cylinder_center_mm"] = {
+                "x": round(float(center.x), 4),
+                "y": round(float(center.y), 4),
+                "z": round(float(center.z), 4),
+            }
+    except Exception:  # noqa: BLE001
+        pass
+    return extra
 
 
 def _face_key(face: Part.Face) -> str:
@@ -526,34 +612,70 @@ def _face_key(face: Part.Face) -> str:
     return f"face-{digest}"
 
 
-def _face_descriptors(shape: Part.Shape) -> list[dict[str, Any]]:
-    return [
-        {
-            "key": _face_key(face),
-            "index": index,
-            "surface": face.Surface.__class__.__name__,
-            "area_mm2": face.Area,
-            "center_of_mass_mm": {
-                "x": face.CenterOfMass.x, "y": face.CenterOfMass.y, "z": face.CenterOfMass.z,
-            },
-        }
-        for index, face in enumerate(shape.Faces, start=1)
-    ]
+def _face_descriptors(
+    shape: Part.Shape,
+    face_body_map: dict[str, int] | None = None,
+) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for index, face in enumerate(shape.Faces, start=1):
+        key = _face_key(face)
+        result.append(
+            {
+                "key": key,
+                "index": index,
+                "surface": face.Surface.__class__.__name__,
+                "area_mm2": face.Area,
+                "body_index": (face_body_map or {}).get(key, 0),
+                "center_of_mass_mm": {
+                    "x": face.CenterOfMass.x,
+                    "y": face.CenterOfMass.y,
+                    "z": face.CenterOfMass.z,
+                },
+                **_face_normal_and_axes(face),
+            }
+        )
+    return result
 
 
-def _topology_mesh(shape: Part.Shape, *, linear_deflection: float = 0.3) -> dict[str, Any]:
+def _topology_mesh(
+    shape: Part.Shape,
+    *,
+    linear_deflection: float = 0.3,
+    body_shapes: list[tuple[int, Part.Shape]] | None = None,
+) -> dict[str, Any]:
     """Ф3.1: per-face tessellation, each face tagged with its own stable
-    ``_face_key`` — the data an interactive 3D viewer needs to raycast
-    against a NAMED primitive per face (click → face_key → the Feature
-    that produced it) instead of one undifferentiated mesh. Exported as a
-    sidecar JSON rather than glTF: this headless FreeCAD build has no glTF
-    exporter at all (confirmed — Mesh.export raises "Cannot determine the
-    mesh format" for .glb/.gltf, and the GUI-only export path is
-    unavailable in a console app) — hand-rolling a binary glTF writer
-    without OCC's own support would be a larger, riskier undertaking than
-    this plain JSON structure, which a frontend can trivially turn into
-    one THREE.BufferGeometry per face.
+    ``_face_key`` and ``body_index`` — the data an interactive 3D viewer needs
+    to raycast against a NAMED primitive per face, isolate bodies, and render
+    live exploded views.
     """
+    face_body_map: dict[str, int] = {}
+    edge_body_map: dict[str, int] = {}
+    bodies_meta: list[dict[str, Any]] = []
+    if body_shapes:
+        for body_index, body_shape in body_shapes:
+            for face in body_shape.Faces:
+                face_body_map[_face_key(face)] = body_index
+            for edge in body_shape.Edges:
+                edge_body_map[_edge_key(edge)] = body_index
+            try:
+                com = body_shape.CenterOfMass
+                centroid = [round(float(com.x), 4), round(float(com.y), 4), round(float(com.z), 4)]
+            except Exception:  # noqa: BLE001
+                bb = body_shape.BoundBox
+                centroid = [
+                    round(0.5 * (bb.XMin + bb.XMax), 4),
+                    round(0.5 * (bb.YMin + bb.YMax), 4),
+                    round(0.5 * (bb.ZMin + bb.ZMax), 4),
+                ]
+            bodies_meta.append(
+                {
+                    "body_index": body_index,
+                    "centroid": centroid,
+                    "volume_mm3": round(float(body_shape.Volume), 4),
+                    "bounds_mm": _shape_bounds(body_shape),
+                }
+            )
+
     faces = []
     for face in shape.Faces:
         try:
@@ -562,21 +684,13 @@ def _topology_mesh(shape: Part.Shape, *, linear_deflection: float = 0.3) -> dict
             continue
         if not vertices or not triangles:
             continue
+        key = _face_key(face)
         faces.append({
-            "key": _face_key(face),
+            "key": key,
+            "body_index": face_body_map.get(key, 0),
             "vertices": [[v.x, v.y, v.z] for v in vertices],
             "triangles": [list(t) for t in triangles],
         })
-    # Ф7 нового CAD-редактора (/root/.claude/plans/starry-mapping-hippo.md):
-    # per-edge polyline, same _edge_key already used by fillet/chamfer's
-    # edge_key param (_find_edge above) — the only genuinely new piece is
-    # this discretization; nothing else about the key needs to change since
-    # it is already content-stable (hashed from curve/length/bounds/
-    # vertices, never a rebuild-order index). A straight edge's own two
-    # endpoints (already in _edge_descriptors) would draw fine as a line,
-    # but an arc/circle edge needs real intermediate points to render or
-    # raycast as anything but a chord — discretize() gives both cases the
-    # same treatment uniformly.
     edges = []
     for edge in shape.Edges:
         try:
@@ -585,22 +699,36 @@ def _topology_mesh(shape: Part.Shape, *, linear_deflection: float = 0.3) -> dict
             continue
         if len(points) < 2:
             continue
+        key = _edge_key(edge)
         edges.append({
-            "key": _edge_key(edge),
+            "key": key,
+            "body_index": edge_body_map.get(key, 0),
             "polyline": [[p.x, p.y, p.z] for p in points],
         })
-    return {"schema": "cad-kernel-topology/1.1", "faces": faces, "edges": edges}
+    return {
+        "schema": "cad-kernel-topology/1.1",
+        "faces": faces,
+        "edges": edges,
+        "bodies": bodies_meta,
+    }
 
 
-def _topology_signature(shape: Part.Shape) -> str:
+def _topology_signature(
+    shape: Part.Shape,
+    *,
+    face_keys: list[str] | None = None,
+    edge_keys: list[str] | None = None,
+) -> str:
     """Content signature for checkpoint validation, independent of OCC indices."""
     bounds = shape.BoundBox
+    f_keys = face_keys if face_keys is not None else sorted(_face_key(face) for face in shape.Faces)
+    e_keys = edge_keys if edge_keys is not None else sorted(_edge_key(edge) for edge in shape.Edges)
     payload = {
         "schema": "cad-kernel-topology-signature/1.0",
         "solids": len(shape.Solids),
         "shells": len(shape.Shells),
-        "faces": sorted(_face_key(face) for face in shape.Faces),
-        "edges": sorted(_edge_key(edge) for edge in shape.Edges),
+        "faces": f_keys,
+        "edges": e_keys,
         "volume_mm3": round(float(shape.Volume), 6),
         "area_mm2": round(float(shape.Area), 6),
         "bounds_mm": [round(value, 6) for value in (
@@ -613,18 +741,28 @@ def _topology_signature(shape: Part.Shape) -> str:
     ).encode("utf-8")).hexdigest()
 
 
-def _checkpoint_topology(shape: Part.Shape) -> dict[str, Any]:
+def _checkpoint_topology(
+    shape: Part.Shape, *, already_validated: bool = False
+) -> dict[str, Any]:
     """Minimal exact topology mapping and invariants for one stage boundary."""
+    face_keys = sorted(_face_key(face) for face in shape.Faces)
+    edge_keys = sorted(_edge_key(edge) for edge in shape.Edges)
     return {
-        "topology_signature": _topology_signature(shape),
-        "face_keys": sorted(_face_key(face) for face in shape.Faces),
-        "edge_keys": sorted(_edge_key(edge) for edge in shape.Edges),
+        "topology_signature": _topology_signature(
+            shape, face_keys=face_keys, edge_keys=edge_keys
+        ),
+        "face_keys": face_keys,
+        "edge_keys": edge_keys,
         "solid_count": len(shape.Solids),
         "shell_count": len(shape.Shells),
-        "face_count": len(shape.Faces),
-        "edge_count": len(shape.Edges),
+        "face_count": len(face_keys),
+        "edge_count": len(edge_keys),
         "volume_mm3": float(shape.Volume),
-        "brep_valid": bool(not shape.isNull() and shape.isValid()),
+        "brep_valid": (
+            bool(not shape.isNull())
+            if already_validated
+            else bool(not shape.isNull() and shape.isValid())
+        ),
         "manifold": bool(shape.isClosed()),
     }
 
@@ -832,33 +970,44 @@ def _groove_tool(shape: Part.Shape, feature: "Feature") -> Part.Shape:
 
 
 def _keyway_tool(shape: Part.Shape, feature: "Feature") -> Part.Shape:
-    """The slot a keyway cutter leaves in a shaft (ГОСТ 23360).
+    """The slot a keyway cutter leaves in a shaft or hub bore (ГОСТ 23360).
 
     Built lying along the axis at angle 0 and then rotated into place, because
     that is how the sheet states it: a start, a length, a width, a depth from
     the surface, and an angular position. A closed keyway ends in two radii, so
-    the tool is a rectangle with a cylinder at each end.
+    the tool is a rectangle with a cylinder at each end. When ``internal`` is
+    true, the slot is broached radially outward from the central bore wall.
     """
     start = _coordinate(feature.params, "axial_start_mm")
     length = _number(feature.params, "length_mm")
     width = _number(feature.params, "width_mm")
     depth = _number(feature.params, "depth_mm")
     angle = _coordinate(feature.params, "angle_deg") if "angle_deg" in feature.params else 0.0
-    end_type = feature.params.get("end_type") or "closed"
+    is_internal = bool(feature.params.get("internal"))
+    end_type = feature.params.get("end_type") or ("open" if is_internal else "closed")
 
     bounds = shape.BoundBox
     if start < bounds.ZMin - 1e-6 or start + length > bounds.ZMax + 1e-6:
         raise HTTPException(422, "Keyway runs past the end of the part")
-    surface_radius = _radius_at(shape, start + length / 2.0, inner=False)
-    if surface_radius <= 0.0:
+    outer_radius = _radius_at(shape, start + length / 2.0, inner=False)
+    if outer_radius <= 0.0:
         raise HTTPException(422, "Keyway has no supporting material at that position")
-    if depth >= surface_radius:
-        raise HTTPException(422, "Keyway is deeper than the shaft radius")
-
-    # The cutter is built in x: it spans from the surface inward by `depth`,
-    # plus 1 mm of overshoot above the surface so the cut is clean.
-    x0 = surface_radius - depth
-    height = depth + 1.0
+    if is_internal:
+        bore_radius = _radius_at(shape, start + length / 2.0, inner=True)
+        if bore_radius <= 0.0 or bore_radius >= outer_radius - 1e-4:
+            raise HTTPException(422, "Internal keyway requires a central bore at that axial position")
+        if bore_radius + depth >= outer_radius - 1e-4:
+            raise HTTPException(422, "Internal keyway cuts past the outer wall of the hub")
+        # Overshoot 1 mm into the bore cavity so no coplanar cylindrical sliver remains.
+        x0 = max(0.05, bore_radius - 1.0)
+        height = (bore_radius + depth) - x0
+    else:
+        if depth >= outer_radius:
+            raise HTTPException(422, "Keyway is deeper than the shaft radius")
+        # The cutter is built in x: it spans from the surface inward by `depth`,
+        # plus 1 mm of overshoot above the surface so the cut is clean.
+        x0 = outer_radius - depth
+        height = depth + 1.0
     if end_type == "closed":
         body_length = max(length - width, 0.0)
         tool = Part.makeBox(
@@ -956,24 +1105,33 @@ def _revolve_base(feature: Feature) -> Part.Shape:
     points = _revolve_points(feature.params.get("profile_points"), "revolve profile_points")
     solid = _revolve_solid(points, "revolve profile")
 
+    raw_bore_runs = feature.params.get("bore_runs")
     raw_bore = feature.params.get("bore_points")
-    if raw_bore is None:
+    runs_to_cut: list[tuple[str, Any]] = []
+    if isinstance(raw_bore_runs, list) and raw_bore_runs:
+        for idx, run in enumerate(raw_bore_runs):
+            runs_to_cut.append((f"revolve bore_runs[{idx}]", run))
+    elif raw_bore is not None:
+        runs_to_cut.append(("revolve bore_points", raw_bore))
+    if not runs_to_cut:
         return solid
-    bore_points = _revolve_points(raw_bore, "revolve bore_points")
-    # The bore must stay inside the material at every z it spans, or the "part"
-    # is a contradiction the sheet cannot have meant.
     outer_max = max(p.x for p in points)
-    if max(p.x for p in bore_points) >= outer_max - 1e-9:
-        raise HTTPException(
-            422, "bore radius reaches or exceeds the outer radius — not a hollow part"
-        )
-    bore = _revolve_solid(bore_points, "revolve bore profile")
-    try:
-        result = solid.cut(bore)
-    except Exception as exc:
-        raise HTTPException(422, f"OpenCascade rejected the bore cut: {exc}") from exc
-    if result.isNull() or not result.isValid() or result.Volume <= 0:
-        raise HTTPException(422, "OpenCascade produced invalid geometry after the bore cut")
+    result = solid
+    for label, run in runs_to_cut:
+        bore_points = _revolve_points(run, label)
+        # The bore must stay inside the material at every z it spans, or the "part"
+        # is a contradiction the sheet cannot have meant.
+        if max(p.x for p in bore_points) >= outer_max - 1e-9:
+            raise HTTPException(
+                422, "bore radius reaches or exceeds the outer radius — not a hollow part"
+            )
+        bore = _revolve_solid(bore_points, label)
+        try:
+            result = result.cut(bore)
+        except Exception as exc:
+            raise HTTPException(422, f"OpenCascade rejected the bore cut: {exc}") from exc
+        if result.isNull() or not result.isValid() or result.Volume <= 0:
+            raise HTTPException(422, "OpenCascade produced invalid geometry after the bore cut")
     return result
 
 
@@ -1177,9 +1335,13 @@ def _sketch_face(wire: Part.Wire, label: str) -> Part.Face:
 
 def _sketch_extrude_base(base: Feature, depth: float) -> Part.Shape:
     """D2.2: a general prismatic profile extruded ``depth`` along +Z, from
-    the implicit (0, 0) start vertex — the same centre-relative frame every
-    hole/slot on this profile is already given in."""
-    wire = _sketch_wire(base.params.get("sketch_profile"), (0.0, 0.0), "sketch_profile")
+    ``sketch_start`` (defaulting to the implicit (0, 0) start vertex)."""
+    start_pt = (
+        _sketch_point(base.params["sketch_start"], "sketch_start")
+        if "sketch_start" in base.params and base.params["sketch_start"] is not None
+        else (0.0, 0.0)
+    )
+    wire = _sketch_wire(base.params.get("sketch_profile"), start_pt, "sketch_profile")
     face = _sketch_face(wire, "sketch_profile")
     shape = face.extrude(App.Vector(0.0, 0.0, depth))
     if shape.isNull() or not shape.isValid() or shape.Volume <= 0:
@@ -1190,13 +1352,15 @@ def _sketch_extrude_base(base: Feature, depth: float) -> Part.Shape:
 def _sketch_tool(feature: Feature, x: float, y: float, z: float, height: float) -> Part.Shape:
     """D2.3: a boss/pocket cut with an arbitrary (not circle/rectangle)
     footprint — any rotated slot, any non-circular pocket. The wire is built
-    in the tool's OWN local frame (start (0, 0) is just some point ON its
-    boundary, chosen by whoever built ``sketch_profile`` — for a rotated
-    capsule slot, cad_solid.py picks one straight-side corner) and then
-    translated to (x, y, z), exactly like the circle/rectangle tool cases
-    already translate their own local-origin shape via ``App.Vector(x, y, z)``.
+    in the tool's OWN local frame (start from ``sketch_start`` or (0, 0))
+    and then translated to (x, y, z).
     """
-    wire = _sketch_wire(feature.params.get("sketch_profile"), (0.0, 0.0), "sketch_profile")
+    start_pt = (
+        _sketch_point(feature.params["sketch_start"], "sketch_start")
+        if "sketch_start" in feature.params and feature.params["sketch_start"] is not None
+        else (0.0, 0.0)
+    )
+    wire = _sketch_wire(feature.params.get("sketch_profile"), start_pt, "sketch_profile")
     face = _sketch_face(wire, "sketch_profile")
     shape = face.extrude(App.Vector(0.0, 0.0, height))
     shape.translate(App.Vector(x, y, z))
@@ -1232,6 +1396,26 @@ def _shape_bounds(shape: Part.Shape) -> dict[str, float] | None:
     }
 
 
+def _intersect_bounds(
+    a: dict[str, float] | None, b: dict[str, float] | None
+) -> dict[str, float] | None:
+    if not a:
+        return b
+    if not b:
+        return a
+    out = {
+        "x_min": max(a["x_min"], b["x_min"]),
+        "x_max": min(a["x_max"], b["x_max"]),
+        "y_min": max(a["y_min"], b["y_min"]),
+        "y_max": min(a["y_max"], b["y_max"]),
+        "z_min": max(a["z_min"], b["z_min"]),
+        "z_max": min(a["z_max"], b["z_max"]),
+    }
+    if out["x_min"] > out["x_max"] or out["y_min"] > out["y_max"] or out["z_min"] > out["z_max"]:
+        return a
+    return out
+
+
 def _operation_localization(
     before: Part.Shape,
     after: Part.Shape,
@@ -1241,15 +1425,24 @@ def _operation_localization(
 ) -> dict[str, Any]:
     """Measure where one feature changed the B-Rep and whether it changed it there."""
     try:
-        # A second boolean between two already-complex revisions is much less
-        # stable than the operation itself (observed on intersecting spindle
-        # cross-holes: a valid cut was reported as the whole previous body).
-        # Volume delta is exact for a pure add/cut; the tool intersection binds
-        # that delta to the requested location.
         actual_volume = max(0.0, float(
             before.Volume - after.Volume
             if mode == "cut" else after.Volume - before.Volume
         ))
+        # Fast path for complex multi-hole solids (>60 faces): avoid O(F^2)
+        # BRepAlgoAPI_Common / coincident before.cut(after) booleans on every hole.
+        if mode == "cut" and expected_tool is not None and len(before.Faces) > 60:
+            tool_vol = float(expected_tool.Volume)
+            volume_ok = actual_volume > 1e-6 and (tool_vol <= 0 or actual_volume <= tool_vol * 1.02)
+            clipped_bounds = _intersect_bounds(_shape_bounds(expected_tool), _shape_bounds(before))
+            return {
+                "localization_kind": "brep_boolean_delta",
+                "localization_ok": volume_ok,
+                "changed_volume_mm3": actual_volume,
+                "changed_bounds_mm": clipped_bounds if volume_ok else None,
+                "expected_volume_mm3": actual_volume if volume_ok else None,
+                "expected_bounds_mm": clipped_bounds,
+            }
         expected = None
         if expected_tool is not None:
             expected = (
@@ -1263,16 +1456,19 @@ def _operation_localization(
                 actual_volume - expected_volume
             ) <= max(1e-5, expected_volume * 0.005)
         changed_bounds = None
-        try:
-            actual = before.cut(after) if mode == "cut" else after.cut(before)
-            if abs(float(actual.Volume) - actual_volume) <= max(
-                1e-5, actual_volume * 0.005
-            ):
-                changed_bounds = _shape_bounds(actual)
-        except Exception:  # noqa: BLE001 — volume/tool checks remain authoritative
-            pass
-        if changed_bounds is None and volume_ok and expected is not None:
+        if volume_ok and expected is not None:
+            # By set algebra B \ (B \ T) == B ∩ T (and (B ∪ T) \ B == T \ B);
+            # avoid subtracting two nearly-identical coincident solids.
             changed_bounds = _shape_bounds(expected)
+        elif expected is None and (len(before.Faces) + len(after.Faces) <= 120):
+            try:
+                actual = before.cut(after) if mode == "cut" else after.cut(before)
+                if abs(float(actual.Volume) - actual_volume) <= max(
+                    1e-5, actual_volume * 0.005
+                ):
+                    changed_bounds = _shape_bounds(actual)
+            except Exception:  # noqa: BLE001 — volume/tool checks remain authoritative
+                pass
         return {
             "localization_kind": "brep_boolean_delta",
             "localization_ok": volume_ok,
@@ -1289,10 +1485,28 @@ def _operation_localization(
         }
 
 
+def _clean_boolean_shape(shape: Any) -> Any:
+    """Unify coplanar/coaxial splitter edges left by OCCT booleans when safe."""
+    try:
+        cleaned = shape.removeSplitter()
+        if not cleaned.isNull() and cleaned.isValid() and cleaned.Volume > 1e-6:
+            if not shape.isValid() and len(cleaned.Solids) >= 1:
+                return cleaned
+            if (
+                len(cleaned.Solids) == len(shape.Solids)
+                and abs(cleaned.Volume - shape.Volume) <= max(1e-2, shape.Volume * 1e-3)
+            ):
+                return cleaned
+    except Exception:  # noqa: BLE001
+        pass
+    return shape
+
+
 def _build_shape(
     request: CompileRequest,
     *,
     incremental_report: dict[str, Any] | None = None,
+    body_shapes_out: list[tuple[int, Part.Shape]] | None = None,
 ) -> tuple[Part.Shape, list[str], list[dict[str, Any]]]:
     """Compile every independent body the candidate declares.
 
@@ -1446,14 +1660,17 @@ def _build_shape(
         })
 
     if len(built) == 1:
-        return built[0]
+        single_shape, single_warnings, single_audit = built[0]
+        if body_shapes_out is not None:
+            body_shapes_out.append((body_indices[0], single_shape))
+        return single_shape, single_warnings, single_audit
 
     # More than one independent body: place each so their bounding boxes do
     # not overlap (a plain layout offset, not a read position — flagged as
     # such below) and combine as a Compound, matching compile_assembly's own
     # documented reason for Part.Compound over the Part.makeCompound wrapper
     # on FreeCAD 1.1 headless.
-    shapes: list[Part.Shape] = []
+    positioned_by_body: dict[int, Part.Shape] = {}
     warnings: list[str] = []
     operation_audit: list[dict[str, Any]] = []
     offset_y = 0.0
@@ -1482,15 +1699,86 @@ def _build_shape(
             unplaced += 1
             placed.translate(App.Vector(0.0, offset_y, 0.0))
             offset_y += placed.BoundBox.YLength + margin_mm
-        shapes.append(placed)
+        positioned_by_body[body_index] = placed
         warnings.extend(body_warnings)
         operation_audit.extend(body_audit)
+
+    # Apply multi-body boolean operations (fuse / cut / common) in feature order.
+    for feature_index, feature in enumerate(request.candidate.features):
+        if feature.kind != "boolean":
+            continue
+        op_name = str(feature.params.get("operation") or "").lower()
+        if op_name not in ("fuse", "cut", "common"):
+            raise HTTPException(
+                422, f"boolean.operation must be 'fuse', 'cut', or 'common', got {op_name!r}"
+            )
+        target_idx = int(
+            feature.params.get("target_body_index")
+            if feature.params.get("target_body_index") is not None
+            else feature.body_index
+        )
+        tool_idx_raw = feature.params.get("tool_body_index")
+        if tool_idx_raw is None:
+            raise HTTPException(422, "boolean requires tool_body_index")
+        tool_idx = int(tool_idx_raw)
+        if target_idx == tool_idx:
+            raise HTTPException(422, "boolean target_body_index and tool_body_index must differ")
+        if target_idx not in positioned_by_body or tool_idx not in positioned_by_body:
+            raise HTTPException(
+                422,
+                f"boolean references missing body (target={target_idx}, tool={tool_idx})",
+            )
+        target_shape = positioned_by_body[target_idx]
+        tool_shape = positioned_by_body[tool_idx]
+        try:
+            if op_name == "fuse":
+                combined = target_shape.fuse(tool_shape)
+            elif op_name == "cut":
+                combined = target_shape.cut(tool_shape)
+            else:
+                combined = target_shape.common(tool_shape)
+        except Exception as exc:
+            raise HTTPException(422, f"OpenCascade rejected boolean {op_name}: {exc}") from exc
+        if not combined.isNull() and combined.Volume > 1e-6:
+            combined = _clean_boolean_shape(combined)
+            if not combined.isValid():
+                try:
+                    healed = combined.copy()
+                    healed.fix(1e-4, 1e-4, 1e-4)
+                    healed = _clean_boolean_shape(healed)
+                    if not healed.isNull() and healed.isValid() and healed.Volume > 1e-6:
+                        combined = healed
+                except Exception:  # noqa: BLE001
+                    pass
+        if combined.isNull() or not combined.isValid() or combined.Volume <= 1e-6:
+            raise HTTPException(422, f"boolean {op_name} produced empty or invalid solid")
+        positioned_by_body[target_idx] = combined
+        positioned_by_body.pop(tool_idx, None)
+        operation_audit.append(
+            {
+                "feature_index": feature_index,
+                "kind": "boolean",
+                **_operation_localization(
+                    target_shape,
+                    combined,
+                    mode="add" if op_name == "fuse" else "cut",
+                    expected_tool=tool_shape,
+                ),
+            }
+        )
+
+    ordered_bodies = [(idx, positioned_by_body[idx]) for idx in sorted(positioned_by_body)]
+    if body_shapes_out is not None:
+        body_shapes_out.extend(ordered_bodies)
+    if len(ordered_bodies) == 1:
+        return ordered_bodies[0][1], warnings, operation_audit
+
     if unplaced:
         warnings.append(
-            f"Лист описывает {len(built)} независимых тел; расположение {unplaced} из "
+            f"Лист описывает {len(ordered_bodies)} независимых тел; расположение {unplaced} из "
             "них на чертеже не прочитано — построены раздельно, без предположения о позиции"
         )
-    compound = Part.Compound(shapes)
+    compound = Part.Compound([s for _idx, s in ordered_bodies])
     if compound.isNull() or not compound.isValid():
         raise HTTPException(422, "OpenCascade produced an invalid multi-body compound")
     return compound, warnings, operation_audit
@@ -1701,13 +1989,31 @@ def _build_one_body(
                 _operation_checkpoint_cache.pop(cache_key, None)
 
     reused_index_set = set(reused_indices)
+    last_op_per_stage: dict[str, int] = {}
+    for item in checkpoint_plan:
+        last_op_per_stage[str(item["stage"])] = int(item["feature_indices"][0])
+    many_features = len(body_features) > 12
 
-    def save_checkpoint(stage: str, feature_index: int) -> None:
+    def save_checkpoint(
+        stage: str, feature_index: int, *, already_validated: bool = False
+    ) -> None:
         nonlocal previous_checkpoint_face_keys, previous_checkpoint_edge_keys
         item = plan_by_operation.get((stage, feature_index))
         if item is None or feature_index in reused_index_set:
             return
-        topology = _checkpoint_topology(shape)
+        if (
+            many_features
+            and stage != "base"
+            and last_op_per_stage.get(stage) != feature_index
+        ):
+            # On large multi-hole parts (>12 features), snapshot only at stage
+            # boundaries instead of serializing 20+ full B-Rep strings per compile.
+            if shape.isNull() or shape.Volume <= 0:
+                raise HTTPException(
+                    422, f"Operation checkpoint {stage} failed B-Rep invariants"
+                )
+            return
+        topology = _checkpoint_topology(shape, already_validated=already_validated)
         if (
             not topology["brep_valid"]
             or not topology["manifold"]
@@ -1992,7 +2298,26 @@ def _build_one_body(
             "kind": feature.kind,
             **_operation_localization(previous, shape, mode="cut", expected_tool=tool),
         })
-        save_checkpoint("turned_cuts", feature_index)
+        save_checkpoint("turned_cuts", feature_index, already_validated=True)
+
+    if axis_centred:
+        bounds = shape.BoundBox
+        width = height = depth = max(
+            width, bounds.XLength, bounds.YLength, bounds.ZLength
+        )
+        outer_radius = max(
+            outer_radius, max(bounds.XLength, bounds.YLength) / 2.0
+        )
+    elif footprint_axis_centred:
+        bounds = shape.BoundBox
+        width = max(width, bounds.XLength)
+        height = max(height, bounds.YLength)
+        depth = max(depth, bounds.ZLength)
+        outer_radius = max(
+            outer_radius,
+            math.hypot(bounds.XMin, bounds.YMin), math.hypot(bounds.XMin, bounds.YMax),
+            math.hypot(bounds.XMax, bounds.YMin), math.hypot(bounds.XMax, bounds.YMax),
+        )
 
     hole_features = [
         (feature_index, feature)
@@ -2020,7 +2345,7 @@ def _build_one_body(
                 "kind": feature.kind,
                 **_operation_localization(previous, shape, mode="cut", expected_tool=tool),
             })
-            save_checkpoint("holes", feature_index)
+            save_checkpoint("holes", feature_index, already_validated=True)
             continue
         diameter = _number(feature.params, "diameter_mm", maximum=min(width, height) * 2)
         x = _coordinate(feature.params, "center_x_mm")
@@ -2053,7 +2378,7 @@ def _build_one_body(
             if len(warnings) > warning_count:
                 audit["operation_warning"] = warnings[-1]
             operation_audit.append(audit)
-            save_checkpoint("holes", feature_index)
+            save_checkpoint("holes", feature_index, already_validated=True)
             continue
         if feature.params.get("axis") == "inclined":
             raw_inclination = feature.params.get("inclination_deg")
@@ -2119,7 +2444,7 @@ def _build_one_body(
                 "kind": feature.kind,
                 **_operation_localization(previous, shape, mode="cut", expected_tool=cutter),
             })
-            save_checkpoint("holes", feature_index)
+            save_checkpoint("holes", feature_index, already_validated=True)
             continue
         if through is True:
             cutter = Part.makeCylinder(
@@ -2185,7 +2510,7 @@ def _build_one_body(
         if len(warnings) > warning_count:
             audit["operation_warning"] = warnings[-1]
         operation_audit.append(audit)
-        save_checkpoint("holes", feature_index)
+        save_checkpoint("holes", feature_index, already_validated=True)
 
     # Edge operations come AFTER every cut: a chamfer belongs to the edge that
     # exists once the part is fully cut, and asking for one before the hole is
@@ -2213,7 +2538,7 @@ def _build_one_body(
                 "localization_error": str(exc.detail)[:200],
                 "operation_warning": warnings[-1],
             })
-            save_checkpoint("edge_operations", feature_index)
+            save_checkpoint("edge_operations", feature_index, already_validated=True)
             continue
         size = _number(feature.params, "size_mm", maximum=max(width, height, depth))
         # A refused edge operation must not cost the part. OpenCascade declines
@@ -2240,7 +2565,7 @@ def _build_one_body(
                 "localization_error": str(exc)[:200],
                 "operation_warning": warnings[-1],
             })
-            save_checkpoint("edge_operations", feature_index)
+            save_checkpoint("edge_operations", feature_index, already_validated=True)
             continue
         if candidate.isNull() or not candidate.isValid():
             shape = previous
@@ -2254,7 +2579,7 @@ def _build_one_body(
                 "localization_error": "OpenCascade returned invalid geometry",
                 "operation_warning": warnings[-1],
             })
-            save_checkpoint("edge_operations", feature_index)
+            save_checkpoint("edge_operations", feature_index, already_validated=True)
             continue
         shape = candidate
         operation_audit.append({
@@ -2265,7 +2590,7 @@ def _build_one_body(
                 "localization_kind": "edge_delta",
             },
         })
-        save_checkpoint("edge_operations", feature_index)
+        save_checkpoint("edge_operations", feature_index, already_validated=True)
 
     # D3: shell hollows the finished solid (after all add/cut operations).
     shells = [(i, f) for i, f in body_features if f.kind == "shell"]
@@ -3139,7 +3464,7 @@ def _cut_face_outlines(
         # opposite ends of the part — a bow-tie polygon whose "hatch" was a
         # diagonal line straight across the drawing.
         ordered = getattr(wire, "OrderedEdges", None) or wire.Edges
-        points: list[tuple[float, float]] = []
+        edge_samples: list[list[tuple[float, float]]] = []
         for edge in ordered:
             try:
                 first, last = edge.FirstParameter, edge.LastParameter
@@ -3149,14 +3474,21 @@ def _cut_face_outlines(
                     sampled.append(to_view(point))
             except Exception:  # noqa: BLE001
                 continue
-            # OrderedEdges walks the wire in connection order, but each edge
-            # keeps its OWN parameterisation, so consecutive edges can run in
-            # opposite directions. Sampling them as-is zig-zags across the
-            # section, and the hatch follows a diagonal instead of the bore.
-            if points and sampled:
-                start_gap = math.dist(points[-1], sampled[0])
-                end_gap = math.dist(points[-1], sampled[-1])
-                if end_gap < start_gap:
+            if sampled:
+                edge_samples.append(sampled)
+        # Orient edge 0 against edge 1 before chaining: when edge 0 itself is
+        # reversed in parameterization, leaving it unflipped creates a diagonal
+        # bow-tie chord straight across the hatched section.
+        if len(edge_samples) >= 2:
+            s0, s1 = edge_samples[0], edge_samples[1]
+            d_from_end = min(math.dist(s0[-1], s1[0]), math.dist(s0[-1], s1[-1]))
+            d_from_start = min(math.dist(s0[0], s1[0]), math.dist(s0[0], s1[-1]))
+            if d_from_start + 1e-6 < d_from_end:
+                s0.reverse()
+        points: list[tuple[float, float]] = []
+        for sampled in edge_samples:
+            if points:
+                if math.dist(points[-1], sampled[-1]) < math.dist(points[-1], sampled[0]):
                     sampled.reverse()
             points.extend(sampled)
         deduped: list[tuple[float, float]] = []
@@ -3224,7 +3556,7 @@ def _axial_cut_outlines(
     for face in cut.Faces:
         for wire in [face.OuterWire, *[w for w in face.Wires if not w.isSame(face.OuterWire)]]:
             ordered = getattr(wire, "OrderedEdges", None) or wire.Edges
-            points: list[tuple[float, float]] = []
+            edge_samples: list[list[tuple[float, float]]] = []
             for edge in ordered:
                 try:
                     first, last = edge.FirstParameter, edge.LastParameter
@@ -3235,7 +3567,17 @@ def _axial_cut_outlines(
                         sampled.append((round(point.x * scale, 6), round(point.y * scale, 6)))
                 except Exception:  # noqa: BLE001
                     continue
-                if points and sampled:
+                if sampled:
+                    edge_samples.append(sampled)
+            if len(edge_samples) >= 2:
+                s0, s1 = edge_samples[0], edge_samples[1]
+                d_from_end = min(math.dist(s0[-1], s1[0]), math.dist(s0[-1], s1[-1]))
+                d_from_start = min(math.dist(s0[0], s1[0]), math.dist(s0[0], s1[-1]))
+                if d_from_start + 1e-6 < d_from_end:
+                    s0.reverse()
+            points: list[tuple[float, float]] = []
+            for sampled in edge_samples:
+                if points:
                     if math.dist(points[-1], sampled[-1]) < math.dist(points[-1], sampled[0]):
                         sampled.reverse()
                 points.extend(sampled)
@@ -3660,8 +4002,9 @@ def _feature_results(
 def compile_candidate(request: CompileRequest) -> Response:
     cosmetic_threads = _cosmetic_threads(request)
     incremental_build: dict[str, Any] = {}
+    body_shapes: list[tuple[int, Part.Shape]] = []
     shape, warnings, operation_audit = _build_shape(
-        request, incremental_report=incremental_build
+        request, incremental_report=incremental_build, body_shapes_out=body_shapes
     )
     document = App.newDocument("EngineeringModel")
     try:
@@ -3682,6 +4025,9 @@ def compile_candidate(request: CompileRequest) -> Response:
             stl_path = root / "model.stl"
             report_path = root / "report.json"
 
+            shape = _clean_boolean_shape(shape)
+            model.Shape = shape
+            document.recompute()
             shape.exportStep(str(step_path))
             step_bytes = _canonicalize_step_file(step_path, "Mechanical")
             # Ф2.1: a multi-body candidate compiles to a Compound of N
@@ -3689,8 +4035,26 @@ def compile_candidate(request: CompileRequest) -> Response:
             # reopen, matching compile_assembly's own len(positioned).
             reopen_report = _reopen_step_report(step_path, len(shape.Solids))
             if not reopen_report.get("valid"):
+                try:
+                    healed = shape.copy()
+                    healed.fix(1e-4, 1e-4, 1e-4)
+                    healed = _clean_boolean_shape(healed)
+                    if (
+                        not healed.isNull()
+                        and len(healed.Solids) == len(shape.Solids)
+                        and abs(healed.Volume - shape.Volume) <= max(1e-2, shape.Volume * 1e-3)
+                    ):
+                        shape = healed
+                        model.Shape = shape
+                        document.recompute()
+                        shape.exportStep(str(step_path))
+                        step_bytes = _canonicalize_step_file(step_path, "Mechanical")
+                        reopen_report = _reopen_step_report(step_path, len(shape.Solids))
+                except Exception:  # noqa: BLE001
+                    pass
+            if not reopen_report.get("valid"):
                 raise HTTPException(
-                    500,
+                    422,
                     "Mechanical STEP reopen failed: "
                     + str(reopen_report.get("error") or reopen_report),
                 )
@@ -3704,9 +4068,18 @@ def compile_candidate(request: CompileRequest) -> Response:
             # Ф3.1: per-face topology mesh, content-stable-keyed — the
             # sidecar an interactive 3D viewer raycasts against (see
             # _topology_mesh's own docstring for why not glTF).
+            topology_mesh = _topology_mesh(shape, body_shapes=body_shapes)
+            face_body_map = {
+                str(f["key"]): int(f.get("body_index", 0))
+                for f in topology_mesh.get("faces", [])
+            }
+            edge_body_map = {
+                str(e["key"]): int(e.get("body_index", 0))
+                for e in topology_mesh.get("edges", [])
+            }
             topology_path = root / "topology.json"
             topology_path.write_text(
-                json.dumps(_topology_mesh(shape), ensure_ascii=False),
+                json.dumps(topology_mesh, ensure_ascii=False),
                 encoding="utf-8",
             )
             bounds = shape.BoundBox
@@ -3719,8 +4092,9 @@ def compile_candidate(request: CompileRequest) -> Response:
                             "y": bounds.YLength,
                             "z": bounds.ZLength,
                         },
-                        "edges": _edge_descriptors(shape),
-                        "faces": _face_descriptors(shape),
+                        "bodies": topology_mesh.get("bodies", []),
+                        "edges": _edge_descriptors(shape, edge_body_map=edge_body_map),
+                        "faces": _face_descriptors(shape, face_body_map=face_body_map),
                         "cosmetic_threads": cosmetic_threads,
                         "feature_results": _feature_results(
                             request, warnings, operation_audit

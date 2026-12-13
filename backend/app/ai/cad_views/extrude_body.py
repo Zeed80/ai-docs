@@ -69,6 +69,22 @@ def outlines(
 
     ink, thick, line = main_line_mask(gray)
     height, width = gray.shape[:2]
+    # Strip GOST sheet frame / archival margin lines ONLY inside the outer
+    # border margin band (8% of sheet width/height) so long straight edges of
+    # parts in the drawing interior are never erased.
+    if min(height, width) >= 300:
+        from app.ai.cad_views.sheet_reading import _frame_lines
+
+        frame = cv2.dilate(_frame_lines(ink), np.ones((3, 3), np.uint8))
+        mx, my = max(12, int(0.08 * width)), max(12, int(0.08 * height))
+        margin_mask = np.zeros_like(frame)
+        margin_mask[:my, :] = 1
+        margin_mask[-my:, :] = 1
+        margin_mask[:, :mx] = 1
+        margin_mask[:, -mx:] = 1
+        border_frame = frame & margin_mask
+        thick = thick & (1 - border_frame)
+        ink = ink & (1 - border_frame)
     # На дугах штрих основной линии местами тоньше границы — контур рвётся,
     # и «залитой» фигурой оказывался один штрих. Чернила вплотную к основным
     # линиям — их продолжение; просветы смыкаются шагом, пока контур не
@@ -232,24 +248,52 @@ def outlines(
             if any(math.hypot(cx - hx, cy - hy) < max(r, hr) for hx, hy, hr in outer.holes):
                 continue
             outer.holes.append((cx, cy, r))
-    # Замкнутая окружность внутри контура детали — отверстие (фланец:
-    # центральное Ø80, которое пересекают осевые и надпись, общий поиск
-    # окружностей не находит, а контуром оно замкнуто).
+    # Замкнутая окружность внутри контура детали — отверстие; некруглый
+    # замкнутый контур внутри — окно/прямоугольный вырез (cutout).
     for outer in found:
         fx, fy = outer.filled_origin
         for inner in found:
-            if inner is outer or not _is_round(inner):
+            if inner is outer:
                 continue
             ix, iy, iw, ih = inner.box
-            cx, cy, r = ix + iw / 2.0, iy + ih / 2.0, (iw + ih) / 4.0
+            cx, cy = ix + iw / 2.0, iy + ih / 2.0
             lx, ly = int(cx - fx), int(cy - fy)
             if not (0 <= ly < outer.filled.shape[0] and 0 <= lx < outer.filled.shape[1]):
                 continue
             if not outer.filled[ly, lx] or iw * ih >= 0.5 * outer.box[2] * outer.box[3]:
                 continue
-            if any(math.hypot(cx - hx, cy - hy) < max(r, hr) for hx, hy, hr in outer.holes):
-                continue
-            outer.holes.append((cx, cy, r))
+            if _is_round(inner):
+                r = (iw + ih) / 4.0
+                if any(math.hypot(cx - hx, cy - hy) < max(r, hr) for hx, hy, hr in outer.holes):
+                    continue
+                outer.holes.append((cx, cy, r))
+            elif iw >= 4 * outer.line and ih >= 4 * outer.line:
+                # Only treat as an internal cutout when all 4 corners of its
+                # inset box lie strictly inside `outer.filled` and it does not
+                # duplicate an already-detected circular hole.
+                inset = max(1, int(outer.line))
+                corners = (
+                    (ix + inset - fx, iy + inset - fy),
+                    (ix + iw - inset - fx, iy + inset - fy),
+                    (ix + inset - fx, iy + ih - inset - fy),
+                    (ix + iw - inset - fx, iy + ih - inset - fy),
+                )
+                fh, fw = outer.filled.shape
+                all_in = all(
+                    0 <= int(cy_c) < fh
+                    and 0 <= int(cx_c) < fw
+                    and bool(outer.filled[int(cy_c), int(cx_c)])
+                    for cx_c, cy_c in corners
+                )
+                overlaps_hole = any(
+                    math.hypot(cx - hx, cy - hy) < max(hr, min(iw, ih) / 2.0)
+                    for hx, hy, hr in outer.holes
+                )
+                if all_in and not overlaps_hole:
+                    if not hasattr(outer, "cutouts"):
+                        outer.cutouts = []  # type: ignore[attr-defined]
+                    if not any(_iou(inner.box, c.box) > 0.7 for c in outer.cutouts):  # type: ignore[attr-defined]
+                        outer.cutouts.append(inner)  # type: ignore[attr-defined]
     return found
 
 
@@ -344,9 +388,16 @@ def fit_plan_scale(
     x, y, w, h = outline.box
     labels = sorted({v for v in linear if v > 0})
     round_outline = _is_round(outline)
-    pairs = [(a, b) for a in labels for b in labels]
-    if round_outline:
-        pairs += [(d, d) for d in sorted(set(diameters))]
+    max_d = max(diameters) if diameters else None
+    if round_outline and diameters:
+        # Physical containment law: a circular part's outer boundary diameter
+        # comes from Ø labels and cannot be smaller than another stated Ø on
+        # the same single-part detail (an inner hole/PCD cannot exceed the OD).
+        pairs = [(d, d) for d in sorted(set(diameters), reverse=True) if d >= 0.95 * (max_d or 0.0)]
+    else:
+        pairs = [(a, b) for a in labels for b in labels]
+        if round_outline:
+            pairs += [(d, d) for d in sorted(set(diameters))]
     circles = sorted(set(pcds or []) | set(diameters))
     best: tuple[int, float, float, float, list[str]] | None = None
     for a, b in pairs:
@@ -451,7 +502,22 @@ def build_extrude(
     diameters = [lab.value for lab in parsed if lab.kind in ("diameter", "thread") and lab.value]
     thickness_labels = [lab.value for lab in parsed if lab.kind == "thickness" and lab.value]
     pcds = [lab.value for lab in parsed if lab.kind == "pcd" and lab.value]
-    boxes = [tuple(r.box) for r in reading.regions if r.role in ("view", "section")]
+    from app.ai.cad_views.sheet_reading import is_non_geometry_region
+
+    tb_box = None
+    try:
+        from app.ai.cad_recognize.verifiers.sheet_scale import locate_title_block
+
+        blk = locate_title_block(gray)
+        if blk is not None and getattr(blk, "bbox_px", None):
+            tb_box = tuple(int(v) for v in blk.bbox_px)
+    except Exception:  # noqa: BLE001
+        pass
+    boxes = [
+        tuple(r.box)
+        for r in reading.regions
+        if r.role in ("view", "section") and not is_non_geometry_region(r, tb_box)
+    ]
     if not boxes:
         return ViewsResult(False, "на листе не найдено изображения детали")
     found = outlines(gray, boxes)
@@ -459,14 +525,34 @@ def build_extrude(
         return ViewsResult(False, "замкнутого контура основной линии не найдено")
     tried: list[str] = []
     best = None
-    for outline in found[:4]:
+    max_d = max(diameters) if diameters else None
+    from app.ai.cad_solid import sketch_contour_diagnostics
+
+    for outline in found[:6]:
         fit = fit_plan_scale(outline, linear, diameters, pcds)
         if fit is None:
             tried.append(f"контур {outline.box[2]}×{outline.box[3]} px: пары надписей нет")
             continue
         sx, sy, hits, what = fit
+        # Validate raw sketch contour geometry before accepting this outline so
+        # self-intersecting frame/leader artifacts are skipped cleanly.
+        if not _is_round(outline):
+            raw_segs, _ = plan_sketch(outline, sx, sy)
+            diag = sketch_contour_diagnostics(raw_segs)
+            if diag is None or diag["has_self_intersection"] or abs(diag["signed_area_mm2"]) < 1.0:
+                tried.append(f"контур {outline.box[2]}×{outline.box[3]} px: самопересечение эскиза")
+                continue
         tried.append(f"контур {outline.box[2]}×{outline.box[3]} px: {', '.join(what)}")
-        if hits < 3:
+        # Unscaled circular flange: outer Ø matches max(diameters) and inner
+        # holes will be snapped to nominal Ø/PCD by `nominal_round_holes`.
+        unscaled_round_ok = (
+            _is_round(outline)
+            and max_d is not None
+            and len(outline.holes) >= 1
+            and len(set(diameters)) >= 2
+            and abs(outline.box[2] * sx - max_d) <= 0.03 * max_d
+        )
+        if hits < 3 and not unscaled_round_ok:
             continue
         if best is None or hits > best[3]:
             best = (outline, sx, sy, hits, what)
@@ -570,12 +656,51 @@ def build_extrude(
             w * sx, holes_params, sorted(set(pcds) | set(diameters)), tolerance=tolerance
         )
     else:
-        segments, fixed_holes, snapped = nominal_sketch(
+        raw_segments = [dict(s) for s in segments]
+        snapped_segments, fixed_holes, snapped = nominal_sketch(
             segments, holes_params, linear, tolerance=tolerance
         )
+        # Validate snapped contour via Rust `aidocs_fastcore` diagnostics: if
+        # nominal snapping introduced a self-intersection or broke closure,
+        # retain the clean un-snapped segments so FreeCAD builds a valid face.
+        from app.ai.cad_solid import sketch_contour_diagnostics
+
+        diag = sketch_contour_diagnostics(snapped_segments)
+        if diag is not None and (
+            diag["has_self_intersection"]
+            or diag["closure_error_mm"] > max(1.0, tolerance)
+            or abs(diag["signed_area_mm2"]) < 1e-3
+        ):
+            segments = raw_segments
+            snapped = 0
+        else:
+            segments = snapped_segments
     features[0]["params"]["sketch_profile"] = segments
     for feature, params in zip([f for f in features if f["kind"] == "hole"], fixed_holes):
         feature["params"] = params
+    # Non-circular internal cutouts (rectangular windows/slots inside non-circular
+    # plates whose width and height are both confirmed by linear drawing labels).
+    if not _is_round(outline):
+        for cutout in getattr(outline, "cutouts", None) or []:
+            cx0, cy0, cw, ch = cutout.box
+            cut_w = _match(cw * sx, linear, 0.05)
+            cut_h = _match(ch * sy, linear, 0.05)
+            if cut_w is None or cut_h is None or cut_w <= 0.5 or cut_h <= 0.5:
+                continue
+            features.append(
+                {
+                    "kind": "pocket",
+                    "params": {
+                        "profile": "rectangle",
+                        "center_x_mm": round((cx0 + cw / 2.0 - ox) * sx, 4),
+                        "center_y_mm": round((oy - (cy0 + ch / 2.0)) * sy, 4),
+                        "width_mm": cut_w,
+                        "height_mm": cut_h,
+                        "depth_mm": thickness,
+                    },
+                    "confidence": 0.55,
+                }
+            )
     if snapped:
         notes.append(f"номиналы надписей: исправлено {snapped} значений замера")
     candidate = {
@@ -602,7 +727,7 @@ def build_extrude(
                 outline.box[1] + outline.box[3],
             ],
         },
-        features=[f for f in features if f["kind"] == "hole"],
+        features=[f for f in features if f["kind"] in ("hole", "pocket")],
         scales={"x_mm_per_px": sx, "y_mm_per_px": sy, "labels_explained": hits},
         notes=notes,
     )

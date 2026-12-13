@@ -13,7 +13,7 @@ import {
 } from "@/components/cad/ViewsReadingPanel";
 import EngineeringModelGraphPanel from "@/components/engineering/EngineeringModelGraphPanel";
 import { getApiBaseUrl } from "@/lib/api-base";
-import { Generation, getGeneration } from "@/lib/studio-api";
+import { Generation, getGeneration, workingExportUrl } from "@/lib/studio-api";
 
 /** What the reader managed to get off the sheet, shown when the build is blocked.
  *
@@ -252,6 +252,15 @@ export default function CadEditorPage() {
     setActiveView("drawing");
   }, [id]);
 
+  // For failed/blocked runs that have an EngineeringModelGraph diagnostic,
+  // open the EMG audit view automatically so the engineer immediately sees
+  // why the build stopped instead of an empty drawing canvas.
+  useEffect(() => {
+    if (gen?.status === "failed" && hasModelGraph) {
+      setActiveView("model_graph");
+    }
+  }, [gen?.id, gen?.status, hasModelGraph]);
+
   // A digitization still in flight: poll until it lands.
   const processing = gen?.status === "queued" || gen?.status === "running";
   useEffect(() => {
@@ -282,14 +291,34 @@ export default function CadEditorPage() {
         )}
         <span className="flex-1" />
         {gen && canOpen3dEditor && (
-          <Link
-            href={`/cad/${gen.id}/editor`}
-            target="_blank"
-            rel="noopener"
-            className="rounded bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
-          >
-            ⛶ Открыть в 3D-редакторе
-          </Link>
+          <div className="flex items-center gap-1.5">
+            <Link
+              href={`/cad/${gen.id}/editor`}
+              target="_blank"
+              rel="noopener"
+              className="rounded bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+            >
+              ⛶ Открыть в 3D-редакторе
+            </Link>
+            {(gen.params?.solid_3d as { built?: boolean } | undefined)?.built && (
+              <>
+                <a
+                  href={workingExportUrl(gen.id, "step", gen.accepted)}
+                  download
+                  className="rounded border border-white/15 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-white/5"
+                >
+                  ↓ STEP
+                </a>
+                <a
+                  href={workingExportUrl(gen.id, "dxf", gen.accepted)}
+                  download
+                  className="rounded border border-white/15 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-white/5"
+                >
+                  ↓ DXF
+                </a>
+              </>
+            )}
+          </div>
         )}
         {gen && isFlatMode && forceFullCad && (
           <button

@@ -351,6 +351,10 @@ test("blocked DXF digitization opens canonical EMG before legacy spec", async ({
   await page.goto(`/cad/${generationId}`);
 
   await expect(page.getByRole("button", { name: "Engineering Model Graph" })).toHaveClass(/bg-sky/);
+  await expect(page.getByRole("link", { name: /Открыть в 3D-редакторе/ }).first()).toHaveAttribute(
+    "target",
+    "_blank",
+  );
   await expect(page.getByText("Чтение и граф сохранены; построение заблокировано до уточнения critical assertions.")).toBeVisible();
   await expect(page.getByText("hole.location_mm", { exact: true })).toBeVisible();
   await expect(page.getByText("Выпуск: blocked")).toBeVisible();

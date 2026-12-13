@@ -921,6 +921,145 @@ def dimension_constraint_additions(
     return nodes, edges, assertions
 
 
+def views_reading_graph_additions(
+    views_reading: dict[str, Any] | None,
+    candidate: FeatureTreeCandidate,
+    existing_node_ids: set[str],
+    existing_edge_ids: set[str],
+) -> tuple[list[GraphNode], list[GraphEdge]]:
+    """Enrich an EMG with detected View / SourceRegion / Component nodes and
+    cross-view / assembly edges (represented_by, same_object_across_views,
+    part_of, mates_with) using strictly valid emg/1.0 NodeType and EdgeType.
+    """
+    add_nodes: list[GraphNode] = []
+    add_edges: list[GraphEdge] = []
+    node_ids = set(existing_node_ids)
+    edge_ids = set(existing_edge_ids)
+
+    def _add_node(node: GraphNode) -> None:
+        if node.id not in node_ids:
+            node_ids.add(node.id)
+            add_nodes.append(node)
+
+    def _add_edge(edge: GraphEdge) -> None:
+        if edge.id not in edge_ids and edge.source_id in node_ids and edge.target_id in node_ids:
+            edge_ids.add(edge.id)
+            add_edges.append(edge)
+
+    view_node_ids: list[str] = []
+    if isinstance(views_reading, dict):
+        regions = views_reading.get("regions") or []
+        for idx, reg in enumerate(regions):
+            if not isinstance(reg, dict):
+                continue
+            role = str(reg.get("role") or "")
+            if role not in ("view", "section", "cross_section", "detail", "detail_view"):
+                continue
+            view_id = f"view:views:{idx + 1}"
+            name = str(reg.get("name") or f"Вид {idx + 1}").strip()
+            _add_node(GraphNode(id=view_id, type="View", name=name[:120]))
+            view_node_ids.append(view_id)
+            if "sheet:legacy-spec" in node_ids:
+                _add_edge(
+                    GraphEdge(
+                        id=f"contains:sheet:{view_id}",
+                        type="contains",
+                        source_id="sheet:legacy-spec",
+                        target_id=view_id,
+                    )
+                )
+            box = reg.get("box")
+            if isinstance(box, (list, tuple)) and len(box) == 4:
+                reg_id = f"region:views:{idx + 1}"
+                _add_node(
+                    GraphNode(
+                        id=reg_id,
+                        type="SourceRegion",
+                        name=f"ROI {name[:80]} [{int(box[0])},{int(box[1])},{int(box[2])},{int(box[3])}]",
+                    )
+                )
+                _add_edge(
+                    GraphEdge(
+                        id=f"located:{view_id}:{reg_id}",
+                        type="located_in",
+                        source_id=view_id,
+                        target_id=reg_id,
+                    )
+                )
+        # Link primary view to projected views via same_object_across_views.
+        if len(view_node_ids) >= 2:
+            primary_view = view_node_ids[0]
+            for other_view in view_node_ids[1:]:
+                _add_edge(
+                    GraphEdge(
+                        id=f"corresponds:{primary_view}:{other_view}",
+                        type="same_object_across_views",
+                        source_id=primary_view,
+                        target_id=other_view,
+                    )
+                )
+        # Link BuildOperations to detected Views via represented_by.
+        if view_node_ids:
+            for op_idx in range(len(candidate.features)):
+                op_id = f"operation:{op_idx}"
+                if op_id in node_ids:
+                    _add_edge(
+                        GraphEdge(
+                            id=f"rep:{op_id}:{view_node_ids[0]}",
+                            type="represented_by",
+                            source_id=op_id,
+                            target_id=view_node_ids[0],
+                        )
+                    )
+
+    # Multi-body / assembly components and mates.
+    body_indices = sorted({int(f.body_index) for f in candidate.features})
+    if len(body_indices) > 1:
+        comp_ids: dict[int, str] = {}
+        for body_idx in body_indices:
+            comp_id = f"component:body:{body_idx}"
+            comp_ids[body_idx] = comp_id
+            _add_node(
+                GraphNode(
+                    id=comp_id,
+                    type="Component",
+                    name=f"Компонент #{body_idx + 1}",
+                )
+            )
+            _add_edge(
+                GraphEdge(
+                    id=f"part_of:{comp_id}",
+                    type="part_of",
+                    source_id=comp_id,
+                    target_id="product:legacy-spec",
+                )
+            )
+        for op_idx, feat in enumerate(candidate.features):
+            op_id = f"operation:{op_idx}"
+            comp_id = comp_ids.get(int(feat.body_index))
+            if op_id in node_ids and comp_id:
+                _add_edge(
+                    GraphEdge(
+                        id=f"applies:{op_id}:{comp_id}",
+                        type="applies_to",
+                        source_id=op_id,
+                        target_id=comp_id,
+                    )
+                )
+        ref_comp = comp_ids[body_indices[0]]
+        for other_idx in body_indices[1:]:
+            other_comp = comp_ids[other_idx]
+            _add_edge(
+                GraphEdge(
+                    id=f"mates:{ref_comp}:{other_comp}",
+                    type="mates_with",
+                    source_id=ref_comp,
+                    target_id=other_comp,
+                )
+            )
+    return add_nodes, add_edges
+
+
 def spec_feature_tree_as_graph(
     spec: Any,
     candidate: FeatureTreeCandidate,
@@ -928,6 +1067,7 @@ def spec_feature_tree_as_graph(
     graph_id: str,
     source_sha256: str | None = None,
     source_uri: str | None = None,
+    views_reading: dict[str, Any] | None = None,
 ) -> EngineeringModelGraph:
     """Create the initial EMG revision for the legacy mechanical reader.
 
@@ -1123,6 +1263,15 @@ def spec_feature_tree_as_graph(
             )
         )
         operation_assertion_ids.append(assertion_id)
+    if views_reading is not None or len({int(f.body_index) for f in candidate.features}) > 1:
+        extra_nodes, extra_edges = views_reading_graph_additions(
+            views_reading,
+            candidate,
+            {n.id for n in nodes},
+            {e.id for e in edges},
+        )
+        nodes.extend(extra_nodes)
+        edges.extend(extra_edges)
     requirement = Requirement(
         id="requirement:production-geometry",
         kind="topology",

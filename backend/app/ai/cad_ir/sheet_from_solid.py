@@ -22,6 +22,7 @@ technical requirements, and the exact text of a callout (``Ø80js6``, not "80").
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -35,6 +36,18 @@ from app.ai.cad_ir.weldment_sheet import (
 )
 
 logger = structlog.get_logger(__name__)
+
+
+def _clean_section_symbol(label: str | None, default: str | None = "А") -> str | None:
+    """Normalize GOST section label (e.g. 'Сечение Б-Б' -> 'Б') to <= 8 chars."""
+    if not label:
+        return default
+    cleaned = re.sub(r"^(?:сечение|разрез|section)\s+", "", str(label).strip(), flags=re.IGNORECASE)
+    sym = cleaned.split("-")[0].strip(" ()[].,:;")
+    if not sym:
+        return default
+    return sym[:8]
+
 
 # Paper-space resolution of the drafted sheet canvas, px per sheet millimetre.
 PAPER_PX_PER_MM = 4.0
@@ -196,7 +209,7 @@ def plan_views(part_class: str, spec: dict) -> list[dict[str, Any]]:
         section = {
             "kind": "section",
             "label": source.get("label") or "А-А",
-            "section_symbol": (source.get("label") or "А").split("-")[0],
+            "section_symbol": _clean_section_symbol(source.get("label"), "А"),
         }
         if source.get("section_origin_mm") is not None:
             section["section_origin_mm"] = source["section_origin_mm"]
@@ -276,10 +289,13 @@ def plan_views(part_class: str, spec: dict) -> list[dict[str, Any]]:
     for kind in ("side", "top", "section"):
         if kind in requested and not any(v["kind"] == kind for v in views):
             source = next(view for view in source_views if view.get("kind") == kind)
-            planned = {"kind": kind}
+            planned: dict[str, Any] = {"kind": kind}
             for field in ("label", "section_origin_mm", "section_path_mm"):
                 if source.get(field) not in (None, []):
                     planned[field] = source[field]
+            if kind == "section":
+                planned.setdefault("label", "А-А")
+                planned["section_symbol"] = _clean_section_symbol(source.get("label"), "А")
             views.append(planned)
     keyed = part_class in ("solid_rotation", "hollow_rotation") and bool(
         [k for k in (spec.get("main_view") or {}).get("keyways") or [] if isinstance(k, dict)]
@@ -294,7 +310,7 @@ def plan_views(part_class: str, spec: dict) -> list[dict[str, Any]]:
             "kind": "section",
             "presentation_kind": "removed_section",
             "label": source.get("label"),
-            "section_symbol": (source.get("label") or "").split("-")[0] or None,
+            "section_symbol": _clean_section_symbol(source.get("label"), None),
         }
         for field in ("section_origin_mm", "section_path_mm"):
             if source.get(field) not in (None, []):
@@ -3169,6 +3185,161 @@ def _as_side(drawing: dict | None, plan_from_above: bool) -> dict | None:
     return drawing
 
 
+def _candidate_feature_dimensions(
+    drawing: dict[str, Any],
+    candidate: Any,
+    spec: dict[str, Any],
+    report: dict[str, Any],
+    plan: SheetPlan,
+) -> None:
+    """Synthesize missing ESKD ГОСТ 2.307 overall and feature dimensions directly
+    from the compiled FeatureTreeCandidate + kernel_report, plus auto-fill ГОСТ
+    2.104 mass in the title block.
+    """
+    if plan.geometry_only:
+        return
+    from app.ai.cad_solid import estimate_mass_kg
+
+    tb = spec.get("title_block")
+    if isinstance(tb, dict) and not tb.get("mass") and not tb.get("mass_kg"):
+        mass = estimate_mass_kg(report.get("volume_mm3"), tb.get("material"))
+        if mass is not None:
+            tb["mass"] = f"{mass:g} кг"
+
+    dims: list[dict[str, Any]] = drawing.setdefault("dimensions", [])
+    views = drawing.get("views") or []
+    ratio = float(plan.ratio or 1.0)
+    if not views or ratio <= 0:
+        return
+
+    existing_vals: set[tuple[str, float]] = set()
+    measured_view_indices: set[int] = set()
+    for d in dims:
+        v = d.get("value_mm")
+        v_idx_val = d.get("view_index")
+        vk_str = str(d.get("view") or "")
+        if isinstance(v_idx_val, int) and 0 <= v_idx_val < len(views):
+            measured_view_indices.add(v_idx_val)
+            if not vk_str:
+                vk_str = str((views[v_idx_val] or {}).get("kind") or "")
+        if isinstance(v, (int, float)):
+            existing_vals.add((vk_str, round(float(v), 1)))
+            if ratio > 0:
+                existing_vals.add((vk_str, round(float(v) / ratio, 1)))
+
+    def _has_dim(view_kind: str, val: float) -> bool:
+        return any(
+            vk == view_kind and abs(ev - val) <= max(0.3, 0.015 * val) for vk, ev in existing_vals
+        )
+
+    def _add_linear(
+        view: dict[str, Any],
+        orientation: str,
+        p1: list[float],
+        p2: list[float],
+        val_mm: float,
+        offset_mm: float,
+    ) -> None:
+        vk = str(view.get("kind") or "front")
+        if val_mm <= 0.1 or _has_dim(vk, val_mm):
+            return
+        dims.append(
+            {
+                "view": vk,
+                "kind": orientation,
+                "p1": p1,
+                "p2": p2,
+                "value_mm": round(val_mm, 2),
+                "text": f"{round(val_mm, 2):g}",
+                "offset_mm": offset_mm,
+                "source": "candidate_auto",
+            }
+        )
+        existing_vals.add((vk, round(val_mm, 1)))
+
+    # 1. Ensure overall X/Y/Z envelope dimensions exist on primary & projected views.
+    for v_idx, view in enumerate(views[:3]):
+        if v_idx in measured_view_indices:
+            continue
+        b = view.get("bounds_mm") or {}
+        u_min, u_max = b.get("u_min"), b.get("u_max")
+        v_min, v_max = b.get("v_min"), b.get("v_max")
+        if None in (u_min, u_max, v_min, v_max):
+            continue
+        u_span = (float(u_max) - float(u_min)) / ratio
+        v_span = (float(v_max) - float(v_min)) / ratio
+        if u_span > 1.0:
+            _add_linear(
+                view,
+                "horizontal",
+                [float(u_min), float(v_max)],
+                [float(u_max), float(v_max)],
+                u_span,
+                8.0 + 4.0 * v_idx,
+            )
+        if v_span > 1.0:
+            _add_linear(
+                view,
+                "vertical",
+                [float(u_max), float(v_min)],
+                [float(u_max), float(v_max)],
+                v_span,
+                8.0 + 4.0 * v_idx,
+            )
+
+    # 2. Ensure editor-added or prismatic candidate features have summary callouts.
+    feats = getattr(candidate, "features", None) or []
+    hole_groups: dict[float, int] = {}
+    chamfer_sizes: set[float] = set()
+    fillet_sizes: set[float] = set()
+    for feat in feats:
+        fkind = getattr(feat, "kind", None)
+        fparams = getattr(feat, "params", None) or {}
+        if fkind == "hole" and isinstance(fparams.get("diameter_mm"), (int, float)):
+            d_val = round(float(fparams["diameter_mm"]), 2)
+            hole_groups[d_val] = hole_groups.get(d_val, 0) + 1
+        elif fkind == "chamfer" and isinstance(fparams.get("size_mm"), (int, float)):
+            chamfer_sizes.add(round(float(fparams["size_mm"]), 2))
+        elif fkind == "fillet" and isinstance(fparams.get("size_mm"), (int, float)):
+            fillet_sizes.add(round(float(fparams["size_mm"]), 2))
+
+    primary_view = views[0]
+    pv_kind = str(primary_view.get("kind") or "front")
+    pv_bounds = primary_view.get("bounds_mm") or {}
+    u0 = float(pv_bounds.get("u_min") or 0.0)
+    v0 = float(pv_bounds.get("v_min") or 0.0)
+    for d_val, cnt in sorted(hole_groups.items()):
+        if _has_dim(pv_kind, d_val):
+            continue
+        label = f"{cnt} отв. Ø{d_val:g}" if cnt > 1 else f"Ø{d_val:g}"
+        dims.append(
+            {
+                "view": pv_kind,
+                "kind": "diameter",
+                "p1": [u0, v0],
+                "p2": [u0 + d_val * ratio, v0],
+                "value_mm": d_val,
+                "text": label,
+                "offset_mm": 10.0,
+                "source": "candidate_auto",
+            }
+        )
+        existing_vals.add((pv_kind, round(d_val, 1)))
+
+    if chamfer_sizes or fillet_sizes:
+        notes = list(spec.get("annotations") or [])
+        existing_texts = " ".join(str(a.get("text") or "") for a in notes if isinstance(a, dict))
+        for c in sorted(chamfer_sizes):
+            txt = f"Фаски {c:g}×45°"
+            if f"{c:g}" not in existing_texts:
+                notes.append({"text": txt})
+        for r in sorted(fillet_sizes):
+            txt = f"Неуказанные радиусы скруглений R{r:g}"
+            if f"R{r:g}" not in existing_texts:
+                notes.append({"text": txt})
+        spec["annotations"] = notes
+
+
 async def build_sheet_from_solid(
     candidate: Any,
     spec: dict,
@@ -3261,6 +3432,7 @@ async def build_sheet_from_solid(
     _placed_feature_dimensions(drawing, spec, plan)
     _sheet_metal_dimensions(drawing, spec, plan)
     weldment_dimensions(drawing, spec, plan)
+    _candidate_feature_dimensions(drawing, candidate, spec, report, plan)
 
     ir, extent = _assemble(drawing, spec, plan)
     geometry_verification = verify_views_against_solid(

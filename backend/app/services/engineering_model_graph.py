@@ -207,6 +207,7 @@ async def persist_feature_tree_revision(
     expected_base_sha256: str | None = None,
     decision_note: str | None = None,
     actor_sub: str | None = None,
+    views_reading: dict[str, Any] | None = None,
 ) -> EngineeringGraphRevision:
     """Persist an editor/retry feature tree strictly through ``GraphPatch``.
 
@@ -232,6 +233,7 @@ async def persist_feature_tree_revision(
             graph_id=graph_id,
             source_sha256=source_sha256,
             source_uri=source_uri,
+            views_reading=views_reading,
         )
         latest = await persist_graph_revision(
             db,

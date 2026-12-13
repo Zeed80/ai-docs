@@ -12,7 +12,8 @@
  * still loading or unavailable (SSR / jsdom).
  */
 
-import { CadIr, IrEntity, IrLineClass } from "@/lib/studio-api";
+import { CadIr, IrCadParameter, IrConstraint, IrEntity, IrLineClass } from "@/lib/studio-api";
+import type { SketchConstraintCheck, SketchDofReport } from "@/lib/cad-sketch-api";
 import { entityBBox, Rect, selectByRect, snapPoint } from "@/components/cad/geometry";
 
 interface CadWasmExports {
@@ -88,6 +89,49 @@ interface CadWasmExports {
   result_f64_ptr(): number;
   result_u32_ptr(): number;
   result_f32_ptr(): number;
+  // R5-Web3D: exact 3D B-Rep tessellation clearance & mass properties
+  mesh3d_clear?: () => void;
+  mesh3d_push_tri?: (
+    group: number,
+    x0: number,
+    y0: number,
+    z0: number,
+    x1: number,
+    y1: number,
+    z1: number,
+    x2: number,
+    y2: number,
+    z2: number,
+  ) => void;
+  mesh3d_push_seg?: (
+    group: number,
+    x0: number,
+    y0: number,
+    z0: number,
+    x1: number,
+    y1: number,
+    z1: number,
+  ) => void;
+  mesh3d_min_distance?: () => number;
+  mesh3d_volume_area?: () => number;
+  result_3d_f64_ptr?: () => number;
+  // R5-Web2D: 0 ms in-browser 2D sketch constraint evaluator & DoF analyzer
+  sketch_clear?: () => void;
+  sketch_push_segment?: (id: number, x1: number, y1: number, x2: number, y2: number) => void;
+  sketch_push_circle?: (id: number, cx: number, cy: number, r: number) => void;
+  sketch_push_constraint?: (
+    kind: number,
+    e1: number,
+    pt1: number,
+    e2: number,
+    pt2: number,
+    target: number,
+    hasTarget: number,
+    tol: number,
+    driven: number,
+  ) => void;
+  sketch_evaluate?: () => number;
+  sketch_checks_f32_ptr?: () => number;
 }
 
 export const LAYER_TO_ID: Record<IrLineClass, number> = {
@@ -437,4 +481,337 @@ export class CadSpatialAccelerator {
     ctx.restore();
     return segCount;
   }
+}
+
+// ── R5-Web3D: Exact 3D Clearance & Mass Properties ──────────────────────────
+
+export interface Mesh3dEntityInput {
+  vertices?: [number, number, number][];
+  triangles?: [number, number, number][];
+  points?: [number, number, number][];
+}
+
+export interface Exact3dClearanceResult {
+  minDistanceMm: number;
+  pointA: { x: number; y: number; z: number };
+  pointB: { x: number; y: number; z: number };
+  dx: number;
+  dy: number;
+  dz: number;
+  backend: "wasm" | "js";
+}
+
+function pushMesh3dEntity(
+  mod: CadWasmExports,
+  group: 0 | 1,
+  entity: Mesh3dEntityInput,
+): boolean {
+  let pushed = false;
+  if (entity.vertices && entity.triangles && mod.mesh3d_push_tri) {
+    const verts = entity.vertices;
+    for (const [i0, i1, i2] of entity.triangles) {
+      const a = verts[i0];
+      const b = verts[i1];
+      const c = verts[i2];
+      if (!a || !b || !c) continue;
+      mod.mesh3d_push_tri(group, a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+      pushed = true;
+    }
+  }
+  if (entity.points && entity.points.length >= 2 && mod.mesh3d_push_seg) {
+    const pts = entity.points;
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      mod.mesh3d_push_seg(group, a[0], a[1], a[2], b[0], b[1], b[2]);
+      pushed = true;
+    }
+  }
+  return pushed;
+}
+
+/**
+ * Compute exact minimum 3D Euclidean clearance distance between two B-Rep
+ * face meshes and/or edge polylines using Rust/WASM (`aidocs_cad_wasm`).
+ */
+export function measureExact3dClearance(
+  entityA: Mesh3dEntityInput,
+  entityB: Mesh3dEntityInput,
+): Exact3dClearanceResult | null {
+  const mod = wasmExports;
+  if (
+    mod &&
+    mod.mesh3d_clear &&
+    mod.mesh3d_min_distance &&
+    mod.result_3d_f64_ptr
+  ) {
+    mod.mesh3d_clear();
+    const okA = pushMesh3dEntity(mod, 0, entityA);
+    const okB = pushMesh3dEntity(mod, 1, entityB);
+    if (okA && okB) {
+      const dist = mod.mesh3d_min_distance();
+      if (Number.isFinite(dist) && dist >= 0) {
+        const ptr = mod.result_3d_f64_ptr();
+        const out = new Float64Array(mod.memory.buffer, ptr, 8);
+        const pointA = { x: out[1], y: out[2], z: out[3] };
+        const pointB = { x: out[4], y: out[5], z: out[6] };
+        return {
+          minDistanceMm: out[0],
+          pointA,
+          pointB,
+          dx: pointB.x - pointA.x,
+          dy: pointB.y - pointA.y,
+          dz: pointB.z - pointA.z,
+          backend: "wasm",
+        };
+      }
+    }
+  }
+
+  // Pure-TS vertex-to-vertex fallback when WASM is not yet instantiated
+  const ptsA = entityA.vertices ?? entityA.points ?? [];
+  const ptsB = entityB.vertices ?? entityB.points ?? [];
+  if (!ptsA.length || !ptsB.length) return null;
+  let bestD2 = Infinity;
+  let bestA = ptsA[0];
+  let bestB = ptsB[0];
+  const stepA = Math.max(1, Math.floor(ptsA.length / 256));
+  const stepB = Math.max(1, Math.floor(ptsB.length / 256));
+  for (let i = 0; i < ptsA.length; i += stepA) {
+    const a = ptsA[i];
+    for (let j = 0; j < ptsB.length; j += stepB) {
+      const b = ptsB[j];
+      const dx = b[0] - a[0];
+      const dy = b[1] - a[1];
+      const dz = b[2] - a[2];
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        bestA = a;
+        bestB = b;
+      }
+    }
+  }
+  if (!Number.isFinite(bestD2)) return null;
+  return {
+    minDistanceMm: Math.sqrt(bestD2),
+    pointA: { x: bestA[0], y: bestA[1], z: bestA[2] },
+    pointB: { x: bestB[0], y: bestB[1], z: bestB[2] },
+    dx: bestB[0] - bestA[0],
+    dy: bestB[1] - bestA[1],
+    dz: bestB[2] - bestA[2],
+    backend: "js",
+  };
+}
+
+export interface Mesh3dMassProperties {
+  volumeMm3: number;
+  areaMm2: number;
+  centroid: { x: number; y: number; z: number };
+  backend: "wasm" | "js";
+}
+
+/**
+ * Compute exact divergence-theorem volume, surface area, and area-weighted
+ * centroid of a closed 3D face mesh collection via Rust/WASM.
+ */
+export function computeMesh3dMassProperties(
+  faces: Array<{
+    vertices: [number, number, number][];
+    triangles: [number, number, number][];
+  }>,
+): Mesh3dMassProperties | null {
+  const mod = wasmExports;
+  if (
+    mod &&
+    mod.mesh3d_clear &&
+    mod.mesh3d_push_tri &&
+    mod.mesh3d_volume_area &&
+    mod.result_3d_f64_ptr
+  ) {
+    mod.mesh3d_clear();
+    let count = 0;
+    for (const face of faces) {
+      const verts = face.vertices;
+      for (const [i0, i1, i2] of face.triangles) {
+        const a = verts[i0];
+        const b = verts[i1];
+        const c = verts[i2];
+        if (!a || !b || !c) continue;
+        mod.mesh3d_push_tri(0, a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+        count++;
+      }
+    }
+    if (count === 0) return null;
+    mod.mesh3d_volume_area();
+    const ptr = mod.result_3d_f64_ptr();
+    const out = new Float64Array(mod.memory.buffer, ptr, 8);
+    return {
+      volumeMm3: out[0],
+      areaMm2: out[1],
+      centroid: { x: out[2], y: out[3], z: out[4] },
+      backend: "wasm",
+    };
+  }
+  return null;
+}
+
+// ── R5-Web2D: 0 ms In-Browser Sketch Constraint Evaluator & DoF Analyzer ────
+
+const CONSTRAINT_KIND_CODE: Record<string, number> = {
+  coincident: 1,
+  horizontal: 2,
+  vertical: 3,
+  parallel: 4,
+  perpendicular: 5,
+  concentric: 6,
+  equal: 7,
+  distance: 8,
+  radius: 9,
+  diameter: 10,
+  angle: 11,
+};
+
+const POINT_CODE: Record<string, number> = {
+  p1: 1,
+  p2: 2,
+  center: 3,
+};
+
+const DOF_STATE_MAP: readonly SketchDofReport["state"][] = [
+  "unconstrained",
+  "under_constrained",
+  "well_constrained",
+  "over_constrained",
+];
+
+/**
+ * Evaluate 2D sketch constraints and Jacobian-rank DoF locally in Rust/WASM
+ * with zero network latency. Returns `null` if WASM is not yet loaded so the
+ * caller can fall back to `/api/cad-sketch/evaluate`.
+ */
+export function evaluateSketchLocalWasm(
+  entities: IrEntity[],
+  constraints: IrConstraint[],
+  parameters: IrCadParameter[] = [],
+): {
+  checks: SketchConstraintCheck[];
+  violated: number;
+  dof: SketchDofReport;
+} | null {
+  const mod = wasmExports;
+  if (
+    !mod ||
+    !mod.sketch_clear ||
+    !mod.sketch_push_segment ||
+    !mod.sketch_push_circle ||
+    !mod.sketch_push_constraint ||
+    !mod.sketch_evaluate ||
+    !mod.result_3d_f64_ptr ||
+    !mod.sketch_checks_f32_ptr
+  ) {
+    return null;
+  }
+
+  const enabled = constraints.filter((c) => c.enabled !== false);
+  const paramMap = new Map<string, number>();
+  for (const p of parameters) {
+    paramMap.set(p.name, p.value);
+  }
+
+  const idToNum = new Map<string, number>();
+  mod.sketch_clear();
+  let nextId = 1;
+  for (const ent of entities) {
+    if (ent.type === "segment" && ent.p1 && ent.p2) {
+      const nid = nextId++;
+      idToNum.set(ent.id, nid);
+      mod.sketch_push_segment(nid, ent.p1.x, ent.p1.y, ent.p2.x, ent.p2.y);
+    } else if ((ent.type === "circle" || ent.type === "arc") && ent.center && ent.radius != null) {
+      const nid = nextId++;
+      idToNum.set(ent.id, nid);
+      mod.sketch_push_circle(nid, ent.center.x, ent.center.y, ent.radius);
+    }
+  }
+
+  const U32_MAX = 0xffffffff;
+  for (const c of enabled) {
+    const kindCode = CONSTRAINT_KIND_CODE[c.kind] ?? 0;
+    let e1 = U32_MAX;
+    let pt1 = 0;
+    let e2 = U32_MAX;
+    let pt2 = 0;
+    if (c.refs && c.refs.length > 0) {
+      e1 = idToNum.get(c.refs[0].entity_id) ?? U32_MAX;
+      pt1 = POINT_CODE[c.refs[0].point] ?? 0;
+      if (c.refs.length > 1) {
+        e2 = idToNum.get(c.refs[1].entity_id) ?? U32_MAX;
+        pt2 = POINT_CODE[c.refs[1].point] ?? 0;
+      }
+    } else if (c.entity_ids && c.entity_ids.length > 0) {
+      e1 = idToNum.get(c.entity_ids[0]) ?? U32_MAX;
+      if (c.entity_ids.length > 1) {
+        e2 = idToNum.get(c.entity_ids[1]) ?? U32_MAX;
+      }
+    }
+    const targetVal = c.parameter ? paramMap.get(c.parameter) : c.value;
+    const hasTarget = targetVal !== undefined && targetVal !== null && Number.isFinite(targetVal);
+    mod.sketch_push_constraint(
+      kindCode,
+      e1,
+      pt1,
+      e2,
+      pt2,
+      hasTarget ? Number(targetVal) : 0,
+      hasTarget ? 1 : 0,
+      c.tolerance ?? 1e-4,
+      c.driven ? 1 : 0,
+    );
+  }
+
+  const count = mod.sketch_evaluate();
+  const sumPtr = mod.result_3d_f64_ptr();
+  const sum = new Float64Array(mod.memory.buffer, sumPtr, 8);
+  const chkPtr = mod.sketch_checks_f32_ptr();
+  const chk = new Float32Array(mod.memory.buffer, chkPtr, count * 2);
+
+  const checks: SketchConstraintCheck[] = enabled.map((c, idx) => {
+    const entityIds = c.refs?.length
+      ? c.refs.map((r) => r.entity_id)
+      : [...(c.entity_ids ?? [])];
+    if (c.driven) {
+      return {
+        constraint_id: c.id,
+        ok: true,
+        message: "справочный размер",
+        entity_ids: entityIds,
+      };
+    }
+    const ok = chk[idx * 2] > 0.5;
+    const residual = chk[idx * 2 + 1];
+    return {
+      constraint_id: c.id,
+      ok,
+      message:
+        residual < 0
+          ? "недостаточно или неверно заданы ссылки ограничения"
+          : `остаток ${Number(residual.toPrecision(6))}`,
+      entity_ids: entityIds,
+    };
+  });
+
+  const stateIdx = Math.max(0, Math.min(3, Math.round(sum[4])));
+  return {
+    checks,
+    violated: Math.round(sum[7]),
+    dof: {
+      unknowns: Math.round(sum[0]),
+      equations: Math.round(sum[1]),
+      rank: Math.round(sum[2]),
+      dof: Math.round(sum[3]),
+      state: DOF_STATE_MAP[stateIdx],
+      redundant: sum[5] > 0.5,
+      conflict: sum[6] > 0.5,
+    },
+  };
 }

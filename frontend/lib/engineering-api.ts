@@ -242,21 +242,57 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 // Cad3dPanel add-feature form already used, now sent to the graph-native
 // endpoint instead of the 2D-IR candidate-index one.
 export interface AddedNativeFeature {
-  kind: "boss" | "pocket" | "fillet" | "chamfer" | "shell" | "thread";
-  profile?: "circle" | "rectangle" | "sketch" | null;
+  kind:
+    | "boss"
+    | "pocket"
+    | "hole"
+    | "rib"
+    | "fillet"
+    | "chamfer"
+    | "shell"
+    | "thread"
+    | "groove"
+    | "keyway"
+    | "extrude"
+    | "revolve"
+    | "boolean";
+  body_index?: number | null;
+  profile?: "circle" | "rectangle" | "sketch" | "slot" | null;
   center_x_mm?: number | null;
   center_y_mm?: number | null;
   depth_mm?: number | null;
   diameter_mm?: number | null;
   width_mm?: number | null;
   height_mm?: number | null;
-  // Ф4: a solved sketch's own closed-loop wire.
+  length_mm?: number | null;
   sketch_profile?: SketchProfileSegment[] | null;
   edge_key?: string | null;
   size_mm?: number | null;
   thickness_mm?: number | null;
   spec?: string | null;
   pitch_mm?: number | null;
+  on_plane?: string | null;
+  placement?: {
+    origin?: [number, number, number];
+    position_mm?: [number, number, number];
+    axis?: [number, number, number];
+    ref?: [number, number, number];
+    angle_deg?: number;
+  } | null;
+  through?: boolean | null;
+  axis?: "z" | "radial" | "inclined" | null;
+  from_face?: "zmin" | "zmax" | null;
+  axial_position_mm?: number | null;
+  axial_start_mm?: number | null;
+  angle_deg?: number | null;
+  root_diameter_mm?: number | null;
+  internal?: boolean | null;
+  end_type?: "closed" | "open" | "open_left" | "open_right" | null;
+  profile_points?: Array<{ r: number; z: number }> | null;
+  bore_points?: Array<{ r: number; z: number }> | null;
+  operation?: "fuse" | "cut" | "common" | null;
+  target_body_index?: number | null;
+  tool_body_index?: number | null;
 }
 
 export type EngineeringDomainArtifactBuild = {
@@ -470,6 +506,19 @@ export const engineeringApi = {
   // id FeatureTreePanel already renders per row (operation_id encodes its
   // own index — see cad_trace.py's _parse_operation_id). Same async-task
   // shape as add-feature.
+  updateGenerationModelGraphFeature: (
+    generationId: string,
+    operationId: string,
+    body: {
+      params: Record<string, unknown>;
+      note?: string;
+      idempotency_key: string;
+    },
+  ) =>
+    request<{ generation_id: string; rebuild_task_id: string }>(
+      `/api/image-gen/${generationId}/model-graph/features/${encodeURIComponent(operationId)}`,
+      { method: "PATCH", body: JSON.stringify(body) },
+    ),
   removeGenerationModelGraphFeature: (
     generationId: string,
     operationId: string,

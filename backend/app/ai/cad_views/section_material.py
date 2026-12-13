@@ -127,15 +127,20 @@ def section_material(
     from app.ai.cad_views.extrude_body import main_line_mask
 
     _ink, thick, _line = main_line_mask(g)
+    # Bridge narrow internal dimension/leader line cuts inside hatched walls
+    # before testing perimeter support on thick contour lines.
+    bridge = max(3, int(round(2.0 * line)) | 1)
+    merged_mat = cv2.morphologyEx(material, cv2.MORPH_CLOSE, np.ones((bridge, bridge), np.uint8))
     regions_n, regions, _st, _c = cv2.connectedComponentsWithStats(
-        cv2.dilate(material, np.ones((3, 3), np.uint8)), 8
+        cv2.dilate(merged_mat, np.ones((3, 3), np.uint8)), 8
     )
     grow = np.ones((int(line) | 1, int(line) | 1), np.uint8)
+    eff_boundary = min(main_boundary, 0.58)
     for index in range(1, regions_n):
         region = (regions == index).astype(np.uint8)
         ring = cv2.dilate(region, grow) & (1 - region)
         on_main = float((ring & thick).sum()) / max(1.0, float(ring.sum()))
-        if on_main < main_boundary:
+        if on_main < eff_boundary:
             material[region > 0] = 0
     return material, axis
 
@@ -192,13 +197,12 @@ def _thin_hatch_strokes(ink: Any, line: float) -> Any:
         return out
     distance = cv2.distanceTransform(ink.astype(np.uint8), cv2.DIST_L2, 3)
     height, width = ink.shape[:2]
+    candidates: list[tuple[float, float, float, float, float]] = []
     for x0, y0, x1, y1 in found.reshape(-1, 4):
         length = math.hypot(x1 - x0, y1 - y0)
         angle = (math.degrees(math.atan2(y1 - y0, x1 - x0)) + 180.0) % 180.0
         if length < 1.5 * line or not (25 <= angle <= 65 or 115 <= angle <= 155):
             continue
-        # Толщина — медиана вдоль самого штриха (у края штриховки рядом
-        # основная линия контура, окно вокруг середины цепляло её).
         widths = []
         for share in (0.2, 0.35, 0.5, 0.65, 0.8):
             px = int(round(x0 + (x1 - x0) * share))
@@ -206,7 +210,19 @@ def _thin_hatch_strokes(ink: Any, line: float) -> Any:
             if 0 <= px < width and 0 <= py < height:
                 patch = distance[max(0, py - 1) : py + 2, max(0, px - 1) : px + 2]
                 widths.append(2.0 * float(patch.max()))
-        if not widths or float(np.median(widths)) > 0.75 * line:
+        if not widths or float(np.median(widths)) > 0.72 * line:
             continue
-        cv2.line(out, (int(x0), int(y0)), (int(x1), int(y1)), 1, max(2, int(line)))
+        candidates.append((float(x0), float(y0), float(x1), float(y1), angle))
+    # True hatching is a family of parallel diagonal strokes; isolated diagonal
+    # edges (e.g. conical wall or chamfer) have no parallel neighbor.
+    for i, (x0, y0, x1, y1, ang) in enumerate(candidates):
+        mx, my = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        has_parallel = any(
+            j != i
+            and abs(ang - o_ang) <= 8.0
+            and math.hypot(mx - 0.5 * (ox0 + ox1), my - 0.5 * (oy0 + oy1)) <= max(30.0 * line, 60.0)
+            for j, (ox0, oy0, ox1, oy1, o_ang) in enumerate(candidates)
+        )
+        if has_parallel:
+            cv2.line(out, (int(x0), int(y0)), (int(x1), int(y1)), 1, max(2, int(line)))
     return out

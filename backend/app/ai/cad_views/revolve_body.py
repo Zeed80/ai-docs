@@ -40,6 +40,22 @@ def accessible_inner(profile: HalfProfile) -> list[tuple[float, float]]:
     return out
 
 
+def _split_bore_runs(bore: list[dict[str, float]]) -> list[list[dict[str, float]]]:
+    """Split a converted (r, z) bore polyline into contiguous r > 0 runs."""
+    runs: list[list[dict[str, float]]] = []
+    current: list[dict[str, float]] = []
+    for pt in bore:
+        if pt["r"] > 1e-6:
+            current.append(dict(pt))
+        else:
+            if len(current) >= 2:
+                runs.append(current)
+            current = []
+    if len(current) >= 2:
+        runs.append(current)
+    return runs
+
+
 def revolve_points(
     profile: HalfProfile, axial_mm_per_px: float, radial_mm_per_px: float
 ) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
@@ -51,7 +67,13 @@ def revolve_points(
             z = round((x - profile.x0) * axial_mm_per_px, 4)
             radius = round(max(0.0, r) * radial_mm_per_px, 4)
             if out and abs(out[-1]["z"] - z) < 1e-6:
-                out[-1]["r"] = radius  # вертикальная грань — две точки на одном z
+                if abs(out[-1]["r"] - radius) < 1e-6:
+                    continue  # exact duplicate point
+                if len(out) >= 2 and abs(out[-2]["z"] - z) < 1e-6:
+                    # Collapse 3+ colinear vertical points at the same axial station.
+                    out[-1]["r"] = radius
+                    continue
+                # Preserve true vertical shoulder (r1, z) -> (r2, z) without overwriting r1!
                 out.append({"r": radius, "z": z})
                 continue
             out.append({"r": radius, "z": z})
@@ -61,12 +83,17 @@ def revolve_points(
     bore = convert(accessible_inner(profile)) if profile.inner else []
     if bore and not any(p["r"] > 0 for p in bore):
         bore = []
-    if bore:
-        # Расточка насквозь: торцы расточки чуть за торцами тела, иначе
-        # вычитание оставляет плёнку нулевой толщины.
+    if bore and outer:
         length = outer[-1]["z"]
-        bore[0]["z"] = min(bore[0]["z"], 0.0) - 0.05
-        bore[-1]["z"] = max(bore[-1]["z"], length) + 0.05
+        end_tol = max(0.2, 1.5 * float(profile.line_px) * axial_mm_per_px)
+        # Only extend past an end face when the bore actually opens to that end;
+        # extending a blind bore blindly punches through the closed end wall!
+        first_pos = next((i for i, p in enumerate(bore) if p["r"] > 1e-6), None)
+        last_pos = next((i for i in range(len(bore) - 1, -1, -1) if bore[i]["r"] > 1e-6), None)
+        if first_pos is not None and bore[first_pos]["z"] <= end_tol:
+            bore[first_pos]["z"] = min(bore[first_pos]["z"], 0.0) - 0.05
+        if last_pos is not None and bore[last_pos]["z"] >= length - end_tol:
+            bore[last_pos]["z"] = max(bore[last_pos]["z"], length) + 0.05
         # Стенка не тоньше 0,05 мм: у тонкой стенки замер радиусов шумит.
         for point in bore:
             limit = max((p["r"] for p in outer if abs(p["z"] - point["z"]) <= 0.5), default=None)
@@ -80,7 +107,14 @@ def revolve_candidate(
 ) -> dict[str, Any]:
     params: dict[str, Any] = {"profile_points": outer}
     if bore and any(p["r"] > 0 for p in bore):
-        params["bore_points"] = bore
+        runs = _split_bore_runs(bore)
+        if len(runs) > 1:
+            # Opposing / disconnected bores (e.g. left and right blind cavities)
+            params["bore_runs"] = runs
+        elif len(runs) == 1:
+            params["bore_points"] = runs[0]
+        else:
+            params["bore_points"] = bore
     return {
         "candidate": {
             "features": [{"kind": "revolve", "params": params, "confidence": 0.7}],

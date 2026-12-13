@@ -115,13 +115,14 @@ async def compile_candidate(
     from app.core import metrics
 
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=5.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0)) as client:
             response = await client.post(
                 f"{settings.cad_kernel_url.rstrip('/')}/compile", json=payload
             )
     except httpx.HTTPError as exc:
         metrics.cad_kernel_compile_total.labels(status="error").inc()
-        raise CadKernelUnavailable(f"cad-kernel недоступен: {exc}") from exc
+        detail = str(exc).strip() or type(exc).__name__
+        raise CadKernelUnavailable(f"cad-kernel недоступен: {detail}") from exc
     if response.status_code != 200:
         metrics.cad_kernel_compile_total.labels(status="error").inc()
     if response.status_code == 409:
@@ -181,12 +182,13 @@ async def project_candidate(
         "confirm_assumptions": True,
     }
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=5.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0)) as client:
             response = await client.post(
                 f"{settings.cad_kernel_url.rstrip('/')}/project", json=payload
             )
     except httpx.HTTPError as exc:
-        raise CadKernelUnavailable(f"cad-kernel недоступен: {exc}") from exc
+        detail = str(exc).strip() or type(exc).__name__
+        raise CadKernelUnavailable(f"cad-kernel недоступен: {detail}") from exc
     if response.status_code == 404:
         return None
     if response.status_code == 422:

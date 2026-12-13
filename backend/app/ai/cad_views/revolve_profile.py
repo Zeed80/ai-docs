@@ -280,12 +280,25 @@ def profile_from_material(
     lower = half(material[::-1], material.shape[0] - axis_y)
     outer = [None] * width
     inner = [None] * width
+    # Determine whether the section as a whole is hollow so a single-sided
+    # unhatched keyway/dimension gap on one half never collapses the bore to 0.
+    pos_bore_cols = sum(
+        1
+        for x in range(width)
+        if (upper[1][x] or 0.0) > 0.75 * line or (lower[1][x] or 0.0) > 0.75 * line
+    )
+    any_wall_cols = sum(1 for x in range(width) if upper[0][x] or lower[0][x])
+    mostly_hollow = any_wall_cols > 0 and pos_bore_cols >= 0.45 * any_wall_cols
     for x in range(width):
         pairs = [(o, i) for o, i in ((upper[0][x], upper[1][x]), (lower[0][x], lower[1][x])) if o]
         if not pairs:
             continue
         outer[x] = max(o for o, _i in pairs)
-        inner[x] = min(i or 0.0 for _o, i in pairs)
+        pos_inners = [i for _o, i in pairs if i is not None and i > 0.75 * line]
+        if mostly_hollow and pos_inners:
+            inner[x] = min(pos_inners)
+        else:
+            inner[x] = min(i or 0.0 for _o, i in pairs)
     present = [x for x, v in enumerate(outer) if v is not None]
     # Разрыв материала — отверстие поперёк оси (стенки не заштрихованы) или
     # стык граней; до четверти длины детали — та же деталь.

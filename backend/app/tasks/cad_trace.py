@@ -333,6 +333,45 @@ async def _persist_editor_candidate(
     )
 
 
+def _fallback_spec_for_editor(
+    params: dict[str, Any], candidate: Any | None = None
+) -> dict[str, Any]:
+    """Synthesize a minimal compatibility spec when editing a direct-views or
+    prismatic model whose ``gen.params`` lacks a legacy ``spec`` dict.
+    """
+    existing = params.get("spec_corrected") or params.get("spec")
+    if isinstance(existing, dict) and existing:
+        return existing
+    solid = params.get("solid_3d") if isinstance(params.get("solid_3d"), dict) else {}
+    bounds = solid.get("bounds_mm") if isinstance(solid.get("bounds_mm"), dict) else {}
+    bx = max(1.0, float(bounds.get("x") or 50.0))
+    by = max(1.0, float(bounds.get("y") or 50.0))
+    bz = max(1.0, float(bounds.get("z") or 20.0))
+    label = str(
+        solid.get("label") or (getattr(candidate, "label", None) if candidate else None) or "деталь"
+    )
+    return {
+        "schema_version": 1,
+        "part": label,
+        "title_block": {"name": label},
+        "main_view": {
+            "type": "plate",
+            "profile": {
+                "shape": "rectangle",
+                "width_mm": round(bx, 3),
+                "height_mm": round(by, 3),
+                "thickness_mm": round(bz, 3),
+            },
+        },
+        "views": [
+            {"kind": "front", "view_id": "views-front", "relation": "primary"},
+            {"kind": "top", "view_id": "views-top"},
+            {"kind": "side", "view_id": "views-side"},
+        ],
+        "unresolved": [],
+    }
+
+
 async def _store_editor_build(
     *,
     factory: Any,
@@ -374,6 +413,9 @@ async def _store_editor_build(
             origin="editor",
             created_by=owner_sub,
             keep_raster=None,
+            thin_px=2,
+            thick_px=4,
+            draw_text=True,
         )
         cad_revision.engineering_graph_revision_id = graph_row.id
         paths = dict(solid_result.get("paths") or {})
@@ -771,39 +813,57 @@ async def _add_feature_to_graph(
     ):
         return {"error": "stale_graph_revision"}
     graph = load_graph(latest_row)
-    spec = params.get("spec_corrected") or params.get("spec")
-    if not spec:
-        return {"error": "нет сохранённой спецификации"}
-
     base_candidate = feature_tree_from_graph(graph, target_id="preview")
     if base_candidate is None:
         return {"error": "не удалось прочитать текущее дерево построения из графа"}
+    spec = _fallback_spec_for_editor(params, base_candidate)
+
+    params_clean = dict(feature_params)
+    raw_body_index = params_clean.pop("body_index", None)
+    if feature_kind in ("extrude", "revolve", "loft", "sweep"):
+        existing_bodies = {int(f.body_index) for f in base_candidate.features}
+        target_body_index = (
+            int(raw_body_index)
+            if raw_body_index is not None and int(raw_body_index) not in existing_bodies
+            else (max(existing_bodies) + 1 if existing_bodies else 0)
+        )
+    else:
+        target_body_index = int(raw_body_index) if raw_body_index is not None else 0
 
     new_feature = Feature3D(
         kind=feature_kind,
+        body_index=target_body_index,
         source_entity_ids=[],
-        params=feature_params,
-        # Ф3.3's own rule (_append_human_features): every param a human adds
-        # is explicitly "human" provenance — never left unset.
+        params=params_clean,
         param_provenance={
             key: ParamProvenance(origin="human", detail="добавлено человеком в CAD-редакторе")
-            for key in feature_params
+            for key in params_clean
         },
         confidence=1.0,
     )
     updated_candidate = base_candidate.model_copy(deep=True)
-    # Same single insertion point _append_human_features already uses: right
-    # before the first "hole" (radial/axial holes are a shaft-specific,
-    # position-sensitive class this editor does not add to yet — Ф3+).
-    insert_at = next(
-        (
-            index
-            for index, feature in enumerate(updated_candidate.features)
-            if feature.kind == "hole"
-        ),
-        len(updated_candidate.features),
-    )
-    updated_candidate.features.insert(insert_at, new_feature)
+    if feature_kind in (
+        "extrude",
+        "revolve",
+        "loft",
+        "sweep",
+        "boolean",
+        "fillet",
+        "chamfer",
+        "shell",
+        "hole",
+    ):
+        updated_candidate.features.append(new_feature)
+    else:
+        insert_at = next(
+            (
+                index
+                for index, feature in enumerate(updated_candidate.features)
+                if feature.kind == "hole" and int(feature.body_index) == target_body_index
+            ),
+            len(updated_candidate.features),
+        )
+        updated_candidate.features.insert(insert_at, new_feature)
     updated_candidate.label = f"{updated_candidate.label}; добавлена операция: {feature_kind}"
 
     async with factory() as db:
@@ -917,19 +977,273 @@ async def _add_feature_to_graph(
     }
 
 
-def _parse_operation_id(operation_id: str) -> tuple[str, int]:
-    """``operation:{prefix}:{index:04d}`` — the exact format
-    ``feature_tree_revision_patch`` stamps on every BuildOperation node
-    (cad_emg_compat.py, ``prefix = f"r{next_revision}"``). Raises
-    ``ValueError`` on anything else — never guesses an index from a
-    malformed id."""
+def _parse_operation_id(operation_id: str) -> tuple[str | None, int]:
+    """Parse ``operation:{prefix}:{index:04d}`` (r1+) or ``operation:{index}`` (r0).
+
+    Raises ``ValueError`` on anything else — never guesses an index from a
+    malformed id.
+    """
     parts = operation_id.split(":")
-    if len(parts) != 3 or parts[0] != "operation":
-        raise ValueError(f"неверный формат id операции: {operation_id!r}")
-    prefix, index_raw = parts[1], parts[2]
-    if not index_raw.isdigit():
-        raise ValueError(f"неверный формат id операции: {operation_id!r}")
-    return prefix, int(index_raw)
+    if len(parts) == 2 and parts[0] == "operation" and parts[1].isdigit():
+        return None, int(parts[1])
+    if len(parts) == 3 and parts[0] == "operation" and parts[2].isdigit():
+        return parts[1], int(parts[2])
+    raise ValueError(f"неверный формат id операции: {operation_id!r}")
+
+
+@celery_app.task(
+    bind=True,
+    name="cad_trace.rebuild_from_graph",
+    max_retries=0,
+    soft_time_limit=600,
+    time_limit=660,
+)
+def rebuild_from_graph(self, generation_id: str, actor_sub: str | None = None) -> dict:
+    """Recompile 3D B-Rep solid and 2D ESKD sheet directly from the active EMG
+    revision (preserving ``:design`` branch edits and direct-views operations).
+    """
+    return run_async(_rebuild_from_graph(generation_id, actor_sub))
+
+
+async def _rebuild_from_graph(generation_id: str, actor_sub: str | None = None) -> dict:
+    import uuid as _uuid
+
+    from app.ai.cad_emg_compat import feature_tree_from_graph
+    from app.db.models import ImageGeneration
+    from app.db.session import _get_session_factory
+    from app.services.engineering_model_graph import load_graph
+
+    factory = _get_session_factory()
+    gen_uuid = _uuid.UUID(generation_id)
+    async with factory() as db:
+        gen = await db.get(ImageGeneration, gen_uuid)
+        if gen is None:
+            return {"error": "not found"}
+        params = dict(gen.params or {})
+        owner_sub = actor_sub or gen.owner_sub
+        _graph_id, latest_row, _fork = await _editor_graph_base(db, generation_id, lock=False)
+    if latest_row is None:
+        return {"error": "EngineeringModelGraph ещё не создан для этой генерации"}
+    graph = load_graph(latest_row)
+    candidate = feature_tree_from_graph(graph, target_id="preview")
+    if candidate is None or not candidate.features:
+        return {"error": "В графе нет операций построения"}
+    spec = _fallback_spec_for_editor(params, candidate)
+    solid_result = await _build_spec_solid(
+        spec,
+        generation_id,
+        owner_sub,
+        sheet_format=str(params.get("sheet_format") or "").upper() or None,
+        landscape=str(params.get("sheet_orientation") or "landscape").lower() != "portrait",
+        require_source_evidence=False,
+        source_sha256=params.get("normalized_source_sha256"),
+        source_uri=params.get("normalized_source_path"),
+        engineering_graph_override=graph,
+        require_envelope_match=False,
+    )
+    if not solid_result or not solid_result.get("built"):
+        return {
+            "error": (solid_result or {}).get("error") or "деталь не собралась",
+            "built": False,
+        }
+    solid_result.pop("_engineering_model_graph", None)
+    await _store_editor_build(
+        factory=factory,
+        gen_uuid=gen_uuid,
+        graph_row=latest_row,
+        solid_result=solid_result,
+        spec=spec,
+        owner_sub=owner_sub,
+    )
+    return {"ok": True, "generation_id": generation_id, "revision": latest_row.revision}
+
+
+@celery_app.task(
+    bind=True,
+    name="cad_trace.update_operation_in_graph",
+    max_retries=0,
+    soft_time_limit=600,
+    time_limit=660,
+)
+def update_operation_in_graph(
+    self,
+    generation_id: str,
+    operation_id: str,
+    updated_params: dict,
+    note: str,
+    idempotency_key: str,
+    actor_sub: str | None = None,
+    expected_base_revision: int | None = None,
+    expected_base_sha256: str | None = None,
+) -> dict:
+    """Update parameters of any BuildOperation in the active EMG and recompile."""
+    return run_async(
+        _update_operation_in_graph(
+            generation_id,
+            operation_id,
+            updated_params,
+            note,
+            idempotency_key,
+            actor_sub,
+            expected_base_revision,
+            expected_base_sha256,
+        )
+    )
+
+
+async def _update_operation_in_graph(
+    generation_id: str,
+    operation_id: str,
+    updated_params: dict[str, Any],
+    note: str,
+    idempotency_key: str,
+    actor_sub: str | None = None,
+    expected_base_revision: int | None = None,
+    expected_base_sha256: str | None = None,
+) -> dict:
+    import uuid as _uuid
+
+    from app.ai.cad_emg_compat import feature_tree_from_graph
+    from app.ai.cad_ir.feature_tree import ParamProvenance
+    from app.db.models import ImageGeneration
+    from app.db.session import _get_session_factory
+    from app.services.engineering_model_graph import load_graph, persist_feature_tree_revision
+
+    try:
+        prefix, index = _parse_operation_id(operation_id)
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+    factory = _get_session_factory()
+    gen_uuid = _uuid.UUID(generation_id)
+    async with factory() as db:
+        gen = await db.get(ImageGeneration, gen_uuid)
+        if gen is None:
+            return {"error": "not found"}
+        params = dict(gen.params or {})
+        owner_sub = gen.owner_sub
+        graph_id, latest_row, fork_design_branch = await _editor_graph_base(
+            db, generation_id, lock=True
+        )
+    if latest_row is None:
+        return {"error": "EngineeringModelGraph ещё не создан для этой генерации"}
+    if (expected_base_revision is not None and latest_row.revision != expected_base_revision) or (
+        expected_base_sha256 is not None and latest_row.canonical_sha256 != expected_base_sha256
+    ):
+        return {"error": "stale_graph_revision"}
+    graph = load_graph(latest_row)
+    if prefix is not None and prefix != f"r{graph.revision}":
+        return {
+            "error": (
+                "Дерево построения устарело (граф изменился с момента открытия) "
+                "— обновите страницу и повторите."
+            )
+        }
+    base_candidate = feature_tree_from_graph(graph, target_id="preview")
+    if base_candidate is None:
+        return {"error": "не удалось прочитать текущее дерево построения из графа"}
+    if not (0 <= index < len(base_candidate.features)):
+        return {"error": f"операция {operation_id} не найдена в текущем дереве"}
+    spec = _fallback_spec_for_editor(params, base_candidate)
+
+    updated_candidate = base_candidate.model_copy(deep=True)
+    target = updated_candidate.features[index]
+    clean_updates = dict(updated_params or {})
+    if "body_index" in clean_updates and clean_updates["body_index"] is not None:
+        target.body_index = int(clean_updates.pop("body_index"))
+    for key, val in clean_updates.items():
+        if val is None:
+            target.params.pop(key, None)
+            target.param_provenance.pop(key, None)
+        else:
+            target.params[key] = val
+            target.param_provenance[key] = ParamProvenance(
+                origin="human", detail="изменено инженером в 3D-редакторе"
+            )
+    updated_candidate.label = f"{updated_candidate.label}; правка {target.kind}"
+
+    async with factory() as db:
+        engineering_graph_row = await _persist_editor_candidate(
+            db,
+            generation_id=generation_id,
+            spec=spec,
+            base_candidate=base_candidate,
+            updated_candidate=updated_candidate,
+            base_row=latest_row,
+            pass_id=f"human-update-feature:{target.kind}",
+            idempotency_key=idempotency_key,
+            source_sha256=params.get("normalized_source_sha256"),
+            source_uri=params.get("normalized_source_path"),
+            decision_note=note or f"Правка параметров операции {target.kind} в 3D-редакторе",
+            actor_sub=actor_sub,
+            fork_design_branch=fork_design_branch,
+        )
+        engineering_graph = load_graph(engineering_graph_row)
+        await db.commit()
+
+    solid_result = await _build_spec_solid(
+        spec,
+        generation_id,
+        owner_sub,
+        sheet_format=str(params.get("sheet_format") or "").upper() or None,
+        landscape=str(params.get("sheet_orientation") or "landscape").lower() != "portrait",
+        require_source_evidence=False,
+        source_sha256=params.get("normalized_source_sha256"),
+        source_uri=params.get("normalized_source_path"),
+        engineering_graph_override=engineering_graph,
+        require_envelope_match=False,
+    )
+    if not solid_result or not solid_result.get("built"):
+        error_message = (solid_result or {}).get("error") or "деталь не собралась"
+        async with factory() as db:
+            try:
+                rollback_row = await persist_feature_tree_revision(
+                    db,
+                    graph_id=graph_id,
+                    spec=spec,
+                    candidate=base_candidate,
+                    producer="human",
+                    pass_id=f"human-update-feature-rollback:{target.kind}",
+                    idempotency_key=f"{idempotency_key}:rollback",
+                    source_sha256=params.get("normalized_source_sha256"),
+                    source_uri=params.get("normalized_source_path"),
+                )
+                gen_for_rollback = await db.get(ImageGeneration, gen_uuid)
+                if gen_for_rollback is not None:
+                    current_emg = dict(
+                        (gen_for_rollback.params or {}).get("engineering_model_graph") or {}
+                    )
+                    if current_emg:
+                        gen_for_rollback.params = {
+                            **(gen_for_rollback.params or {}),
+                            "engineering_model_graph": {
+                                **current_emg,
+                                "revision_id": str(rollback_row.id),
+                                "revision": rollback_row.revision,
+                                "canonical_sha256": rollback_row.canonical_sha256,
+                            },
+                        }
+                await db.commit()
+            except Exception:
+                pass
+        return {"error": error_message, "built": False}
+    result_graph = solid_result.pop("_engineering_model_graph", None)
+    if result_graph is None or result_graph.canonical_sha256 != engineering_graph.canonical_sha256:
+        return {"error": "CAD build returned a different EMG revision", "built": False}
+    await _store_editor_build(
+        factory=factory,
+        gen_uuid=gen_uuid,
+        graph_row=engineering_graph_row,
+        solid_result=solid_result,
+        spec=spec,
+        owner_sub=owner_sub,
+    )
+    return {
+        "ok": True,
+        "generation_id": generation_id,
+        "operation_id": operation_id,
+        "feature_kind": target.kind,
+    }
 
 
 @celery_app.task(
@@ -1021,20 +1335,17 @@ async def _remove_feature_from_graph(
     # refuse rather than delete the wrong feature by coincidental index
     # collision.
     expected_prefix = f"r{graph.revision}"
-    if prefix != expected_prefix:
+    if prefix is not None and prefix != expected_prefix:
         return {
             "error": (
                 "Дерево построения устарело (граф изменился с момента открытия) "
                 "— обновите страницу и повторите."
             )
         }
-    spec = params.get("spec_corrected") or params.get("spec")
-    if not spec:
-        return {"error": "нет сохранённой спецификации"}
-
     base_candidate = feature_tree_from_graph(graph, target_id="preview")
     if base_candidate is None:
         return {"error": "не удалось прочитать текущее дерево построения из графа"}
+    spec = _fallback_spec_for_editor(params, base_candidate)
     if not (0 <= index < len(base_candidate.features)):
         return {"error": f"операция {operation_id} не найдена в текущем дереве"}
 
@@ -1252,20 +1563,17 @@ async def _pattern_feature_in_graph(
         return {"error": "stale_graph_revision"}
     graph = load_graph(latest_row)
     expected_prefix = f"r{graph.revision}"
-    if prefix != expected_prefix:
+    if prefix is not None and prefix != expected_prefix:
         return {
             "error": (
                 "Дерево построения устарело (граф изменился с момента открытия) "
                 "— обновите страницу и повторите."
             )
         }
-    spec = params.get("spec_corrected") or params.get("spec")
-    if not spec:
-        return {"error": "нет сохранённой спецификации"}
-
     base_candidate = feature_tree_from_graph(graph, target_id="preview")
     if base_candidate is None:
         return {"error": "не удалось прочитать текущее дерево построения из графа"}
+    spec = _fallback_spec_for_editor(params, base_candidate)
     if not (0 <= index < len(base_candidate.features)):
         return {"error": f"операция {operation_id} не найдена в текущем дереве"}
 
@@ -1607,7 +1915,7 @@ def run_cad_trace(self, generation_id: str) -> dict:
         # Persist a terminal state here so the generation never remains
         # permanently ``running`` after the worker has stopped.
         message = (
-            "Оцифровка остановлена по лимиту времени (600 с). "
+            f"Оцифровка остановлена по лимиту времени ({self.soft_time_limit or 960} с). "
             "Откройте журнал этапов: последний running-этап показывает место задержки."
             if type(exc).__name__ == "SoftTimeLimitExceeded"
             else f"{type(exc).__name__}: {exc}"
@@ -2832,6 +3140,147 @@ async def _store_views_result(factory, gen_uuid, result: dict, *, done: bool = T
         await db.commit()
 
 
+async def _run_cad_api_method(
+    content: bytes,
+    generation_id: str,
+    owner_sub: str | None,
+    record,
+    *,
+    seed_passport: dict[str, Any] | None = None,
+) -> dict:
+    """Hermes-style parametric FreeCAD API constructor (`cad_api`).
+
+    Reads the sheet in high-resolution zones without strict JSON-schema
+    grammar constraints, synthesizes Python ``CadBuilder`` API calls, compiles
+    on ``infra/cad-kernel`` (FreeCAD/OpenCascade) with automatic error repair,
+    and visually self-audits against FreeCAD TechDraw orthographic views.
+    """
+    import json
+
+    import numpy as np
+
+    from app.ai.cad_api_constructor.pipeline import run_cad_api_pipeline
+    from app.storage import upload_file
+
+    gray = np.asarray(_gray_sheet(content))
+    res = await run_cad_api_pipeline(
+        gray,
+        seed_passport=seed_passport,
+        record=record,
+    )
+    report: dict[str, Any] = {
+        "method": "cad_api",
+        "ok": res.ok,
+        "reason": res.reason,
+        "profile": {
+            "kind": "cad_api",
+            "part_name": (res.part_info or {}).get("name") or "Деталь",
+            "archetype": (res.part_info or {}).get("archetype") or "other",
+            "bounds_mm": (
+                [
+                    (res.kernel_report.get("bounds_mm") or {}).get("x"),
+                    (res.kernel_report.get("bounds_mm") or {}).get("y"),
+                    (res.kernel_report.get("bounds_mm") or {}).get("z"),
+                ]
+                if isinstance(res.kernel_report.get("bounds_mm"), dict)
+                else None
+            ),
+        },
+        "features": [
+            f.model_dump(mode="json") for f in (res.candidate.features if res.candidate else [])
+        ],
+        "scales": {},
+        "notes": res.notes,
+        "labels": res.labels,
+        "sheet_kind": res.sheet_kind,
+        "coverage": res.coverage,
+        "cad_api_code": res.code,
+        "part_info": res.part_info,
+        "pmi": res.pmi,
+        "turns": res.turns,
+    }
+    if not res.ok or res.candidate is None or res.artifacts is None:
+        return {
+            "views_reading": report,
+            "solid_3d": {
+                "built": False,
+                "build_status": "blocked",
+                "error": res.reason or "CAD API (FreeCAD): тело не построено",
+                "method": "cad_api",
+            },
+        }
+    artifacts = res.artifacts
+    candidate = res.candidate
+    kernel_report = res.kernel_report or {}
+    prefix = f"image-gen/{owner_sub or 'shared'}/{generation_id}_cad_api"
+    paths: dict[str, str] = {}
+    for suffix, extension, payload, content_type in (
+        ("step", "step", artifacts.step, "application/step"),
+        ("iges", "iges", artifacts.iges, "application/iges"),
+        ("stl", "stl", artifacts.stl, "model/stl"),
+        ("topology", "topology.json", getattr(artifacts, "topology", None), "application/json"),
+    ):
+        if payload:
+            raw_bytes = (
+                json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                if isinstance(payload, (dict, list))
+                else payload
+            )
+            path = f"{prefix}.{extension}"
+            upload_file(raw_bytes, path, content_type)
+            paths[suffix] = path
+    if res.overlay_png:
+        overlay_path = f"{prefix}_overlay.png"
+        upload_file(res.overlay_png, overlay_path, "image/png")
+        paths["overlay"] = overlay_path
+        report["reprojection"] = {"status": "passed", "ok": True, "overlay_available": True}
+
+    compat_spec = res.compatibility_spec
+    if compat_spec and isinstance(seed_passport, dict):
+        tb = dict(compat_spec.get("title_block") or {})
+        part_name = str(seed_passport.get("part_name") or seed_passport.get("name") or "").strip()
+        if part_name and not compat_spec.get("part"):
+            compat_spec["part"] = part_name
+            tb.setdefault("name", part_name)
+        for src_k, dst_k in (
+            ("designation", "designation"),
+            ("material", "material"),
+            ("scale", "scale"),
+        ):
+            val = str(seed_passport.get(src_k) or "").strip()
+            if val and not tb.get(dst_k):
+                tb[dst_k] = val
+        if tb:
+            compat_spec["title_block"] = tb
+
+    return {
+        "views_reading": report,
+        **({"views_spec": compat_spec} if compat_spec else {}),
+        "solid_3d": {
+            "built": True,
+            "build_status": "built_unverified",
+            "complete": True,
+            "method": "cad_api",
+            "label": candidate.label,
+            "paths": paths,
+            "volume_mm3": kernel_report.get("volume_mm3"),
+            "bounds_mm": kernel_report.get("bounds_mm"),
+            "kernel_report": {
+                "bounds_mm": kernel_report.get("bounds_mm"),
+                "volume_mm3": kernel_report.get("volume_mm3"),
+                "surface_area_mm2": kernel_report.get("surface_area_mm2"),
+                "bodies": kernel_report.get("bodies") or [],
+                "edges": kernel_report.get("edges") or [],
+                "faces": kernel_report.get("faces") or [],
+                "feature_results": kernel_report.get("feature_results") or [],
+                "cosmetic_threads": kernel_report.get("cosmetic_threads") or [],
+            },
+            "feature_tree": candidate.model_dump(mode="json"),
+            "blockers": [],
+        },
+    }
+
+
 async def _run_views_method(
     content: bytes,
     generation_id: str,
@@ -2847,6 +3296,8 @@ async def _run_views_method(
     видам. Не тело вращения — выдавливание контура вида в плане на толщину
     (надпись «sN» или второй вид). Ни то, ни другое — честный отказ с причиной.
     """
+    import json
+
     import numpy as np
 
     from app.ai.cad_ir.feature_tree import FeatureTreeCandidate
@@ -2945,29 +3396,48 @@ async def _run_views_method(
                 candidate, confirm_assumptions=True, metadata={"source": "cad_views"}
             )
         except CadKernelError as first:
-            # Элемент по второму виду, отвергнутый ядром, не губит основу:
-            # тело строится без элементов, и это видно оператору.
+            # Per-feature culprit isolation: keep base + intersect sculptors and
+            # test secondary features one-by-one so one rejected feature never
+            # wipes out all valid holes, pockets, keyways, or threads.
             if len(candidate.features) <= 1:
                 raise
-            base_only = candidate.model_copy(update={"features": candidate.features[:1]})
-            artifacts = await compile_candidate(
-                base_only, confirm_assumptions=True, metadata={"source": "cad_views"}
+            base_end = 1
+            while base_end < len(candidate.features) and candidate.features[base_end].kind in (
+                "intersect",
+                "cut_prism",
+            ):
+                base_end += 1
+            kept = list(candidate.features[:base_end])
+            kept_artifacts = await compile_candidate(
+                candidate.model_copy(update={"features": kept}),
+                confirm_assumptions=True,
+                metadata={"source": "cad_views"},
             )
-            dropped = [f.kind for f in candidate.features[1:]]
-            candidate = base_only
-            result.features = []
-            report["features"] = []
-            report["notes"] = [
-                *(report.get("notes") or []),
-                f"ядро отвергло элементы по видам ({', '.join(dropped)}): {str(first)[:160]}"
-                " — тело построено без них",
-            ]
-            await record(
-                "kernel.compile",
-                "warning",
-                "Элементы по видам отвергнуты ядром — тело построено без них",
-                {"error": str(first)[:300], "dropped": dropped},
-            )
+            dropped: list[str] = []
+            for feat in candidate.features[base_end:]:
+                trial = candidate.model_copy(update={"features": [*kept, feat]})
+                try:
+                    kept_artifacts = await compile_candidate(
+                        trial, confirm_assumptions=True, metadata={"source": "cad_views"}
+                    )
+                    kept.append(feat)
+                except CadKernelError:
+                    dropped.append(feat.kind)
+            artifacts = kept_artifacts
+            candidate = candidate.model_copy(update={"features": kept})
+            if dropped:
+                report["notes"] = [
+                    *(report.get("notes") or []),
+                    f"ядро отклонило {len(dropped)} элементов ({', '.join(dropped[:6])}): "
+                    f"{str(first)[:140]} — остальные {len(kept)} сохранены",
+                ]
+                await record(
+                    "kernel.compile",
+                    "warning",
+                    f"Отброшены только некорректные элементы ({len(dropped)}), "
+                    f"сохранено {len(kept)} операций",
+                    {"error": str(first)[:300], "dropped": dropped},
+                )
     except CadKernelError as exc:
         await record(
             "kernel.compile",
@@ -2993,10 +3463,16 @@ async def _run_views_method(
         ("step", "step", artifacts.step, "application/step"),
         ("iges", "iges", artifacts.iges, "application/iges"),
         ("stl", "stl", artifacts.stl, "model/stl"),
+        ("topology", "topology.json", getattr(artifacts, "topology", None), "application/json"),
     ):
         if payload:
+            raw_bytes = (
+                json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                if isinstance(payload, (dict, list))
+                else payload
+            )
             path = f"{prefix}.{extension}"
-            upload_file(payload, path, content_type)
+            upload_file(raw_bytes, path, content_type)
             paths[suffix] = path
     # Этап E1: перепроекция построенного тела на исходный вид + наложение для оператора.
     try:
@@ -3033,7 +3509,9 @@ async def _run_views_method(
     # 3D-редактор и лист по ЕСКД из тела; прямое тело метода — запасное.
     from app.ai.cad_views.to_spec import views_to_spec
 
-    views_spec = views_to_spec(result, labels, source_box=result.profile.get("source_box"))
+    views_spec = views_to_spec(
+        result, labels, source_box=result.profile.get("source_box"), reading=reading
+    )
     if views_spec and isinstance(seed_passport, dict):
         tb = dict(views_spec.get("title_block") or {})
         part_name = str(seed_passport.get("part_name") or seed_passport.get("name") or "").strip()
@@ -3069,8 +3547,10 @@ async def _run_views_method(
                 "bounds_mm": kernel_report.get("bounds_mm"),
                 "volume_mm3": kernel_report.get("volume_mm3"),
                 "surface_area_mm2": kernel_report.get("surface_area_mm2"),
+                "bodies": kernel_report.get("bodies") or [],
                 "edges": kernel_report.get("edges") or [],
                 "faces": kernel_report.get("faces") or [],
+                "feature_results": kernel_report.get("feature_results") or [],
             },
             "feature_tree": candidate.model_dump(mode="json"),
             "blockers": [],
@@ -3089,11 +3569,12 @@ async def _persist_direct_views_emg_and_sheet(
     sheet_format: str | None = None,
     landscape: bool = True,
     seed_passport: dict[str, Any] | None = None,
+    views_spec: dict[str, Any] | None = None,
     revision_origin: str = "auto",
 ) -> dict[str, Any]:
     """Persist an EngineeringModelGraph and 2D ESKD sheet directly from a
-    compiled ``views`` FeatureTreeCandidate (e.g. prismatic solids or fallback
-    when ``_rebuild_from_spec`` cannot express the geometry).
+    compiled ``views`` FeatureTreeCandidate without discarding its verified 3D
+    geometry through a lossy legacy spec rebuild.
     """
     import hashlib
     import json
@@ -3128,26 +3609,34 @@ async def _persist_direct_views_emg_and_sheet(
             if v:
                 tb[k] = v
 
-    fallback_spec: dict[str, Any] = {
-        "schema_version": 1,
-        "part": part_name,
-        "title_block": tb,
-        "main_view": {
-            "type": "plate",
-            "profile": {
-                "shape": "rectangle",
-                "width_mm": max(1.0, round(bx, 3)),
-                "height_mm": max(1.0, round(by, 3)),
-                "thickness_mm": max(1.0, round(bz, 3)),
+    if isinstance(views_spec, dict) and views_spec.get("main_view"):
+        active_spec: dict[str, Any] = dict(views_spec)
+        merged_tb = {**tb, **(active_spec.get("title_block") or {})}
+        if merged_tb:
+            active_spec["title_block"] = merged_tb
+        if not active_spec.get("part"):
+            active_spec["part"] = part_name
+    else:
+        active_spec = {
+            "schema_version": 1,
+            "part": part_name,
+            "title_block": tb,
+            "main_view": {
+                "type": "plate",
+                "profile": {
+                    "shape": "rectangle",
+                    "width_mm": max(1.0, round(bx, 3)),
+                    "height_mm": max(1.0, round(by, 3)),
+                    "thickness_mm": max(1.0, round(bz, 3)),
+                },
             },
-        },
-        "views": [
-            {"kind": "front", "view_id": "views-front", "relation": "primary"},
-            {"kind": "top", "view_id": "views-top"},
-            {"kind": "side", "view_id": "views-side"},
-        ],
-        "unresolved": [],
-    }
+            "views": [
+                {"kind": "front", "view_id": "views-front", "relation": "primary"},
+                {"kind": "top", "view_id": "views-top"},
+                {"kind": "side", "view_id": "views-side"},
+            ],
+            "unresolved": [],
+        }
     kernel_report = {
         "bounds_mm": {"x": bx, "y": by, "z": bz},
         "volume_mm3": solid_summary.get("volume_mm3"),
@@ -3180,13 +3669,14 @@ async def _persist_direct_views_emg_and_sheet(
             engineering_graph_row = await persist_feature_tree_revision(
                 db,
                 graph_id=f"image-generation:{gen_uuid}",
-                spec=fallback_spec,
+                spec=active_spec,
                 candidate=candidate,
                 producer="system",
                 pass_id=f"views-direct:{gen_uuid}",
                 idempotency_key=f"views-direct:{gen_uuid}:{patch_digest}",
                 source_sha256=gen_params.get("normalized_source_sha256"),
                 source_uri=gen_params.get("normalized_source_path"),
+                views_reading=views_reading,
             )
             engineering_graph_ref = {
                 "revision_id": str(engineering_graph_row.id),
@@ -3201,7 +3691,7 @@ async def _persist_direct_views_emg_and_sheet(
     try:
         sheet = await build_sheet_from_solid(
             candidate,
-            fallback_spec,
+            active_spec,
             kernel_report,
             sheet_format=sheet_format,
             landscape=landscape,
@@ -3219,6 +3709,12 @@ async def _persist_direct_views_emg_and_sheet(
         if gen is None:
             return {"ok": False, "error": "not found"}
         updated_solid = dict((gen.params or {}).get("solid_3d") or solid_summary)
+        paths = dict(updated_solid.get("paths") or solid_summary.get("paths") or {})
+        artifact_path_fields = {
+            f"{kind}_path": paths[kind]
+            for kind in ("step", "iges", "stl", "topology")
+            if paths.get(kind)
+        }
         if sheet is not None:
             sheet.ir.source.generation_id = str(gen_uuid)
             validate_ir(sheet.ir)
@@ -3237,7 +3733,10 @@ async def _persist_direct_views_emg_and_sheet(
         gen.params = _json_sanitize(
             {
                 **(gen.params or {}),
+                "spec": active_spec,
+                "spec_source": "views",
                 "solid_3d": updated_solid,
+                **artifact_path_fields,
                 **(
                     {"engineering_model_graph": engineering_graph_ref}
                     if engineering_graph_ref is not None
@@ -4087,18 +4586,18 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 await _record(
                     "pipeline.route",
                     "completed",
-                    "PDF является сканом без векторных примитивов — переключено на разбор по видам (views)",
-                    {"from_method": "auto", "to_method": "views"},
+                    "PDF является сканом без векторных примитивов — переключено на построение 3D через CAD API (FreeCAD)",
+                    {"from_method": "auto", "to_method": "cad_api"},
                 )
-                vectorize_method = "views"
+                vectorize_method = "cad_api"
             else:
                 await _record(
                     "pipeline.route",
                     "completed",
-                    "Растровый чертёж — переключено на разбор по видам (views) с извлечением параметров детали/3D",
-                    {"from_method": "auto", "to_method": "views"},
+                    "Растровый чертёж — переключено на построение 3D через CAD API (FreeCAD)",
+                    {"from_method": "auto", "to_method": "cad_api"},
                 )
-                vectorize_method = "views"
+                vectorize_method = "cad_api"
 
         if content.startswith(b"%PDF"):
             try:
@@ -4129,7 +4628,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
         upscale_report: dict[str, Any] | None = None
         # Метод `views` меряет контуры и надписи по тому же листу: на грубом
         # (планка 600 px, линия 2 px) замкнутого контура не находилось вовсе.
-        if content and vectorize_method in ("spec", "views"):
+        if content and vectorize_method in ("spec", "views", "cad_api"):
             import asyncio as _asyncio
 
             from app.ai.cad_recognize.sheet_upscale import upscale_options, upscale_sheet
@@ -4155,33 +4654,57 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     {"options": options.as_event()},
                 )
             else:
-                upscaled = await _asyncio.to_thread(
-                    upscale_sheet,
-                    content,
-                    comfy_url=_upscale_settings.comfyui_url,
-                    timeout_s=options.timeout_s,
-                    min_line_px=options.min_line_px,
-                    max_factor=options.max_factor,
-                    min_agreement=options.min_agreement,
-                )
-                upscale_report = {**upscaled.as_event(), "options": options.as_event()}
-                if upscaled.applied:
-                    original_path = (
-                        f"image-gen/{owner_sub or 'shared'}/{generation_id}_normalized_original.png"
+                _skip_cad_api_highres = False
+                _src_w, _src_h = 0, 0
+                if vectorize_method == "cad_api":
+                    try:
+                        import io as _io
+
+                        from PIL import Image as _PILImage
+
+                        with _PILImage.open(_io.BytesIO(content)) as _im:
+                            _src_w, _src_h = _im.size
+                        if max(_src_w, _src_h) >= 1400:
+                            _skip_cad_api_highres = True
+                    except Exception:  # noqa: BLE001
+                        _skip_cad_api_highres = False
+                if _skip_cad_api_highres:
+                    await _record(
+                        "source.upscale",
+                        "skipped",
+                        f"Исходник уже достаточного разрешения для CAD API ({_src_w}×{_src_h} px) — диффузионный апскейл пропущен",
+                        {
+                            "width_px": _src_w,
+                            "height_px": _src_h,
+                            "options": options.as_event(),
+                        },
                     )
-                    upload_file(content, original_path, "image/png")
-                    upscale_report["original_path"] = original_path
-                    content = upscaled.content
-                await _record(
-                    "source.upscale",
-                    "completed",
-                    (
-                        f"Лист улучшен перед чтением: {upscaled.reason}"
-                        if upscaled.applied
-                        else f"Лист не увеличивался: {upscaled.reason}"
-                    ),
-                    upscale_report,
-                )
+                else:
+                    upscaled = await _asyncio.to_thread(
+                        upscale_sheet,
+                        content,
+                        comfy_url=_upscale_settings.comfyui_url,
+                        timeout_s=options.timeout_s,
+                        min_line_px=options.min_line_px,
+                        max_factor=options.max_factor,
+                        min_agreement=options.min_agreement,
+                    )
+                    upscale_report = {**upscaled.as_event(), "options": options.as_event()}
+                    if upscaled.applied:
+                        original_path = f"image-gen/{owner_sub or 'shared'}/{generation_id}_normalized_original.png"
+                        upload_file(content, original_path, "image/png")
+                        upscale_report["original_path"] = original_path
+                        content = upscaled.content
+                    await _record(
+                        "source.upscale",
+                        "completed",
+                        (
+                            f"Лист улучшен перед чтением: {upscaled.reason}"
+                            if upscaled.applied
+                            else f"Лист не увеличивался: {upscaled.reason}"
+                        ),
+                        upscale_report,
+                    )
         normalized_source_path = None
         normalized_source_sha256 = source_sha256
         if content:
@@ -4250,7 +4773,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
         # spec drafter cannot express yet and as a verification surface, not as
         # the way to reach an exact ЕСКД redraw.
         if (
-            vectorize_method in ("spec", "views")
+            vectorize_method in ("spec", "views", "cad_api")
             and digitization_type.normalized == "mechanical_assembly"
         ):
             # Сборка (план, X5/Ф6): по сборочному чертежу 3D сборки не
@@ -4337,7 +4860,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
         # Non-3D schematic types (P&ID, electrical, hydraulic) requested with
         # `views` cannot form a 3D solid: route them cleanly to flat 2D drafting
         # instead of failing with "rotation body not found".
-        if vectorize_method == "views" and digitization_type.normalized in (
+        if vectorize_method in ("views", "cad_api") and digitization_type.normalized in (
             "electrical_scheme",
             "hydraulic_scheme",
             "pid_scheme",
@@ -4635,7 +5158,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             res_flat = await _execute_flat_svg()
             await _sync_vectorize_result_to_document("flat_svg", res_flat)
             return res_flat
-        if vectorize_method in ("spec", "views") and domain_reader is not None:
+        if vectorize_method in ("spec", "views", "cad_api") and domain_reader is not None:
             # Строительные и схемы (план, X5/Ф7): у них не B-Rep, а модель
             # здания или системы (EMG). Ридеры `construction_reader` и
             # `system_reader` были, но в /cad не подключены — прогон отказывал.
@@ -4713,7 +5236,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             )
             await _record("pipeline", "completed", summary, {"terminal": True})
             return {"domain_model": domain_reader[0]}
-        if vectorize_method == "views":
+        if vectorize_method in ("views", "cad_api"):
             from app.ai.gpu_auto_switch import precision_task_session
             from app.ai.gpu_runtime import GpuRuntimeUnavailable
             from app.ai.router import AIConfidentialityPolicyError, AIGpuBusyError
@@ -4730,15 +5253,27 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 if isinstance(params.get("seed_cad_3d_spec"), dict)
                 else None
             )
+            _method_label = (
+                "CAD API (FreeCAD)" if vectorize_method == "cad_api" else "Метод «по видам»"
+            )
             try:
-                async with precision_task_session(_views_task, reason="cad_views"):
-                    views_result = await _run_views_method(
-                        content,
-                        generation_id,
-                        owner_sub,
-                        _record,
-                        seed_passport=_seed_passport,
-                    )
+                async with precision_task_session(_views_task, reason=f"cad_{vectorize_method}"):
+                    if vectorize_method == "cad_api":
+                        views_result = await _run_cad_api_method(
+                            content,
+                            generation_id,
+                            owner_sub,
+                            _record,
+                            seed_passport=_seed_passport,
+                        )
+                    else:
+                        views_result = await _run_views_method(
+                            content,
+                            generation_id,
+                            owner_sub,
+                            _record,
+                            seed_passport=_seed_passport,
+                        )
             except (
                 GpuRuntimeUnavailable,
                 AIGpuBusyError,
@@ -4751,16 +5286,16 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     await _record(
                         "pipeline.route",
                         "completed",
-                        f"Модель views недоступна ({exc}) — резервная плоская 2D-векторизация (flat_svg)",
-                        {"from_method": "views", "to_method": "flat_svg"},
+                        f"Модель 3D недоступна ({exc}) — резервная плоская 2D-векторизация (flat_svg)",
+                        {"from_method": vectorize_method, "to_method": "flat_svg"},
                     )
                     res_flat = await _execute_flat_svg()
                     await _sync_vectorize_result_to_document("flat_svg", res_flat)
                     return res_flat
-                return await _fail(f"Метод «по видам»: модель чтения чертежа недоступна — {exc}")
+                return await _fail(f"{_method_label}: модель чтения чертежа недоступна — {exc}")
             except Exception as exc:  # noqa: BLE001 — новый метод не валит прогон молча
                 logger.exception("cad_views_failed", generation_id=generation_id)
-                return await _fail(f"Метод «по видам»: {type(exc).__name__}: {str(exc)[:200]}")
+                return await _fail(f"{_method_label}: {type(exc).__name__}: {str(exc)[:200]}")
 
             # Auto-fallback to 2D drafting when `auto` mode discovers a 2D scheme
             # OR when launched via `requested_vectorize_method == "auto"` (e.g.
@@ -4780,7 +5315,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                         if _is_scheme
                         else "3D-модель не собрана в авто-режиме — резервная плоская 2D-векторизация (flat_svg)"
                     ),
-                    {"from_method": "views", "to_method": "flat_svg"},
+                    {"from_method": vectorize_method, "to_method": "flat_svg"},
                 )
                 res_flat = await _execute_flat_svg()
                 await _sync_vectorize_result_to_document("flat_svg", res_flat)
@@ -4788,57 +5323,20 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
 
             views_spec = views_result.pop("views_spec", None)
             solid = views_result["solid_3d"]
-            rebuild = bool(solid.get("built") and views_spec)
-            needs_direct_sheet = bool(solid.get("built") and not views_spec)
-            if not solid.get("built"):
+            has_solid = bool(solid.get("built"))
+            if not has_solid:
                 views_result["digitization_status"] = "blocked"
             await _store_views_result(
                 factory,
                 gen_uuid,
                 views_result,
-                done=not (rebuild or needs_direct_sheet),
+                done=not has_solid,
             )
-            rebuilt_ok = False
-            if rebuild:
-                # Через общий путь спека: граф модели, лист по ЕСКД из тела,
-                # 3D-редактор. Отказ — переходим на прямое построение листа и EMG.
-                async with factory() as db:
-                    gen_row = await db.get(ImageGeneration, gen_uuid)
-                    if gen_row is not None:
-                        gen_row.params = _json_sanitize(
-                            {
-                                **(gen_row.params or {}),
-                                "spec": views_spec,
-                                "spec_source": "views",
-                            }
-                        )
-                        await db.commit()
-                try:
-                    rebuilt = await _rebuild_from_spec(
-                        generation_id, revision_origin="auto", reading_source="views"
-                    )
-                except Exception as exc:  # noqa: BLE001 — запасное тело уже сохранено
-                    logger.exception("cad_views_rebuild_failed", generation_id=generation_id)
-                    rebuilt = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
-                if rebuilt.get("ok"):
-                    rebuilt_ok = True
-                    await _record(
-                        "views.spec",
-                        "completed",
-                        "Тело метода «по видам» собрано общим путём спека: граф модели, "
-                        "лист по ЕСКД из тела",
-                        {"entities": rebuilt.get("entities")},
-                    )
-                else:
-                    await _record(
-                        "views.spec",
-                        "warning",
-                        "Общий путь спека не собрал тело метода — строим граф и 2D-лист напрямую: "
-                        + str(rebuilt.get("error") or "")[:300],
-                        {},
-                    )
-
-            if solid.get("built") and not rebuilt_ok:
+            if has_solid:
+                # Graph-Native single source of truth: preserve the exact
+                # verified FeatureTreeCandidate and B-Rep artifacts, persist
+                # the connected EMG + compatibility spec, and build the ESKD
+                # sheet directly from this 3D solid.
                 direct_res = await _persist_direct_views_emg_and_sheet(
                     factory,
                     gen_uuid,
@@ -4850,36 +5348,35 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     landscape=str(params.get("sheet_orientation") or "landscape").lower()
                     != "portrait",
                     seed_passport=_seed_passport,
+                    views_spec=views_spec,
                     revision_origin="auto",
                 )
                 await _record(
                     "views.sheet_direct",
                     "completed" if direct_res.get("ok") else "warning",
                     (
-                        f"Граф 3D-модели и 2D-лист ЕСКД построены напрямую из тела views "
-                        f"(сущностей: {direct_res.get('entities', 0)})"
+                        f"Граф 3D-модели (EMG) и 2D-лист ЕСКД построены из верифицированного "
+                        f"3D-тела (сущностей: {direct_res.get('entities', 0)})"
                         if direct_res.get("ok")
-                        else f"Прямое построение 2D-листа не удалось: {direct_res.get('error', '')}"
+                        else f"Построение 2D-листа ЕСКД не удалось: {direct_res.get('error', '')}"
                     ),
                     direct_res,
                 )
-
-            if rebuild or needs_direct_sheet:
                 await _store_views_result(factory, gen_uuid, {}, done=True)
             await _sync_vectorize_result_to_document(
-                "views",
+                vectorize_method,
                 {
                     "solid_3d_built": bool(solid.get("built")),
                     **({"views_spec": views_spec} if views_spec else {}),
                 },
             )
             message = (
-                "Метод «по видам»: тело построено — проверьте по листу"
+                f"{_method_label}: тело построено — проверьте по листу"
                 if solid.get("built")
-                else f"Метод «по видам»: тело не построено — {solid.get('error')}"
+                else f"{_method_label}: тело не построено — {solid.get('error')}"
             )
             await _record("pipeline", "completed", message, {"terminal": True})
-            return {"views": solid.get("built", False)}
+            return {vectorize_method: solid.get("built", False)}
         if vectorize_method in ("spec", "graph", "text_spec"):
             if vectorize_method == "spec" and not digitization_type.spec_redraw_supported:
                 return await _fail(

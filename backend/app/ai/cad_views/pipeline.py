@@ -34,7 +34,7 @@ LABELS_PROMPT = (
 )
 LABELS_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "properties": {"labels": {"type": "array", "items": {"type": "string"}}},
+    "properties": {"labels": {"type": "array", "maxItems": 120, "items": {"type": "string"}}},
     "required": ["labels"],
 }
 # Рабочая толщина основной линии для замеров (px).
@@ -1458,7 +1458,18 @@ def build_revolve(
         # числа надписями» на нём подбором объясняет почти любые надписи
         # (литой корпус-тройник p011 — «тело вращения» с 96 % надписей).
         return ViewsResult(False, "лист с основной надписью — в масштабе, эскизом не читается")
-    pictures = [r for r in reading.regions if r.role in ("view", "section")]
+    from app.ai.cad_views.sheet_reading import is_non_geometry_region
+
+    tb_box = (
+        tuple(int(v) for v in block.bbox_px)
+        if block is not None and getattr(block, "bbox_px", None)
+        else None
+    )
+    pictures = [
+        r
+        for r in reading.regions
+        if r.role in ("view", "section") and not is_non_geometry_region(r, tb_box)
+    ]
     if part:
         pictures = [r for r in pictures if (r.part or "") == part] or pictures
     if not pictures:
@@ -1466,7 +1477,8 @@ def build_revolve(
 
     # Роль области модель путает: у вала p007 рамка «главного вида» стоит на
     # колонке размеров, а сам вал — в области «label». Крупные области без
-    # роли изображения — тоже кандидаты (после названных); выбирают надписи.
+    # роли изображения — тоже кандидаты (после названных); штамп и таблицы
+    # исключаются всегда.
     def area(region: Any) -> int:
         return (region.box[2] - region.box[0]) * (region.box[3] - region.box[1])
 
@@ -1474,7 +1486,10 @@ def build_revolve(
     spare = [
         r
         for r in reading.regions
-        if r.role in ("label", "other") and area(r) >= 0.5 * largest and r not in pictures
+        if r.role in ("label", "other")
+        and area(r) >= 0.5 * largest
+        and r not in pictures
+        and not is_non_geometry_region(r, tb_box)
     ]
 
     def label_sets(texts: list[str]) -> tuple[list[float], list[float], list[float], list[float]]:
@@ -1523,8 +1538,11 @@ def build_revolve(
     notes: list[str] = []
     best = None
     tried: list[str] = []
-    candidates = ordered[:6] + sorted(spare, key=lambda r: -area(r))[:2]
-    candidates += _figures_in(gray, ordered[:2])
+    spare_top = sorted(spare, key=lambda r: -area(r))[:2]
+    candidates = ordered[:6] + spare_top
+    sheet_area = float(gray.shape[0] * gray.shape[1]) if hasattr(gray, "shape") else 1.0
+    oversized_spare = [r for r in spare_top if area(r) >= 0.20 * sheet_area]
+    candidates += _figures_in(gray, [*ordered[:3], *oversized_spare])
     # Рамка, обрезавшая деталь, даёт её часть (shaft_detail: модель порезала
     # вал на девять рамок, «главный вид» — полоска у уступа, профиль 20 мм из
     # 840) — изображение берётся и целиком, до связных основных линий.
@@ -1966,9 +1984,12 @@ def build_revolve(
     # Виды той же детали в проекционной связи: перекрываются с главным по
     # столбцам (или строкам, если ось вертикальная).
     for region in pictures:
-        # Элементы — по видам: сечение и разрез показывают деталь в другой
-        # плоскости (z4-r4: сечения А-А и Б-Б дали ложные «лыски»).
+        # Элементы — по видам: сечение, разрез и увеличенные выносные элементы
+        # (2:1, 4:1) показывают деталь в другом масштабе/плоскости.
         if region is main or region.role != "view":
+            continue
+        vscale = str(getattr(region, "view_scale", None) or "").strip()
+        if vscale and vscale not in ("1:1", "1 : 1"):
             continue
         a0, a1 = (main.box[1], main.box[3]) if vertical else (main.box[0], main.box[2])
         b0, b1 = (region.box[1], region.box[3]) if vertical else (region.box[0], region.box[2])
@@ -2143,6 +2164,12 @@ def build_revolve(
         candidate["candidate"]["features"].append(
             {"kind": item["kind"], "params": params, "confidence": 0.6}
         )
+    # Enrich revolve candidate directly with external/internal thread features
+    # matched from drawing labels so the direct `views` B-Rep carries full threads.
+    from app.ai.cad_views.to_spec import enrich_revolve_candidate_threads
+
+    all_labels = [*label_texts, *sum((region_labels or {}).values(), [])]
+    enrich_revolve_candidate_threads(candidate, outer, bore, all_labels)
     return ViewsResult(
         True,
         candidate=candidate,
@@ -2185,7 +2212,7 @@ async def read_labels(gray: Any, *, router: Any = None, confidential: bool = Tru
         image,
         router=router,
         confidential=confidential,
-        num_predict=3000,
+        num_predict=4096,
         schema=LABELS_SCHEMA,
         thinking=False,
         timeout_seconds=150.0,
@@ -2215,7 +2242,7 @@ LABELS_BATCH_REGIONS_SCHEMA: dict[str, Any] = {
                 "type": "object",
                 "properties": {
                     "n": {"type": "integer"},
-                    "labels": {"type": "array", "items": {"type": "string"}},
+                    "labels": {"type": "array", "maxItems": 80, "items": {"type": "string"}},
                 },
                 "required": ["n", "labels"],
             },
@@ -2327,10 +2354,10 @@ async def read_region_labels(
             image,
             router=router,
             confidential=confidential,
-            num_predict=1400,
+            num_predict=4096,
             schema=LABELS_SCHEMA,
             thinking=False,
-            timeout_seconds=90.0,
+            timeout_seconds=120.0,
         )
         out[primary.n] = [str(t) for t in (answer or {}).get("labels") or [] if str(t).strip()]
         secondary = ordered[1:]
@@ -2345,10 +2372,10 @@ async def read_region_labels(
             contact,
             router=router,
             confidential=confidential,
-            num_predict=2000,
+            num_predict=4096,
             schema=LABELS_BATCH_REGIONS_SCHEMA,
             thinking=False,
-            timeout_seconds=110.0,
+            timeout_seconds=140.0,
         )
         by_panel: dict[int, list[str]] = {}
         for item in (batch_ans or {}).get("panels") or []:
@@ -2384,17 +2411,28 @@ def choose_body(
     from app.ai.cad_views.extrude_body import build_extrude
     from app.ai.cad_views.prismatic import build_prismatic
 
-    # Сборочный чертёж (общий вид) — не деталь: номера позиций 1…N на
-    # полках. Модель называла такой лист деталью, и метод строил «деталь»
-    # из корпуса сборки (реальный p076, «Серьга подвесная», позиции 1–6).
+    # Сборочный чертёж (общий вид): номера позиций 1…N на полках.
+    # Вместо безусловного отказа строим многотельную сборочную модель.
     positions = {int(t) for t in merged if re.fullmatch(r"\s*\d{1,2}\s*", str(t))}
     run = 0
     while run + 1 in positions:
         run += 1
     if run >= 5:
+        from app.ai.cad_views.assembly import build_assembly_views
+
+        asm = build_assembly_views(
+            gray,
+            reading,
+            labels,
+            region_labels=region_labels,
+            position_numbers=list(range(1, run + 1)),
+        )
+        if asm.ok:
+            return asm
         return ViewsResult(
             False,
-            f"похоже на сборочный чертёж: номера позиций 1…{run} — деталь по нему не строится",
+            f"сборочный чертёж (позиции 1…{run}): {asm.reason}",
+            notes=asm.notes,
         )
     revolved = build_revolve(
         gray,
@@ -2432,10 +2470,10 @@ def choose_body(
         if lab.kind in ("diameter", "thread") and lab.value
     }
 
-    # E1: когда конкурируют ≥ 2 гипотезы, перепроекция на исходный лист
-    # отсекает геометрически неверную основу (даже если числа случайно совпали).
+    # E1: всегда проверяем перепроекцию на исходный лист (даже при 1 кандидате),
+    # чтобы отсечь геометрически неверную основу (таблицу, чужой масштаб и т.п.).
     reproj_by_id: dict[int, dict[str, Any]] = {}
-    if len(built) >= 2:
+    if built:
         from app.ai.cad_views.reprojection import evaluate_reprojection
 
         for candidate in built:
@@ -2454,7 +2492,20 @@ def choose_body(
             rp.get("sheet_explained") or 0.0
         )
 
-    def rank(result: ViewsResult) -> tuple[bool, bool, bool, bool, float, float]:
+    def _max_extent(res: ViewsResult) -> float:
+        prof = res.profile or {}
+        if prof.get("bounds_mm"):
+            return max((float(v) for v in prof["bounds_mm"]), default=0.0)
+        if prof.get("outer"):
+            z_max = max((float(p["z"]) for p in prof["outer"]), default=0.0)
+            d_max = 2.0 * max((float(p["r"]) for p in prof["outer"]), default=0.0)
+            return max(z_max, d_max)
+        return 0.0
+
+    prismatic_max = _max_extent(prismatic) if prismatic.ok else 0.0
+    archetype = getattr(reading, "part_archetype", None)
+
+    def rank(result: ViewsResult) -> tuple[bool, bool, bool, bool, bool, float, float]:
         parsed = [parse_label(t) for t in result.coverage.get("explained") or []]
         explained = {lab.value for lab in parsed if lab.kind == "linear"}
         round_ok = len(diameters) < 2 or any(
@@ -2466,11 +2517,25 @@ def choose_body(
         # понижает приоритет гипотезы при наличии конкурента с валидной посадкой.
         geom_not_failed = not (rp and float(rp.get("body_supported") or 0.0) < 0.50)
         gscore = _geom_score(result) or 0.0
+        # Archetype & partial-neck guard: when VLM identifies a prismatic housing
+        # and `revolved` only captured a smaller cylindrical neck/boss (<75% of
+        # prismatic extent or missing overall dimension), do not let the partial
+        # cylinder override the full multi-view prismatic body.
+        not_partial_neck = not (
+            archetype == "prismatic"
+            and result is revolved
+            and prismatic.ok
+            and (
+                (largest is not None and largest not in explained)
+                or (prismatic_max > 0 and _max_extent(revolved) < 0.75 * prismatic_max)
+            )
+        )
         # При близком покрытии надписей (округление до 0.08) исход решает
         # геометрическая точность посадки 3D-тела на исходный лист.
         share_bucket = round(share / 0.08) * 0.08 if reproj_by_id else share
         return (
             share >= _MIN_COVERAGE,
+            not_partial_neck,
             round_ok,
             geom_not_failed,
             largest is None or largest in explained,
@@ -2481,6 +2546,17 @@ def choose_body(
     best = max(built, key=rank)
     if id(best) in reproj_by_id:
         rp = reproj_by_id[id(best)]
+        if (
+            float(rp.get("body_supported") or 0.0) < 0.28
+            and (best.coverage.get("share") or 0.0) < 0.85
+        ):
+            return ViewsResult(
+                False,
+                f"перепроекция 3D-тела на исходный лист не подтверждена "
+                f"(рёбра {rp['body_supported']:.0%}, линии листа {rp['sheet_explained']:.0%})",
+                notes=best.notes,
+                coverage=best.coverage,
+            )
         best.notes.append(
             f"выбор основы подтверждён перепроекцией: рёбра {rp['body_supported']:.0%}, "
             f"линии листа {rp['sheet_explained']:.0%}"
@@ -2863,6 +2939,96 @@ async def digitize_revolve(gray: Any, *, router: Any = None) -> tuple[ViewsResul
                                 result = rechecked
                                 labels, merged = cand_labels, cand_merged
         except Exception:  # noqa: BLE001 — closed-loop refinement is optional
+            pass
+
+    # Model-driven VLM parametric spec fusion: when CV contour builders refuse,
+    # fail geometric reprojection (<42%), or the VLM identifies a weldment/sheet-metal
+    # part that single-contour CV extrusion cannot express, let the VLM engineer
+    # synthesize the structured EngineeringDrawingSpec (anchored by known Ø labels)
+    # and build the 3D FeatureTreeCandidate directly.
+    need_vlm_spec = False
+    if reading.sheet_kind not in ("scheme", "specification", "text"):
+        if not result.ok:
+            need_vlm_spec = True
+        elif getattr(reading, "part_archetype", None) in ("weldment", "sheet_metal") and (
+            (result.profile or {}).get("kind") != "prismatic"
+        ):
+            need_vlm_spec = True
+        else:
+            try:
+                from app.ai.cad_views.reprojection import evaluate_reprojection
+
+                rp_chk = evaluate_reprojection(gray, result, render_overlay=False)
+                if (
+                    rp_chk.get("status") in ("passed", "mismatch")
+                    and float(rp_chk.get("body_supported") or 0.0) < 0.32
+                ):
+                    need_vlm_spec = True
+            except Exception:  # noqa: BLE001
+                pass
+    if need_vlm_spec:
+        try:
+            import cv2
+
+            from app.ai.cad_recognize.spec_vectorize import read_drawing_spec
+            from app.ai.cad_solid import feature_tree_from_spec
+            from app.ai.cad_views.checks import label_coverage
+            from app.ai.cad_views.labels import parse_label
+
+            known_d = sorted(
+                {
+                    float(lab.value)
+                    for lab in (parse_label(t) for t in merged)
+                    if lab.kind in ("diameter", "thread") and lab.value
+                }
+            )
+            ok_enc, buf = cv2.imencode(".png", gray)
+            if ok_enc:
+                # Only constrain read_drawing_spec by known_diameters_mm when the
+                # whole-sheet label pass actually succeeded; passing a partial list
+                # from a failed label pass would forbid valid main-view diameters.
+                hint_diameters = known_d if (labels and len(known_d) >= 3) else None
+                vlm_spec = await read_drawing_spec(
+                    buf.tobytes(),
+                    router=router,
+                    known_diameters_mm=hint_diameters,
+                )
+                if isinstance(vlm_spec, dict) and (
+                    vlm_spec.get("main_view") or vlm_spec.get("parts")
+                ):
+                    ft = feature_tree_from_spec(vlm_spec)
+                    if ft is not None and ft.features:
+                        vlm_cand = {
+                            "candidate": ft.model_dump(mode="json"),
+                            "confirm_assumptions": True,
+                            "metadata": {"source": "cad_views", "method": "vlm_spec"},
+                        }
+                        main_reg = next(
+                            (r for r in (reading.regions or []) if r.n == reading.main), None
+                        )
+                        vlm_res = ViewsResult(
+                            True,
+                            candidate=vlm_cand,
+                            profile={
+                                "kind": "vlm_spec",
+                                "spec": vlm_spec,
+                                "main_view": (main_reg.name or main_reg.n) if main_reg else "лист",
+                                "role": main_reg.role if main_reg else "view",
+                                "source_box": list(main_reg.box) if main_reg else None,
+                            },
+                            features=[],
+                            scales={},
+                            notes=[
+                                *(result.notes or []),
+                                "модельная параметрическая сборка (VLM EngineeringDrawingSpec)",
+                            ],
+                        )
+                        vlm_res.coverage = label_coverage(vlm_res, merged)
+                        old_cov = (result.coverage or {}).get("share") or 0.0
+                        new_cov = (vlm_res.coverage or {}).get("share") or 0.0
+                        if not result.ok or new_cov > old_cov:
+                            result = vlm_res
+        except Exception:  # noqa: BLE001 — VLM spec fusion is best-effort
             pass
 
     # Для повторной сверки без модели (scripts/eval_views_elements.py): метод
