@@ -22,6 +22,7 @@ from app.ai.cad_api_constructor.builder import (
 )
 from app.ai.cad_api_constructor.inspection import (
     evaluate_brep_dimension_coverage,
+    evaluate_unified_kernel_coverage,
     render_orthographic_audit_panel,
     summarize_kernel_brep,
 )
@@ -48,7 +49,8 @@ _ZONE_READ_PROMPT = """Ты — инженер-конструктор. Пере�
 Отвечай структурированным простым текстом без JSON и без повторов."""
 
 _CAD_API_CHEATSHEET = """ДОСТУПНЫЙ API `cad` (Python + `math`, уже создан объект `cad = CadBuilder()`):
-- `cad.set_part(name="...", designation=None, material=None, scale=None, archetype="rotation"|"plate"|"prismatic"|"weldment"|"sheet_metal"|"assembly", default_roughness=None, mass_kg=None, sheet_format=None)`
+- `cad.set_part(name="...", designation=None, material=None, scale=None, archetype="rotation"|"plate"|"prismatic"|"weldment"|"sheet_metal"|"assembly", default_roughness=None, mass_kg=None, sheet_format=None, assumptions=None)`
+- `cad.note_assumption(parameter="thickness_mm", assumed_mm=10.0, reason="один вид без толщины")` — ОБЯЗАТЕЛЬНО вызывай для КАЖДОГО угаданного размера (толщины/глубины), если на листе один плоский вид без `s...` и без второго вида, а ты строишь предварительный 3D-черновик вместо `cad.refuse(...)`.
 - `cad.refuse(reason="...")` — ТОЛЬКО если это 2D-схема или на чертеже ровно ОДИН плоский вид без второго вида/разреза и без указанной толщины/глубины (3D принципиально неопределимо).
 
 1) УНИВЕРСАЛЬНЫЙ CSG В ГЛОБАЛЬНЫХ КООРДИНАТАХ (мм) — ЛУЧШИЙ ВЫБОР ДЛЯ КОРПУСОВ, ЛИТЫХ ДЕТАЛЕЙ, ФЛАНЦЕВ, ПАТРУБКОВ ПО РАЗНЫМ ОСЯМ X/Y/Z:
@@ -121,7 +123,7 @@ _SYNTHESIS_PROMPT = """Ты — главный инженер-конструкт
 6. ПРАВИЛО ЛИТЫХ / ФЛАНЦЕВЫХ КОРПУСОВ, КРОНШТЕЙНОВ И ОДНОГО ВИДА ПО ГОСТ 2.307:
    - Если это ЛИТОЙ, ФЛАНЦЕВЫЙ или ПРИЗМАТИЧЕСКИЙ КОРПУС (несколько ортогональных видов с разными габаритами по X/Y/Z, патрубки/уши/фланцы по разным осям, рёбра, чугун `СЧ...`) — НИКОГДА не сжимай деталь в одну трубку `revolve_steps`! Строй реальный 3D-корпус универсальными CSG-примитивами (`cad.cylinder`, `cad.cone`, `cad.box`, `cad.prism`, `cad.revolve`) с `op="add"` (с взаимным перекрытием деталей для единого тела) и вырезами каналов/отверстий `op="cut"` в нужных осях X/Y/Z, проверяя, чтобы габариты `X × Y × Z` и объём соответствовали видам и массе в штампе!
    - Если на чертеже плоская деталь/планка в ОДНОМ виде, НО указана толщина `s...` (`s3`, `s2,5`) — строй её через `cad.extrude_sketch(..., depth_mm=...)` + `cad.hole(...)` (или `cad.prism`).
-   - Вызывай `cad.refuse("...")` ТОЛЬКО если ровно ОДИН плоский вид не-тела-вращения БЕЗ `s...` и БЕЗ второго вида/разреза.
+   - Если на листе ровно ОДИН плоский вид не-тела-вращения БЕЗ `s...`, БЕЗ глубины и БЕЗ второго вида/разреза — либо честно откажись `cad.refuse("UNDERDETERMINED_SINGLE_VIEW: на листе один вид без толщины/глубины")`, либо (если строишь предварительный 3D-черновик) ОБЯЗАТЕЛЬНО задекларируй КАЖДЫЙ угаданный размер через `cad.note_assumption(parameter=..., assumed_mm=..., reason=...)` (НИКОГДА не выдумывай толщину/глубину молча!).
 7. ИНЖЕНЕРНЫЕ ДАННЫЕ (PMI) — СТРОГО БЕЗ ВЫДУМОК:
    - Переноси ТОЛЬКО те допуски, шероховатости, базы, биения, твёрдость и пункты ТТ, которые РЕАЛЬНО написаны на чертеже. Лучше пропустить, чем придумать! Ничего не добавляй «по аналогии» (не выдумывай `HB`, `HRC`, посадки `H8/h11` или биения, если их нет на листе).
 8. ЗАПРЕЩЕНО делать `import FreeCAD`, `import Part` и любые импорты кроме `math` — объект `cad` УЖЕ создан!
@@ -171,8 +173,8 @@ _AUDIT_PROMPT = """Ты — инженер-контролёр CAD.
 {code}
 ```
 
-Сверь форму, габариты по всем трём осям X/Y/Z, максимальный наружный диаметр/фланец, длину, внутреннюю полость/расточку (и внутренний конус, если он есть!), патрубки/уши/рёбра, отверстия, шпоночные пазы и резьбы слева и справа.
-- Отвечай `VERIFIED` ТОЛЬКО если главная форма, максимальные габариты по всем осям, внутренняя полость и ключевые элементы действительно совпадают с чертежом слева.
+Сверь форму и ВСЕ ТРИ ортогональных габарита (`X`, `Y`, `Z`) со вторым видом или разрезом (`А-А`, вид слева, вид сверху) — убедись, что глубина/ширина по третьей оси взята именно из бокового вида или разреза, а НЕ скопирована с наружного диаметра! Также проверь максимальный наружный диаметр/фланец, длину, внутреннюю полость/расточку (и внутренний конус, если он есть!), патрубки/уши/рёбра, отверстия, шпоночные пазы и резьбы слева и справа.
+- Отвечай `VERIFIED` ТОЛЬКО если главная форма, максимальные габариты по всем трём осям (`X`, `Y`, `Z`), внутренняя полость и ключевые элементы действительно совпадают с чертежом слева.
 - Если пропущен фланец/бурт (например на чертеже есть `Ø_фланца`, а тело построено меньше), корпус сжат в одну трубку без поперечных патрубков/фланцев, перепутан внутренний и наружный конус, неверна длина или пропущены ключевые элементы — ОБЯЗАТЕЛЬНО выдай ПОЛНЫЙ исправленный скрипт в блоке ```python ... ```."""
 
 
@@ -248,12 +250,40 @@ def compute_hard_discrepancies(
         for lab in (parse_label(t),)
         if lab.kind == "linear" and lab.value and b_max_b * 1.05 < lab.value <= 1500.0
     ]
-    sheet_spans = [
-        lab.value
-        for t in extracted_labels
-        for lab in (parse_label(t),)
-        if lab.kind in ("linear", "diameter") and lab.value and 2.0 <= lab.value <= 2500.0
+    parsed_labels = [(t, parse_label(t)) for t in extracted_labels]
+    linear_vals = [
+        float(lab.value)
+        for _, lab in parsed_labels
+        if lab.kind in ("linear", "thickness", "square")
+        and lab.value is not None
+        and 2.0 <= float(lab.value) <= 2500.0
     ]
+    radius_vals = [
+        float(lab.value)
+        for _, lab in parsed_labels
+        if lab.kind == "radius" and lab.value is not None and 1.0 <= float(lab.value) <= 1250.0
+    ]
+    diam_vals = [
+        float(lab.value)
+        for _, lab in parsed_labels
+        if lab.kind in ("diameter", "pcd")
+        and lab.value is not None
+        and 2.0 <= float(lab.value) <= 2500.0
+    ]
+    notes_low = (merged_notes or "").lower()
+    has_sphere = (
+        any(lab.kind == "sphere" for _, lab in parsed_labels)
+        or "шар" in notes_low
+        or "сфер" in notes_low
+    )
+    chain_links = sorted({round(v, 2) for v in linear_vals if v >= 5.0})
+    radius_lug_spans: list[float] = [round(2.0 * r, 2) for r in radius_vals]
+    for link_len in chain_links:
+        for r in radius_vals:
+            radius_lug_spans.append(round(link_len + r, 2))
+            radius_lug_spans.append(round(link_len + 2.0 * r, 2))
+
+    sheet_spans = [*linear_vals, *diam_vals, *radius_lug_spans]
     if m_big_d:
         disc.append(
             f"- КРИТИЧНО (РАСХОЖДЕНИЕ ДИАМЕТРА): на чертеже прочитан диаметр Ø{max(m_big_d):g}, "
@@ -270,6 +300,69 @@ def compute_hard_discrepancies(
             f"БОЛЬШЕ максимального размера на всём чертеже ({max(sheet_spans):g} мм) — параллельные размеры "
             f"от одной базы были ошибочно сложены вместо вычитания! Полная длина обязана равняться общему габариту чертежа."
         )
+    linear_spans: set[float] = {round(v, 2) for v in linear_vals}
+    for i in range(len(chain_links)):
+        for j in range(i + 1, len(chain_links)):
+            linear_spans.add(round(chain_links[i] + chain_links[j], 2))
+            diff = round(abs(chain_links[i] - chain_links[j]), 2)
+            if diff > 1.5:
+                linear_spans.add(diff)
+    top_links = chain_links[-12:]
+    for i in range(len(top_links)):
+        for j in range(i + 1, len(top_links)):
+            for k in range(j + 1, len(top_links)):
+                linear_spans.add(round(top_links[i] + top_links[j] + top_links[k], 2))
+
+    plausible_spans: set[float] = set()
+    if len(linear_vals) + len(diam_vals) >= 2:
+        plausible_spans.update(linear_spans)
+        plausible_spans.update(round(d, 2) for d in diam_vals)
+        plausible_spans.update(radius_lug_spans)
+        for link_len in chain_links:
+            for d in diam_vals:
+                plausible_spans.add(round(link_len + 0.5 * d, 2))
+                plausible_spans.add(round(link_len + d, 2))
+
+    bounds = [
+        float(v)
+        for v in (b_sum.get("bounds_mm") or [])
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    ]
+    bounds_str = " × ".join(f"{v:g}" for v in bounds)
+    if plausible_spans:
+        seen_unconfirmed_ax: set[float] = set()
+        for b_ax in bounds:
+            if b_ax <= 1.5:
+                continue
+            tol_ax = max(1.5, 0.03 * b_ax)
+            if not any(abs(b_ax - p) <= tol_ax for p in plausible_spans):
+                ax_key = round(b_ax, 2)
+                if ax_key in seen_unconfirmed_ax:
+                    continue
+                seen_unconfirmed_ax.add(ax_key)
+                disc.append(
+                    f"- КРИТИЧНО (ГАБАРИТ ОСИ НЕ ПОДТВЕРЖДЁН РАЗМЕРАМИ ЛИСТА): габарит построенного тела "
+                    f"{b_ax:g} мм (из {bounds_str} мм) не совпадает ни с одним прочитанным размером чертежа "
+                    f"или их суммой/разностью — сверь глубину/толщину/длину по второму виду или разрезу!"
+                )
+    if (
+        len(bounds) == 3
+        and (max_b := max(bounds)) > 10.0
+        and (max_b - min(bounds)) <= 0.02 * max_b
+        and not has_sphere
+        and linear_vals
+    ):
+        tol_b = max(1.5, 0.03 * max_b)
+        if not any(abs(max_b - p) <= tol_b for p in linear_spans) and any(
+            abs(max_b - d) <= tol_b for d in diam_vals
+        ):
+            lin_preview = ", ".join(f"{v:g}" for v in sorted(set(linear_vals))[:10])
+            disc.append(
+                f"- КРИТИЧНО (ОШИБОЧНАЯ ГЛУБИНА/ШИРИНА РАВНА ДИАМЕТРУ): тело построено кубом "
+                f"{bounds_str} мм, где осевая глубина ошибочно взята равной диаметру Ø{max_b:g}, "
+                f"хотя линейного размера {max_b:g} мм на листе нет (линейные размеры на листе: "
+                f"{lin_preview}) — сверь реальную ширину/глубину детали по второму виду или разрезу!"
+            )
     mass_kg, expected_vol, mat_label = _estimate_expected_volume_mm3(part_info, merged_notes)
     built_vol = float(b_sum.get("volume_mm3") or 0.0)
     if (
@@ -1370,12 +1463,22 @@ async def run_cad_api_pipeline(
 
     # Final hard-discrepancy check (runs even if visual audit was skipped or disabled).
     final_hard = _compute_hard_discrepancies(brep_summary, coverage, build_res, dropped_reasons)
-    review_reasons: list[str] = []
-    for item in [
+    assumptions = [
+        str(a).strip()
+        for a in (getattr(build_res, "assumptions", None) or candidate.missing_data or [])
+        if str(a).strip()
+    ]
+    raw_reasons = [
         *build_res.soft_warnings,
         *dropped_reasons,
         *(line.lstrip("- ").strip() for line in final_hard if "КРИТИЧНО" in line),
-    ]:
+    ]
+    if assumptions:
+        raw_reasons.append(
+            "Угаданные размеры (требуется подтверждение): " + "; ".join(assumptions[:4])
+        )
+    review_reasons: list[str] = []
+    for item in raw_reasons:
         cleaned_reason = str(item).strip()
         if cleaned_reason and cleaned_reason not in review_reasons:
             review_reasons.append(cleaned_reason)
@@ -1393,6 +1496,10 @@ async def run_cad_api_pipeline(
         f"CAD API (FreeCAD): тело построено ({' × '.join(f'{v:g}' for v in brep_summary['bounds_mm'])} мм)",
         {**brep_summary, "degraded": degraded, "review_reasons": review_reasons},
     )
+    coverage = {
+        **coverage,
+        "kernel_only": evaluate_unified_kernel_coverage(extracted_labels, kernel_report),
+    }
     return CadApiPipelineResult(
         ok=True,
         sheet_kind="detail",

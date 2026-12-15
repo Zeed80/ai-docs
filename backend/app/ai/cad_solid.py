@@ -2312,6 +2312,10 @@ def verify_solid_against_spec(
     declared operation still built) remain blocking regardless — this never
     waves through a broken build, only a legitimately bigger one.
     """
+    if candidate is not None and any(f.kind == "brep" for f in candidate.features):
+        return _verify_brep_candidate(
+            spec, report, candidate, require_envelope_match=require_envelope_match
+        )
     if isinstance((spec.get("main_view") or {}).get("sheet_metal"), dict):
         return _verify_sheet_metal(spec, report, require_envelope_match=require_envelope_match)
     if (
@@ -2502,10 +2506,97 @@ def _close(a: float, b: float) -> bool:
 
 def _built_envelope(report: dict) -> tuple[float, float, float]:
     bounds = report.get("bounds_mm") or {}
+    if isinstance(bounds, (list, tuple)) and len(bounds) >= 3:
+        return (
+            float(bounds[0] or 0.0),
+            float(bounds[1] or 0.0),
+            float(bounds[2] or 0.0),
+        )
     return (
         float(bounds.get("x") or 0.0),
         float(bounds.get("y") or 0.0),
         float(bounds.get("z") or 0.0),
+    )
+
+
+def _verify_brep_candidate(
+    spec: dict,
+    report: dict,
+    candidate: FeatureTreeCandidate,
+    *,
+    require_envelope_match: bool = True,
+) -> SolidVerification:
+    """Verify a native B-Rep candidate (and any editor-added features) against topology,
+    feature completion/localization, and optional stated bounding box.
+    """
+    kernel_warnings = [str(item) for item in report.get("warnings") or []]
+    feature_results = [
+        item for item in report.get("feature_results") or [] if isinstance(item, dict)
+    ]
+    failed_features = [
+        str(item.get("reason") or f"{item.get('kind')} не построен")
+        for item in feature_results
+        if item.get("status") != "built"
+    ] or [item for item in kernel_warnings if "not built" in item.lower()]
+    unlocalized_features = [
+        f"{item.get('kind')}[{item.get('feature_index')}]: изменение B-Rep не локализовано"
+        for item in feature_results
+        if item.get("status") == "built" and item.get("localization_ok") is not True
+    ]
+    failed_features.extend(unlocalized_features)
+    feature_complete = not failed_features
+    topology_ok = bool(
+        report.get("brep_valid")
+        and report.get("manifold")
+        and report.get("solid_count") == 1
+        and float(report.get("volume_mm3") or 0.0) > 0
+    )
+
+    built = _built_envelope(report)
+    brep_feat = next((f for f in candidate.features if f.kind == "brep"), None)
+    stated: tuple[float, float, float] | None = None
+    if brep_feat is not None:
+        bbox = ((brep_feat.params or {}).get("measurements") or {}).get("bbox")
+        if isinstance(bbox, dict) and all(
+            isinstance(bbox.get(ax), (int, float)) for ax in ("x", "y", "z")
+        ):
+            stated = (float(bbox["x"]), float(bbox["y"]), float(bbox["z"]))
+    if stated is None:
+        spec_bounds = (spec or {}).get("bounds_mm")
+        if isinstance(spec_bounds, (list, tuple)) and len(spec_bounds) >= 3:
+            stated = (
+                float(spec_bounds[0] or 0.0),
+                float(spec_bounds[1] or 0.0),
+                float(spec_bounds[2] or 0.0),
+            )
+        elif isinstance(spec_bounds, dict) and all(k in spec_bounds for k in ("x", "y", "z")):
+            stated = (
+                float(spec_bounds["x"] or 0.0),
+                float(spec_bounds["y"] or 0.0),
+                float(spec_bounds["z"] or 0.0),
+            )
+
+    if stated is not None and all(v > 0 for v in stated):
+        envelope_ok = all(_close(a, b) for a, b in zip(built, stated, strict=True))
+    else:
+        envelope_ok = True
+
+    return SolidVerification(
+        {
+            "ok": bool(
+                topology_ok and feature_complete and (envelope_ok or not require_envelope_match)
+            ),
+            "topology_ok": topology_ok,
+            "feature_complete": feature_complete,
+            "failed_features": failed_features,
+            "envelope_ok": envelope_ok,
+            "envelope_match_required": require_envelope_match,
+            "built_envelope_mm": [round(v, 3) for v in built],
+            "brep_valid": bool(report.get("brep_valid")),
+            "manifold": bool(report.get("manifold")),
+            "solid_count": report.get("solid_count"),
+            "volume_mm3": report.get("volume_mm3"),
+        }
     )
 
 

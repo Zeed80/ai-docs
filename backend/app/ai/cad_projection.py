@@ -1114,6 +1114,8 @@ def verify_views_against_solid(
     class is unknown the check reports the numbers and claims nothing.
     """
     bounds = report.get("bounds_mm") or {}
+    if isinstance(bounds, (list, tuple)) and len(bounds) >= 3:
+        bounds = {"x": bounds[0], "y": bounds[1], "z": bounds[2]}
     # ``/drawing`` returns each view already multiplied by the sheet scale,
     # while the solid is measured in real millimetres. Comparing the two
     # directly failed every correctly drawn sheet that was not 1:1 — a 470 mm
@@ -1122,6 +1124,32 @@ def verify_views_against_solid(
     length = float(bounds.get("z") or 0.0) * ratio
     diameter = max(float(bounds.get("x") or 0.0), float(bounds.get("y") or 0.0)) * ratio
     checks: dict[str, Any] = {"ok": True, "part_class": part_class, "scale": ratio}
+
+    if part_class == "other":
+        bx = float(bounds.get("x") or 0.0) * ratio
+        by = float(bounds.get("y") or 0.0) * ratio
+        bz = float(bounds.get("z") or 0.0) * ratio
+        expected_pairs = {
+            "front": sorted((bz, bx)),
+            "top": sorted((bz, by)),
+            "side": sorted((bx, by)),
+        }
+        for view_kind, expected_pair in expected_pairs.items():
+            v_bounds = (views.get(view_kind) or {}).get("bounds_mm")
+            if not v_bounds:
+                continue
+            span = sorted(
+                (
+                    float(v_bounds["u_max"]) - float(v_bounds["u_min"]),
+                    float(v_bounds["v_max"]) - float(v_bounds["v_min"]),
+                )
+            )
+            matched = all(
+                abs(a - b) <= max(0.05, b * 0.01) for a, b in zip(span, expected_pair, strict=True)
+            )
+            checks[f"{view_kind}_matches_solid"] = matched
+            checks["ok"] = checks["ok"] and matched
+        return checks
 
     if part_class == "weldment":
         # Сварной узел (X3): вид спереди — ширина × высота узла.

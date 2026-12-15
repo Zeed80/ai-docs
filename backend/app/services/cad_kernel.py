@@ -161,6 +161,9 @@ def _decode_artifacts(content: bytes) -> CadKernelArtifacts:
         raise CadKernelError("cad-kernel вернул артефакт с неверной сигнатурой")
     if not isinstance(report, dict):
         raise CadKernelError("cad-kernel вернул некорректный отчёт валидации")
+    for item in report.get("feature_results") or []:
+        if isinstance(item, dict) and isinstance(item.get("requested_params"), dict):
+            item["requested_params"].pop("brep_zlib_b64", None)
     if topology is not None and not isinstance(topology, dict):
         raise CadKernelError("cad-kernel вернул некорректную топологию")
     try:
@@ -341,3 +344,40 @@ async def draw_candidate_sheet(
             f"cad-kernel вернул HTTP {response.status_code}: {_error_tail(response)}"
         )
     return response.json()
+
+
+async def compare_step_iou(
+    truth_step: bytes,
+    pred_step: bytes,
+    *,
+    timeout_s: float = 60.0,
+) -> dict[str, Any]:
+    """Compare two STEP solids in cad-kernel by aligned volumetric 3D IoU."""
+    payload = {
+        "truth_step_b64": base64.b64encode(truth_step).decode("ascii"),
+        "pred_step_b64": base64.b64encode(pred_step).decode("ascii"),
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_s, connect=5.0)) as client:
+            response = await client.post(
+                f"{settings.cad_kernel_url.rstrip('/')}/compare-step-iou", json=payload
+            )
+    except httpx.HTTPError as exc:
+        detail = str(exc).strip() or type(exc).__name__
+        raise CadKernelUnavailable(f"cad-kernel недоступен: {detail}") from exc
+    if 400 <= response.status_code < 500:
+        try:
+            detail = response.json().get("detail")
+        except ValueError:
+            detail = None
+        raise CadKernelError(
+            str(detail or f"cad-kernel отклонил сравнение STEP ({response.status_code})")
+        )
+    if response.status_code != 200:
+        raise CadKernelUnavailable(
+            f"cad-kernel вернул HTTP {response.status_code}: {_error_tail(response)}"
+        )
+    data = response.json()
+    if not isinstance(data, dict):
+        raise CadKernelError("cad-kernel вернул некорректный ответ сравнения STEP")
+    return data

@@ -65,8 +65,6 @@ def evaluate_brep_dimension_coverage(
     extra_dims: dict[str, list[float]] | None = None,
 ) -> dict[str, Any]:
     """Compare extracted drawing labels against compiled B-Rep & feature tree values."""
-    from app.ai.cad_views.labels import parse_label
-
     if not labels:
         return {"explained": [], "missing": [], "share": None}
 
@@ -242,6 +240,29 @@ def evaluate_brep_dimension_coverage(
         if isinstance(t.get("length_mm"), (int, float)) and float(t["length_mm"]) > 0:
             linear_vals.append(float(t["length_mm"]))
 
+    return _match_labels_against_pools(
+        labels,
+        linear_vals=linear_vals,
+        diam_vals=diam_vals,
+        angle_vals=angle_vals,
+        thread_specs=thread_specs,
+    )
+
+
+def _match_labels_against_pools(
+    labels: list[str],
+    *,
+    linear_vals: list[float],
+    diam_vals: list[float],
+    angle_vals: list[float],
+    thread_specs: list[str],
+) -> dict[str, Any]:
+    """Match extracted drawing labels against extracted geometry value pools."""
+    from app.ai.cad_views.labels import parse_label
+
+    if not labels:
+        return {"explained": [], "missing": [], "share": None}
+
     def _matches(val: float, pool: list[float]) -> bool:
         tol = max(0.5, 0.015 * val)
         return any(abs(val - cand) <= tol for cand in pool)
@@ -291,6 +312,118 @@ def evaluate_brep_dimension_coverage(
         "missing": missing,
         "share": round(len(explained) / total, 3) if total else None,
     }
+
+
+def evaluate_unified_kernel_coverage(
+    labels: list[str],
+    kernel_report: dict[str, Any],
+) -> dict[str, Any]:
+    """Compare extracted drawing labels strictly against compiled B-Rep kernel measurements."""
+    if not labels:
+        return {"explained": [], "missing": [], "share": None}
+
+    linear_vals: list[float] = []
+    diam_vals: list[float] = []
+    thread_specs: list[str] = []
+
+    bounds = kernel_report.get("bounds_mm") or {}
+    if isinstance(bounds, dict):
+        for axis in ("x", "y", "z"):
+            v = bounds.get(axis)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                linear_vals.append(float(v))
+    elif isinstance(bounds, (list, tuple)):
+        for v in bounds:
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                linear_vals.append(float(v))
+
+    for body in kernel_report.get("bodies") or []:
+        bb = (body.get("bounds_mm") or {}) if isinstance(body, dict) else {}
+        for lo, hi in (("x_min", "x_max"), ("y_min", "y_max"), ("z_min", "z_max")):
+            v_lo, v_hi = bb.get(lo), bb.get(hi)
+            if (
+                isinstance(v_lo, (int, float))
+                and not isinstance(v_lo, bool)
+                and isinstance(v_hi, (int, float))
+                and not isinstance(v_hi, bool)
+            ):
+                span = abs(float(v_hi) - float(v_lo))
+                if span > 0:
+                    linear_vals.append(span)
+
+    axis_coords: dict[str, set[float]] = {"x": set(), "y": set(), "z": set()}
+    for face in kernel_report.get("faces") or []:
+        if not isinstance(face, dict):
+            continue
+        cd = face.get("cylinder_diameter_mm")
+        if isinstance(cd, (int, float)) and not isinstance(cd, bool) and cd > 0:
+            diam_vals.append(float(cd))
+        if face.get("surface") == "Plane":
+            normal = face.get("normal")
+            com = face.get("center_of_mass_mm")
+            if isinstance(normal, dict) and isinstance(com, dict):
+                for axis in ("x", "y", "z"):
+                    n_val = normal.get(axis)
+                    c_val = com.get(axis)
+                    if (
+                        isinstance(n_val, (int, float))
+                        and not isinstance(n_val, bool)
+                        and abs(float(n_val)) > 0.999
+                        and isinstance(c_val, (int, float))
+                        and not isinstance(c_val, bool)
+                    ):
+                        axis_coords[axis].add(round(round(float(c_val) / 0.05) * 0.05, 4))
+
+    for axis in ("x", "y", "z"):
+        levels = sorted(axis_coords[axis])
+        if len(levels) < 2:
+            continue
+        for i in range(len(levels) - 1):
+            span = levels[i + 1] - levels[i]
+            if span > 0.05:
+                linear_vals.append(span)
+        for i in range(1, len(levels)):
+            from_start = levels[i] - levels[0]
+            if from_start > 0.05:
+                linear_vals.append(from_start)
+        for i in range(len(levels) - 1):
+            from_end = levels[-1] - levels[i]
+            if from_end > 0.05:
+                linear_vals.append(from_end)
+
+    for edge in kernel_report.get("edges") or []:
+        if not isinstance(edge, dict):
+            continue
+        ed = edge.get("diameter_mm")
+        if isinstance(ed, (int, float)) and not isinstance(ed, bool) and ed > 0:
+            diam_vals.append(float(ed))
+        if edge.get("curve") == "Line":
+            el = edge.get("length_mm")
+            if isinstance(el, (int, float)) and not isinstance(el, bool) and el > 0:
+                linear_vals.append(float(el))
+
+    base_geom_diams = list(diam_vals)
+    for t in kernel_report.get("cosmetic_threads") or []:
+        if not isinstance(t, dict) or t.get("unmatched_geometry"):
+            continue
+        spec_norm = str(t.get("spec") or "").upper().replace("М", "M").replace(",", ".")
+        td = t.get("diameter_mm")
+        if isinstance(td, (int, float)) and not isinstance(td, bool) and td > 0:
+            td_f = float(td)
+            tol_d = max(2.5, 0.08 * td_f)
+            if base_geom_diams and not any(abs(td_f - gd) <= tol_d for gd in base_geom_diams):
+                continue
+            diam_vals.append(td_f)
+        if spec_norm:
+            thread_specs.append(spec_norm)
+
+    return _match_labels_against_pools(
+        labels,
+        linear_vals=linear_vals,
+        diam_vals=diam_vals,
+        angle_vals=[],
+        thread_specs=thread_specs,
+    )
 
 
 def render_orthographic_audit_panel(

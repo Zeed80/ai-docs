@@ -406,9 +406,31 @@ async def _store_editor_build(
         gen = await db.get(ImageGeneration, gen_uuid)
         if gen is None:
             raise LookupError("not found")
-        protected_paths = {
-            p for p in (solid_result.get("paths") or {}).values() if isinstance(p, str) and p
-        }
+        existing_params = dict(gen.params or {})
+        existing_solid = (
+            existing_params.get("solid_3d")
+            if isinstance(existing_params.get("solid_3d"), dict)
+            else {}
+        )
+        existing_paths = (
+            existing_solid.get("paths") if isinstance(existing_solid.get("paths"), dict) else {}
+        )
+        paths = dict(solid_result.get("paths") or {})
+        for immutable_key in ("brep", "overlay"):
+            existing_path = existing_paths.get(immutable_key)
+            if (
+                isinstance(existing_path, str)
+                and existing_path
+                and (immutable_key == "brep" or not paths.get(immutable_key))
+            ):
+                paths[immutable_key] = existing_path
+        solid_result["paths"] = paths
+        ft = solid_result.get("feature_tree")
+        if isinstance(ft, dict):
+            for feat in ft.get("features") or []:
+                if isinstance(feat, dict) and isinstance(feat.get("params"), dict):
+                    feat["params"].pop("brep_zlib_b64", None)
+        protected_paths = {p for p in paths.values() if isinstance(p, str) and p}
         cad_revision = await cad_ir_store.save_revision(
             db,
             gen,
@@ -422,8 +444,7 @@ async def _store_editor_build(
             preserve_paths=protected_paths,
         )
         cad_revision.engineering_graph_revision_id = graph_row.id
-        paths = dict(solid_result.get("paths") or {})
-        params = dict(gen.params or {})
+        params = existing_params
         for key in (
             "full_check_revision",
             "full_check_status",
@@ -3153,6 +3174,14 @@ async def _store_views_result(factory, gen_uuid, result: dict, *, done: bool = T
         await db.commit()
 
 
+def _normalize_bounds_mm_list(raw_bounds: Any) -> list[Any] | None:
+    if isinstance(raw_bounds, dict):
+        return [raw_bounds.get("x"), raw_bounds.get("y"), raw_bounds.get("z")]
+    if isinstance(raw_bounds, (list, tuple)) and len(raw_bounds) >= 3:
+        return [raw_bounds[0], raw_bounds[1], raw_bounds[2]]
+    return None
+
+
 async def _run_cad_api_method(
     content: bytes,
     generation_id: str,
@@ -3191,15 +3220,7 @@ async def _run_cad_api_method(
             "kind": "cad_api",
             "part_name": (res.part_info or {}).get("name") or "Деталь",
             "archetype": (res.part_info or {}).get("archetype") or "other",
-            "bounds_mm": (
-                [
-                    (res.kernel_report.get("bounds_mm") or {}).get("x"),
-                    (res.kernel_report.get("bounds_mm") or {}).get("y"),
-                    (res.kernel_report.get("bounds_mm") or {}).get("z"),
-                ]
-                if isinstance(res.kernel_report.get("bounds_mm"), dict)
-                else None
-            ),
+            "bounds_mm": _normalize_bounds_mm_list(res.kernel_report.get("bounds_mm")),
         },
         "features": [
             f.model_dump(mode="json") for f in (res.candidate.features if res.candidate else [])
@@ -3338,15 +3359,7 @@ async def _run_cad_native_method(
             "kind": "cad_native",
             "part_name": (res.part_info or {}).get("name") or "Деталь",
             "archetype": (res.part_info or {}).get("archetype") or "other",
-            "bounds_mm": (
-                [
-                    (res.kernel_report.get("bounds_mm") or {}).get("x"),
-                    (res.kernel_report.get("bounds_mm") or {}).get("y"),
-                    (res.kernel_report.get("bounds_mm") or {}).get("z"),
-                ]
-                if isinstance(res.kernel_report.get("bounds_mm"), dict)
-                else None
-            ),
+            "bounds_mm": _normalize_bounds_mm_list(res.kernel_report.get("bounds_mm")),
         },
         "features": [],
         "scales": {},
@@ -3801,7 +3814,11 @@ async def _persist_direct_views_emg_and_sheet(
             if v:
                 tb[k] = v
 
-    if isinstance(views_spec, dict) and views_spec.get("main_view"):
+    if isinstance(views_spec, dict) and (
+        views_spec.get("main_view")
+        or views_spec.get("views")
+        or views_spec.get("engine") == "cad_native"
+    ):
         active_spec: dict[str, Any] = dict(views_spec)
         merged_tb = {**tb, **(active_spec.get("title_block") or {})}
         if merged_tb:

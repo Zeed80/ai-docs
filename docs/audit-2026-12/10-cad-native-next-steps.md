@@ -7,26 +7,73 @@
 - Сквозной прод-путь через Celery (`cad_trace` → `_run_cad_native_method` → `_persist_direct_views_emg_and_sheet` → EMG → лист ЕСКД → редактор) **вживую не прогонялся**: корпус шёл прямым вызовом пайплайна, лист проверен отдельным probe. UI `/cad` с выбором `cad_native` в браузере не проверялся.
 
 ## P0 — корректность и интеграция (делать первым)
-1. **Живой e2e `cad_native` через продукт.** Запустить 2–3 листа (`src1.jpg`, `part_07_korpus_gost.png`, `detal_126.png`) через UI `/cad`, выбрав «FreeCAD Python (нативный)» (или через API с сервисным токеном). Проверить:
-   - в `generation.params.solid_3d.feature_tree` есть `brep_ref` и нет `brep_zlib_b64`;
-   - объект `<id>_cad_native.brep` лежит в MinIO;
-   - создана ревизия EMG; лист ЕСКД построен; скачиваются STEP/STL; открывается `/cad/[id]/editor`;
-   - добавление отверстия или фаски поверх `brep` пересобирается.
-   Дефекты исправлять сразу. Добавить Playwright-спек с mock API (`frontend/tests/e2e/`): выбор движка `cad_native` и показ отчёта в `ViewsReadingPanel`.
-2. **Лист ЕСКД у `cad_native` выходит без размеров.** `_build_compat_spec` отдаёт `dimensions: []` и `views: []` (в probe получилось `sheet_entities=8`, `dimensions=0`). Варианты: (а) в промпте попросить модель вернуть словарь `DIMENSIONS` (подпись, тип, ось или координата) и перенести его в compat spec; (б) собирать dimensions из объяснённых надписей покрытия, привязывая их к измерениям B-Rep. Проверить на корпусе, что лист получает размеры, а `verify_dxf_roundtrip` = True.
-3. **Честная метрика сравнения движков.** Ограничить `_extra_dims_from_measurements` соседними уровнями и реальными габаритами либо считать покрытие для обоих движков одним способом: по отчёту ядра и `summarize_kernel_brep`. Лучше всего прогнать оба движка на корпусе с эталонными STEP и посчитать IoU. Про корпус real-web и IoU см. память `project_views_prismatic_iou_2026_09_28.md` и `project_digitization_redesign_views_2026_09_26.md`. Таблицу в `09-...md` пересчитать.
-4. **Укрепить песочницу.**
-   - Добавить в `FORBIDDEN_ATTRS` (`infra/cad-freecad-runner/runner.py`): `open`, `importBrep`, `exportBrepToString` (оставить только harness'у: harness вызывает его на объекте сам, вне скрипта, так что модель без него обойдётся), `save`, `saveAs`, `getDocument`, `listDocuments`, `format`, `format_map` (обход атрибутов через format-строки вида `"{0.__class__}"`).
-   - Лучше перейти на allowlist атрибутов модулей `App`/`Part`.
-   - Расширить `test_runner.py` и живую проверку враждебных скриптов.
-   - Добавить smoke-тест harness внутри контейнера (`make cad-runner-smoke`: валидный скрипт, несвязные тела, таймаут, превышение размера).
-5. **Конкурентность runner.** У `celery-worker` `-c 4`, а у runner один процесс uvicorn и синхронный `/execute` (threadpool): 4 параллельных FreeCAD могут не уложиться в `mem_limit: 2g`. Ввести семафор (например, не больше 2 одновременных исполнений, иначе 429 «занято»), а в `runner_client` сделать повтор с ожиданием на 429.
+1. **Живой e2e `cad_native` через продукт — ВЫПОЛНЕНО (2026-12-15).**
+   - Прогнаны 3 листа через прод-контур Celery (`run_cad_trace` → `_run_cad_native_method` → `_persist_direct_views_emg_and_sheet` → MinIO → EMG → лист ЕСКД → STEP/STL/DXF):
+     - `part_07_korpus_gost.png` (`46f7a678-2211-4ab7-a7e3-6556cabcd588`): `125×50×79 мм`, `<id>_cad_native.brep` (265 КБ, SHA-256 проверен), EMG r0, лист ЕСКД `other` (`front/side/top`, 21 размер, 848 сущностей, `verify_dxf_roundtrip=True`), STEP/STL/DXF валидны.
+     - `detal_126.png` (`3b26f888-a8f2-44c0-a263-407095159b17`): `102×102×470 мм`, `<id>_cad_native.brep` (24,8 КБ, SHA-256 проверен), EMG r0, лист ЕСКД `other` (19 размеров, 415 сущностей, `verify_dxf_roundtrip=True`), живое добавление радиального отверстия `hole` поверх `brep` через `add_feature_to_graph` прошло (`ok=True`, EMG r1).
+     - `src1.jpg` (`ef6b27ad-1af4-46a8-afe0-89eee979b5e4`): `112×44×215 мм`, `<id>_cad_native.brep` (293 КБ, SHA-256 проверен), EMG r0, лист ЕСКД `other` (18 размеров, 585 сущностей, `verify_dxf_roundtrip=True`), живое добавление фаски `chamfer` по `edge_key` поверх `brep` через `add_feature_to_graph` прошло (`ok=True`, объём `155 798,2 → 155 791,2 мм³`, `features=['brep', 'chamfer']`, `brep` сохранён в MinIO).
+   - Найденные и сразу исправленные живые дефекты: (а) утечка `brep_zlib_b64` в `kernel_report.feature_results[0].requested_params` — закрыта и в `infra/cad-kernel/server.py`, и в `backend/app/services/cad_kernel.py` (подтверждено полное отсутствие `brep_zlib_b64` в Postgres `gen.params` и EMG); (б) отсутствие ветки `brep` в `verify_solid_against_spec` (`cad_solid.py`) и сохранение `brep`-пути в `_store_editor_build`; (в) пред-очистка `_clean_boolean_shape` перед `_resolve_edges` по `edge_key` в `infra/cad-kernel/server.py`; (г) `get_solid_preview` self-heal prefix и `param_provenance` (`origin="measured"`) для `brep_ref`.
+   - Добавлен Playwright-спек с mock API: `frontend/tests/e2e/cad-native-engine.spec.ts` (`2/2 passed` — выбор `cad_native` на `/cad`, отчёт/покрытие/скрипт в `ViewsReadingPanel` на `/cad/[id]`, отображение `brep` в `FeatureTreePanel` на `/cad/[id]/editor`).
+2. **Лист ЕСКД у `cad_native` с размерами и DXF roundtrip — ВЫПОЛНЕНО (2026-12-15).**
+   - Реализован вариант (б): `_build_compat_spec` переносит объяснённые надписи покрытия (`parse_label` + обогащение допусками из `PMI`), 3 ортогональных вида (`front/top/side`) и PMI-аннотации; `_persist_direct_views_emg_and_sheet` сохраняет `views_spec` для `cad_native`; `classify_part` классифицирует `engine="cad_native"` как `"other"`; `_candidate_feature_dimensions` переведён на валидный контракт `dimensions_from_kernel` (`view_index`, `DistanceX`/`DistanceY`/`Diameter`, `anchors_mm`) и привязывает прочитанные диаметры/резьбы/линейные размеры к реальным окружностям и рёбрам проекций (работает и при `geometry_only=True`, и при `False`).
+   - Проверка на всём 13-чертёжном корпусе `p0_native`: **`13/13` листов имеют размеры (`4–20` размеров, `147–884` сущностей, 3 вида `front/side/top`) и `13/13` проходят `verify_dxf_roundtrip=True`**.
+3. **Честная метрика сравнения движков — ВЫПОЛНЕНО (2026-12-15).**
+   - В `backend/app/ai/cad_native/pipeline.py::_extra_dims_from_measurements` убрано завышение по 12 соседям (оставлены только габариты, соседние уровни и базы от торцов).
+   - В `backend/app/ai/cad_api_constructor/inspection.py` добавлена единая метрика `evaluate_unified_kernel_coverage(labels, kernel_report)` (строго по отчёту ядра без `extra_dims` скрипта), подключена в обоих пайплайнах и `cad_api_corpus_eval.py` (`kcov`).
+   - В `infra/cad-kernel/server.py` добавлен `POST /compare-step-iou` (3D Volumetric IoU по 24 поворотам $SO(3)$, 3 проверки в `cad_kernel_smoke.py` — `58/58 passed`), клиент `compare_step_iou` в `cad_kernel.py` и бенчмарк `backend/scripts/cad_step_iou_eval.py` на 8 эталонных деталях (`housing`, `shaft`, `flange`, `plate`, `true_orientation=True`): `cad_api` — `8/8 ok`, mean **IoU = `0.8033`** (`kcov 67.5%`); `cad_native` — `7/8 ok`, mean **IoU = `0.7858`** (`kcov 69.1%`). Таблица в `09-cad-api-freecad-audit.md` пересчитана (`64.7%` vs `64.7%` на 13 реальных чертежах).
+4. **Укрепление песочницы — ВЫПОЛНЕНО (2026-12-15).**
+   - В `infra/cad-freecad-runner/runner.py` введены allowlist'ы атрибутов `ALLOWED_APP_ATTRS` и `ALLOWED_PART_ATTRS` (с отслеживанием алиасов и `ImportFrom`), расширены `FORBIDDEN_NAMES` (`format`) и `FORBIDDEN_ATTRS` (`open`, `importBrep*`, `exportBrepToString`, `save*`, `getDocument`, `listDocuments`, `format`, `format_map`, `makeWireString` и др.).
+   - В `infra/cad-freecad-runner/harness.py` добавлена runtime-защита `_ReadOnlyModuleProxy` для `FreeCAD`, `Part` и внутреннего enum-модуля FreeCAD 1.1 `PartEnums` (это также устранило C++-выход `exit(1)` на `Part.makeCompound`), плюс `sys.stderr.flush()`.
+   - Расширен `infra/cad-freecad-runner/test_runner.py` (31 негативный кейс + семафор), добавлен живой smoke `backend/scripts/cad_runner_smoke.py` и цель `make cad-runner-smoke` (**`10/10 passed`**).
+5. **Конкурентность runner — ВЫПОЛНЕНО (2026-12-15).**
+   - В `infra/cad-freecad-runner/runner.py` введён `threading.BoundedSemaphore(MAX_CONCURRENT_EXECUTIONS)` (по умолчанию `2`, настраивается через `CAD_RUNNER_MAX_CONCURRENCY`), при занятости — `HTTP 429` с заголовком `Retry-After: 2`, в `/health` добавлен `max_concurrency`.
+   - В `backend/app/ai/cad_native/runner_client.py` добавлен повтор с ожиданием на `429` (`max_busy_retries=6`, учёт `Retry-After` / экспоненциальный backoff) и перевод исчерпания в `NativeRunnerUnavailable` (без холостого LLM-ремонта). Проверено юнит-тестами и живым `make cad-runner-smoke` (`statuses=[200, 200, 429]`, followup `200`).
 
-## P1 — качество построения
-6. **Проверка габаритов по каждой оси.** `bearing_housing_section` у `cad_native` вышел 200×199,9×**200** (у `cad_api` глубина 80, покрытие 93,8% против 53,8%). `compute_hard_discrepancies` это не ловит: число 200 есть на листе. Добавить общую проверку: каждый габарит B-Rep по оси должен совпадать с прочитанным размером (или их суммой/разностью) с допуском, иначе КРИТИЧНО. Также поправить промпт аудита: сверять глубину по второму виду/разрезу. Это проверка результата, а не эвристика чтения (см. `feedback_model_rules_ok_heuristics_not.md`).
-7. **Однопроекционные листы (`welded_bracket`, 36,4% у обоих движков).** Толщина 20 или 60 угадана. Угаданные величины записывать в `candidate.missing_data` или provenance `guessed`, чтобы UI запросил подтверждение у человека, а не выдавал «чисто». Либо делать честный отказ по `UNDERDETERMINED_SINGLE_VIEW`.
-8. **Тела вращения в `cad_native`** теряют максимальный диаметр (`part_02_val`: Ø45 против Ø60 у `cad_api`). В `NATIVE_SYNTHESIS_PROMPT`/`NATIVE_AUDIT_PROMPT` перенести правила ГОСТ 2.305 из `_SYNTHESIS_PROMPT` `cad_api` (торцевой диаметр, outer/bore, PCD, незамкнутая цепь). Только промпт, без кода-эвристик.
-9. **Резьбы и PMI у `cad_native`.** Сейчас резьбы угадываются по `tolerances.target` на «M». Добавить в схему `PMI` раздел `threads` (spec, диаметр, длина, осевая позиция, внутренняя или наружная) и передавать его в `cosmetic_threads` и на лист ЕСКД.
+### Итоги корпусного прогона после P0 (1, 2, 4, 5) — 13 чертежей (`after`/`native` → `p0_cad_api`/`p0_native`)
+Артефакты на хосте: `/tmp/cadaudit/cad_api_eval/{p0_cad_api,p0_native}` (включая `p0_native/sheet_check.json`).
+
+| Чертёж (`stem`) | `cad_api` (`after` → `p0_cad_api`) | `cad_native` (`native` → `p0_native`) | Лист ЕСКД `p0_native` |
+| --- | --- | --- | --- |
+| `bearing_housing_section` | `200.0×199.9×80.0` (93.8%) → `200.0×199.9×80.0` (75.0%) | `200.0×199.9×200.0` (53.8%) → `200.0×199.9×80.0` (66.7%) | 7 dims / 180 ents / DXF ok |
+| `detal_126` | `102.0×102.0×470.0` (66.3%) → `102.0×102.0×470.0` (90.0%) | `102.0×102.0×470.0` (63.2%) → `102.0×102.0×350.0` (54.5% deg) | 19 dims / 485 ents / DXF ok |
+| `flange_detail` | `560.0×560.0×20.0` (72.7%) → `560.0×560.0×20.0` (72.7%) | `560.0×560.0×20.0` (63.6%) → `560.0×560.0×20.0` (60.0%) | 6 dims / 147 ents / DXF ok |
+| `part_01_shaft_wikimedia` | `42.0×42.0×182.0` (81.8%) → `42.0×42.0×182.0` (81.8% deg) | `42.0×42.0×186.5` (83.6%) → `42.0×42.0×186.5` (87.0% deg) | 19 dims / 333 ents / DXF ok |
+| `part_02_val_gost` | `60.0×60.0×58.0` (44.0%) → `45.0×45.0×58.0` (50.0% deg) | `45.0×45.0×58.0` (63.0%) → `46.0×46.0×58.0` (33.3% deg) | 8 dims / 168 ents / DXF ok |
+| `part_03_vtulka_gost` | `55.0×55.0×20.0` (45.8%) → `55.0×55.0×24.0` (75.9%) | `55.0×55.0×24.0` (61.8%) → `55.0×55.0×30.0` (60.0% deg) | 18 dims / 324 ents / DXF ok |
+| `part_04_planka_gost` | `90.0×100.0×3.0` (50.0%) → `90.0×96.0×3.0` (52.9% deg) | `90.0×100.0×3.0` (62.5%) → `90.0×100.0×3.0` (62.5% deg) | 9 dims / 200 ents / DXF ok |
+| `part_05_krishka_gost` | `115.0×65.0×70.0` (55.8%) → `111.7×77.5×70.0` (48.8%) | `115.0×65.0×70.0` (81.4%) → `155.0×70.5×62.0` (70.3%) | 18 dims / 361 ents / DXF ok |
+| `part_06_gear_gost` | `46.0×46.0×15.0` (88.2%) → `46.0×46.0×15.0` (88.2% deg) | `46.0×46.0×15.0` (78.9%) → `46.0×46.0×15.0` (87.5% deg) | 15 dims / 205 ents / DXF ok |
+| `part_07_korpus_gost` | `125.0×74.0×72.0` (81.0%) → `92.0×45.0×70.0` (75.4% deg) | `125.0×50.0×70.0` (87.9%) → `125.0×50.0×72.0` (86.4%) | 19 dims / 771 ents / DXF ok |
+| `shaft_detail` | `50.0×50.0×840.0` (66.7%) → `50.0×50.0×840.0` (54.5%) | `50.0×50.0×840.0` (80.0%) → `50.0×50.0×840.0` (80.0%) | 8 dims / 170 ents / DXF ok |
+| `src1` | `108.0×64.0×215.0` (70.8%) → `215.0×80.0×122.0` (74.6%) | `215.0×80.0×138.0` (86.9%) → `91.0×100.0×215.0` (92.1%) | 20 dims / 884 ents / DXF ok |
+| `welded_bracket` | `600.0×60.0×380.0` (36.4%) → `600.0×10.0×380.0` (30.8%) | `600.0×20.0×380.0` (36.4%) → `600.0×10.0×380.0` (33.3%) | 4 dims / 164 ents / DXF ok |
+| **Итого / Среднее** | **`13/13 ok`**, `deg 5/13`, **`67.0%`**, `151.9 с` | **`13/13 ok`**, `deg 6/13`, **`67.2%`**, `166.3 с` | **`13/13 dims>0, 13/13 DXF ok`** |
+
+## P1 — качество построения (ВЫПОЛНЕНО 2026-12-15)
+6. **Проверка габаритов по каждой оси — ВЫПОЛНЕНО.** В `compute_hard_discrepancies` (`backend/app/ai/cad_api_constructor/pipeline.py`) добавлены Check A (каждый габарит B-Rep по оси должен совпадать с прочитанным размером или 2/3-звенной суммой/разностью / ухом `L+R`/`L+2R`/`L+D/2`/`L+D`) и Check B (куб `D×D×D` на несферической детали при отсутствии линейного `D`). Промпты аудита (`_AUDIT_PROMPT`, `NATIVE_AUDIT_PROMPT`) дополнены требованием сверять все 3 оси по второму виду/разрезу.
+7. **Однопроекционные листы (`welded_bracket`) — ВЫПОЛНЕНО.** Добавлены явная декларация угаданных размеров `cad.note_assumption(...)` / `assumptions` (`cad_api`) и `PART["assumptions"]` (`cad_native`) + вариант честного отказа `UNDERDETERMINED_SINGLE_VIEW`. Заявленные допущения записываются в `candidate.missing_data`, `ParamProvenance(origin="guessed")` и `review_reasons` (`degraded=True`, `build_status="preview_review_required"`). На `welded_bracket` оба движка теперь честно помечают результат `degraded=True` с перечислением угаданных величин. *(Заметка для P2: уточнить в промптах, чтобы модель писала в `assumptions` только отсутствующие/угаданные размеры, а не пояснения к прочитанным с листа — сейчас модель активно использует поле как журнал комментариев, что повысило долю `degraded`.)*
+8. **Тела вращения в `cad_native` — ВЫПОЛНЕНО.** В `NATIVE_SYNTHESIS_PROMPT` и `NATIVE_AUDIT_PROMPT` перенесены общие правила ГОСТ 2.305 / 2.307 (строгое разделение `outer`/`bore`, торцевой диаметр по штриховке, обязательный `Ø_max`, цикл `PCD`, вычитание параллельных баз и незамкнутая цепь до `L_total`, объединение местных сечений) без код-эвристик и литералов `detal_126`. На корпусе `p1_native`: `part_01_shaft_wikimedia` вышел в точные `42×42×182`, `part_02_val_gost` восстановил `Ø60` (`60×60×58`), `part_03_vtulka_gost` — точные `55×55×24`.
+9. **Резьбы и PMI у `cad_native` — ВЫПОЛНЕНО.** В схему `PMI` (`NATIVE_API_GUIDE`) добавлен раздел `threads`; `_normalize_pmi_threads` в `cad_native/pipeline.py` создаёт валидированные `Feature3D(kind="thread")` (попадают в `kernel_report["cosmetic_threads"]` и EMG) и переносит резьбы в `compat_spec["threads"]` + `compat_spec["dimensions"]` на лист ЕСКД. В `p1_native` ядро вернуло 10 реальных `cosmetic_threads` на 3 чертежах (`detal_126`: `M75x1,5`, `M54,5x2`; `part_07_korpus_gost`: `M45x1,5`, `M12x1,25`, `M10x1`, `M8`, `M4`, `M3`; `src1`: `M24x2`, `M36x2`), а все `13/13` листов ЕСКД получили размеры (`5–19` размеров) и `verify_dxf_roundtrip=True`.
+
+### Итоги корпусного прогона после P0.3 + P1 (`p0 → p1`, 13 чертежей, единый `kcov`)
+Артефакты на хосте: `/tmp/cadaudit/cad_api_eval/{p1_cad_api,p1_native}` и `/tmp/cadaudit/step_iou_eval/`.
+
+| Чертёж (`stem`) | `cad_api` (`p0 → p1`, `kcov`) | `cad_native` (`p0 → p1`, `kcov`) | `p1_native` резьбы и лист ЕСКД |
+| --- | --- | --- | --- |
+| `bearing_housing_section` | `200.0×199.9×80.0` (75.0%) → `200.0×199.9×80.0` (**78.6%**) | `200.0×199.9×80.0` (66.7%) → `200.0×199.9×160.0` (**50.0%**) | — · 7 dims / DXF ok |
+| `detal_126` | `102.0×102.0×470.0` (90.0%) → `102.0×102.0×470.0` (**60.2%**) | `102.0×102.0×350.0` (54.5%) → `102.0×102.0×458.0` (**69.4%**) | `M75x1,5`, `M54,5x2` · 19 dims / DXF ok |
+| `flange_detail` | `560.0×560.0×20.0` (72.7%) → `560.0×560.0×20.0` (**60.0%**) | `560.0×560.0×20.0` (60.0%) → `560.0×560.0×20.0` (**63.6%**) | — · 6 dims / DXF ok |
+| `part_01_shaft_wikimedia` | `42.0×42.0×182.0` (81.8%) → `42.0×42.0×182.0` (**80.0%**) | `42.0×42.0×186.5` (87.0%) → `42.0×42.0×182.0` (**76.4%**) | — · 19 dims / DXF ok |
+| `part_02_val_gost` | `45.0×45.0×58.0` (50.0%) → `45.0×45.0×58.0` (**48.3%**) | `46.0×46.0×58.0` (33.3%) → `60.0×60.0×58.0` (**40.0%**) | — · 9 dims / DXF ok |
+| `part_03_vtulka_gost` | `55.0×55.0×24.0` (75.9%) → `55.0×55.0×24.0` (**51.7%**) | `55.0×55.0×30.0` (60.0%) → `55.0×55.0×24.0` (**57.6%**) | — · 13 dims / DXF ok |
+| `part_04_planka_gost` | `90.0×96.0×3.0` (52.9%) → `90.0×100.0×3.0` (**66.7%**) | `90.0×100.0×3.0` (62.5%) → `90.0×100.0×3.0` (**73.3%**) | — · 10 dims / DXF ok |
+| `part_05_krishka_gost` | `111.7×77.5×70.0` (48.8%) → `115.0×65.0×70.0` (**66.0%**) | `155.0×70.5×62.0` (70.3%) → `155.0×65.0×70.0` (**76.2%**) | — · 17 dims / DXF ok |
+| `part_06_gear_gost` | `46.0×46.0×15.0` (88.2%) → `46.0×46.0×15.0` (**82.4%**) | `46.0×46.0×15.0` (87.5%) → `46.0×46.0×15.0` (**82.4%**) | — · 14 dims / DXF ok |
+| `part_07_korpus_gost` | `92.0×45.0×70.0` (75.4%) → `110.0×50.0×72.0` (**65.2%**) | `125.0×50.0×72.0` (86.4%) → `59.5×50.0×72.0` (**78.5%**) | `M45x1,5`, `M12x1,25`, `M10x1`, `M8`, `M4`, `M3` · 19 dims / DXF ok |
+| `shaft_detail` | `50.0×50.0×840.0` (54.5%) → `50.0×50.0×840.0` (**63.6%**) | `50.0×50.0×840.0` (80.0%) → `50.0×50.0×840.0` (**63.6%**) | — · 7 dims / DXF ok |
+| `src1` | `215.0×80.0×122.0` (74.6%) → `85.0×50.0×215.0` (**78.3%**) | `91.0×100.0×215.0` (92.1%) → `215.0×55.0×137.0` (**60.3%**) | `M24x2`, `M36x2` · 18 dims / DXF ok |
+| `welded_bracket` | `600.0×10.0×380.0` (30.8%) → `600.0×10.0×380.0` (**40.0%**) | `600.0×10.0×380.0` (33.3%) → `600.0×120.0×380.5` (**50.0%**) | — · 5 dims / DXF ok |
+| **Итого / Среднее** | **`13/13 ok`**, **`kcov 64.7%`**, `150.5 с` | **`13/13 ok`**, **`kcov 64.7%`**, `155.7 с` | **`13/13 dims>0, 13/13 DXF ok`** |
 
 ## P2 — продукт и скорость
 10. **Выбор движка.** Режим `auto_engine`: архетип из `read_drawing_sheet` (корпус, крышка, литьё, плита → `cad_native`; вал, втулка, фланец, шестерня → `cad_api`). Либо ансамбль «оба движка, побеждает лучший скор» с бюджетом GPU. Решение принимать только после честной метрики из п. 3.

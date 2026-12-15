@@ -1,4 +1,4 @@
-"""Unit tests for the cad-freecad-runner AST security gate."""
+"""Unit tests for the cad-freecad-runner AST security gate and concurrency semaphore."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import importlib.util
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 _RUNNER_PATH = Path(__file__).resolve().parent / "runner.py"
 _SPEC = importlib.util.spec_from_file_location("cad_freecad_runner_mod", _RUNNER_PATH)
@@ -30,6 +31,21 @@ PART = {"name": "Втулка", "r": r}
     assert _ast_gate(code) == []
 
 
+def test_valid_from_imports_pass() -> None:
+    code = """
+from FreeCAD import Vector, Placement
+from Part import makeBox, makeCylinder
+import math
+
+box = makeBox(10.0, 20.0, 30.0)
+cyl = makeCylinder(3.0, 30.0, Vector(5.0, 10.0, 0.0))
+box.Placement = Placement()
+r = math.sqrt(9.0)
+result = box.cut(cyl)
+"""
+    assert _ast_gate(code) == []
+
+
 @pytest.mark.parametrize(
     "bad_code",
     [
@@ -43,8 +59,55 @@ PART = {"name": "Втулка", "r": r}
         "m = __import__('os')\nresult = None",
         "eval('1+1')\nresult = None",
         "exec('x=1')\nresult = None",
+        '"{0.__class__}".format(1)\nresult = None',
+        '"{x.__class__}".format_map({"x": 1})\nresult = None',
+        'format(1, "d")\nresult = None',
+        "result.exportBrepToString()",
+        'import Part\nPart.Shape().importBrep("/tmp/x")',
+        'import Part\nPart.Shape().importBrepFromString("")',
+        'import FreeCAD as App\nApp.open("/tmp/x")',
+        'import Part\nPart.open("/tmp/x")',
+        'import FreeCAD as App\nApp.getDocument("d")',
+        "import FreeCAD as App\nApp.listDocuments()",
+        "doc.save()",
+        'doc.saveAs("/tmp/x")',
+        "import FreeCAD as App\nApp.Base",
+        'import Part\nPart.makeWireString("a", "/tmp", 1.0)',
+        "from FreeCAD import ParamGet\nresult = None",
+        "from Part import read\nresult = None",
+        "from FreeCAD import *\nresult = None",
+        "from Part import *\nresult = None",
+        "from math import *\nresult = None",
+        "from math import _hidden\nresult = None",
+        "import FreeCAD as fc\nfc.Base",
     ],
 )
 def test_hostile_scripts_rejected(bad_code: str) -> None:
     errors = _ast_gate(bad_code)
     assert len(errors) >= 1, f"Expected AST gate to reject: {bad_code}"
+
+
+def test_concurrency_semaphore_and_health() -> None:
+    client = TestClient(_MOD.app)
+    acquired = 0
+    try:
+        for _ in range(_MOD.MAX_CONCURRENT_EXECUTIONS):
+            assert _MOD._EXEC_SEMAPHORE.acquire(blocking=False)
+            acquired += 1
+
+        resp = client.post(
+            "/execute",
+            json={"code": "import Part\nresult = Part.makeBox(10, 10, 10)", "timeout_s": 10.0},
+        )
+        assert resp.status_code == 429
+        assert "Retry-After" in resp.headers
+    finally:
+        for _ in range(acquired):
+            _MOD._EXEC_SEMAPHORE.release()
+
+    health_resp = client.get("/health")
+    assert health_resp.status_code == 200
+    assert health_resp.json() == {
+        "status": "ok",
+        "max_concurrency": _MOD.MAX_CONCURRENT_EXECUTIONS,
+    }

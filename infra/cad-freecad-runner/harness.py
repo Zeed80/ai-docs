@@ -20,12 +20,152 @@ from typing import Any
 
 import FreeCAD as App
 import Part
+import PartEnums
 from FreeCAD import Matrix, Placement, Rotation, Vector
 
 RESULT_PREFIX = "__RESULT__"
 MAX_COMPRESSED_BREP_BYTES = 12 * 1024 * 1024
 MAX_META_JSON_BYTES = 64 * 1024
-ALLOWED_IMPORT_ROOTS = frozenset({"FreeCAD", "Part", "math"})
+ALLOWED_IMPORT_ROOTS = frozenset({"FreeCAD", "Part", "PartEnums", "math"})
+
+ALLOWED_PART_ENUMS_ATTRS: frozenset[str] = frozenset(
+    {
+        "FillingStyle",
+        "HLRBRep_TypeOfResultingEdge",
+        "JoinType",
+        "Orientation",
+        "Shape",
+        "ShapeEnum",
+        "SingleShapeCompoundCreationPolicy",
+    }
+)
+
+ALLOWED_APP_ATTRS: frozenset[str] = frozenset(
+    {"Axis", "BoundBox", "Matrix", "Placement", "Rotation", "Vector"}
+)
+
+ALLOWED_PART_ATTRS: frozenset[str] = frozenset(
+    {
+        "Arc",
+        "ArcOfCircle",
+        "ArcOfConic",
+        "ArcOfEllipse",
+        "ArcOfHyperbola",
+        "ArcOfParabola",
+        "BRepFeat",
+        "BRepOffsetAPI",
+        "BSplineCurve",
+        "BSplineSurface",
+        "BezierCurve",
+        "BezierSurface",
+        "ChFi2d",
+        "Circle",
+        "CompSolid",
+        "Compound",
+        "Cone",
+        "Conic",
+        "Cylinder",
+        "Edge",
+        "Ellipse",
+        "Face",
+        "Geom2d",
+        "GeomPlate",
+        "Hyperbola",
+        "Line",
+        "LineSegment",
+        "OCCConstructionError",
+        "OCCDimensionError",
+        "OCCDomainError",
+        "OCCError",
+        "OCCRangeError",
+        "OCC_VERSION",
+        "OffsetCurve",
+        "OffsetSurface",
+        "Parabola",
+        "Plane",
+        "PlateSurface",
+        "Point",
+        "Precision",
+        "RectangularTrimmedSurface",
+        "Shape",
+        "ShapeFix",
+        "ShapeUpgrade",
+        "Shell",
+        "Solid",
+        "Sphere",
+        "SurfaceOfExtrusion",
+        "SurfaceOfRevolution",
+        "Toroid",
+        "Vertex",
+        "Wire",
+        "cast_to_shape",
+        "getFacets",
+        "getSortedClusters",
+        "makeBox",
+        "makeCircle",
+        "makeCompound",
+        "makeCone",
+        "makeCylinder",
+        "makeFace",
+        "makeFilledFace",
+        "makeFilledSurface",
+        "makeHelix",
+        "makeLine",
+        "makeLoft",
+        "makeLongHelix",
+        "makePlane",
+        "makePolygon",
+        "makeRevolution",
+        "makeRuledSurface",
+        "makeShell",
+        "makeShellFromWires",
+        "makeSolid",
+        "makeSphere",
+        "makeSplitShape",
+        "makeSweepSurface",
+        "makeThread",
+        "makeTorus",
+        "makeTube",
+        "makeWedge",
+        "sortEdges",
+    }
+)
+
+
+class _ReadOnlyModuleProxy:
+    """Read-only proxy exposing only allowlisted module attributes."""
+
+    __slots__ = ("_allowed", "_name", "_target")
+
+    def __init__(self, name: str, target: Any, allowed: frozenset[str]) -> None:
+        object.__setattr__(self, "_name", name)
+        object.__setattr__(self, "_target", target)
+        object.__setattr__(self, "_allowed", allowed)
+
+    def __getattr__(self, name: str) -> Any:
+        allowed = object.__getattribute__(self, "_allowed")
+        mod_name = object.__getattribute__(self, "_name")
+        if name not in allowed:
+            raise AttributeError(
+                f"Attribute '{name}' is not allowed on '{mod_name}' in CAD sandbox"
+            )
+        return getattr(object.__getattribute__(self, "_target"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        mod_name = object.__getattribute__(self, "_name")
+        raise AttributeError(f"Cannot modify attribute '{name}' on read-only module '{mod_name}'")
+
+    def __delattr__(self, name: str) -> None:
+        mod_name = object.__getattribute__(self, "_name")
+        raise AttributeError(f"Cannot delete attribute '{name}' on read-only module '{mod_name}'")
+
+    def __dir__(self) -> list[str]:
+        return sorted(object.__getattribute__(self, "_allowed"))
+
+
+_SAFE_APP = _ReadOnlyModuleProxy("FreeCAD", App, ALLOWED_APP_ATTRS)
+_SAFE_PART = _ReadOnlyModuleProxy("Part", Part, ALLOWED_PART_ATTRS)
+_SAFE_PART_ENUMS = _ReadOnlyModuleProxy("PartEnums", PartEnums, ALLOWED_PART_ENUMS_ATTRS)
 
 
 def _safe_import(
@@ -41,9 +181,11 @@ def _safe_import(
     if root not in ALLOWED_IMPORT_ROOTS:
         raise ImportError(f"Import of '{name}' is not allowed in CAD sandbox")
     if root == "FreeCAD":
-        return App
+        return _SAFE_APP
     if root == "Part":
-        return Part
+        return _SAFE_PART
+    if root == "PartEnums":
+        return _SAFE_PART_ENUMS
     if root == "math":
         return math
     raise ImportError(f"Import of '{name}' is not allowed")
@@ -264,6 +406,7 @@ def _format_user_traceback(exc: BaseException) -> str:
 def main() -> int:
     if len(sys.argv) < 2:
         sys.stderr.write("Usage: harness.py <script_path>\n")
+        sys.stderr.flush()
         return 1
 
     script_path = Path(sys.argv[1])
@@ -271,9 +414,9 @@ def main() -> int:
 
     ns: dict[str, Any] = {
         "__builtins__": _safe_builtins(),
-        "App": App,
-        "FreeCAD": App,
-        "Part": Part,
+        "App": _SAFE_APP,
+        "FreeCAD": _SAFE_APP,
+        "Part": _SAFE_PART,
         "math": math,
         "Vector": Vector,
         "Placement": Placement,
@@ -286,10 +429,12 @@ def main() -> int:
         exec(compiled, ns)  # noqa: S102 — sandboxed harness intentionally runs validated code
     except BaseException as exc:  # noqa: BLE001
         sys.stderr.write(_format_user_traceback(exc) + "\n")
+        sys.stderr.flush()
         return 1
 
     if "result" not in ns:
         sys.stderr.write("Скрипт не задал переменную `result` (Part.Shape)\n")
+        sys.stderr.flush()
         return 1
 
     try:
@@ -307,6 +452,7 @@ def main() -> int:
         part_meta, pmi_meta = _extract_meta(ns)
     except BaseException as exc:  # noqa: BLE001
         sys.stderr.write(f"{type(exc).__name__}: {exc}\n")
+        sys.stderr.flush()
         return 1
 
     payload = {

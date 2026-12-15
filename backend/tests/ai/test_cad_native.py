@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import zlib
@@ -9,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import numpy as np
 import pytest
 from PIL import Image
@@ -17,7 +19,12 @@ from app.ai.cad_api_constructor import pipeline as api_pipeline
 from app.ai.cad_emg_compat import feature_tree_from_graph, spec_feature_tree_as_graph
 from app.ai.cad_ir.feature_tree import Feature3D, FeatureTreeCandidate
 from app.ai.cad_native import pipeline as native_pipeline
-from app.ai.cad_native.runner_client import NativeRunResult
+from app.ai.cad_native import runner_client
+from app.ai.cad_native.runner_client import (
+    NativeRunnerUnavailable,
+    NativeRunResult,
+    execute_freecad_script,
+)
 from app.services import cad_kernel
 
 
@@ -316,3 +323,546 @@ def test_emg_roundtrip_preserves_brep_feature_and_ref() -> None:
     assert projected.features[0].kind == "brep"
     assert projected.features[0].params["brep_ref"] == brep_ref
     assert "brep_zlib_b64" not in projected.features[0].params
+
+
+@pytest.mark.asyncio
+async def test_execute_freecad_script_retries_429_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_brep = b"DBRep_DrawableShape\nRETRY_OK\n"
+    b64 = base64.b64encode(zlib.compress(raw_brep, level=6)).decode("ascii")
+    sha = hashlib.sha256(raw_brep).hexdigest()
+
+    responses = iter(
+        [
+            httpx.Response(429, headers={"Retry-After": "0.5"}, text="busy 1"),
+            httpx.Response(429, text="busy 2"),
+            httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "duration_s": 0.25,
+                    "stdout_tail": "",
+                    "result": {
+                        "brep_zlib_b64": b64,
+                        "brep_sha256": sha,
+                        "measurements": {"faces": 6},
+                    },
+                },
+            ),
+        ]
+    )
+    delays: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    class _FakeAsyncClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _FakeAsyncClient:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        async def post(self, _url: str, **_kwargs: Any) -> httpx.Response:
+            return next(responses)
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(runner_client.httpx, "AsyncClient", _FakeAsyncClient)
+
+    res = await execute_freecad_script(
+        "result = Part.makeBox(10, 10, 10)",
+        max_busy_retries=4,
+        busy_base_delay_s=1.5,
+    )
+
+    assert res.ok is True
+    assert res.brep_bytes == raw_brep
+    assert res.brep_sha256 == sha
+    assert res.measurements == {"faces": 6}
+    assert delays == [0.5, 2.25]
+
+
+@pytest.mark.asyncio
+async def test_execute_freecad_script_raises_after_429_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+    delays: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    class _FakeAsyncClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _FakeAsyncClient:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        async def post(self, _url: str, **_kwargs: Any) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(429, headers={"Retry-After": "0.25"}, text="still busy")
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(runner_client.httpx, "AsyncClient", _FakeAsyncClient)
+
+    with pytest.raises(NativeRunnerUnavailable, match="429"):
+        await execute_freecad_script(
+            "result = Part.makeBox(10, 10, 10)",
+            max_busy_retries=2,
+            busy_base_delay_s=1.5,
+        )
+
+    assert calls == 3
+    assert delays == [0.25, 0.25]
+
+
+def test_build_compat_spec_populates_views_dimensions_and_annotations() -> None:
+    part_info = {
+        "name": "Втулка",
+        "designation": "АБВГ.123456.001",
+        "material": "Сталь 45",
+        "scale": "1:1",
+    }
+    pmi = {
+        "default_roughness": "3,2",
+        "roughness": [{"value": "Ra 1,6", "target": "Ø60"}],
+        "datums": [{"symbol": "А", "target": "ось"}],
+        "gdt": [{"symbol": "↗", "value": 0.02, "datum": "А", "text": "↗ 0,02 А"}],
+        "hardness": [{"text": "40...45 HRC"}],
+        "tolerances": [{"target": "Ø60", "tolerance": "h6", "nominal_mm": 60.0}],
+        "technical_requirements": ["Неуказанные предельные отклонения H14, h14, ±IT14/2."],
+    }
+    measurements = {
+        "bbox": {"x": 60.0, "y": 60.0, "z": 80.0},
+    }
+    coverage = {
+        "explained": ["Ø60", "Ø60", "80", "20", "M12x1,5", "1x45°", "Обозначение 1.2.3"],
+        "missing": [],
+        "share": 1.0,
+    }
+    spec = native_pipeline._build_compat_spec(part_info, pmi, measurements, coverage=coverage)
+
+    assert spec["schema_version"] == 1
+    assert spec["engine"] == "cad_native"
+    assert spec["part"] == "Втулка"
+    assert spec["bounds_mm"] == [60.0, 60.0, 80.0]
+    assert [v["kind"] for v in spec["views"]] == ["front", "top", "side"]
+    assert spec["default_roughness"] == "3,2"
+    assert spec["technical_requirements"] == [
+        "Неуказанные предельные отклонения H14, h14, ±IT14/2."
+    ]
+
+    dims = spec["dimensions"]
+    by_kind = {(d["kind"], d["value_mm"]): d for d in dims}
+    assert ("diameter", 60.0) in by_kind
+    assert by_kind[("diameter", 60.0)]["fit"] == "h6"
+    assert by_kind[("diameter", 60.0)]["label"] == "Ø60h6"
+    assert ("linear", 80.0) in by_kind
+    assert ("linear", 20.0) in by_kind
+    assert ("thread", 12.0) in by_kind
+    assert by_kind[("thread", 12.0)]["pitch_mm"] == 1.5
+    assert ("chamfer", 1.0) in by_kind
+    # Deduplicated Ø60
+    assert sum(1 for d in dims if d["kind"] == "diameter" and d["value_mm"] == 60.0) == 1
+
+    ann_kinds = {a["kind"] for a in spec["annotations"]}
+    assert {"roughness", "datum", "tolerance", "hardness"}.issubset(ann_kinds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("geometry_only", [True, False])
+async def test_build_sheet_from_solid_for_brep_candidate_produces_dimensions_and_valid_dxf(
+    monkeypatch: pytest.MonkeyPatch,
+    geometry_only: bool,
+) -> None:
+    from app.ai.cad_ir.dxf_render import verify_dxf_roundtrip
+    from app.ai.cad_ir.schema import DimensionEntity
+    from app.ai.cad_ir.sheet_from_solid import build_sheet_from_solid
+
+    pmi = {
+        "default_roughness": "3,2",
+        "tolerances": [{"target": "Ø60", "tolerance": "h6", "nominal_mm": 60.0}],
+        "technical_requirements": ["Покрытие Хим.Окс.прм."],
+    }
+    coverage = {
+        "explained": ["Ø60", "Ø20", "80", "25", "M12x1,5", "1x45°"],
+    }
+    spec = native_pipeline._build_compat_spec(
+        {"name": "Втулка", "material": "Сталь 45"},
+        pmi,
+        {"bbox": {"x": 60.0, "y": 60.0, "z": 80.0}},
+        coverage=coverage,
+    )
+    candidate = FeatureTreeCandidate(
+        features=[
+            Feature3D(
+                kind="brep",
+                body_index=0,
+                params={
+                    "brep_ref": {"path": "image-gen/u/g1_cad_native.brep", "sha256": "a" * 64},
+                    "measurements": {"bbox": {"x": 60.0, "y": 60.0, "z": 80.0}},
+                },
+                confidence=0.95,
+            )
+        ],
+        score=0.92,
+        label="Втулка (FreeCAD Python)",
+        missing_data=[],
+    )
+    report = {
+        "bounds_mm": {"x": 60.0, "y": 60.0, "z": 80.0},
+        "volume_mm3": 180000.0,
+        "brep_valid": True,
+        "manifold": True,
+        "solid_count": 1,
+    }
+
+    async def _fake_draw_candidate_sheet(
+        _cand: Any,
+        *,
+        views: list[dict[str, Any]],
+        scale: float = 1.0,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        rendered: list[dict[str, Any]] = []
+        for v in views:
+            kind = v["kind"]
+            if kind == "front":
+                w, h = 80.0 * scale, 60.0 * scale
+                step_u = 25.0 * scale
+                rendered.append(
+                    {
+                        "kind": "front",
+                        "bounds_mm": {"u_min": 0.0, "u_max": w, "v_min": -h / 2, "v_max": h / 2},
+                        "visible": [
+                            {"type": "line", "points": [[0.0, -h / 2], [w, -h / 2]]},
+                            {"type": "line", "points": [[0.0, h / 2], [w, h / 2]]},
+                            {"type": "line", "points": [[0.0, -h / 2], [0.0, h / 2]]},
+                            {"type": "line", "points": [[step_u, -h / 2], [step_u, h / 2]]},
+                            {"type": "line", "points": [[w, -h / 2], [w, h / 2]]},
+                        ],
+                        "hidden": [
+                            {"type": "line", "points": [[0.0, -10.0 * scale], [w, -10.0 * scale]]},
+                            {"type": "line", "points": [[0.0, 10.0 * scale], [w, 10.0 * scale]]},
+                        ],
+                    }
+                )
+            elif kind == "side":
+                r_out = 30.0 * scale
+                rendered.append(
+                    {
+                        "kind": "side",
+                        "bounds_mm": {
+                            "u_min": -r_out,
+                            "u_max": r_out,
+                            "v_min": -r_out,
+                            "v_max": r_out,
+                        },
+                        "visible": [
+                            {"type": "circle", "center": [0.0, 0.0], "radius": 30.0 * scale},
+                            {"type": "circle", "center": [0.0, 0.0], "radius": 10.0 * scale},
+                        ],
+                        "hidden": [
+                            {"type": "circle", "center": [0.0, 0.0], "radius": 5.188 * scale},
+                        ],
+                    }
+                )
+            else:
+                w, h = 80.0 * scale, 60.0 * scale
+                rendered.append(
+                    {
+                        "kind": kind,
+                        "bounds_mm": {"u_min": 0.0, "u_max": w, "v_min": -h / 2, "v_max": h / 2},
+                        "visible": [
+                            {"type": "line", "points": [[0.0, -h / 2], [w, -h / 2]]},
+                            {"type": "line", "points": [[0.0, h / 2], [w, h / 2]]},
+                            {"type": "line", "points": [[0.0, -h / 2], [0.0, h / 2]]},
+                            {"type": "line", "points": [[w, -h / 2], [w, h / 2]]},
+                        ],
+                        "hidden": [],
+                    }
+                )
+        return {"views": rendered, "dimensions": [], "warnings": []}
+
+    monkeypatch.setattr(cad_kernel, "draw_candidate_sheet", _fake_draw_candidate_sheet)
+
+    sheet = await build_sheet_from_solid(
+        candidate,
+        spec,
+        report,
+        geometry_only=geometry_only,
+    )
+
+    assert sheet is not None
+    assert len(sheet.drawing["dimensions"]) > 0
+    dim_entities = [e for e in sheet.ir.entities if isinstance(e, DimensionEntity)]
+    assert len(dim_entities) > 0
+    dim_texts = {e.text for e in dim_entities}
+    assert "Ø60h6" in dim_texts
+    assert "Ø20" in dim_texts
+    assert "80" in dim_texts
+    assert "25" in dim_texts
+    assert "M12x1,5" in dim_texts
+    assert sheet.verification["ok"] is True
+    assert verify_dxf_roundtrip(sheet.ir)["ok"] is True
+
+
+def test_verify_solid_against_spec_brep_with_editor_features() -> None:
+    from app.ai.cad_solid import verify_solid_against_spec
+
+    candidate = FeatureTreeCandidate(
+        features=[
+            Feature3D(
+                kind="brep",
+                body_index=0,
+                params={
+                    "brep_ref": {"path": "image-gen/u/g1_cad_native.brep", "sha256": "a" * 64},
+                    "measurements": {"bbox": {"x": 60.0, "y": 60.0, "z": 80.0}},
+                },
+            ),
+            Feature3D(kind="hole", body_index=0, params={"diameter_mm": 8.0}),
+            Feature3D(kind="chamfer", body_index=0, params={"size_mm": 1.5}),
+        ],
+        score=0.92,
+        label="Втулка (FreeCAD Python)",
+    )
+    spec = {"engine": "cad_native", "bounds_mm": [60.0, 60.0, 80.0]}
+
+    ok_report = {
+        "brep_valid": True,
+        "manifold": True,
+        "solid_count": 1,
+        "volume_mm3": 175000.0,
+        "bounds_mm": {"x": 62.0, "y": 60.0, "z": 80.0},
+        "feature_results": [
+            {"kind": "brep", "feature_index": 0, "status": "built", "localization_ok": True},
+            {"kind": "hole", "feature_index": 1, "status": "built", "localization_ok": True},
+            {"kind": "chamfer", "feature_index": 2, "status": "built", "localization_ok": True},
+        ],
+    }
+    res_ok = verify_solid_against_spec(ok_report, spec, candidate, require_envelope_match=False)
+    assert res_ok.ok is True
+    res_ok_d = res_ok.as_dict()
+    assert res_ok_d["topology_ok"] is True
+    assert res_ok_d["feature_complete"] is True
+    assert (
+        res_ok_d["envelope_ok"] is False
+    )  # x grew 60 -> 62, allowed when require_envelope_match=False
+
+    res_strict = verify_solid_against_spec(ok_report, spec, candidate, require_envelope_match=True)
+    assert res_strict.ok is False
+
+    failed_status_report = {
+        **ok_report,
+        "feature_results": [
+            {"kind": "brep", "feature_index": 0, "status": "built", "localization_ok": True},
+            {
+                "kind": "hole",
+                "feature_index": 1,
+                "status": "failed",
+                "reason": "отверстие не построено",
+                "localization_ok": False,
+            },
+        ],
+    }
+    res_failed = verify_solid_against_spec(
+        failed_status_report, spec, candidate, require_envelope_match=False
+    )
+    assert res_failed.ok is False
+    assert res_failed.as_dict()["feature_complete"] is False
+
+    unlocalized_report = {
+        **ok_report,
+        "feature_results": [
+            {"kind": "brep", "feature_index": 0, "status": "built", "localization_ok": True},
+            {"kind": "chamfer", "feature_index": 2, "status": "built", "localization_ok": False},
+        ],
+    }
+    res_unlocalized = verify_solid_against_spec(
+        unlocalized_report, spec, candidate, require_envelope_match=False
+    )
+    assert res_unlocalized.ok is False
+    assert res_unlocalized.as_dict()["feature_complete"] is False
+
+
+def test_extra_dims_and_unified_kernel_coverage_exclude_nonadjacent_interior_spans() -> None:
+    from app.ai.cad_api_constructor.inspection import evaluate_unified_kernel_coverage
+
+    measurements = {
+        "bbox": {"x": 40.0, "y": 40.0, "z": 100.0},
+        "cylinder_diameters_mm": [40.0],
+        "planar_levels_mm": {"x": [], "y": [], "z": [0.0, 20.0, 50.0, 90.0, 100.0]},
+    }
+    extra = native_pipeline._extra_dims_from_measurements(measurements)
+    # Adjacent (20, 30, 40, 10), from-start (20, 50, 90, 100), and from-end (80, 50, 10) are kept,
+    # whereas non-adjacent interior span 90 - 20 = 70 MUST NOT be synthesized.
+    assert {20.0, 30.0, 40.0, 50.0, 80.0, 90.0, 100.0}.issubset(set(extra["linear_mm"]))
+    assert 70.0 not in extra["linear_mm"]
+
+    kernel_report = {
+        "bounds_mm": {"x": 40.0, "y": 40.0, "z": 100.0},
+        "faces": [
+            {"cylinder_diameter_mm": 40.0},
+            *[
+                {
+                    "surface": "Plane",
+                    "normal": {"x": 0.0, "y": 0.0, "z": 1.0},
+                    "center_of_mass_mm": {"x": 0.0, "y": 0.0, "z": z_val},
+                }
+                for z_val in (0.0, 20.0, 50.0, 90.0, 100.0)
+            ],
+        ],
+    }
+    cov = evaluate_unified_kernel_coverage(["30", "50", "80", "100", "70"], kernel_report)
+    assert {"30", "50", "80", "100"}.issubset(set(cov["explained"]))
+    assert cov["missing"] == ["70"]
+
+
+def test_pmi_threads_build_features_summary_and_compat_spec() -> None:
+    raw_brep = b"FAKE_BREP_THREADED"
+    run_res = _make_run_result(raw_brep, x=40.0, y=40.0, z=60.0, diams=[20.0, 40.0], inner=[10.2])
+    pmi = {
+        "threads": [
+            {
+                "spec": "M20x1,5",
+                "diameter_mm": 20.0,
+                "pitch_mm": 1.5,
+                "length_mm": 18.0,
+                "axial_start_mm": 0.0,
+                "internal": False,
+                "count": 1,
+            },
+            {
+                # Duplicate of M20x1,5 -> deduplicated
+                "spec": "M20x1,5",
+                "diameter_mm": 20.0,
+                "axial_start_mm": 0.0,
+                "internal": False,
+            },
+            {
+                # Missing diameter_mm & pitch_mm -> parsed from spec regex
+                "spec": "M12x1,5",
+                "length_mm": 16.0,
+                "internal": True,
+                "count": 4,
+            },
+            {
+                "spec": "X",  # too short -> skipped
+                "diameter_mm": 10.0,
+            },
+        ]
+    }
+    cand = native_pipeline._build_brep_candidate(run_res, {"name": "Втулка"}, pmi=pmi)
+    assert cand.features[0].kind == "brep"
+    thread_feats = [f for f in cand.features if f.kind == "thread"]
+    assert len(thread_feats) == 2
+    assert thread_feats[0].params == {
+        "spec": "M20x1,5",
+        "diameter_mm": 20.0,
+        "internal": False,
+        "pitch_mm": 1.5,
+        "length_mm": 18.0,
+        "axial_start_mm": 0.0,
+    }
+    assert "count" not in thread_feats[1].params
+    assert thread_feats[1].params["diameter_mm"] == 12.0
+    assert thread_feats[1].params["pitch_mm"] == 1.5
+    assert thread_feats[0].param_provenance["spec"].origin == "measured"
+
+    summary = native_pipeline._summarize_native_brep(
+        run_res.measurements,
+        {"cosmetic_threads": [{"spec": "M8", "diameter_mm": 8.0}]},
+        pmi=pmi,
+    )
+    assert summary["threads"] == ["M20x1,5", "M12x1,5", "M8"]
+
+    spec = native_pipeline._build_compat_spec(
+        {"name": "Втулка"},
+        pmi,
+        run_res.measurements,
+        coverage={"explained": ["M20x1,5", "40", "60"], "missing": []},
+    )
+    assert len(spec["threads"]) == 2
+    thread_dims = [d for d in spec["dimensions"] if d["kind"] == "thread"]
+    # M20x1,5 came from coverage["explained"], M12x1,5 was added from PMI["threads"] with count=4
+    assert len(thread_dims) == 2
+    m12_dim = next(d for d in thread_dims if d["value_mm"] == 12.0)
+    assert m12_dim["label"] == "4 отв. M12x1,5"
+    assert m12_dim["count"] == 4
+    assert m12_dim["pitch_mm"] == 1.5
+    assert m12_dim["depth_mm"] == 16.0
+
+
+@pytest.mark.asyncio
+async def test_cad_native_assumptions_populate_provenance_and_degrade_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_brep = b"FAKE_BREP_SINGLE_VIEW"
+    run_res = _make_run_result(raw_brep, x=100.0, y=50.0, z=10.0, diams=[], inner=[])
+    run_res = NativeRunResult(
+        ok=True,
+        brep_zlib_b64=run_res.brep_zlib_b64,
+        brep_sha256=run_res.brep_sha256,
+        brep_bytes=raw_brep,
+        measurements=run_res.measurements,
+        part_meta={
+            "name": "Планка",
+            "assumptions": ["Толщина 10 мм принята условно (один вид без s...)"],
+        },
+        pmi_meta={},
+        duration_s=0.2,
+    )
+    cand = native_pipeline._build_brep_candidate(run_res, run_res.part_meta)
+    assert cand.missing_data == ["Толщина 10 мм принята условно (один вид без s...)"]
+    assert cand.features[0].param_provenance["assumed_dimension"].origin == "guessed"
+
+    reading = _make_reading(labels=["100", "50", "10"])
+
+    async def _fake_read(*_args: Any, **_kwargs: Any) -> api_pipeline.SheetReading:
+        return reading
+
+    async def _fake_ask(*_args: Any, **_kwargs: Any) -> str:
+        return "```python\nresult = Part.makeBox(100, 50, 10)\n```"
+
+    async def _fake_exec(_code: str, **_kwargs: Any) -> NativeRunResult:
+        return run_res
+
+    async def _fake_compile(*_args: Any, **_kwargs: Any) -> Any:
+        return SimpleNamespace(
+            step=b"STEP",
+            fcstd=b"FCSTD",
+            stl=b"\x00" * 84,
+            iges=None,
+            topology=None,
+            report={
+                "valid": True,
+                "solid_count": 1,
+                "bounds_mm": {"x": 100.0, "y": 50.0, "z": 10.0},
+                "volume_mm3": 50000.0,
+                "warnings": [],
+            },
+        )
+
+    monkeypatch.setattr(api_pipeline, "read_drawing_sheet", _fake_read)
+    monkeypatch.setattr(api_pipeline, "_ask_vlm_free", _fake_ask)
+    monkeypatch.setattr(api_pipeline, "_cad_thinking_enabled", lambda: False)
+    monkeypatch.setattr(api_pipeline, "_resolve_cad_vlm_model", lambda: "test-vlm")
+    monkeypatch.setattr(native_pipeline, "execute_freecad_script", _fake_exec)
+    monkeypatch.setattr(cad_kernel, "compile_candidate", _fake_compile)
+    monkeypatch.setattr(cad_kernel, "project_candidate", lambda *_a, **_k: None)
+
+    res = await native_pipeline.run_cad_native_pipeline(
+        reading.arr, router=object(), enable_visual_audit=False
+    )
+    assert res.ok is True
+    assert res.degraded is True
+    assert any("Угаданные размеры" in r for r in res.review_reasons)

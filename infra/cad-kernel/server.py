@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import io
+import itertools
 import json
 import math
 import re
@@ -101,6 +103,13 @@ class CompileRequest(BaseModel):
         if len(value) > 30 or any(len(str(key)) > 100 or len(str(item)) > 1000 for key, item in value.items()):
             raise ValueError("metadata is too large")
         return value
+
+
+class CompareStepIouRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    truth_step_b64: str = Field(min_length=16, max_length=32 * 1024 * 1024)
+    pred_step_b64: str = Field(min_length=16, max_length=32 * 1024 * 1024)
 
 
 app = FastAPI(title="Engineering CAD Kernel", version="1.0.0")
@@ -2683,6 +2692,10 @@ def _build_one_body(
         # chamfer whose diameter the reader got wrong — measured on a real
         # sheet, where the rest of the reading was fine.
         try:
+            raw_edge_key = feature.params.get("edge_key")
+            if isinstance(raw_edge_key, str) and raw_edge_key:
+                if not any(_edge_key(edge) == raw_edge_key for edge in shape.Edges):
+                    shape = _clean_boolean_shape(shape)
             edges = _resolve_edges(shape, feature.params)
         except HTTPException as exc:
             warnings.append(f"{feature.kind} not built: {exc.detail}")
@@ -4175,7 +4188,9 @@ def _feature_results(
             "feature_index": index,
             "kind": feature.kind,
             "status": "failed" if failed_index is not None or localization_failed or operation_warning else "built",
-            "requested_params": feature.params,
+            "requested_params": {
+                k: v for k, v in (feature.params or {}).items() if k != "brep_zlib_b64"
+            },
             **{key: value for key, value in audit.items() if key not in {"feature_index", "kind"}},
         }
         if operation_warning:
@@ -4318,3 +4333,146 @@ def compile_candidate(request: CompileRequest) -> Response:
             return Response(payload.getvalue(), media_type="application/zip")
     finally:
         App.closeDocument(document.Name)
+
+
+_MAX_STEP_COMPARE_BYTES = 24 * 1024 * 1024
+
+
+def _proper_90deg_rotation_matrices() -> list[App.Matrix]:
+    """Generate all 24 proper 3D 90-degree rotation matrices in SO(3)."""
+    matrices: list[App.Matrix] = []
+    for perm in itertools.permutations(range(3)):
+        for signs in itertools.product((-1.0, 1.0), repeat=3):
+            rows = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+            for r_idx, (c_idx, sign) in enumerate(zip(perm, signs)):
+                rows[r_idx][c_idx] = sign
+            (r00, r01, r02), (r10, r11, r12), (r20, r21, r22) = rows
+            det = (
+                r00 * (r11 * r22 - r12 * r21)
+                - r01 * (r10 * r22 - r12 * r20)
+                + r02 * (r10 * r21 - r11 * r20)
+            )
+            if abs(det - 1.0) < 1e-6:
+                matrices.append(
+                    App.Matrix(
+                        r00, r01, r02, 0.0,
+                        r10, r11, r12, 0.0,
+                        r20, r21, r22, 0.0,
+                        0.0, 0.0, 0.0, 1.0,
+                    )
+                )
+    return matrices
+
+
+def _decode_step_payload(encoded: str, label: str) -> bytes:
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(422, f"{label} STEP payload is not valid base64") from exc
+    if not raw or len(raw) > _MAX_STEP_COMPARE_BYTES:
+        raise HTTPException(
+            422, f"{label} STEP payload exceeds decoded size limit of 24 MB"
+        )
+    return raw
+
+
+@app.post("/compare-step-iou")
+def compare_step_iou(request: CompareStepIouRequest) -> dict[str, Any]:
+    truth_bytes = _decode_step_payload(request.truth_step_b64, "truth")
+    pred_bytes = _decode_step_payload(request.pred_step_b64, "pred")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        truth_path = root / "truth.step"
+        pred_path = root / "pred.step"
+        truth_path.write_bytes(truth_bytes)
+        pred_path.write_bytes(pred_bytes)
+
+        truth = Part.Shape()
+        pred = Part.Shape()
+        try:
+            truth.read(str(truth_path))
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(422, f"Failed to read truth STEP: {exc}") from exc
+        try:
+            pred.read(str(pred_path))
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(422, f"Failed to read pred STEP: {exc}") from exc
+
+    if truth.isNull() or float(truth.Volume) <= 1e-6:
+        raise HTTPException(422, "truth STEP has no valid positive-volume solid")
+    if pred.isNull() or float(pred.Volume) <= 1e-6:
+        raise HTTPException(422, "pred STEP has no valid positive-volume solid")
+
+    truth_vol = float(truth.Volume)
+    pred_vol = float(pred.Volume)
+    t_bb = truth.BoundBox
+    t_center = t_bb.Center
+    try:
+        t_com = truth.CenterOfMass
+    except Exception:  # noqa: BLE001
+        t_com = t_center
+
+    best_iou = -1.0
+    best_bbox_err = float("inf")
+    best_rot: Part.Shape | None = None
+    min_bbox_err = float("inf")
+    min_bbox_rot: Part.Shape | None = None
+
+    for mat in _proper_90deg_rotation_matrices():
+        rot = pred.transformed(mat)
+        r_bb = rot.BoundBox
+        bbox_err = (
+            abs(r_bb.XLength - t_bb.XLength)
+            + abs(r_bb.YLength - t_bb.YLength)
+            + abs(r_bb.ZLength - t_bb.ZLength)
+        )
+        if bbox_err < min_bbox_err:
+            min_bbox_err = bbox_err
+            min_bbox_rot = rot
+
+        aligned = rot.copy()
+        aligned.translate(t_center - r_bb.Center)
+        try:
+            inter = float(truth.common(aligned).Volume)
+        except Exception:  # noqa: BLE001
+            continue
+        union = truth_vol + pred_vol - inter
+        iou = max(0.0, min(1.0, inter / union)) if union > 1e-6 else 0.0
+        if (iou, -bbox_err) > (best_iou, -best_bbox_err):
+            best_iou = iou
+            best_bbox_err = bbox_err
+            best_rot = rot
+
+    if best_rot is None:
+        best_iou = 0.0
+        best_bbox_err = min_bbox_err if math.isfinite(min_bbox_err) else 0.0
+
+    com_candidates: list[tuple[float, Part.Shape]] = []
+    if best_rot is not None:
+        com_candidates.append((best_bbox_err, best_rot))
+    if min_bbox_rot is not None and min_bbox_rot is not best_rot:
+        com_candidates.append((min_bbox_err, min_bbox_rot))
+
+    for cand_bbox_err, cand_rot in com_candidates:
+        try:
+            r_com = cand_rot.CenterOfMass
+            aligned = cand_rot.copy()
+            aligned.translate(t_com - r_com)
+            inter = float(truth.common(aligned).Volume)
+        except Exception:  # noqa: BLE001
+            continue
+        union = truth_vol + pred_vol - inter
+        com_iou = max(0.0, min(1.0, inter / union)) if union > 1e-6 else 0.0
+        if (com_iou, -cand_bbox_err) > (best_iou, -best_bbox_err):
+            best_iou = com_iou
+            best_bbox_err = cand_bbox_err
+
+    return {
+        "ok": True,
+        "iou": round(best_iou, 4),
+        "bbox_l1_error_mm": round(best_bbox_err, 3),
+        "volume_ratio": round(pred_vol / truth_vol, 4),
+        "truth_volume_mm3": round(truth_vol, 2),
+        "pred_volume_mm3": round(pred_vol, 2),
+    }

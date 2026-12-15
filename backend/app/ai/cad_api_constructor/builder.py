@@ -65,6 +65,7 @@ class CadApiBuildResult:
     pmi: dict[str, Any] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
     soft_warnings: list[str] = field(default_factory=list)
+    assumptions: list[str] = field(default_factory=list)
     extra_diam_dims: list[float] = field(default_factory=list)
     extra_linear_dims: list[float] = field(default_factory=list)
     code: str = ""
@@ -346,6 +347,7 @@ class CadBuilder:
         }
         self._soft_mode: bool = bool(soft_mode)
         self.soft_warnings: list[str] = []
+        self._assumptions: list[str] = []
         self._features: list[Feature3D] = []
         self._notes: list[str] = []
         self._refused: bool = False
@@ -428,6 +430,7 @@ class CadBuilder:
         default_roughness: str | None = None,
         mass_kg: float | str | None = None,
         sheet_format: str | None = None,
+        assumptions: list[str] | None = None,
     ) -> None:
         if name:
             self.part_info["name"] = str(name).strip()
@@ -447,6 +450,31 @@ class CadBuilder:
             self.part_info["mass_kg"] = str(mass_kg).strip()
         if sheet_format:
             self.part_info["sheet_format"] = str(sheet_format).strip()
+        if assumptions:
+            items = [assumptions] if isinstance(assumptions, str) else list(assumptions)
+            for raw_item in items:
+                text = str(raw_item).strip()
+                if text and text not in self._assumptions:
+                    self._assumptions.append(text)
+
+    def note_assumption(
+        self,
+        parameter: str,
+        assumed_mm: float | None = None,
+        reason: str = "",
+    ) -> None:
+        """Record an explicit dimension assumption when a single-view drawing omits depth/thickness."""
+        param_str = str(parameter or "").strip() or "параметр"
+        reason_str = str(reason or "").strip()
+        if assumed_mm is not None:
+            val = _f(assumed_mm, "assumed_mm")
+            text = f"Угадан размер '{param_str}' = {val:g} мм"
+        else:
+            text = f"Угадан размер '{param_str}'"
+        if reason_str:
+            text = f"{text} ({reason_str})"
+        if text not in self._assumptions:
+            self._assumptions.append(text)
 
     def set_technical_requirements(self, items: list[str] | tuple[str, ...] | str) -> None:
         if isinstance(items, str):
@@ -2832,6 +2860,7 @@ class CadBuilder:
         return spec
 
     def build_result(self, code: str) -> CadApiBuildResult:
+        assumptions = list(self._assumptions)
         if self._refused:
             return CadApiBuildResult(
                 ok=False,
@@ -2841,6 +2870,7 @@ class CadBuilder:
                 pmi=dict(self.pmi),
                 notes=list(self._notes),
                 soft_warnings=list(self.soft_warnings),
+                assumptions=assumptions,
                 code=code,
             )
         if not self._features:
@@ -2852,11 +2882,16 @@ class CadBuilder:
             )
         name = str(self.part_info.get("name") or "Деталь")
         all_features = [*self._features, *self._pending_booleans]
+        if assumptions and all_features:
+            all_features[0].param_provenance["assumed_dimension"] = ParamProvenance(
+                origin="guessed",
+                detail="; ".join(assumptions)[:240],
+            )
         candidate = FeatureTreeCandidate(
             features=all_features,
             score=0.92,
             label=f"{name} (CAD API FreeCAD)"[:500],
-            missing_data=[],
+            missing_data=assumptions,
         )
         tb: dict[str, Any] = {"name": name}
         for k in ("designation", "material", "scale", "mass_kg", "sheet_format"):
@@ -2871,6 +2906,7 @@ class CadBuilder:
             pmi={k: (list(v) if isinstance(v, list) else v) for k, v in self.pmi.items()},
             notes=list(self._notes),
             soft_warnings=list(self.soft_warnings),
+            assumptions=assumptions,
             extra_diam_dims=list(self._extra_diam_dims),
             extra_linear_dims=list(self._extra_linear_dims),
             code=code,

@@ -1992,7 +1992,8 @@ async def get_solid_preview(
                     metadata={"source": "solid_preview_heal"},
                 )
                 existing_paths = dict(solid.get("paths") or {})
-                prefix = f"image-gen/{gen.owner_sub or 'shared'}/{gen.id}_cad_api"
+                method_tag = str(solid.get("method") or "cad_api")
+                prefix = f"image-gen/{gen.owner_sub or 'shared'}/{gen.id}_{method_tag}"
                 healed_blobs: dict[str, bytes] = {}
                 for k_name, ext, payload_val, ctype in (
                     ("step", "step", artifacts.step, "application/step"),

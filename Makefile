@@ -5,7 +5,7 @@
         setup health logs ps shell-backend shell-celery shell-frontend \
         migrate migrate-new seed \
         test test-frontend test-cov e2e regression emg-schema emg-schema-check emg-validate emg-regression emg-live-regression cad-verify-eval cad-verify-baseline cad-real-eval cad-real-live cad-verify-corpus agent-regression agent-test \
-        studio-queue-smoke cad-kernel-smoke cad-regression cad-candidate-gate cad-drawing-graph-eval cad-emg-corruption emg-artifact-regression emg-mechanical-live emg-domain-builds cad-class-balanced-dev cad-class-balanced-check cad-class-balanced-cycle \
+        studio-queue-smoke cad-kernel-smoke cad-runner-smoke cad-regression cad-candidate-gate cad-drawing-graph-eval cad-emg-corruption emg-artifact-regression emg-mechanical-live emg-domain-builds cad-class-balanced-dev cad-class-balanced-check cad-class-balanced-cycle \
         cad-final-freeze cad-final-leakage \
         cad-corpus-acquire cad-corpus-generate cad-pmi-truth \
         turboquant-benchmark turboquant-quality \
@@ -96,6 +96,7 @@ help:
 	@echo "    make agent-test       — AiAgent scenario tests"
 	@echo "    make studio-queue-smoke — read-only concurrent studio queue API smoke"
 	@echo "    make cad-kernel-smoke — live OpenCascade build/projection/incremental-cache checks"
+	@echo "    make cad-runner-smoke — live cad-freecad-runner sandbox/timeout/concurrency checks"
 	@echo "    make lint             — ruff + eslint"
 	@echo "    make lint-fix         — ruff autofix"
 	@echo ""
@@ -402,6 +403,9 @@ emg-live-regression:
 
 cad-kernel-smoke:
 	docker exec infra-backend-1 python scripts/cad_kernel_smoke.py
+
+cad-runner-smoke:
+	docker exec infra-backend-1 python scripts/cad_runner_smoke.py
 
 agent-regression:
 	python3 scripts/agent_role_regression_check.py

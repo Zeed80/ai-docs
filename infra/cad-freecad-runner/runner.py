@@ -14,21 +14,114 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 MAX_CODE_LEN = 60_000
 DEFAULT_TIMEOUT_S = 90.0
 MIN_TIMEOUT_S = 5.0
 MAX_TIMEOUT_S = 120.0
+MAX_CONCURRENT_EXECUTIONS = max(1, int(os.environ.get("CAD_RUNNER_MAX_CONCURRENCY", "2")))
 RESULT_PREFIX = "__RESULT__"
 HARNESS_PATH = Path(__file__).resolve().parent / "harness.py"
 
 ALLOWED_IMPORTS: frozenset[str] = frozenset({"FreeCAD", "Part", "math"})
+
+ALLOWED_APP_ATTRS: frozenset[str] = frozenset(
+    {"Axis", "BoundBox", "Matrix", "Placement", "Rotation", "Vector"}
+)
+
+ALLOWED_PART_ATTRS: frozenset[str] = frozenset(
+    {
+        "Arc",
+        "ArcOfCircle",
+        "ArcOfConic",
+        "ArcOfEllipse",
+        "ArcOfHyperbola",
+        "ArcOfParabola",
+        "BRepFeat",
+        "BRepOffsetAPI",
+        "BSplineCurve",
+        "BSplineSurface",
+        "BezierCurve",
+        "BezierSurface",
+        "ChFi2d",
+        "Circle",
+        "CompSolid",
+        "Compound",
+        "Cone",
+        "Conic",
+        "Cylinder",
+        "Edge",
+        "Ellipse",
+        "Face",
+        "Geom2d",
+        "GeomPlate",
+        "Hyperbola",
+        "Line",
+        "LineSegment",
+        "OCCConstructionError",
+        "OCCDimensionError",
+        "OCCDomainError",
+        "OCCError",
+        "OCCRangeError",
+        "OCC_VERSION",
+        "OffsetCurve",
+        "OffsetSurface",
+        "Parabola",
+        "Plane",
+        "PlateSurface",
+        "Point",
+        "Precision",
+        "RectangularTrimmedSurface",
+        "Shape",
+        "ShapeFix",
+        "ShapeUpgrade",
+        "Shell",
+        "Solid",
+        "Sphere",
+        "SurfaceOfExtrusion",
+        "SurfaceOfRevolution",
+        "Toroid",
+        "Vertex",
+        "Wire",
+        "cast_to_shape",
+        "getFacets",
+        "getSortedClusters",
+        "makeBox",
+        "makeCircle",
+        "makeCompound",
+        "makeCone",
+        "makeCylinder",
+        "makeFace",
+        "makeFilledFace",
+        "makeFilledSurface",
+        "makeHelix",
+        "makeLine",
+        "makeLoft",
+        "makeLongHelix",
+        "makePlane",
+        "makePolygon",
+        "makeRevolution",
+        "makeRuledSurface",
+        "makeShell",
+        "makeShellFromWires",
+        "makeSolid",
+        "makeSphere",
+        "makeSplitShape",
+        "makeSweepSurface",
+        "makeThread",
+        "makeTorus",
+        "makeTube",
+        "makeWedge",
+        "sortEdges",
+    }
+)
 
 FORBIDDEN_NAMES: frozenset[str] = frozenset(
     {
@@ -36,6 +129,7 @@ FORBIDDEN_NAMES: frozenset[str] = frozenset(
         "exec",
         "compile",
         "open",
+        "format",
         "__import__",
         "input",
         "getattr",
@@ -54,20 +148,39 @@ FORBIDDEN_NAMES: frozenset[str] = frozenset(
 
 FORBIDDEN_ATTRS: frozenset[str] = frozenset(
     {
+        "open",
         "openDocument",
         "newDocument",
+        "getDocument",
+        "listDocuments",
+        "activeDocument",
+        "ActiveDocument",
+        "closeDocument",
         "loadFile",
         "load",
         "insert",
+        "save",
+        "saveAs",
+        "restore",
+        "dumpToString",
+        "saveParameter",
         "export",
         "exportStep",
         "exportIges",
         "exportStl",
         "exportBrep",
+        "exportBrepToString",
+        "exportBrp",
         "exportBinary",
         "read",
         "write",
         "importStep",
+        "importIges",
+        "importBrep",
+        "importBrepFromString",
+        "makeWireString",
+        "show",
+        "setStaticValue",
         "ParamGet",
         "ConfigSet",
         "ConfigGet",
@@ -76,8 +189,21 @@ FORBIDDEN_ATTRS: frozenset[str] = frozenset(
         "addExportType",
         "setActiveDocument",
         "getUserAppDataDir",
+        "getUserCachePath",
+        "getUserConfigDir",
+        "getUserMacroDir",
+        "getTempPath",
+        "getResourceDir",
+        "getLibraryDir",
+        "getHelpDir",
         "getHomePath",
         "Console",
+        "Qt",
+        "Logger",
+        "format",
+        "format_map",
+        "mro",
+        "subclasses",
         "runFile",
         "system",
         "popen",
@@ -87,6 +213,8 @@ FORBIDDEN_ATTRS: frozenset[str] = frozenset(
         "listdir",
     }
 )
+
+_EXEC_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_EXECUTIONS)
 
 app = FastAPI(title="CAD FreeCAD Runner", version="1.0.0")
 
@@ -114,6 +242,19 @@ def _ast_gate(code: str) -> list[str]:
         errors.append(f"Синтаксическая ошибка в строке {line}: {exc.msg}")
         return errors
 
+    app_aliases: set[str] = {"App", "FreeCAD"}
+    part_aliases: set[str] = {"Part"}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                bound = alias.asname or alias.name
+                if root == "FreeCAD":
+                    app_aliases.add(bound)
+                elif root == "Part":
+                    part_aliases.add(bound)
+
     for node in ast.walk(tree):
         lineno = getattr(node, "lineno", 0)
         if isinstance(node, ast.Import):
@@ -135,6 +276,24 @@ def _ast_gate(code: str) -> list[str]:
                     f"Строка {lineno}: импорт из модуля '{mod}' запрещён "
                     f"(разрешены только FreeCAD, Part, math)"
                 )
+            elif root == "FreeCAD":
+                for alias in node.names:
+                    if alias.name == "*" or alias.name not in ALLOWED_APP_ATTRS:
+                        errors.append(
+                            f"Строка {lineno}: импорт '{alias.name}' из '{mod}' запрещён в песочнице"
+                        )
+            elif root == "Part":
+                for alias in node.names:
+                    if alias.name == "*" or alias.name not in ALLOWED_PART_ATTRS:
+                        errors.append(
+                            f"Строка {lineno}: импорт '{alias.name}' из '{mod}' запрещён в песочнице"
+                        )
+            elif root == "math":
+                for alias in node.names:
+                    if alias.name == "*" or alias.name.startswith("_"):
+                        errors.append(
+                            f"Строка {lineno}: импорт '{alias.name}' из 'math' запрещён в песочнице"
+                        )
         elif isinstance(node, ast.Attribute):
             if node.attr.startswith("_"):
                 errors.append(
@@ -142,6 +301,13 @@ def _ast_gate(code: str) -> list[str]:
                 )
             elif node.attr in FORBIDDEN_ATTRS:
                 errors.append(f"Строка {lineno}: вызов/атрибут '{node.attr}' запрещён в песочнице")
+            elif isinstance(node.value, ast.Name) and (
+                (node.value.id in app_aliases and node.attr not in ALLOWED_APP_ATTRS)
+                or (node.value.id in part_aliases and node.attr not in ALLOWED_PART_ATTRS)
+            ):
+                errors.append(
+                    f"Строка {lineno}: атрибут '{node.attr}' модуля '{node.value.id}' не разрешён в песочнице"
+                )
         elif isinstance(node, ast.Name):
             if node.id.startswith("__"):
                 errors.append(
@@ -184,8 +350,8 @@ def _clean_env(scratch: str) -> dict[str, str]:
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def health() -> dict[str, Any]:
+    return {"status": "ok", "max_concurrency": MAX_CONCURRENT_EXECUTIONS}
 
 
 @app.post("/execute", response_model=ExecuteResponse)
@@ -216,37 +382,47 @@ def execute(req: ExecuteRequest) -> ExecuteResponse:
 
     timeout_s = max(MIN_TIMEOUT_S, min(float(req.timeout_s), MAX_TIMEOUT_S))
 
-    with tempfile.TemporaryDirectory(prefix="fc_run_", dir="/tmp") as scratch:
-        script_path = Path(scratch) / "model_script.py"
-        script_path.write_text(req.code, encoding="utf-8")
-
-        proc = subprocess.Popen(
-            [sys.executable, str(HARNESS_PATH), str(script_path)],
-            cwd=scratch,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-            preexec_fn=_make_limits(timeout_s),  # noqa: PLW1509 — single-worker uvicorn sandbox
-            env=_clean_env(scratch),
+    if not _EXEC_SEMAPHORE.acquire(blocking=False):
+        raise HTTPException(
+            status_code=429,
+            detail="cad-freecad-runner занят: превышен лимит одновременных запусков FreeCAD",
+            headers={"Retry-After": "2"},
         )
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                stdout, stderr = proc.communicate(timeout=5)
-            except Exception:  # noqa: BLE001
-                stdout, stderr = "", ""
-            return ExecuteResponse(
-                ok=False,
-                error=f"Превышен лимит времени выполнения ({timeout_s:.0f} с)",
-                duration_s=round(time.monotonic() - t0, 3),
-                stdout_tail=(stdout or "")[-2000:],
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="fc_run_", dir="/tmp") as scratch:
+            script_path = Path(scratch) / "model_script.py"
+            script_path.write_text(req.code, encoding="utf-8")
+
+            proc = subprocess.Popen(
+                [sys.executable, str(HARNESS_PATH), str(script_path)],
+                cwd=scratch,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+                preexec_fn=_make_limits(timeout_s),  # noqa: PLW1509 — single-worker uvicorn sandbox
+                env=_clean_env(scratch),
             )
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    stdout, stderr = proc.communicate(timeout=5)
+                except Exception:  # noqa: BLE001
+                    stdout, stderr = "", ""
+                return ExecuteResponse(
+                    ok=False,
+                    error=f"Превышен лимит времени выполнения ({timeout_s:.0f} с)",
+                    duration_s=round(time.monotonic() - t0, 3),
+                    stdout_tail=(stdout or "")[-2000:],
+                )
+    finally:
+        _EXEC_SEMAPHORE.release()
 
     duration_s = round(time.monotonic() - t0, 3)
     result_line: str | None = None

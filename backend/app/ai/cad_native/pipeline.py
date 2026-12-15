@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import math
 import re
 import time
 from typing import Any
@@ -14,9 +15,10 @@ from app.ai.cad_api_constructor import pipeline as _api
 from app.ai.cad_api_constructor.builder import extract_python_code
 from app.ai.cad_api_constructor.inspection import (
     evaluate_brep_dimension_coverage,
+    evaluate_unified_kernel_coverage,
     render_orthographic_audit_panel,
 )
-from app.ai.cad_ir.feature_tree import Feature3D, FeatureTreeCandidate
+from app.ai.cad_ir.feature_tree import Feature3D, FeatureTreeCandidate, ParamProvenance
 from app.ai.cad_native.prompts import (
     NATIVE_API_GUIDE,
     NATIVE_AUDIT_PROMPT,
@@ -28,6 +30,7 @@ from app.ai.cad_native.runner_client import (
     NativeRunResult,
     execute_freecad_script,
 )
+from app.ai.cad_views.labels import parse_label
 
 logger = structlog.get_logger(__name__)
 
@@ -44,28 +47,153 @@ def _extract_refusal(raw_reply: str) -> str | None:
     return None
 
 
+_PMI_THREAD_RE = re.compile(
+    r"^[MМ]\s*(\d+(?:[.,]\d+)?)(?:\s*[xх×]\s*(\d+(?:[.,]\d+)?))?",
+    re.IGNORECASE,
+)
+
+
+def _pos_float(raw: Any, *, maximum: float) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    if not math.isfinite(val) or not (0.0 < val <= maximum):
+        return None
+    return round(val, 4)
+
+
+def _normalize_pmi_threads(pmi: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Validate and deduplicate structured ``PMI['threads']`` entries."""
+    raw_list = (pmi or {}).get("threads") or []
+    if not isinstance(raw_list, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, float, float, bool]] = set()
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        spec = str(item.get("spec") or "").strip()
+        if len(spec) < 2:
+            continue
+        if len(spec) > 40:
+            spec = spec[:40].strip()
+        m = _PMI_THREAD_RE.match(spec)
+        diam = _pos_float(item.get("diameter_mm"), maximum=10_000.0)
+        if diam is None and m:
+            try:
+                parsed_d = float(m.group(1).replace(",", "."))
+            except ValueError:
+                parsed_d = 0.0
+            if 0.0 < parsed_d <= 10_000.0:
+                diam = round(parsed_d, 4)
+        if diam is None:
+            continue
+
+        pitch = _pos_float(item.get("pitch_mm"), maximum=100.0)
+        if pitch is None and m and m.group(2):
+            try:
+                parsed_p = float(m.group(2).replace(",", "."))
+            except ValueError:
+                parsed_p = 0.0
+            if 0.0 < parsed_p <= 100.0:
+                pitch = round(parsed_p, 4)
+
+        length = _pos_float(item.get("length_mm"), maximum=100_000.0)
+        raw_start = item.get("axial_start_mm")
+        axial_start: float | None = None
+        if not isinstance(raw_start, bool) and isinstance(raw_start, (int, float)):
+            val_s = float(raw_start)
+            if math.isfinite(val_s) and 0.0 <= val_s <= 100_000.0:
+                axial_start = round(val_s, 4)
+
+        internal = bool(item.get("internal"))
+        raw_cnt = item.get("count")
+        cnt = 1
+        if raw_cnt is not None and not isinstance(raw_cnt, bool):
+            try:
+                cnt = max(1, int(raw_cnt))
+            except (TypeError, ValueError):
+                cnt = 1
+
+        dedup_key = (spec, round(diam, 3), round(axial_start or 0.0, 2), internal)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        out.append(
+            {
+                "spec": spec,
+                "diameter_mm": diam,
+                "pitch_mm": pitch,
+                "length_mm": length,
+                "axial_start_mm": axial_start,
+                "internal": internal,
+                "count": cnt,
+            }
+        )
+    return out
+
+
 def _build_brep_candidate(
     run_res: NativeRunResult,
     part_info: dict[str, Any],
+    pmi: dict[str, Any] | None = None,
 ) -> FeatureTreeCandidate:
     name = str(part_info.get("name") or "Деталь").strip() or "Деталь"
+    assumptions = [str(a).strip() for a in (part_info.get("assumptions") or []) if str(a).strip()]
     params: dict[str, Any] = {
         "brep_zlib_b64": run_res.brep_zlib_b64,
         "brep_ref": {"sha256": run_res.brep_sha256},
         "measurements": run_res.measurements,
     }
-    feat = Feature3D(
-        kind="brep",
-        body_index=0,
-        source_entity_ids=[],
-        params=params,
-        confidence=0.95,
-    )
+    brep_prov: dict[str, ParamProvenance] = {
+        "brep_ref": ParamProvenance(origin="measured", detail="B-Rep из cad-freecad-runner"),
+        "measurements": ParamProvenance(origin="measured", detail="измерения OpenCascade"),
+    }
+    if assumptions:
+        brep_prov["assumed_dimension"] = ParamProvenance(
+            origin="guessed",
+            detail="; ".join(assumptions)[:240],
+        )
+    features: list[Feature3D] = [
+        Feature3D(
+            kind="brep",
+            body_index=0,
+            source_entity_ids=[],
+            params=params,
+            param_provenance=brep_prov,
+            confidence=0.95,
+        )
+    ]
+    for th in _normalize_pmi_threads(pmi):
+        kernel_thread_params: dict[str, Any] = {
+            "spec": th["spec"],
+            "diameter_mm": th["diameter_mm"],
+            "internal": th["internal"],
+        }
+        if th["pitch_mm"] is not None:
+            kernel_thread_params["pitch_mm"] = th["pitch_mm"]
+        if th["length_mm"] is not None:
+            kernel_thread_params["length_mm"] = th["length_mm"]
+        if th["axial_start_mm"] is not None:
+            kernel_thread_params["axial_start_mm"] = th["axial_start_mm"]
+        features.append(
+            Feature3D(
+                kind="thread",
+                body_index=0,
+                source_entity_ids=[],
+                params=kernel_thread_params,
+                param_provenance={
+                    k: ParamProvenance(origin="measured", detail="резьба из PMI чертежа")
+                    for k in kernel_thread_params
+                },
+                confidence=0.95,
+            )
+        )
     return FeatureTreeCandidate(
-        features=[feat],
+        features=features,
         score=0.92,
         label=f"{name} (FreeCAD Python)"[:500],
-        missing_data=[],
+        missing_data=list(assumptions),
     )
 
 
@@ -95,10 +223,20 @@ def _summarize_native_brep(
         {round(float(d), 2) for d in (measurements.get("inner_cylinder_diameters_mm") or [])}
     )
     threads: list[str] = []
-    if isinstance(pmi, dict):
+    for th in _normalize_pmi_threads(pmi):
+        if th["spec"] not in threads:
+            threads.append(th["spec"])
+    for kt in kernel_report.get("cosmetic_threads") or []:
+        if isinstance(kt, dict) and kt.get("spec"):
+            sp = str(kt["spec"]).strip()
+            if sp and sp not in threads:
+                threads.append(sp)
+    if not threads and isinstance(pmi, dict):
         for item in pmi.get("tolerances") or []:
             if isinstance(item, dict) and str(item.get("target") or "").upper().startswith("M"):
-                threads.append(str(item["target"]))
+                sp = str(item["target"]).strip()
+                if sp and sp not in threads:
+                    threads.append(sp)
 
     return {
         "bounds_mm": bounds,
@@ -122,12 +260,21 @@ def _extra_dims_from_measurements(measurements: dict[str, Any]) -> dict[str, lis
             linear.append(round(float(val), 2))
     planes = measurements.get("planar_levels_mm") or {}
     for axis in ("x", "y", "z"):
-        levels = [float(v) for v in (planes.get(axis) or [])]
-        for i in range(len(levels)):
-            for j in range(i + 1, min(len(levels), i + 12)):
-                span = round(abs(levels[j] - levels[i]), 2)
-                if span > 0.05:
-                    linear.append(span)
+        levels = sorted(float(v) for v in (planes.get(axis) or []))
+        if len(levels) < 2:
+            continue
+        for i in range(len(levels) - 1):
+            span = round(levels[i + 1] - levels[i], 2)
+            if span > 0.05:
+                linear.append(span)
+        for i in range(1, len(levels)):
+            from_start = round(levels[i] - levels[0], 2)
+            if from_start > 0.05:
+                linear.append(from_start)
+        for i in range(len(levels) - 1):
+            from_end = round(levels[-1] - levels[i], 2)
+            if from_end > 0.05:
+                linear.append(from_end)
     return {
         "diameters_mm": sorted(set(diams)),
         "linear_mm": sorted(set(linear)),
@@ -138,6 +285,8 @@ def _build_compat_spec(
     part_info: dict[str, Any],
     pmi: dict[str, Any],
     measurements: dict[str, Any],
+    *,
+    coverage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     name = str(part_info.get("name") or "Деталь").strip() or "Деталь"
     tb: dict[str, Any] = {"name": name}
@@ -145,20 +294,178 @@ def _build_compat_spec(
         if part_info.get(k) is not None:
             tb[k] = part_info[k]
     bbox = measurements.get("bbox") or {}
-    return {
+    pmi_data = dict(pmi or {})
+
+    annotations: list[dict[str, Any]] = []
+    if pmi_data.get("default_roughness"):
+        raw_def_rough = str(pmi_data["default_roughness"])
+        annotations.append(
+            {
+                "kind": "roughness",
+                "text": (
+                    f"Ra {raw_def_rough} (✓)"
+                    if not raw_def_rough.lower().startswith(("ra", "rz"))
+                    else raw_def_rough
+                ),
+                "value": raw_def_rough,
+            }
+        )
+    for r_item in pmi_data.get("roughness") or []:
+        if not isinstance(r_item, dict):
+            continue
+        val = str(r_item.get("value") or "").strip()
+        tgt = str(r_item.get("target") or "").strip()
+        if val:
+            annotations.append(
+                {
+                    "kind": "roughness",
+                    "text": f"{val} ({tgt})" if tgt else val,
+                    "value": val,
+                }
+            )
+    for d_item in pmi_data.get("datums") or []:
+        if not isinstance(d_item, dict):
+            continue
+        sym = str(d_item.get("symbol") or "").strip()
+        if sym:
+            annotations.append({"kind": "datum", "text": sym, "symbol": sym})
+    for g_item in pmi_data.get("gdt") or []:
+        if not isinstance(g_item, dict):
+            continue
+        txt = str(g_item.get("text") or "").strip()
+        if txt:
+            annotations.append(
+                {
+                    "kind": "tolerance",
+                    "text": txt,
+                    "symbol": g_item.get("symbol"),
+                    "value": g_item.get("value"),
+                    "datum_refs": [g_item["datum"]] if g_item.get("datum") else [],
+                }
+            )
+    for h_item in pmi_data.get("hardness") or []:
+        if not isinstance(h_item, dict):
+            continue
+        txt = str(h_item.get("text") or "").strip()
+        if txt:
+            annotations.append({"kind": "hardness", "text": txt})
+
+    seen_dims: set[tuple[str, float, str]] = set()
+    dimensions: list[dict[str, Any]] = []
+    tolerances = pmi_data.get("tolerances") or []
+    for raw_label in (coverage or {}).get("explained") or []:
+        lbl = parse_label(str(raw_label))
+        if lbl.kind not in (
+            "diameter",
+            "thread",
+            "linear",
+            "radius",
+            "chamfer",
+            "pcd",
+            "thickness",
+            "square",
+        ):
+            continue
+        if not isinstance(lbl.value, (int, float)) or lbl.value <= 0:
+            continue
+        dedup_key = (lbl.kind, round(float(lbl.value), 2), lbl.text)
+        if dedup_key in seen_dims:
+            continue
+        seen_dims.add(dedup_key)
+
+        fit = lbl.fit
+        label_text = lbl.text
+        if fit is None and lbl.kind in ("diameter", "linear"):
+            for t_item in tolerances:
+                if not isinstance(t_item, dict):
+                    continue
+                nom = t_item.get("nominal_mm")
+                tol_str = str(t_item.get("tolerance") or "").strip()
+                if (
+                    isinstance(nom, (int, float))
+                    and tol_str
+                    and abs(float(nom) - float(lbl.value)) <= 0.05
+                ):
+                    fit = tol_str
+                    if tol_str not in label_text:
+                        label_text = (
+                            f"{label_text}{tol_str}"
+                            if tol_str[0].isalpha()
+                            else f"{label_text} {tol_str}"
+                        )
+                    break
+
+        dimensions.append(
+            {
+                "label": label_text,
+                "kind": lbl.kind,
+                "value_mm": round(float(lbl.value), 3),
+                "fit": fit,
+                "count": lbl.count,
+                "depth_mm": lbl.depth,
+                "pitch_mm": lbl.pitch,
+            }
+        )
+
+    norm_threads = _normalize_pmi_threads(pmi_data)
+    for th in norm_threads:
+        cnt = int(th.get("count") or 1)
+        spec_str = str(th["spec"])
+        internal = bool(th.get("internal"))
+        label = f"{cnt} отв. {spec_str}" if cnt > 1 and internal else spec_str
+        spec_norm = spec_str.upper().replace("М", "M").replace(",", ".").replace(" ", "")
+        already_present = any(
+            d.get("kind") == "thread"
+            and abs(float(d.get("value_mm") or 0.0) - float(th["diameter_mm"])) <= 0.05
+            and spec_norm
+            in str(d.get("label") or "")
+            .upper()
+            .replace("М", "M")
+            .replace(",", ".")
+            .replace(" ", "")
+            for d in dimensions
+        )
+        if not already_present:
+            dimensions.append(
+                {
+                    "label": label,
+                    "kind": "thread",
+                    "value_mm": round(float(th["diameter_mm"]), 3),
+                    "fit": None,
+                    "count": cnt,
+                    "depth_mm": th.get("length_mm"),
+                    "pitch_mm": th.get("pitch_mm"),
+                }
+            )
+
+    spec: dict[str, Any] = {
+        "schema_version": 1,
+        "part": name,
         "title_block": tb,
         "part_info": dict(part_info),
-        "pmi": dict(pmi),
+        "pmi": pmi_data,
+        "threads": norm_threads,
         "engine": "cad_native",
         "bounds_mm": [
             float(bbox.get("x") or 0.0),
             float(bbox.get("y") or 0.0),
             float(bbox.get("z") or 0.0),
         ],
-        "views": [],
-        "dimensions": [],
-        "notes": list((pmi or {}).get("technical_requirements") or []),
+        "views": [
+            {"kind": "front", "view_id": "cad-native-front", "relation": "primary"},
+            {"kind": "top", "view_id": "cad-native-top"},
+            {"kind": "side", "view_id": "cad-native-side"},
+        ],
+        "dimensions": dimensions,
+        "annotations": annotations,
+        "notes": list(pmi_data.get("technical_requirements") or []),
+        "unresolved": [],
     }
+    if pmi_data.get("technical_requirements"):
+        spec["technical_requirements"] = list(pmi_data["technical_requirements"])
+    if pmi_data.get("default_roughness"):
+        spec["default_roughness"] = str(pmi_data["default_roughness"])
+    return spec
 
 
 async def run_cad_native_pipeline(
@@ -299,7 +606,7 @@ async def run_cad_native_pipeline(
                 raise ValueError(res.error or "Ошибка выполнения скрипта FreeCAD")
             cur_part = dict(res.part_meta or {})
             cur_pmi = dict(res.pmi_meta or {})
-            cur_cand = _build_brep_candidate(res, cur_part)
+            cur_cand = _build_brep_candidate(res, cur_part, cur_pmi)
             cur_art = await compile_candidate(
                 cur_cand,
                 confirm_assumptions=True,
@@ -536,7 +843,7 @@ async def run_cad_native_pipeline(
 
                 rev_part = dict(rev_run.part_meta or part_info)
                 rev_pmi = dict(rev_run.pmi_meta or pmi)
-                rev_cand = _build_brep_candidate(rev_run, rev_part)
+                rev_cand = _build_brep_candidate(rev_run, rev_part, rev_pmi)
                 try:
                     rev_art = await compile_candidate(
                         rev_cand,
@@ -596,16 +903,25 @@ async def run_cad_native_pipeline(
                 logger.warning("cad_native_audit_failed", error=str(audit_exc)[:180])
                 break
 
+    assumptions = [
+        str(a).strip()
+        for a in (part_info.get("assumptions") or candidate.missing_data or [])
+        if str(a).strip()
+    ]
     review_reasons: list[str] = []
     for line in best_hard:
         if "КРИТИЧНО" in line:
             cleaned = line.lstrip("- ").strip()
             if cleaned and cleaned not in review_reasons:
                 review_reasons.append(cleaned)
+    if assumptions:
+        note = "Угаданные размеры (требуется подтверждение): " + "; ".join(assumptions[:4])
+        if note not in review_reasons:
+            review_reasons.append(note)
     review_reasons = review_reasons[:10]
     degraded = bool(review_reasons)
 
-    compat_spec = _build_compat_spec(part_info, pmi, run_res.measurements)
+    compat_spec = _build_compat_spec(part_info, pmi, run_res.measurements, coverage=coverage)
     notes.append(
         f"FreeCAD Python B-Rep: {' × '.join(f'{v:g}' for v in brep_summary['bounds_mm'])} мм, "
         f"объём {brep_summary['volume_mm3']:g} мм³, граней: {brep_summary.get('faces') or 0}"
@@ -616,6 +932,10 @@ async def run_cad_native_pipeline(
         f"FreeCAD Python (нативный): тело построено ({' × '.join(f'{v:g}' for v in brep_summary['bounds_mm'])} мм)",
         {**brep_summary, "degraded": degraded, "review_reasons": review_reasons},
     )
+    coverage = {
+        **coverage,
+        "kernel_only": evaluate_unified_kernel_coverage(extracted_labels, kernel_report),
+    }
     return _api.CadApiPipelineResult(
         ok=True,
         sheet_kind="detail",

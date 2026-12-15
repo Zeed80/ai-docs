@@ -45,6 +45,7 @@ async def _eval_one(
     budget_s: float = 600.0,
 ) -> dict[str, Any]:
     import app.ai.cad_api_constructor.pipeline as pipeline_mod
+    from app.ai.cad_api_constructor.inspection import evaluate_unified_kernel_coverage
     from app.ai.cad_native.pipeline import run_cad_native_pipeline
 
     gray = np.asarray(Image.open(img_path).convert("L"))
@@ -98,6 +99,11 @@ async def _eval_one(
         bodies = kr.get("bodies") or []
         body_count = len(bodies) if isinstance(bodies, list) and bodies else (1 if res.ok else 0)
         cov = res.coverage or {}
+        kcov = (
+            cov.get("kernel_only")
+            if isinstance(cov.get("kernel_only"), dict)
+            else evaluate_unified_kernel_coverage(list(res.labels or []), kr)
+        )
         degraded = bool(getattr(res, "degraded", False))
         review_reasons = list(getattr(res, "review_reasons", []) or [])
 
@@ -121,6 +127,14 @@ async def _eval_one(
                 "missing_count": len(cov.get("missing") or []),
                 "missing": list(cov.get("missing") or []),
             },
+            "kernel_coverage": {
+                "share": kcov.get("share"),
+                "explained_count": len(kcov.get("explained") or []),
+                "missing_count": len(kcov.get("missing") or []),
+                "missing": list(kcov.get("missing") or []),
+            },
+            "cosmetic_threads": list(kr.get("cosmetic_threads") or []),
+            "missing_data": list(res.candidate.missing_data or []) if res.candidate else [],
             "labels_count": len(res.labels or []),
             "labels": list(res.labels or []),
             "notes": list(res.notes or []),
@@ -135,6 +149,9 @@ async def _eval_one(
             (out_dir / f"{img_path.stem}_overlay.png").write_bytes(res.overlay_png)
         if getattr(res, "brep_bytes", None):
             (out_dir / f"{img_path.stem}.brep").write_bytes(res.brep_bytes)
+        step_bytes = getattr(res.artifacts, "step", None) if res.artifacts is not None else None
+        if step_bytes:
+            (out_dir / f"{img_path.stem}.step").write_bytes(step_bytes)
         return record
     except Exception as exc:  # noqa: BLE001
         elapsed_s = round(time.monotonic() - started, 2)
@@ -150,6 +167,14 @@ async def _eval_one(
             "volume_mm3": None,
             "body_count": 0,
             "coverage": {"share": None, "explained_count": 0, "missing_count": 0, "missing": []},
+            "kernel_coverage": {
+                "share": None,
+                "explained_count": 0,
+                "missing_count": 0,
+                "missing": [],
+            },
+            "cosmetic_threads": [],
+            "missing_data": [],
             "labels_count": 0,
             "labels": [],
             "notes": [],
@@ -172,19 +197,21 @@ def _write_summary(out_dir: Path, tag: str, records: list[dict[str, Any]]) -> No
         "",
         f"Total: **{len(records)}**, OK: **{ok_count}/{len(records)}**, Degraded: **{deg_count}**",
         "",
-        "| stem | ok | bounds (mm) | volume (mm³) | coverage | turns | elapsed (s) | degraded |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| stem | ok | bounds (mm) | volume (mm³) | coverage | kernel_cov | turns | elapsed (s) | degraded |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in records:
         cov_share = (r.get("coverage") or {}).get("share")
         cov_str = f"{cov_share:.1%}" if isinstance(cov_share, (int, float)) else "-"
+        kcov_share = (r.get("kernel_coverage") or {}).get("share")
+        kcov_str = f"{kcov_share:.1%}" if isinstance(kcov_share, (int, float)) else "-"
         vol = r.get("volume_mm3")
         vol_str = f"{vol:,.0f}" if isinstance(vol, (int, float)) else "-"
         ok_str = "yes" if r.get("ok") else ("refused" if r.get("refused") else "NO")
         deg_str = "yes" if r.get("degraded") else "no"
         lines.append(
             f"| `{r['stem']}` | {ok_str} | {_fmt_bounds(r.get('bounds_mm'))} | {vol_str} "
-            f"| {cov_str} | {r.get('turns', 0)} | {r.get('elapsed_s', 0):.1f} | {deg_str} |"
+            f"| {cov_str} | {kcov_str} | {r.get('turns', 0)} | {r.get('elapsed_s', 0):.1f} | {deg_str} |"
         )
     (out_dir / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -229,6 +256,7 @@ async def _main_async(args: argparse.Namespace) -> int:
         print(
             f"[DONE] {img_path.name}: ok={rec['ok']} bounds={_fmt_bounds(rec.get('bounds_mm'))} "
             f"vol={rec.get('volume_mm3')} cov={(rec.get('coverage') or {}).get('share')} "
+            f"kcov={(rec.get('kernel_coverage') or {}).get('share')} "
             f"turns={rec.get('turns')} elapsed={rec.get('elapsed_s')}s degraded={rec.get('degraded')}",
             flush=True,
         )

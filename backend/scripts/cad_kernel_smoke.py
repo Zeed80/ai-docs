@@ -16,6 +16,7 @@ the kernel actually did rather than only that it did not agree.
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -92,6 +93,14 @@ def _report_from_zip(payload: bytes) -> dict:
 
     with zipfile.ZipFile(io.BytesIO(payload)) as archive:
         return json.loads(archive.read("report.json"))
+
+
+def _step_from_zip(payload: bytes) -> bytes:
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        return archive.read("model.step")
 
 
 def _compile(candidate: dict, *, confirm: bool = True) -> tuple[int, object]:
@@ -1678,6 +1687,7 @@ def main() -> int:
     _check_work_plane_features()
     _check_body_placement()
     _check_brep_base()
+    _check_step_iou()
 
     failed = [name for ok, name, _detail in _results if not ok]
     print(f"\n{len(_results) - len(failed)}/{len(_results)} passed")
@@ -1768,6 +1778,61 @@ def _check_brep_base() -> None:
         "brep base via cad-freecad-runner -> kernel (/compile, /project, /drawing)",
         ok,
         f"compile={status_c} valid={report.get('valid')} project={status_p} drawing={status_d}",
+    )
+
+
+def _check_step_iou() -> None:
+    """Verify exact 3D STEP volumetric IoU endpoint on identical, rotated, and scaled boxes."""
+    boxes = {
+        "a": _candidate(_feature("extrude", width_mm=40.0, height_mm=30.0, depth_mm=20.0)),
+        "rot": _candidate(_feature("extrude", width_mm=30.0, height_mm=20.0, depth_mm=40.0)),
+        "half": _candidate(_feature("extrude", width_mm=20.0, height_mm=15.0, depth_mm=10.0)),
+    }
+    steps: dict[str, bytes] = {}
+    for key, cand in boxes.items():
+        status, payload = _compile(cand)
+        if status != 200 or not isinstance(payload, bytes):
+            check("compare-step-iou compile fixtures", False, f"{key} HTTP {status}")
+            return
+        steps[key] = _step_from_zip(payload)
+
+    a_b64 = base64.b64encode(steps["a"]).decode("ascii")
+    rot_b64 = base64.b64encode(steps["rot"]).decode("ascii")
+    half_b64 = base64.b64encode(steps["half"]).decode("ascii")
+
+    st_same, res_same = _post(
+        "/compare-step-iou", {"truth_step_b64": a_b64, "pred_step_b64": a_b64}
+    )
+    iou_same = float(res_same.get("iou") or 0.0) if isinstance(res_same, dict) else 0.0
+    assert st_same == 200 and iou_same >= 0.999, f"same box IoU mismatch: {st_same} {res_same}"
+    check(
+        "compare-step-iou identical box",
+        st_same == 200 and iou_same >= 0.999,
+        f"HTTP {st_same}, iou={iou_same}",
+    )
+
+    st_rot, res_rot = _post(
+        "/compare-step-iou", {"truth_step_b64": a_b64, "pred_step_b64": rot_b64}
+    )
+    iou_rot = float(res_rot.get("iou") or 0.0) if isinstance(res_rot, dict) else 0.0
+    assert st_rot == 200 and iou_rot >= 0.999, f"rotated box IoU mismatch: {st_rot} {res_rot}"
+    check(
+        "compare-step-iou 90-deg rotated box",
+        st_rot == 200 and iou_rot >= 0.999,
+        f"HTTP {st_rot}, iou={iou_rot}",
+    )
+
+    st_half, res_half = _post(
+        "/compare-step-iou", {"truth_step_b64": a_b64, "pred_step_b64": half_b64}
+    )
+    iou_half = float(res_half.get("iou") or 0.0) if isinstance(res_half, dict) else 0.0
+    assert st_half == 200 and abs(iou_half - 0.125) <= 0.005, (
+        f"half box IoU mismatch: {st_half} {res_half}"
+    )
+    check(
+        "compare-step-iou half-size box",
+        st_half == 200 and abs(iou_half - 0.125) <= 0.005,
+        f"HTTP {st_half}, iou={iou_half}",
     )
 
 

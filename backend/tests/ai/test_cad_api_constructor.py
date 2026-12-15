@@ -1016,3 +1016,106 @@ async def test_pipeline_degraded_flag_and_digitization_type_hint(monkeypatch) ->
     assert res.degraded is True
     assert res.review_reasons
     assert any("корпусная / литая / призматическая" in p for p in captured_prompts)
+
+
+def test_compute_hard_discrepancies_per_axis_envelope_checks() -> None:
+    from app.ai.cad_api_constructor.pipeline import compute_hard_discrepancies
+
+    # 1. Catches cubic D x D x D extrusion reusing diameter as axial depth
+    cube_disc = compute_hard_discrepancies(
+        {"bounds_mm": [200.0, 199.9, 200.0], "diameters_mm": [200.0, 110.0], "volume_mm3": 3e6},
+        {"explained": ["Ø200", "Ø110", "80"], "missing": []},
+        extracted_labels=["Ø200", "Ø110", "80"],
+        part_info=None,
+        merged_notes="Фланец Ø200, Ø110, ширина 80",
+    )
+    assert any("ОШИБОЧНАЯ ГЛУБИНА/ШИРИНА РАВНА ДИАМЕТРУ" in d for d in cube_disc)
+
+    # Sphere part is exempt from cubic diameter-as-depth false positive
+    sphere_disc = compute_hard_discrepancies(
+        {"bounds_mm": [200.0, 200.0, 200.0], "diameters_mm": [200.0], "volume_mm3": 4e6},
+        {"explained": ["SØ200", "80"], "missing": []},
+        extracted_labels=["SØ200", "Ø200", "80"],
+        part_info=None,
+        merged_notes="Сфера SØ200, 80",
+    )
+    assert not any("ОШИБОЧНАЯ ГЛУБИНА/ШИРИНА РАВНА ДИАМЕТРУ" in d for d in sphere_disc)
+
+    # 2. Catches unexplained axis extent (137 mm not in labels or combinations)
+    unexplained_disc = compute_hard_discrepancies(
+        {"bounds_mm": [200.0, 80.0, 137.0], "diameters_mm": [200.0], "volume_mm3": 1e6},
+        {"explained": ["Ø200", "80"], "missing": []},
+        extracted_labels=["Ø200", "80"],
+        part_info=None,
+        merged_notes="Корпус Ø200, 80",
+    )
+    assert any(
+        "ГАБАРИТ ОСИ НЕ ПОДТВЕРЖДЁН РАЗМЕРАМИ ЛИСТА" in d and "137" in d for d in unexplained_disc
+    )
+
+    # 3. Passes valid rounded-lug / chain part (150 + 2*R25 = 200, 30 + 50 = 80)
+    ok_disc = compute_hard_discrepancies(
+        {"bounds_mm": [200.0, 80.0, 50.0], "diameters_mm": [50.0], "volume_mm3": 5e5},
+        {"explained": ["150", "R25", "30", "50"], "missing": []},
+        extracted_labels=["150", "R25", "30", "50"],
+        part_info=None,
+        merged_notes="Планка 150, R25, 30, 50",
+    )
+    assert ok_disc == []
+
+
+@pytest.mark.asyncio
+async def test_cad_api_note_assumption_populates_provenance_and_degrades_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+
+    from app.ai.cad_api_constructor import pipeline
+    from app.services import cad_kernel
+
+    code = """
+cad.set_part(name="Планка", archetype="plate")
+cad.note_assumption(parameter="thickness_mm", assumed_mm=10.0, reason="один вид без толщины")
+cad.extrude_box(width_mm=100.0, height_mm=50.0, depth_mm=10.0)
+"""
+    build_res = execute_cad_api_script(code)
+    assert build_res.ok and build_res.candidate is not None
+    assert len(build_res.assumptions) == 1
+    assert "10 мм" in build_res.assumptions[0]
+    assert build_res.candidate.missing_data == build_res.assumptions
+    assert build_res.candidate.features[0].param_provenance["assumed_dimension"].origin == "guessed"
+
+    async def _fake_ask(prompt: str, _img: str, **_kwargs) -> str:
+        if "повёрнутый на 90°" in prompt:
+            return "SHEET_ROTATION_NEEDED: NONE\n100\n50"
+        if "фрагмент технического чертежа" in prompt:
+            return "Планка 100x50"
+        return f"```python\n{code}\n```"
+
+    async def _fake_compile(_cand, **_kwargs):
+        return SimpleNamespace(
+            step=b"STEP",
+            iges=b"IGES",
+            stl=b"STL",
+            topology={},
+            report={
+                "bounds_mm": {"x": 100.0, "y": 50.0, "z": 10.0},
+                "volume_mm3": 50000.0,
+                "bodies": [{"index": 0}],
+                "faces": [],
+                "warnings": [],
+            },
+        )
+
+    monkeypatch.setattr(pipeline, "_ask_vlm_free", _fake_ask)
+    monkeypatch.setattr(cad_kernel, "compile_candidate", _fake_compile)
+    monkeypatch.setattr(cad_kernel, "project_candidate", AsyncMock(return_value={}))
+
+    res = await pipeline.run_cad_api_pipeline(
+        np.full((400, 600), 255, dtype=np.uint8),
+        enable_visual_audit=False,
+        budget_s=300.0,
+    )
+    assert res.ok is True
+    assert res.degraded is True
+    assert any("Угаданные размеры (требуется подтверждение)" in r for r in res.review_reasons)

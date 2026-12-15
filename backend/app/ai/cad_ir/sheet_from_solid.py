@@ -154,6 +154,8 @@ def classify_part(spec: dict, report: dict) -> str:
     if profiles:
         shape = str((profiles[0] or {}).get("shape") or "")
         return "flange" if shape == "circle" else "plate"
+    if spec.get("engine") == "cad_native":
+        return "other"
     bounds = report.get("bounds_mm") or {}
     length = float(bounds.get("z") or 0.0)
     diameter = max(float(bounds.get("x") or 0.0), float(bounds.get("y") or 0.0))
@@ -3185,6 +3187,181 @@ def _as_side(drawing: dict | None, plan_from_above: bool) -> dict | None:
     return drawing
 
 
+def _has_close_val(vals: set[float] | tuple[float, ...], target: float) -> bool:
+    return any(abs(ev - target) <= max(0.3, 0.015 * target) for ev in vals)
+
+
+def _unique_sorted_stations(values: list[float], tol: float = 1e-3) -> list[float]:
+    out: list[float] = []
+    for val in sorted(values):
+        if not out or abs(val - out[-1]) > tol:
+            out.append(val)
+    return out
+
+
+def _collect_view_geometry(
+    view: dict[str, Any],
+) -> tuple[
+    list[tuple[float, float, float]],
+    list[tuple[float, float, float]],
+    list[tuple[float, float, float]],
+    list[float],
+    list[float],
+]:
+    circles: list[tuple[float, float, float]] = []
+    horiz_lines: list[tuple[float, float, float]] = []
+    vert_lines: list[tuple[float, float, float]] = []
+    vis_u: list[float] = []
+    vis_v: list[float] = []
+    for is_visible, bucket in (
+        (True, view.get("visible") or []),
+        (False, view.get("hidden") or []),
+    ):
+        for entry in bucket:
+            if not isinstance(entry, dict):
+                continue
+            etype = entry.get("type")
+            if etype == "circle":
+                center = entry.get("center")
+                radius = entry.get("radius")
+                if (
+                    isinstance(center, (list, tuple))
+                    and len(center) >= 2
+                    and isinstance(radius, (int, float))
+                    and float(radius) > 0
+                ):
+                    circles.append((float(center[0]), float(center[1]), float(radius)))
+            elif etype == "line":
+                pts = entry.get("points") or []
+                if len(pts) < 2:
+                    continue
+                u1, v1 = float(pts[0][0]), float(pts[0][1])
+                u2, v2 = float(pts[1][0]), float(pts[1][1])
+                if abs(v1 - v2) <= 1e-4 and abs(u1 - u2) > 1e-4:
+                    horiz_lines.append((v1, min(u1, u2), max(u1, u2)))
+                    if is_visible:
+                        vis_v.append(v1)
+                elif abs(u1 - u2) <= 1e-4 and abs(v1 - v2) > 1e-4:
+                    vert_lines.append((u1, min(v1, v2), max(v1, v2)))
+                    if is_visible:
+                        vis_u.append(u1)
+    return (
+        circles,
+        horiz_lines,
+        vert_lines,
+        _unique_sorted_stations(vis_u),
+        _unique_sorted_stations(vis_v),
+    )
+
+
+def _match_circle_diameter(
+    non_scaffold: list[tuple[int, dict[str, Any]]],
+    geom_cache: dict[int, tuple[Any, ...]],
+    targets: list[float],
+    ratio: float,
+    concentric_by_view: dict[int, int],
+) -> tuple[int, list[list[float]]] | None:
+    import math
+
+    for v_idx, _view in non_scaffold:
+        circles = geom_cache[v_idx][0]
+        for cu, cv, r in circles:
+            diam_mm = 2.0 * r / ratio
+            if any(abs(diam_mm - td) <= max(0.25, td * 0.02) for td in targets):
+                slot = concentric_by_view.get(v_idx, 0)
+                concentric_by_view[v_idx] = slot + 1
+                angle = math.radians(_CONCENTRIC_ANGLES[slot % len(_CONCENTRIC_ANGLES)])
+                dx, dy = r * math.cos(angle), r * math.sin(angle)
+                return v_idx, [[cu - dx, cv - dy], [cu + dx, cv + dy]]
+    return None
+
+
+def _match_parallel_line_diameter(
+    non_scaffold: list[tuple[int, dict[str, Any]]],
+    geom_cache: dict[int, tuple[Any, ...]],
+    targets: list[float],
+    ratio: float,
+) -> dict[str, Any] | None:
+    for v_idx, view in non_scaffold:
+        bounds = view.get("bounds_mm") or {}
+        u_min = bounds.get("u_min")
+        v_max = bounds.get("v_max")
+        if u_min is None or v_max is None:
+            continue
+        u_min_f, v_max_f = float(u_min), float(v_max)
+        horiz_lines = sorted(geom_cache[v_idx][1], key=lambda item: item[0])
+        for i in range(len(horiz_lines)):
+            va, u1a, u2a = horiz_lines[i]
+            for j in range(i + 1, len(horiz_lines)):
+                vb, u1b, u2b = horiz_lines[j]
+                if vb - va <= 1e-4 or min(u2a, u2b) <= max(u1a, u1b) + 1e-4:
+                    continue
+                sep_mm = (vb - va) / ratio
+                if any(abs(sep_mm - td) <= max(0.25, td * 0.02) for td in targets):
+                    anchor_u = max(u1a, u1b)
+                    return {
+                        "view_index": v_idx,
+                        "kind": "DistanceY",
+                        "anchors_mm": [[anchor_u, va], [anchor_u, vb]],
+                        "outside": True,
+                        "place_u": u_min_f,
+                    }
+        vert_lines = sorted(geom_cache[v_idx][2], key=lambda item: item[0])
+        for i in range(len(vert_lines)):
+            ua, v1a, v2a = vert_lines[i]
+            for j in range(i + 1, len(vert_lines)):
+                ub, v1b, v2b = vert_lines[j]
+                if ub - ua <= 1e-4 or min(v2a, v2b) <= max(v1a, v1b) + 1e-4:
+                    continue
+                sep_mm = (ub - ua) / ratio
+                if any(abs(sep_mm - td) <= max(0.25, td * 0.02) for td in targets):
+                    return {
+                        "view_index": v_idx,
+                        "kind": "DistanceX",
+                        "anchors_mm": [[ua, v_max_f], [ub, v_max_f]],
+                    }
+    return None
+
+
+def _match_linear_span(
+    non_scaffold: list[tuple[int, dict[str, Any]]],
+    geom_cache: dict[int, tuple[Any, ...]],
+    val_mm: float,
+    ratio: float,
+) -> dict[str, Any] | None:
+    tol = max(0.25, val_mm * 0.015)
+    for v_idx, view in non_scaffold:
+        bounds = view.get("bounds_mm") or {}
+        u_min = bounds.get("u_min")
+        v_max = bounds.get("v_max")
+        if u_min is None or v_max is None:
+            continue
+        u_min_f, v_max_f = float(u_min), float(v_max)
+        u_stations = geom_cache[v_idx][3]
+        for i in range(len(u_stations)):
+            for j in range(i + 1, len(u_stations)):
+                span_mm = (u_stations[j] - u_stations[i]) / ratio
+                if abs(span_mm - val_mm) <= tol:
+                    return {
+                        "view_index": v_idx,
+                        "kind": "DistanceX",
+                        "anchors_mm": [[u_stations[i], v_max_f], [u_stations[j], v_max_f]],
+                    }
+        v_stations = geom_cache[v_idx][4]
+        for i in range(len(v_stations)):
+            for j in range(i + 1, len(v_stations)):
+                span_mm = (v_stations[j] - v_stations[i]) / ratio
+                if abs(span_mm - val_mm) <= tol:
+                    return {
+                        "view_index": v_idx,
+                        "kind": "DistanceY",
+                        "anchors_mm": [[u_min_f, v_stations[i]], [u_min_f, v_stations[j]]],
+                        "outside": True,
+                        "place_u": u_min_f,
+                    }
+    return None
+
+
 def _candidate_feature_dimensions(
     drawing: dict[str, Any],
     candidate: Any,
@@ -3196,15 +3373,14 @@ def _candidate_feature_dimensions(
     from the compiled FeatureTreeCandidate + kernel_report, plus auto-fill ГОСТ
     2.104 mass in the title block.
     """
-    if plan.geometry_only:
-        return
-    from app.ai.cad_solid import estimate_mass_kg
+    if not plan.geometry_only:
+        from app.ai.cad_solid import estimate_mass_kg
 
-    tb = spec.get("title_block")
-    if isinstance(tb, dict) and not tb.get("mass") and not tb.get("mass_kg"):
-        mass = estimate_mass_kg(report.get("volume_mm3"), tb.get("material"))
-        if mass is not None:
-            tb["mass"] = f"{mass:g} кг"
+        tb = spec.get("title_block")
+        if isinstance(tb, dict) and not tb.get("mass") and not tb.get("mass_kg"):
+            mass = estimate_mass_kg(report.get("volume_mm3"), tb.get("material"))
+            if mass is not None:
+                tb["mass"] = f"{mass:g} кг"
 
     dims: list[dict[str, Any]] = drawing.setdefault("dimensions", [])
     views = drawing.get("views") or []
@@ -3212,82 +3388,192 @@ def _candidate_feature_dimensions(
     if not views or ratio <= 0:
         return
 
-    existing_vals: set[tuple[str, float]] = set()
-    measured_view_indices: set[int] = set()
+    sheet_seen: set[tuple[str, float]] = set()
+    view_seen: dict[int, set[float]] = {}
+    preexisting_measured_views: set[int] = set()
+    concentric_by_view: dict[int, int] = {}
     for d in dims:
         v = d.get("value_mm")
         v_idx_val = d.get("view_index")
-        vk_str = str(d.get("view") or "")
+        d_kind = str(d.get("kind") or "")
+        ir_k = str(d.get("ir_kind") or ("diameter" if d_kind == "Diameter" else "linear"))
         if isinstance(v_idx_val, int) and 0 <= v_idx_val < len(views):
-            measured_view_indices.add(v_idx_val)
-            if not vk_str:
-                vk_str = str((views[v_idx_val] or {}).get("kind") or "")
-        if isinstance(v, (int, float)):
-            existing_vals.add((vk_str, round(float(v), 1)))
-            if ratio > 0:
-                existing_vals.add((vk_str, round(float(v) / ratio, 1)))
+            preexisting_measured_views.add(v_idx_val)
+            if d_kind == "Diameter":
+                concentric_by_view[v_idx_val] = concentric_by_view.get(v_idx_val, 0) + 1
+        if isinstance(v, (int, float)) and float(v) > 0:
+            val_f = float(v)
+            sheet_seen.add((ir_k, round(val_f, 1)))
+            if isinstance(v_idx_val, int) and 0 <= v_idx_val < len(views):
+                view_seen.setdefault(v_idx_val, set()).add(val_f)
 
-    def _has_dim(view_kind: str, val: float) -> bool:
-        return any(
-            vk == view_kind and abs(ev - val) <= max(0.3, 0.015 * val) for vk, ev in existing_vals
-        )
+    non_scaffold = [
+        (v_idx, view)
+        for v_idx, view in enumerate(views)
+        if v_idx not in plan.scaffold_views and isinstance(view, dict)
+    ]
+    geom_cache = {v_idx: _collect_view_geometry(view) for v_idx, view in non_scaffold}
 
-    def _add_linear(
-        view: dict[str, Any],
-        orientation: str,
-        p1: list[float],
-        p2: list[float],
-        val_mm: float,
-        offset_mm: float,
-    ) -> None:
-        vk = str(view.get("kind") or "front")
-        if val_mm <= 0.1 or _has_dim(vk, val_mm):
-            return
-        dims.append(
-            {
-                "view": vk,
-                "kind": orientation,
-                "p1": p1,
-                "p2": p2,
-                "value_mm": round(val_mm, 2),
-                "text": f"{round(val_mm, 2):g}",
-                "offset_mm": offset_mm,
-                "source": "candidate_auto",
-            }
-        )
-        existing_vals.add((vk, round(val_mm, 1)))
+    # 1. Bind structured spec dimensions (e.g. from cad_native) onto projected geometry.
+    spec_bound_added = 0
+    chamfer_notes: list[str] = []
+    radius_notes: list[float] = []
+    diameter_marks = ("Ø", "ø", "Φ", "φ", "Ф", "⌀")
+    for item in spec.get("dimensions") or []:
+        if not isinstance(item, dict):
+            continue
+        d_kind = str(item.get("kind") or "")
+        val_raw = item.get("value_mm")
+        if not d_kind or not isinstance(val_raw, (int, float)) or float(val_raw) <= 0:
+            continue
+        val_mm = float(val_raw)
+        raw_label = str(item.get("label") or f"{val_mm:g}").strip()
 
-    # 1. Ensure overall X/Y/Z envelope dimensions exist on primary & projected views.
-    for v_idx, view in enumerate(views[:3]):
-        if v_idx in measured_view_indices:
+        if d_kind in ("chamfer", "radius"):
+            if d_kind == "chamfer":
+                clean_lbl = raw_label.replace("x", "×")
+                chamfer_notes.append(
+                    clean_lbl if "фаск" in clean_lbl.lower() else f"Фаски {clean_lbl}"
+                )
+            else:
+                radius_notes.append(round(val_mm, 2))
+            continue
+
+        if spec_bound_added >= 16:
+            continue
+
+        if d_kind in ("diameter", "thread", "pcd"):
+            ir_kind = "diameter"
+            if (ir_kind, round(val_mm, 1)) in sheet_seen:
+                continue
+            targets = [val_mm]
+            if d_kind == "thread":
+                from app.ai.cad_solid import metric_thread_geometry
+
+                t_geom = metric_thread_geometry(
+                    {"designation": raw_label, "pitch_mm": item.get("pitch_mm")}
+                )
+                if t_geom and isinstance(t_geom.get("minor_diameter_mm"), (int, float)):
+                    targets.append(float(t_geom["minor_diameter_mm"]))
+            diam_label = (
+                raw_label
+                if d_kind != "diameter" or any(m in raw_label for m in diameter_marks)
+                else f"Ø{raw_label}"
+            )
+            circle_hit = _match_circle_diameter(
+                non_scaffold, geom_cache, targets, ratio, concentric_by_view
+            )
+            if circle_hit is not None:
+                v_idx, anchors = circle_hit
+                dims.append(
+                    {
+                        "view_index": v_idx,
+                        "kind": "Diameter",
+                        "anchors_mm": anchors,
+                        "value_mm": round(val_mm, 3),
+                        "label": diam_label,
+                        "measured_by": "candidate_auto",
+                        "ir_kind": "diameter",
+                    }
+                )
+                sheet_seen.add((ir_kind, round(val_mm, 1)))
+                view_seen.setdefault(v_idx, set()).add(val_mm)
+                spec_bound_added += 1
+                continue
+            line_hit = _match_parallel_line_diameter(non_scaffold, geom_cache, targets, ratio)
+            if line_hit is not None:
+                v_idx = int(line_hit["view_index"])
+                dims.append(
+                    {
+                        **line_hit,
+                        "value_mm": round(val_mm, 3),
+                        "label": diam_label,
+                        "measured_by": "candidate_auto",
+                        "ir_kind": "diameter",
+                    }
+                )
+                sheet_seen.add((ir_kind, round(val_mm, 1)))
+                view_seen.setdefault(v_idx, set()).add(val_mm)
+                spec_bound_added += 1
+        elif d_kind in ("linear", "thickness", "square"):
+            ir_kind = "linear"
+            if (ir_kind, round(val_mm, 1)) in sheet_seen:
+                continue
+            span_hit = _match_linear_span(non_scaffold, geom_cache, val_mm, ratio)
+            if span_hit is not None:
+                v_idx = int(span_hit["view_index"])
+                dims.append(
+                    {
+                        **span_hit,
+                        "value_mm": round(val_mm, 3),
+                        "label": raw_label,
+                        "measured_by": "candidate_auto",
+                        "ir_kind": "linear",
+                    }
+                )
+                sheet_seen.add((ir_kind, round(val_mm, 1)))
+                view_seen.setdefault(v_idx, set()).add(val_mm)
+                spec_bound_added += 1
+
+    # 2. Overall X/Y/Z envelope fallback for non-scaffold views still missing spans.
+    overall_spans_seen: set[float] = set()
+    for v_idx, view in non_scaffold:
+        if v_idx in preexisting_measured_views:
             continue
         b = view.get("bounds_mm") or {}
         u_min, u_max = b.get("u_min"), b.get("u_max")
         v_min, v_max = b.get("v_min"), b.get("v_max")
         if None in (u_min, u_max, v_min, v_max):
             continue
-        u_span = (float(u_max) - float(u_min)) / ratio
-        v_span = (float(v_max) - float(v_min)) / ratio
-        if u_span > 1.0:
-            _add_linear(
-                view,
-                "horizontal",
-                [float(u_min), float(v_max)],
-                [float(u_max), float(v_max)],
-                u_span,
-                8.0 + 4.0 * v_idx,
+        u_min_f, u_max_f = float(u_min), float(u_max)
+        v_min_f, v_max_f = float(v_min), float(v_max)
+        u_span = (u_max_f - u_min_f) / ratio
+        v_span = (v_max_f - v_min_f) / ratio
+        v_vals = view_seen.setdefault(v_idx, set())
+        if (
+            u_span > 1.0
+            and not _has_close_val(v_vals, u_span)
+            and not _has_close_val(overall_spans_seen, u_span)
+            and ("linear", round(u_span, 1)) not in sheet_seen
+        ):
+            dims.append(
+                {
+                    "view_index": v_idx,
+                    "kind": "DistanceX",
+                    "anchors_mm": [[u_min_f, v_max_f], [u_max_f, v_max_f]],
+                    "value_mm": round(u_span, 3),
+                    "label": f"{round(u_span, 2):g}",
+                    "measured_by": "candidate_auto",
+                    "ir_kind": "linear",
+                }
             )
-        if v_span > 1.0:
-            _add_linear(
-                view,
-                "vertical",
-                [float(u_max), float(v_min)],
-                [float(u_max), float(v_max)],
-                v_span,
-                8.0 + 4.0 * v_idx,
+            v_vals.add(u_span)
+            overall_spans_seen.add(u_span)
+            sheet_seen.add(("linear", round(u_span, 1)))
+        if (
+            v_span > 1.0
+            and not _has_close_val(v_vals, v_span)
+            and not _has_close_val(overall_spans_seen, v_span)
+            and ("linear", round(v_span, 1)) not in sheet_seen
+        ):
+            dims.append(
+                {
+                    "view_index": v_idx,
+                    "kind": "DistanceY",
+                    "anchors_mm": [[u_min_f, v_min_f], [u_min_f, v_max_f]],
+                    "outside": True,
+                    "place_u": u_min_f,
+                    "value_mm": round(v_span, 3),
+                    "label": f"{round(v_span, 2):g}",
+                    "measured_by": "candidate_auto",
+                    "ir_kind": "linear",
+                }
             )
+            v_vals.add(v_span)
+            overall_spans_seen.add(v_span)
+            sheet_seen.add(("linear", round(v_span, 1)))
 
-    # 2. Ensure editor-added or prismatic candidate features have summary callouts.
+    # 3. Ensure editor-added or prismatic candidate features have summary callouts.
     feats = getattr(candidate, "features", None) or []
     hole_groups: dict[float, int] = {}
     chamfer_sizes: set[float] = set()
@@ -3303,40 +3589,55 @@ def _candidate_feature_dimensions(
         elif fkind == "fillet" and isinstance(fparams.get("size_mm"), (int, float)):
             fillet_sizes.add(round(float(fparams["size_mm"]), 2))
 
-    primary_view = views[0]
-    pv_kind = str(primary_view.get("kind") or "front")
-    pv_bounds = primary_view.get("bounds_mm") or {}
+    primary_idx = non_scaffold[0][0] if non_scaffold else 0
+    pv_bounds = (views[primary_idx] or {}).get("bounds_mm") or {}
     u0 = float(pv_bounds.get("u_min") or 0.0)
     v0 = float(pv_bounds.get("v_min") or 0.0)
     for d_val, cnt in sorted(hole_groups.items()):
-        if _has_dim(pv_kind, d_val):
+        if ("diameter", round(d_val, 1)) in sheet_seen or _has_close_val(
+            view_seen.get(primary_idx, set()), d_val
+        ):
             continue
         label = f"{cnt} отв. Ø{d_val:g}" if cnt > 1 else f"Ø{d_val:g}"
+        circle_hit = _match_circle_diameter(
+            non_scaffold, geom_cache, [d_val], ratio, concentric_by_view
+        )
+        if circle_hit is not None:
+            target_idx, anchors = circle_hit
+        else:
+            target_idx = primary_idx
+            anchors = [[u0, v0], [u0 + d_val * ratio, v0]]
         dims.append(
             {
-                "view": pv_kind,
-                "kind": "diameter",
-                "p1": [u0, v0],
-                "p2": [u0 + d_val * ratio, v0],
-                "value_mm": d_val,
-                "text": label,
-                "offset_mm": 10.0,
-                "source": "candidate_auto",
+                "view_index": target_idx,
+                "kind": "Diameter",
+                "anchors_mm": anchors,
+                "value_mm": round(d_val, 3),
+                "label": label,
+                "measured_by": "candidate_auto",
+                "ir_kind": "diameter",
             }
         )
-        existing_vals.add((pv_kind, round(d_val, 1)))
+        sheet_seen.add(("diameter", round(d_val, 1)))
+        view_seen.setdefault(target_idx, set()).add(d_val)
 
-    if chamfer_sizes or fillet_sizes:
+    if chamfer_sizes or fillet_sizes or chamfer_notes or radius_notes:
         notes = list(spec.get("annotations") or [])
         existing_texts = " ".join(str(a.get("text") or "") for a in notes if isinstance(a, dict))
+        for txt in chamfer_notes:
+            if txt not in existing_texts:
+                notes.append({"text": txt})
+                existing_texts += f" {txt}"
         for c in sorted(chamfer_sizes):
             txt = f"Фаски {c:g}×45°"
             if f"{c:g}" not in existing_texts:
                 notes.append({"text": txt})
-        for r in sorted(fillet_sizes):
+                existing_texts += f" {txt}"
+        for r in sorted(fillet_sizes | set(radius_notes)):
             txt = f"Неуказанные радиусы скруглений R{r:g}"
             if f"R{r:g}" not in existing_texts:
                 notes.append({"text": txt})
+                existing_texts += f" {txt}"
         spec["annotations"] = notes
 
 
@@ -3446,7 +3747,7 @@ async def build_sheet_from_solid(
             "flange"
             if plan.part_class in ("flange", "plate")
             else plan.part_class
-            if plan.part_class in ("sheet_metal", "weldment")
+            if plan.part_class in ("sheet_metal", "weldment", "other")
             else "rotation"
         ),
         # The views came back already multiplied by the sheet scale; the solid
