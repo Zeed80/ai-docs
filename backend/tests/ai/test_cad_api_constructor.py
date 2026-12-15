@@ -676,3 +676,343 @@ def test_sheet_frame_entities_renders_tt_and_default_roughness() -> None:
     assert any("Технические требования" in t for t in texts)
     assert any("1. Т.О. 28...32 HRC." in t for t in texts)
     assert any("Ra 6,3 (✓)" in t for t in texts)
+
+
+def test_intersect_view_and_cut_prism_emit_polygon_mm() -> None:
+    code = """
+cad.extrude_box(width_mm=100, height_mm=80, depth_mm=60)
+cad.intersect_view("y", [(0, 0), (100, 0), (80, 60), (0, 60)])
+cad.cut_prism("z", [(10, 10), (40, 10), (40, 30), (10, 30)], range_mm=(0, 30))
+"""
+    res = execute_cad_api_script(code)
+    assert res.ok and res.candidate is not None
+    inter = next(f for f in res.candidate.features if f.kind == "intersect")
+    cutp = next(f for f in res.candidate.features if f.kind == "cut_prism")
+    assert "polygon_mm" in inter.params and "outline" not in inter.params
+    assert "polygon_mm" in cutp.params and "outline" not in cutp.params
+
+
+def test_coverage_does_not_mix_degrees_into_mm_and_flags_floating_thread() -> None:
+    code = """
+cad.revolve_steps(outer=[(30, 8), (28, 11), (25, 16), (28, 16), (20, 84)], bore=[(15, 135)])
+cad.thread("M36x2", diameter_mm=36.0, length_mm=16.0, axial_start_mm=19.0, pitch_mm=2.0, internal=False)
+cad.cross_hole(diameter_mm=12.0, axial_z_mm=4.0, count=2, angle_deg=90.0)
+cad.cross_hole(diameter_mm=15.0, axial_z_mm=16.0, count=1, angle_deg=50.0)
+"""
+    res = execute_cad_api_script(code)
+    assert res.ok and res.candidate is not None
+    assert any("M36x2" in w for w in res.soft_warnings)
+    cov = evaluate_brep_dimension_coverage(
+        ["215", "R220", "105", "M36x2", "50°", "Ø30", "135"],
+        res.candidate,
+        {
+            "bounds_mm": {"x": 30.0, "y": 30.0, "z": 135.0},
+            "faces": [{"cylinder_diameter_mm": 30.0}],
+            "cosmetic_threads": [{"spec": "M36x2", "diameter_mm": 36.0, "length_mm": 16.0}],
+        },
+    )
+    # 270 - 50 = 220 deg must NOT explain linear 215 mm or R220; 135-35=100 must NOT explain 105;
+    # floating M36x2 over Ø28 must remain missing.
+    assert "215" in cov["missing"]
+    assert "R220" in cov["missing"]
+    assert "105" in cov["missing"]
+    assert "M36x2" in cov["missing"]
+    assert "Ø30" in cov["explained"]
+    assert "135" in cov["explained"]
+
+
+def test_cross_hole_counterbore_missing_depth_raises_and_redundant_inner_ignored() -> None:
+    bad_code = """
+cad.revolve_steps(outer=[(40, 60)], bore=[(20, 60)])
+cad.cross_hole(diameter_mm=10.0, axial_z_mm=30.0, counterbore_diameter_mm=16.0)
+"""
+    with pytest.raises(CadApiScriptError, match="counterbore_depth_mm"):
+        execute_cad_api_script(bad_code)
+
+    redundant_inner = """
+cad.revolve_steps(outer=[(40, 60)], bore=[(20, 60)])
+cad.cross_hole(diameter_mm=10.0, axial_z_mm=30.0, inner_counterbore_diameter_mm=10.0)
+"""
+    res = execute_cad_api_script(redundant_inner)
+    assert res.ok and res.candidate is not None
+
+
+def test_cad_thinking_enabled_respects_config_and_routing(monkeypatch) -> None:
+    from app.ai import task_routing
+    from app.ai.cad_api_constructor.pipeline import _cad_thinking_enabled
+    from app.api import ai_settings
+
+    monkeypatch.setattr(ai_settings, "get_ai_config", lambda: SimpleNamespace(cad_thinking=None))
+    monkeypatch.setattr(
+        task_routing,
+        "get_routing_for",
+        lambda _task: SimpleNamespace(primary="strata_qwen4_35b_a3b", thinking=True),
+    )
+    assert _cad_thinking_enabled() is True
+
+    monkeypatch.setattr(ai_settings, "get_ai_config", lambda: SimpleNamespace(cad_thinking=False))
+    assert _cad_thinking_enabled() is False
+
+    monkeypatch.setattr(ai_settings, "get_ai_config", lambda: SimpleNamespace(cad_thinking=None))
+    monkeypatch.setattr(
+        task_routing,
+        "get_routing_for",
+        lambda _task: SimpleNamespace(primary="strata_qwen4_35b_a3b", thinking=None),
+    )
+    assert _cad_thinking_enabled() is True
+
+
+def test_estimate_expected_volume_from_mass_and_material() -> None:
+    from app.ai.cad_api_constructor.pipeline import _estimate_expected_volume_mm3
+
+    mass, vol, mat = _estimate_expected_volume_mm3(
+        {"material": "СЧ18 (ГОСТ 1412-70)", "mass_kg": 2.2}, ""
+    )
+    assert mass == pytest.approx(2.2)
+    assert vol == pytest.approx(2.2 * 1_000_000.0 / 7.2, rel=0.01)
+    assert "СЧ18" in mat
+
+    # Fallback parsing mass from notes text when part_info omits mass_kg
+    mass2, vol2, _ = _estimate_expected_volume_mm3(
+        {"material": "Сталь 45"}, "Штамп: масса 1,5 кг, масштаб 1:1"
+    )
+    assert mass2 == pytest.approx(1.5)
+    assert vol2 == pytest.approx(1.5 * 1_000_000.0 / 7.85, rel=0.01)
+
+
+def test_analyze_sheet_regions_detects_multiview_crops() -> None:
+    import numpy as np
+    from PIL import Image
+
+    from app.ai.cad_api_constructor.pipeline import _analyze_sheet_regions_and_geometry
+
+    # Synthetic 1400x1000 sheet with two thick-outlined views
+    arr = np.full((1000, 1400), 255, dtype=np.uint8)
+    # View 1 (left)
+    arr[120:480, 120:130] = 0
+    arr[120:480, 540:550] = 0
+    arr[120:130, 120:550] = 0
+    arr[470:480, 120:550] = 0
+    # View 2 (right)
+    arr[140:460, 760:770] = 0
+    arr[140:460, 1180:1190] = 0
+    arr[140:150, 760:1190] = 0
+    arr[450:460, 760:1190] = 0
+
+    pil = Image.fromarray(arr).convert("RGB")
+    out = _analyze_sheet_regions_and_geometry(arr, pil)
+    assert len(out["regions"]) >= 2
+    assert len(out["zones"]) >= 3
+    assert "ГЕОМЕТРИЧЕСКИЙ АНАЛИЗ ВИДОВ ЛИСТА" in out["geometry_hint"]
+
+
+def test_csg_cylinder_directions_and_prism_planes() -> None:
+    code = """
+cad.cylinder(diameter_mm=40, height_mm=100, base=(0, 0, 0), direction=(1, 0, 0), op="add")
+cad.cylinder(diameter_mm=20, height_mm=50, base=(10, 0, 0), direction=(0, 0, -1), op="add")
+cad.prism(points=[(0, 0), (30, 0), (30, 20), (0, 20)], depth_mm=10, plane="XY", offset_mm=5, centered=True, op="add")
+cad.prism(points=[(0, 0), (30, 0), (30, 20), (0, 20)], depth_mm=12, plane="YZ", offset_mm=10, centered=True, op="add")
+cad.prism(points=[(0, 0), (30, 0), (30, 20), (0, 20)], depth_mm=14, plane="XZ", offset_mm=8, centered=True, op="add")
+"""
+    res = execute_cad_api_script(code)
+    assert res.ok and res.candidate is not None
+    bases = [f for f in res.candidate.features if f.kind in ("revolve", "extrude")]
+    assert len(bases) == 5
+
+    # cylinder along +X: +Z -> +X is +90° around +Y
+    pl0 = bases[0].params["placement"]
+    assert pl0["axis"] == pytest.approx([0.0, 1.0, 0.0], abs=1e-5)
+    assert pl0["angle_deg"] == pytest.approx(90.0, abs=1e-4)
+
+    # cylinder along -Z: 180° around +X
+    pl1 = bases[1].params["placement"]
+    assert pl1["axis"] == pytest.approx([1.0, 0.0, 0.0], abs=1e-5)
+    assert pl1["angle_deg"] == pytest.approx(180.0, abs=1e-4)
+
+    # prism XY centered: normal +Z, offset 5 - 10/2 = 0
+    pl_xy = bases[2].params["placement"]
+    assert pl_xy["axis"] == pytest.approx([0.0, 0.0, 1.0], abs=1e-5)
+    assert pl_xy["angle_deg"] == pytest.approx(0.0, abs=1e-4)
+    assert pl_xy["position_mm"] == pytest.approx([0.0, 0.0, 0.0], abs=1e-5)
+
+    # prism YZ centered: normal +X, offset 10 - 12/2 = 4, axis = (1,1,1)/sqrt(3), angle = 120
+    pl_yz = bases[3].params["placement"]
+    inv_s3 = 1.0 / (3.0**0.5)
+    assert pl_yz["axis"] == pytest.approx([inv_s3, inv_s3, inv_s3], abs=1e-4)
+    assert pl_yz["angle_deg"] == pytest.approx(120.0, abs=1e-4)
+    assert pl_yz["position_mm"] == pytest.approx([4.0, 0.0, 0.0], abs=1e-5)
+
+    # prism XZ centered: normal -Y, offset 8 - (-1)*14/2 = 15, axis = [1,0,0], angle = 90
+    pl_xz = bases[4].params["placement"]
+    assert pl_xz["axis"] == pytest.approx([1.0, 0.0, 0.0], abs=1e-5)
+    assert pl_xz["angle_deg"] == pytest.approx(90.0, abs=1e-4)
+    assert pl_xz["position_mm"] == pytest.approx([0.0, 15.0, 0.0], abs=1e-5)
+
+
+def test_cut_before_base_raises_error() -> None:
+    with pytest.raises(CadApiScriptError, match="до создания тела"):
+        execute_cad_api_script(
+            'cad.cylinder(diameter_mm=20, height_mm=40, base=(0,0,0), direction=(0,0,1), op="cut")'
+        )
+    with pytest.raises(CadApiScriptError, match="до создания тела"):
+        execute_cad_api_script("cad.cut_box(width_mm=10, height_mm=10, depth_mm=10)")
+
+
+def test_ordering_guard_for_local_features_after_fuse() -> None:
+    # Hole after fuse raises actionable error suggesting op='cut'
+    bad_code = """
+cad.extrude_box(width_mm=100, height_mm=100, depth_mm=10)
+cad.extrude_box(width_mm=100, height_mm=100, depth_mm=10, placement={"position_mm":[0,0,10],"axis":[0,0,1],"angle_deg":0})
+cad.hole(diameter_mm=20, center_x_mm=50, center_y_mm=50, through=True)
+"""
+    with pytest.raises(CadApiScriptError, match="op='cut'"):
+        execute_cad_api_script(bad_code)
+
+    # In soft_mode, the hole is skipped and recorded in soft_warnings
+    soft_res = execute_cad_api_script(bad_code, soft_asserts=True)
+    assert soft_res.ok and soft_res.candidate is not None
+    assert not any(f.kind == "hole" for f in soft_res.candidate.features)
+    assert any("hole" in w for w in soft_res.soft_warnings)
+
+    # Hole BEFORE fuse succeeds
+    ok_before = """
+cad.extrude_box(width_mm=100, height_mm=100, depth_mm=10)
+cad.hole(diameter_mm=20, center_x_mm=50, center_y_mm=50, through=True)
+cad.extrude_box(width_mm=50, height_mm=50, depth_mm=10, placement={"position_mm":[0,0,10],"axis":[0,0,1],"angle_deg":0})
+"""
+    assert execute_cad_api_script(ok_before).ok
+
+    # Thread AFTER fuse succeeds
+    ok_thread = """
+cad.cylinder(diameter_mm=30, height_mm=40, op="add")
+cad.cylinder(diameter_mm=20, height_mm=30, base=(0,0,40), op="add")
+cad.thread(spec="M20x1.5", diameter_mm=20, length_mm=20, axial_start_mm=40, pitch_mm=1.5)
+"""
+    assert execute_cad_api_script(ok_thread).ok
+
+
+def test_pure_csg_script_preserves_boolean_order_and_compat_spec() -> None:
+    code = """
+cad.set_part(name="Корпус", material="СЧ18", archetype="prismatic")
+cad.box(size_x_mm=80, size_y_mm=60, size_z_mm=20, base=(0, 0, 0), centered=True, op="add")
+cad.cylinder(diameter_mm=40, height_mm=50, base=(0, 0, 0), direction=(0, 0, 1), op="add")
+cad.cylinder(diameter_mm=20, height_mm=80, base=(0, 0, -20), direction=(0, 0, 1), op="cut")
+"""
+    res = execute_cad_api_script(code)
+    assert res.ok and res.candidate is not None
+    booleans = [f for f in res.candidate.features if f.kind == "boolean"]
+    assert [b.params["operation"] for b in booleans] == ["fuse", "cut"]
+    assert res.compatibility_spec is not None
+
+
+def test_vlm_labels_exclude_pixel_geometry_and_split_newlines() -> None:
+    from app.ai.cad_api_constructor.pipeline import _collect_vlm_labels, _extract_labels_from_notes
+
+    labels = _extract_labels_from_notes("Диаметры: Ø80\nM8\n2 отв. Ø12\nL=135")
+    assert "Ø80" in labels
+    assert "M8" in labels
+    assert not any("\n" in tok for tok in labels)
+
+    # Pixel coordinates in OpenCV geometry_hint must not be passed to _collect_vlm_labels
+    vlm_only = _collect_vlm_labels(["Ø30, Ø20, 135"])
+    assert "1654" not in vlm_only and "2412" not in vlm_only
+    assert "Ø30" in vlm_only and "135" in vlm_only
+
+
+def test_prompts_have_no_detal_126_overfit_literals() -> None:
+    from app.ai.cad_api_constructor import pipeline
+
+    prompts = [
+        pipeline._ROTATED_READ_PROMPT,
+        pipeline._ZONE_READ_PROMPT,
+        pipeline._CAD_API_CHEATSHEET,
+        pipeline._SYNTHESIS_PROMPT,
+        pipeline._REPAIR_PROMPT,
+        pipeline._AUDIT_PROMPT,
+    ]
+    banned = (
+        "102",
+        "56.55",
+        "56,55",
+        "470",
+        "240",
+        "150",
+        "27 внутри",
+        "0,008",
+        "0.008",
+        "58...62",
+        "44H7",
+        '"d": 44',
+        "Ø80js6",
+        "80js6",
+    )
+    combined = "\n".join(prompts)
+    found = [lit for lit in banned if lit in combined]
+    assert not found, f"Found detal_126 overfit literals in prompts: {found}"
+
+
+def test_ast_evaluator_actionable_error_hints() -> None:
+    with pytest.raises(CadApiScriptError) as exc_pl:
+        execute_cad_api_script("cad.Placement([0,0,0])")
+    msg_pl = str(exc_pl.value)
+    assert "placement=" in msg_pl
+    assert "cad.cylinder" in msg_pl
+
+    with pytest.raises(CadApiScriptError) as exc_kw:
+        execute_cad_api_script("cad.keyway(foo=1)")
+    assert "axial_start_mm" in str(exc_kw.value)
+
+
+@pytest.mark.asyncio
+async def test_pipeline_degraded_flag_and_digitization_type_hint(monkeypatch) -> None:
+    import numpy as np
+
+    from app.ai.cad_api_constructor import pipeline
+    from app.services import cad_kernel
+
+    captured_prompts: list[str] = []
+
+    async def _fake_ask(prompt: str, image_b64: str, **kwargs):
+        captured_prompts.append(prompt)
+        if "повёрнутый на 90°" in prompt:
+            return "SHEET_ROTATION_NEEDED: NONE\nØ30\n50"
+        if "фрагмент технического чертежа" in prompt:
+            return "Корпус, Ø30, длина 50"
+        # Trigger soft_asserts on final attempt (attempt 3) via an intentional AssertionError
+        return (
+            "```python\n"
+            'cad.set_part(name="Корпус")\n'
+            "assert 1 == 2, 'bad chain'\n"
+            "cad.box(size_x_mm=50, size_y_mm=40, size_z_mm=30, op='add')\n"
+            "```"
+        )
+
+    async def _fake_compile(candidate, **kwargs):
+        return SimpleNamespace(
+            step=b"STEP",
+            iges=b"IGES",
+            stl=b"STL",
+            topology={},
+            report={
+                "bounds_mm": {"x": 50.0, "y": 40.0, "z": 30.0},
+                "volume_mm3": 60000.0,
+                "bodies": [{"index": 0}],
+                "faces": [],
+                "warnings": [],
+            },
+        )
+
+    monkeypatch.setattr(pipeline, "_ask_vlm_free", _fake_ask)
+    monkeypatch.setattr(cad_kernel, "compile_candidate", _fake_compile)
+    monkeypatch.setattr(cad_kernel, "project_candidate", AsyncMock(return_value={}))
+
+    res = await pipeline.run_cad_api_pipeline(
+        np.full((400, 600), 255, dtype=np.uint8),
+        digitization_type="arbitrary_mechanical_part",
+        enable_visual_audit=False,
+        budget_s=300.0,
+    )
+    assert res.ok is True
+    assert res.degraded is True
+    assert res.review_reasons
+    assert any("корпусная / литая / призматическая" in p for p in captured_prompts)

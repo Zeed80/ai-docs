@@ -560,6 +560,60 @@ def _check_body_placement() -> None:
         str(bounds),
     )
 
+    # Boolean operands without explicit placement must NOT receive artificial Y layout offset.
+    box_a = _feature("extrude", width_mm=100.0, height_mm=50.0, depth_mm=10.0)
+    box_b = _feature("extrude", width_mm=20.0, height_mm=20.0, depth_mm=40.0)
+    box_b["body_index"] = 1
+    fuse_ab = _feature("boolean", operation="fuse", target_body_index=0, tool_body_index=1)
+    status, body = _compile(_candidate(box_a, box_b, fuse_ab, label="boolean-no-layout-offset"))
+    if status == 200:
+        rep = _report_from_zip(body)
+        b_ab = rep["bounds_mm"]
+        v_ab = float(rep.get("volume_mm3") or 0.0)
+        check(
+            "boolean fuse без placement не сдвигает операнд по Y (100×50×40, V=62000)",
+            abs(float(b_ab["x"]) - 100.0) <= 0.01
+            and abs(float(b_ab["y"]) - 50.0) <= 0.01
+            and abs(float(b_ab["z"]) - 40.0) <= 0.01
+            and abs(v_ab - 62000.0) < 1.0,
+            f"bounds={b_ab}, vol={v_ab}",
+        )
+    else:
+        check(
+            "boolean fuse без placement не сдвигает операнд по Y (100×50×40, V=62000)",
+            False,
+            str(body)[:160],
+        )
+
+    # Frame-style {origin, axis} placement on a base body must actually translate/orient it.
+    shifted_plate = _feature("extrude", width_mm=40.0, height_mm=30.0, depth_mm=10.0)
+    shifted_top = _feature(
+        "extrude",
+        width_mm=20.0,
+        height_mm=20.0,
+        depth_mm=15.0,
+        placement={"origin": [0.0, 0.0, 10.0], "axis": [0.0, 0.0, 1.0]},
+    )
+    shifted_top["body_index"] = 1
+    fuse_shifted = _feature("boolean", operation="fuse", target_body_index=0, tool_body_index=1)
+    status, body = _compile(
+        _candidate(shifted_plate, shifted_top, fuse_shifted, label="placement-origin-frame")
+    )
+    if status == 200:
+        rep = _report_from_zip(body)
+        b_sh = rep["bounds_mm"]
+        check(
+            "placement {origin, axis} на базовом теле сдвигает его по Z на 10 мм (Z=25)",
+            abs(float(b_sh["z"]) - 25.0) <= 0.01,
+            str(b_sh),
+        )
+    else:
+        check(
+            "placement {origin, axis} на базовом теле сдвигает его по Z на 10 мм (Z=25)",
+            False,
+            str(body)[:160],
+        )
+
 
 def _check_flange_on_axial_station() -> None:
     """A sleeve with a three-lug flange midway along its axis (test-drawings

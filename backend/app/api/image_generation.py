@@ -1972,12 +1972,67 @@ async def get_solid_preview(
     if not solid.get("built"):
         raise HTTPException(409, "Проверочный 3D-черновик для этой генерации отсутствует.")
     path = (solid.get("paths") or {}).get(kind) or params.get(f"{kind}_path")
-    if not path:
-        raise HTTPException(404, "Файл проверочного 3D-черновика не найден")
-    try:
-        data = download_file(path)
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(404, "Файл проверочного 3D-черновика недоступен") from exc
+    data: bytes | None = None
+    if path:
+        try:
+            data = download_file(path)
+        except Exception:  # noqa: BLE001 — fall through to lazy self-heal below
+            data = None
+    if data is None and kind in ("step", "iges", "stl", "topology"):
+        ft_raw = solid.get("feature_tree")
+        if isinstance(ft_raw, dict) and ft_raw.get("features"):
+            try:
+                from app.ai.cad_ir.feature_tree import FeatureTreeCandidate
+                from app.services.cad_kernel import compile_candidate
+
+                candidate = FeatureTreeCandidate.model_validate(ft_raw)
+                artifacts = await compile_candidate(
+                    candidate,
+                    confirm_assumptions=True,
+                    metadata={"source": "solid_preview_heal"},
+                )
+                existing_paths = dict(solid.get("paths") or {})
+                prefix = f"image-gen/{gen.owner_sub or 'shared'}/{gen.id}_cad_api"
+                healed_blobs: dict[str, bytes] = {}
+                for k_name, ext, payload_val, ctype in (
+                    ("step", "step", artifacts.step, "application/step"),
+                    ("iges", "iges", artifacts.iges, "application/iges"),
+                    ("stl", "stl", artifacts.stl, "model/stl"),
+                    (
+                        "topology",
+                        "topology.json",
+                        getattr(artifacts, "topology", None),
+                        "application/json",
+                    ),
+                ):
+                    if not payload_val:
+                        continue
+                    raw_bytes = (
+                        json.dumps(payload_val, ensure_ascii=False).encode("utf-8")
+                        if isinstance(payload_val, (dict, list))
+                        else payload_val
+                    )
+                    target_path = existing_paths.get(k_name) or f"{prefix}.{ext}"
+                    upload_file(raw_bytes, target_path, ctype)
+                    existing_paths[k_name] = target_path
+                    params[f"{k_name}_path"] = target_path
+                    healed_blobs[k_name] = raw_bytes
+                solid["paths"] = existing_paths
+                params["solid_3d"] = solid
+                gen.params = params
+                await db.commit()
+                data = healed_blobs.get(kind)
+            except Exception as heal_exc:  # noqa: BLE001
+                logger.warning(
+                    "solid_preview_lazy_heal_failed",
+                    generation_id=str(generation_id),
+                    kind=kind,
+                    error=str(heal_exc)[:200],
+                )
+    if data is None:
+        if not path:
+            raise HTTPException(404, "Файл проверочного 3D-черновика не найден")
+        raise HTTPException(404, "Файл проверочного 3D-черновика недоступен")
     headers = {
         "Cache-Control": "no-store",
         "X-CAD-Artifact-Status": "accepted"

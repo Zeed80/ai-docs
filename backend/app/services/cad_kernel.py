@@ -115,7 +115,7 @@ async def compile_candidate(
     from app.core import metrics
 
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(150.0, connect=5.0)) as client:
             response = await client.post(
                 f"{settings.cad_kernel_url.rstrip('/')}/compile", json=payload
             )
@@ -182,7 +182,7 @@ async def project_candidate(
         "confirm_assumptions": True,
     }
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=5.0)) as client:
             response = await client.post(
                 f"{settings.cad_kernel_url.rstrip('/')}/project", json=payload
             )

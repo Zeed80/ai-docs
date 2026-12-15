@@ -114,6 +114,7 @@ async def save_revision(
     thick_px: int | None = None,
     draw_text: bool | None = None,
     make_thumbnail: bool = True,
+    preserve_paths: set[str] | None = None,
 ) -> CadIrRevision:
     """Persist a new IR revision and regenerate every derived artifact.
 
@@ -263,7 +264,9 @@ async def save_revision(
         }
     )
     # All compiled CAD files derive from this exact IR revision. They must not
-    # survive an edit under the same generation id.
+    # survive an edit under the same generation id, EXCEPT paths explicitly
+    # belonging to the current 3D-first build (preserve_paths).
+    protected = {p for p in (preserve_paths or set()) if isinstance(p, str) and p}
     stale_keys = (
         "dwg_path",
         "pdf_path",
@@ -273,6 +276,9 @@ async def save_revision(
         "cad_report_path",
     )
     for key in stale_keys:
+        existing = params.get(key)
+        if isinstance(existing, str) and existing in protected:
+            continue
         stale_path = params.pop(key, None)
         if stale_path:
             try:

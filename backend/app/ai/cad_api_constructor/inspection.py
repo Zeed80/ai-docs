@@ -72,7 +72,9 @@ def evaluate_brep_dimension_coverage(
 
     linear_vals: list[float] = []
     diam_vals: list[float] = []
+    angle_vals: list[float] = []
     thread_specs: list[str] = []
+    pending_threads: list[dict[str, Any]] = []
 
     bounds = kernel_report.get("bounds_mm") or {}
     if isinstance(bounds, dict):
@@ -106,12 +108,7 @@ def evaluate_brep_dimension_coverage(
 
     for t in kernel_report.get("cosmetic_threads") or []:
         if isinstance(t, dict):
-            if t.get("spec"):
-                thread_specs.append(str(t["spec"]).upper().replace("М", "M").replace(",", "."))
-            if isinstance(t.get("diameter_mm"), (int, float)):
-                diam_vals.append(float(t["diameter_mm"]))
-            if isinstance(t.get("length_mm"), (int, float)):
-                linear_vals.append(float(t["length_mm"]))
+            pending_threads.append(t)
 
     revolve_z_max = 0.0
     radial_zs: list[float] = []
@@ -134,6 +131,10 @@ def evaluate_brep_dimension_coverage(
                         linear_vals.append(uniq_z[i])
                     for j in range(i + 1, len(uniq_z)):
                         linear_vals.append(uniq_z[j] - uniq_z[i])
+        if feat.kind == "thread":
+            if not p.get("unmatched_geometry"):
+                pending_threads.append(p)
+            continue
         for k in (
             "width_mm",
             "height_mm",
@@ -144,9 +145,6 @@ def evaluate_brep_dimension_coverage(
             "size_mm",
             "radius_mm",
             "thickness_mm",
-            "angle_deg",
-            "inclination_deg",
-            "spacing_deg",
             "counterbore_depth_mm",
             "inner_counterbore_depth_mm",
             "bore_height_mm",
@@ -155,6 +153,10 @@ def evaluate_brep_dimension_coverage(
             v = p.get(k)
             if isinstance(v, (int, float)) and v > 0:
                 linear_vals.append(float(v))
+        for k in ("angle_deg", "inclination_deg", "spacing_deg"):
+            v = p.get(k)
+            if isinstance(v, (int, float)) and v > 0:
+                angle_vals.append(float(v))
         for k in (
             "diameter_mm",
             "inner_diameter_mm",
@@ -205,7 +207,7 @@ def evaluate_brep_dimension_coverage(
             for j in range(i + 1, len(uniq_ang)):
                 diff = uniq_ang[j] - uniq_ang[i]
                 if diff > 0:
-                    linear_vals.append(diff)
+                    angle_vals.append(diff)
 
     if isinstance(extra_dims, dict):
         for v in extra_dims.get("diameters_mm") or []:
@@ -215,8 +217,33 @@ def evaluate_brep_dimension_coverage(
             if isinstance(v, (int, float)) and v > 0:
                 linear_vals.append(float(v))
 
+    # Count cosmetic threads only when backed by real solid/hole geometry within tolerance.
+    unmatched_thread_specs = {
+        str((f.params or {}).get("spec") or "").upper().replace("М", "M").replace(",", ".")
+        for f in candidate.features
+        if f.kind == "thread" and (f.params or {}).get("unmatched_geometry")
+    }
+    base_geom_diams = list(diam_vals)
+    for t in pending_threads:
+        if t.get("unmatched_geometry"):
+            continue
+        spec_norm = str(t.get("spec") or "").upper().replace("М", "M").replace(",", ".")
+        if spec_norm and spec_norm in unmatched_thread_specs:
+            continue
+        td = t.get("diameter_mm")
+        if isinstance(td, (int, float)) and td > 0:
+            td_f = float(td)
+            tol_d = max(2.5, 0.08 * td_f)
+            if base_geom_diams and not any(abs(td_f - gd) <= tol_d for gd in base_geom_diams):
+                continue
+            diam_vals.append(td_f)
+        if spec_norm:
+            thread_specs.append(spec_norm)
+        if isinstance(t.get("length_mm"), (int, float)) and float(t["length_mm"]) > 0:
+            linear_vals.append(float(t["length_mm"]))
+
     def _matches(val: float, pool: list[float]) -> bool:
-        tol = max(0.6, 0.035 * val)
+        tol = max(0.5, 0.015 * val)
         return any(abs(val - cand) <= tol for cand in pool)
 
     explained: list[str] = []
@@ -249,8 +276,14 @@ def evaluate_brep_dimension_coverage(
                 2.0 * float(lab.value), diam_vals
             )
             (explained if ok else missing).append(text)
-        elif lab.kind in ("chamfer", "angle"):
+        elif lab.kind == "chamfer":
             explained.append(text)
+        elif lab.kind == "angle":
+            if lab.value and angle_vals:
+                ok = any(abs(float(lab.value) - a) <= 1.0 for a in angle_vals)
+                (explained if ok else missing).append(text)
+            else:
+                explained.append(text)
 
     total = len(explained) + len(missing)
     return {
@@ -269,47 +302,47 @@ def render_orthographic_audit_panel(
     import cv2
     import numpy as np
 
-    panel_w, panel_h = 960, 960
+    panel_w, panel_h = 1200, 1200
     canvas = np.full((panel_h, panel_w * 2, 3), 255, dtype=np.uint8)
 
     # Left half: original drawing sheet
     src = np.asarray(source_gray)
     src_bgr = cv2.cvtColor(src, cv2.COLOR_GRAY2BGR) if src.ndim == 2 else src.copy()
     sh, sw = src_bgr.shape[:2]
-    scale = min((panel_w - 24) / max(1, sw), (panel_h - 60) / max(1, sh))
+    scale = min((panel_w - 30) / max(1, sw), (panel_h - 72) / max(1, sh))
     nw, nh = max(1, int(round(sw * scale))), max(1, int(round(sh * scale)))
     resized = cv2.resize(
         src_bgr, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
     )
-    ox = 12 + (panel_w - 24 - nw) // 2
-    oy = 48 + (panel_h - 60 - nh) // 2
+    ox = 15 + (panel_w - 30 - nw) // 2
+    oy = 56 + (panel_h - 72 - nh) // 2
     canvas[oy : oy + nh, ox : ox + nw] = resized
-    cv2.putText(canvas, "SOURCE DRAWING", (18, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (20, 20, 20), 2)
+    cv2.putText(canvas, "SOURCE DRAWING", (20, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (20, 20, 20), 2)
 
     # Divider
     cv2.line(canvas, (panel_w, 0), (panel_w, panel_h), (180, 180, 180), 2)
 
     # Right half header with B-Rep measurements
     bx, by, bz = summary.get("bounds_mm") or [0, 0, 0]
-    d_list = ", ".join(f"D{d:g}" for d in (summary.get("diameters_mm") or [])[:10])
+    d_list = ", ".join(f"D{d:g}" for d in (summary.get("diameters_mm") or [])[:12])
     t_list = ", ".join((summary.get("threads") or [])[:6])
     hdr1 = f"FREECAD 3D: {bx:g} x {by:g} x {bz:g} mm | bodies={summary.get('body_count', 1)} | bore={'YES' if summary.get('has_bore') else 'NO'}"
     hdr2 = f"Cylinders: {d_list or '-'}" + (f" | Threads: {t_list}" if t_list else "")
     cv2.putText(
-        canvas, hdr1[:76], (panel_w + 16, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (15, 75, 160), 2
+        canvas, hdr1[:92], (panel_w + 20, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (15, 75, 160), 2
     )
     cv2.putText(
-        canvas, hdr2[:88], (panel_w + 16, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (40, 40, 40), 1
+        canvas, hdr2[:108], (panel_w + 20, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (40, 40, 40), 1
     )
 
     # 3 orthographic view cells on the right panel
     cells = [
-        ("front", "FRONT VIEW (X-Z)", (panel_w + 16, 68, panel_w - 32, 420)),
-        ("top", "TOP VIEW (X-Y)", (panel_w + 16, 504, (panel_w - 44) // 2, 436)),
+        ("front", "FRONT VIEW (X-Z)", (panel_w + 20, 82, panel_w - 40, 520)),
+        ("top", "TOP VIEW (X-Y)", (panel_w + 20, 622, (panel_w - 56) // 2, 554)),
         (
             "side",
             "SIDE VIEW (Y-Z)",
-            (panel_w + 28 + (panel_w - 44) // 2, 504, (panel_w - 44) // 2, 436),
+            (panel_w + 36 + (panel_w - 56) // 2, 622, (panel_w - 56) // 2, 554),
         ),
     ]
     views = projected_views or {}

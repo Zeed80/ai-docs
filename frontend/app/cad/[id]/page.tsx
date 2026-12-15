@@ -420,7 +420,10 @@ export default function CadEditorPage() {
           {t("status_processing")}
         </p>
       )}
-      {gen && gen.status === "done" && gen.operation === "vectorize" && (
+      {gen &&
+        gen.status === "done" &&
+        (gen.operation === "vectorize" ||
+          (gen.operation as string) === "cad_trace") && (
         <div className="flex min-h-0 flex-1 flex-col gap-2">
           {hasModelGraph && (
             <CadResultTabs active={activeView} onChange={setActiveView} />

@@ -569,3 +569,7 @@
       сплошным (масштаб силуэта сбит выносными у торца).
 - [ ] G1 (прежняя формулировка). Метод `views` в `cad_trace` параллельно `spec` (параметр прогона),
       живой гейт по обоим методам.
+
+## Аудит CAD API (FreeCAD) — пакет A+ (2026-12-15)
+
+Проведён полный сквозной аудит конструктора `cad_api` (`backend/app/ai/cad_api_constructor/`, `infra/cad-kernel/server.py`, `backend/app/tasks/cad_trace.py`) на корпусе из 13 чертежей; подробный разбор 10 дефектов, результаты замеров `baseline` (12/13) vs `after` (13/13) и рекомендация по пакету B вынесены в [`docs/audit-2026-12/09-cad-api-freecad-audit.md`](./docs/audit-2026-12/09-cad-api-freecad-audit.md).

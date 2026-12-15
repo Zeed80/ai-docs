@@ -406,6 +406,9 @@ async def _store_editor_build(
         gen = await db.get(ImageGeneration, gen_uuid)
         if gen is None:
             raise LookupError("not found")
+        protected_paths = {
+            p for p in (solid_result.get("paths") or {}).values() if isinstance(p, str) and p
+        }
         cad_revision = await cad_ir_store.save_revision(
             db,
             gen,
@@ -416,6 +419,7 @@ async def _store_editor_build(
             thin_px=2,
             thick_px=4,
             draw_text=True,
+            preserve_paths=protected_paths,
         )
         cad_revision.engineering_graph_revision_id = graph_row.id
         paths = dict(solid_result.get("paths") or {})
@@ -705,6 +709,8 @@ async def _rebuild_from_spec(
         )
         # A rebuild is a new REVISION, never an overwrite: the reader's own
         # attempt and the corrected one are both part of the record.
+        rebuild_paths = dict(solid_result.get("paths") or {})
+        protected_paths = {p for p in rebuild_paths.values() if isinstance(p, str) and p}
         cad_revision = await cad_ir_store.save_revision(
             db,
             gen,
@@ -715,9 +721,15 @@ async def _rebuild_from_spec(
             thin_px=2,
             thick_px=4,
             draw_text=True,
+            preserve_paths=protected_paths,
         )
         if engineering_graph_row is not None:
             cad_revision.engineering_graph_revision_id = engineering_graph_row.id
+        post_params = dict(gen.params or {})
+        for kind in ("step", "iges", "stl", "topology"):
+            if rebuild_paths.get(kind):
+                post_params[f"{kind}_path"] = rebuild_paths[kind]
+        gen.params = _json_sanitize(post_params)
         gen.status = ImageGenStatus.done
         await db.commit()
     return {
@@ -3147,6 +3159,7 @@ async def _run_cad_api_method(
     record,
     *,
     seed_passport: dict[str, Any] | None = None,
+    digitization_type: str | None = None,
 ) -> dict:
     """Hermes-style parametric FreeCAD API constructor (`cad_api`).
 
@@ -3166,6 +3179,7 @@ async def _run_cad_api_method(
     res = await run_cad_api_pipeline(
         gray,
         seed_passport=seed_passport,
+        digitization_type=digitization_type,
         record=record,
     )
     report: dict[str, Any] = {
@@ -3191,12 +3205,15 @@ async def _run_cad_api_method(
         ],
         "scales": {},
         "notes": res.notes,
+        "regions": res.regions,
         "labels": res.labels,
         "sheet_kind": res.sheet_kind,
         "coverage": res.coverage,
         "cad_api_code": res.code,
         "part_info": res.part_info,
         "pmi": res.pmi,
+        "degraded": res.degraded,
+        "review_reasons": res.review_reasons,
         "turns": res.turns,
     }
     if not res.ok or res.candidate is None or res.artifacts is None:
@@ -3258,8 +3275,8 @@ async def _run_cad_api_method(
         **({"views_spec": compat_spec} if compat_spec else {}),
         "solid_3d": {
             "built": True,
-            "build_status": "built_unverified",
-            "complete": True,
+            "build_status": "preview_review_required" if res.degraded else "built_unverified",
+            "complete": not res.degraded,
             "method": "cad_api",
             "label": candidate.label,
             "paths": paths,
@@ -3276,7 +3293,7 @@ async def _run_cad_api_method(
                 "cosmetic_threads": kernel_report.get("cosmetic_threads") or [],
             },
             "feature_tree": candidate.model_dump(mode="json"),
-            "blockers": [],
+            "blockers": list(res.review_reasons),
         },
     }
 
@@ -3730,21 +3747,8 @@ async def _persist_direct_views_emg_and_sheet(
                 "verification": sheet.verification,
                 "warnings": sheet.warnings,
             }
-        gen.params = _json_sanitize(
-            {
-                **(gen.params or {}),
-                "spec": active_spec,
-                "spec_source": "views",
-                "solid_3d": updated_solid,
-                **artifact_path_fields,
-                **(
-                    {"engineering_model_graph": engineering_graph_ref}
-                    if engineering_graph_ref is not None
-                    else {}
-                ),
-                **({"rebuilt_from_spec": True} if sheet is not None else {}),
-            }
-        )
+        protected_paths = {p for p in paths.values() if isinstance(p, str) and p}
+        cad_revision = None
         if sheet is not None:
             cad_revision = await cad_ir_store.save_revision(
                 db,
@@ -3756,9 +3760,30 @@ async def _persist_direct_views_emg_and_sheet(
                 thin_px=2,
                 thick_px=4,
                 draw_text=True,
+                preserve_paths=protected_paths,
             )
             if engineering_graph_row is not None:
                 cad_revision.engineering_graph_revision_id = engineering_graph_row.id
+        gen.params = _json_sanitize(
+            {
+                **(gen.params or {}),
+                "spec": active_spec,
+                "spec_source": "views",
+                "solid_3d": updated_solid,
+                **artifact_path_fields,
+                **(
+                    {"cad_artifact_revision": cad_revision.revision}
+                    if cad_revision is not None
+                    else {}
+                ),
+                **(
+                    {"engineering_model_graph": engineering_graph_ref}
+                    if engineering_graph_ref is not None
+                    else {}
+                ),
+                **({"rebuilt_from_spec": True} if sheet is not None else {}),
+            }
+        )
         gen.status = ImageGenStatus.done
         await db.commit()
 
@@ -5265,6 +5290,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                             owner_sub,
                             _record,
                             seed_passport=_seed_passport,
+                            digitization_type=digitization_type.normalized,
                         )
                     else:
                         views_result = await _run_views_method(
@@ -5351,12 +5377,17 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     views_spec=views_spec,
                     revision_origin="auto",
                 )
+                _body_status_label = (
+                    "из верифицированного 3D-тела"
+                    if solid.get("build_status") == "verified"
+                    else "из построенного 3D-тела (требует проверки)"
+                )
                 await _record(
                     "views.sheet_direct",
                     "completed" if direct_res.get("ok") else "warning",
                     (
-                        f"Граф 3D-модели (EMG) и 2D-лист ЕСКД построены из верифицированного "
-                        f"3D-тела (сущностей: {direct_res.get('entities', 0)})"
+                        f"Граф 3D-модели (EMG) и 2D-лист ЕСКД построены {_body_status_label} "
+                        f"(сущностей: {direct_res.get('entities', 0)})"
                         if direct_res.get("ok")
                         else f"Построение 2D-листа ЕСКД не удалось: {direct_res.get('error', '')}"
                     ),
@@ -6956,6 +6987,8 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                         **({"solid_3d": solid_result} if solid_result else {}),
                         **({"engineering_model_graph": graph_ref} if graph_ref is not None else {}),
                     }
+                    spec_paths = dict((solid_result or {}).get("paths") or {})
+                    protected_paths = {p for p in spec_paths.values() if isinstance(p, str) and p}
                     cad_revision = await cad_ir_store.save_revision(
                         db,
                         gen,
@@ -6965,9 +6998,16 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                         keep_raster=None,
                         thin_px=2,
                         thick_px=4,
+                        preserve_paths=protected_paths,
                     )
                     if graph_row is not None:
                         cad_revision.engineering_graph_revision_id = graph_row.id
+                    if spec_paths:
+                        post_params = dict(gen.params or {})
+                        for kind in ("step", "iges", "stl", "topology"):
+                            if spec_paths.get(kind):
+                                post_params[f"{kind}_path"] = spec_paths[kind]
+                        gen.params = _json_sanitize(post_params)
                     gen.status = ImageGenStatus.done
                     job = await studio_queue.job_for_generation(db, gen_uuid)
                     await studio_queue.mark_job_done(db, job)

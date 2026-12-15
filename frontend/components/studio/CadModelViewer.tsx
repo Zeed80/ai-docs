@@ -539,6 +539,185 @@ export default function CadModelViewer({
     };
     renderer.domElement.addEventListener("click", onClick);
 
+    const initViewportFrame = (bounds: THREE.Box3) => {
+      const center = bounds.getCenter(new THREE.Vector3());
+      centerRef.current.copy(center);
+      modelBoxRef.current = new THREE.Box3(
+        bounds.min.clone().sub(center),
+        bounds.max.clone().sub(center),
+      );
+      const size = bounds.getSize(new THREE.Vector3());
+      const radius = Math.max(size.length() / 2, 0.001);
+      modelRadiusRef.current = radius;
+      raycaster.params.Line = { threshold: radius * 0.012 };
+
+      const grid = new THREE.GridHelper(radius * 4, 24, 0x3f3f46, 0x22252b);
+      grid.rotation.x = Math.PI / 2;
+      grid.position.z = -size.z / 2 - radius * 0.01;
+      scene.add(grid);
+
+      const planeSize = radius * 2.2;
+      const makeDatum = (color: number, rotX: number, rotY: number) => {
+        const m = new THREE.Mesh(
+          new THREE.PlaneGeometry(planeSize, planeSize),
+          new THREE.MeshBasicMaterial({
+            color,
+            transparent: true,
+            opacity: 0.08,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+          }),
+        );
+        m.rotation.set(rotX, rotY, 0);
+        return m;
+      };
+      datumGroup.add(makeDatum(0x38bdf8, 0, 0)); // XY
+      datumGroup.add(makeDatum(0x4ade80, Math.PI / 2, 0)); // XZ
+      datumGroup.add(makeDatum(0xf87171, 0, Math.PI / 2)); // YZ
+
+      persp.near = radius / 100;
+      persp.far = radius * 100;
+      const initPos = new THREE.Vector3(radius * 1.8, -radius * 2.1, radius * 1.55);
+      persp.position.copy(initPos);
+      ortho.position.copy(initPos);
+      persp.updateProjectionMatrix();
+      syncOrthoFrustum(host.clientWidth, host.clientHeight, initPos.length());
+      controls.target.set(0, 0, 0);
+      controls.update();
+      return center;
+    };
+
+    const mountTopologyMesh = (
+      mesh: CadTopologyMesh,
+      center: THREE.Vector3,
+      mergedMesh: THREE.Mesh | null,
+      cosmeticEdges: THREE.LineSegments | null,
+    ): boolean => {
+      if (disposed || !mesh || !Array.isArray(mesh.faces) || mesh.faces.length === 0) {
+        return false;
+      }
+      if (Array.isArray(mesh.bodies)) {
+        bodiesMetaRef.current = mesh.bodies;
+        onBodiesLoadedRef.current?.(mesh.bodies);
+      }
+      onTopologyLoadedRef.current?.(mesh);
+      const faces = new Map<string, THREE.Mesh>();
+      for (const face of mesh.faces) {
+        if (!face.vertices?.length || !face.triangles?.length) continue;
+        const bIdx = Number(face.body_index ?? 0);
+        const positions = new Float32Array(face.vertices.length * 3);
+        face.vertices.forEach(([x, y, z], i) => {
+          positions[i * 3] = x - center.x;
+          positions[i * 3 + 1] = y - center.y;
+          positions[i * 3 + 2] = z - center.z;
+        });
+        const faceGeometry = new THREE.BufferGeometry();
+        faceGeometry.setAttribute(
+          "position",
+          new THREE.BufferAttribute(positions, 3),
+        );
+        faceGeometry.setIndex(face.triangles.flat());
+        faceGeometry.computeVertexNormals();
+        const faceMesh = new THREE.Mesh(
+          faceGeometry,
+          new THREE.MeshStandardMaterial({
+            color: bodyBaseColor(bIdx),
+            metalness: 0.22,
+            roughness: 0.48,
+            side: THREE.DoubleSide,
+          }),
+        );
+        faceMesh.userData.faceKey = face.key;
+        faceMesh.userData.bodyIndex = bIdx;
+        faceMesh.castShadow = true;
+        faceMesh.receiveShadow = true;
+        faceMesh.visible = false;
+        scene.add(faceMesh);
+        faces.set(face.key, faceMesh);
+      }
+
+      const edgeLines = new Map<string, THREE.Line>();
+      for (const edgeItem of mesh.edges ?? []) {
+        if (!edgeItem.polyline || edgeItem.polyline.length < 2) continue;
+        const bIdx = Number(edgeItem.body_index ?? 0);
+        const positions = new Float32Array(edgeItem.polyline.length * 3);
+        edgeItem.polyline.forEach(([x, y, z], i) => {
+          positions[i * 3] = x - center.x;
+          positions[i * 3 + 1] = y - center.y;
+          positions[i * 3 + 2] = z - center.z;
+        });
+        const edgeGeometry = new THREE.BufferGeometry();
+        edgeGeometry.setAttribute(
+          "position",
+          new THREE.BufferAttribute(positions, 3),
+        );
+        const edgeLine = new THREE.Line(
+          edgeGeometry,
+          new THREE.LineBasicMaterial({
+            color: EDGE_BASE_COLOR,
+            transparent: true,
+            opacity: 0.72,
+          }),
+        );
+        edgeLine.userData.edgeKey = edgeItem.key;
+        edgeLine.userData.bodyIndex = bIdx;
+        scene.add(edgeLine);
+        edgeLines.set(edgeItem.key, edgeLine);
+      }
+      if (!disposed && edgeLines.size > 0) {
+        if (cosmeticEdges) cosmeticEdges.visible = false;
+        edgesRef.current = edgeLines;
+      }
+      if (disposed || faces.size === 0) return false;
+      if (mergedMesh) mergedMesh.visible = false;
+      faces.forEach((faceMesh) => {
+        faceMesh.visible = true;
+      });
+      facesRef.current = faces;
+      syncMaterialStyles();
+      renderer.domElement.dataset.topologyReady = "true";
+      return true;
+    };
+
+    const loadTopologyOnlyFallback = () => {
+      if (!topologyUrl || disposed) {
+        if (!disposed) setState("error");
+        return;
+      }
+      fetch(topologyUrl, { credentials: "include" })
+        .then((res) => (res.ok ? (res.json() as Promise<CadTopologyMesh>) : null))
+        .then((mesh) => {
+          if (disposed || !mesh || !Array.isArray(mesh.faces) || mesh.faces.length === 0) {
+            if (!disposed) setState("error");
+            return;
+          }
+          const bounds = new THREE.Box3();
+          const pt = new THREE.Vector3();
+          for (const face of mesh.faces) {
+            for (const [x, y, z] of face.vertices ?? []) {
+              pt.set(x, y, z);
+              bounds.expandByPoint(pt);
+            }
+          }
+          if (bounds.isEmpty()) {
+            if (!disposed) setState("error");
+            return;
+          }
+          const center = initViewportFrame(bounds);
+          const ok = mountTopologyMesh(mesh, center, null, null);
+          if (!ok) {
+            if (!disposed) setState("error");
+            return;
+          }
+          setState("ready");
+          syncBoundsOverlay();
+          applyViewCommand(viewCommandRef.current);
+        })
+        .catch(() => {
+          if (!disposed) setState("error");
+        });
+    };
+
     new STLLoader().load(
       url,
       (geometry) => {
@@ -550,15 +729,10 @@ export default function CadModelViewer({
         geometry.computeBoundingBox();
         const bounds = geometry.boundingBox;
         if (!bounds) {
-          setState("error");
+          loadTopologyOnlyFallback();
           return;
         }
-        const center = bounds.getCenter(new THREE.Vector3());
-        centerRef.current.copy(center);
-        modelBoxRef.current = new THREE.Box3(
-          bounds.min.clone().sub(center),
-          bounds.max.clone().sub(center),
-        );
+        const center = initViewportFrame(bounds);
 
         const edges = new THREE.LineSegments(
           new THREE.EdgesGeometry(geometry, 25),
@@ -586,47 +760,6 @@ export default function CadModelViewer({
         scene.add(mergedMesh);
         mergedMeshRef.current = mergedMesh;
 
-        mergedGeometry.computeBoundingSphere();
-        const radius = Math.max(mergedGeometry.boundingSphere?.radius ?? 1, 0.001);
-        modelRadiusRef.current = radius;
-        raycaster.params.Line = { threshold: radius * 0.012 };
-
-        const grid = new THREE.GridHelper(radius * 4, 24, 0x3f3f46, 0x22252b);
-        grid.rotation.x = Math.PI / 2;
-        grid.position.z =
-          -bounds.getSize(new THREE.Vector3()).z / 2 - radius * 0.01;
-        scene.add(grid);
-
-        // Datum workplanes (XY, XZ, YZ) for CAD reference.
-        const planeSize = radius * 2.2;
-        const makeDatum = (color: number, rotX: number, rotY: number) => {
-          const m = new THREE.Mesh(
-            new THREE.PlaneGeometry(planeSize, planeSize),
-            new THREE.MeshBasicMaterial({
-              color,
-              transparent: true,
-              opacity: 0.08,
-              side: THREE.DoubleSide,
-              depthWrite: false,
-            }),
-          );
-          m.rotation.set(rotX, rotY, 0);
-          return m;
-        };
-        datumGroup.add(makeDatum(0x38bdf8, 0, 0)); // XY
-        datumGroup.add(makeDatum(0x4ade80, Math.PI / 2, 0)); // XZ
-        datumGroup.add(makeDatum(0xf87171, 0, Math.PI / 2)); // YZ
-
-        persp.near = radius / 100;
-        persp.far = radius * 100;
-        const initPos = new THREE.Vector3(radius * 1.8, -radius * 2.1, radius * 1.55);
-        persp.position.copy(initPos);
-        ortho.position.copy(initPos);
-        persp.updateProjectionMatrix();
-        syncOrthoFrustum(host.clientWidth, host.clientHeight, initPos.length());
-        controls.target.set(0, 0, 0);
-        controls.update();
-
         setState("ready");
         syncBoundsOverlay();
         syncMaterialStyles();
@@ -638,100 +771,14 @@ export default function CadModelViewer({
             res.ok ? (res.json() as Promise<CadTopologyMesh>) : null,
           )
           .then((mesh) => {
-            if (
-              disposed ||
-              !mesh ||
-              !Array.isArray(mesh.faces) ||
-              mesh.faces.length === 0
-            )
-              return;
-            if (Array.isArray(mesh.bodies)) {
-              bodiesMetaRef.current = mesh.bodies;
-              onBodiesLoadedRef.current?.(mesh.bodies);
-            }
-            onTopologyLoadedRef.current?.(mesh);
-            const faces = new Map<string, THREE.Mesh>();
-            for (const face of mesh.faces) {
-              if (!face.vertices?.length || !face.triangles?.length) continue;
-              const bIdx = Number(face.body_index ?? 0);
-              const positions = new Float32Array(face.vertices.length * 3);
-              face.vertices.forEach(([x, y, z], i) => {
-                positions[i * 3] = x - center.x;
-                positions[i * 3 + 1] = y - center.y;
-                positions[i * 3 + 2] = z - center.z;
-              });
-              const faceGeometry = new THREE.BufferGeometry();
-              faceGeometry.setAttribute(
-                "position",
-                new THREE.BufferAttribute(positions, 3),
-              );
-              faceGeometry.setIndex(face.triangles.flat());
-              faceGeometry.computeVertexNormals();
-              const faceMesh = new THREE.Mesh(
-                faceGeometry,
-                new THREE.MeshStandardMaterial({
-                  color: bodyBaseColor(bIdx),
-                  metalness: 0.22,
-                  roughness: 0.48,
-                  side: THREE.DoubleSide,
-                }),
-              );
-              faceMesh.userData.faceKey = face.key;
-              faceMesh.userData.bodyIndex = bIdx;
-              faceMesh.castShadow = true;
-              faceMesh.receiveShadow = true;
-              faceMesh.visible = false;
-              scene.add(faceMesh);
-              faces.set(face.key, faceMesh);
-            }
-
-            const edgeLines = new Map<string, THREE.Line>();
-            for (const edgeItem of mesh.edges ?? []) {
-              if (!edgeItem.polyline || edgeItem.polyline.length < 2) continue;
-              const bIdx = Number(edgeItem.body_index ?? 0);
-              const positions = new Float32Array(edgeItem.polyline.length * 3);
-              edgeItem.polyline.forEach(([x, y, z], i) => {
-                positions[i * 3] = x - center.x;
-                positions[i * 3 + 1] = y - center.y;
-                positions[i * 3 + 2] = z - center.z;
-              });
-              const edgeGeometry = new THREE.BufferGeometry();
-              edgeGeometry.setAttribute(
-                "position",
-                new THREE.BufferAttribute(positions, 3),
-              );
-              const edgeLine = new THREE.Line(
-                edgeGeometry,
-                new THREE.LineBasicMaterial({
-                  color: EDGE_BASE_COLOR,
-                  transparent: true,
-                  opacity: 0.72,
-                }),
-              );
-              edgeLine.userData.edgeKey = edgeItem.key;
-              edgeLine.userData.bodyIndex = bIdx;
-              scene.add(edgeLine);
-              edgeLines.set(edgeItem.key, edgeLine);
-            }
-            if (!disposed && edgeLines.size > 0) {
-              edges.visible = false;
-              edgesRef.current = edgeLines;
-            }
-            if (disposed || faces.size === 0) return;
-            mergedMesh.visible = false;
-            faces.forEach((faceMesh) => {
-              faceMesh.visible = true;
-            });
-            facesRef.current = faces;
-            syncMaterialStyles();
-            renderer.domElement.dataset.topologyReady = "true";
+            if (mesh) mountTopologyMesh(mesh, center, mergedMesh, edges);
           })
           .catch(() => {
             // Topology is best-effort; merged STL remains visible.
           });
       },
       undefined,
-      () => !disposed && setState("error"),
+      () => loadTopologyOnlyFallback(),
     );
 
     const animate = () => {

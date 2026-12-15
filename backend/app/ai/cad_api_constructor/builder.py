@@ -10,6 +10,8 @@ and ESKD 2D drawing generation (``/drawing``).
 from __future__ import annotations
 
 import ast
+import difflib
+import inspect
 import math
 import operator
 import re
@@ -155,6 +157,69 @@ def _normalize_placement(placement: Any) -> dict[str, Any] | None:
     )
 
 
+def _vec3(raw: Any, name: str) -> tuple[float, float, float]:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+        raise CadApiScriptError(f"Parameter '{name}' must be a 3-element (x, y, z) sequence")
+    return (
+        _f(raw[0], f"{name}[0]"),
+        _f(raw[1], f"{name}[1]"),
+        _f(raw[2], f"{name}[2]"),
+    )
+
+
+def _axis_angle_from_z(direction: Any) -> tuple[list[float], float]:
+    """Compute (rotation_axis, angle_deg) mapping local +Z onto ``direction``."""
+    dx, dy, dz = _vec3(direction, "direction")
+    length = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if length <= 1e-9:
+        raise CadApiScriptError("Parameter 'direction' must be a non-zero vector")
+    dx /= length
+    dy /= length
+    dz /= length
+    if dz > 1.0 - 1e-9:
+        return [0.0, 0.0, 1.0], 0.0
+    if dz < -1.0 + 1e-9:
+        return [1.0, 0.0, 0.0], 180.0
+    ax_x, ax_y = -dy, dx
+    ax_len = math.hypot(ax_x, ax_y)
+    axis = [round(ax_x / ax_len, 6), round(ax_y / ax_len, 6), 0.0]
+    angle = round(math.degrees(math.acos(max(-1.0, min(1.0, dz)))), 6)
+    return axis, angle
+
+
+def _plane_frame_for_prism(
+    plane: str, offset_mm: float, depth_mm: float, centered: bool
+) -> dict[str, Any]:
+    """Build body placement {position_mm, axis, angle_deg} for a prism on XY/YZ/XZ."""
+    p = str(plane or "XY").strip().upper()
+    if p == "XY":
+        axis = [0.0, 0.0, 1.0]
+        angle = 0.0
+        normal = (0.0, 0.0, 1.0)
+        pos = [0.0, 0.0, offset_mm]
+    elif p == "YZ":
+        inv_sqrt3 = round(1.0 / math.sqrt(3.0), 6)
+        axis = [inv_sqrt3, inv_sqrt3, inv_sqrt3]
+        angle = 120.0
+        normal = (1.0, 0.0, 0.0)
+        pos = [offset_mm, 0.0, 0.0]
+    elif p == "XZ":
+        axis = [1.0, 0.0, 0.0]
+        angle = 90.0
+        normal = (0.0, -1.0, 0.0)
+        pos = [0.0, offset_mm, 0.0]
+    else:
+        raise CadApiScriptError(f"Unsupported prism plane {plane!r}; expected 'XY', 'YZ', or 'XZ'")
+    if centered:
+        half = depth_mm / 2.0
+        pos = [pos[i] - normal[i] * half for i in range(3)]
+    return {
+        "position_mm": [round(v, 6) for v in pos],
+        "axis": axis,
+        "angle_deg": angle,
+    }
+
+
 def _contour_to_sketch(
     contour: Any, start: tuple[float, float] | None = None
 ) -> tuple[list[float], list[dict[str, Any]]]:
@@ -293,6 +358,8 @@ class CadBuilder:
         self._extra_diam_dims: list[float] = []
         self._extra_linear_dims: list[float] = []
         self._used_base_bodies: set[int] = set()
+        self._fuse_targets: set[int] = set()
+        self._boolean_targets: set[int] = set()
         self._next_aux_body: int = 32
         self._pending_booleans: list[Feature3D] = []
         self._bolt_circles: list[dict[str, Any]] = []
@@ -322,10 +389,18 @@ class CadBuilder:
         """Claim ``body_index`` for a base feature; auto-fuse/cut via aux body if already used."""
         target = int(body_index)
         if target not in self._used_base_bodies:
+            if boolean_op == "cut":
+                raise CadApiScriptError(
+                    f"Вырез (cut) на body_index={target} до создания тела невозможен: "
+                    "сначала создайте базовое тело через op='add' или revolve_steps/extrude_*"
+                )
             self._used_base_bodies.add(target)
             return target, False
         aux = self._alloc_aux_body()
         self._used_base_bodies.add(aux)
+        self._boolean_targets.add(target)
+        if boolean_op == "fuse":
+            self._fuse_targets.add(target)
         self._pending_booleans.append(
             Feature3D(
                 kind="boolean",
@@ -512,13 +587,42 @@ class CadBuilder:
         ).strip()
 
     def _add(self, kind: str, params: dict[str, Any], detail: str, body_index: int = 0) -> None:
+        bi = int(body_index)
+        if kind not in ("extrude", "revolve", "loft", "sweep", "boolean", "thread"):
+            violation: str | None = None
+            if kind in ("hole", "groove", "keyway", "pocket", "intersect", "cut_prism") and (
+                bi in self._fuse_targets
+            ):
+                violation = (
+                    f"Элемент '{kind}' на body_index={bi} объявлен после объединения (fuse) тел. "
+                    f"Ядро FreeCAD применяет локальные элементы ДО булевых операций, поэтому '{kind}' "
+                    "не затронет присоединённые части. Объяви элемент раньше (до второго базового "
+                    "примитива) или замени вырез на CSG: "
+                    "cad.cylinder(diameter_mm=..., height_mm=..., base=(x,y,z), direction=(dx,dy,dz), op='cut') "
+                    "или cad.box(size_x_mm=..., size_y_mm=..., size_z_mm=..., base=(x,y,z), op='cut')."
+                )
+            elif kind in ("chamfer", "fillet", "boss", "rib", "shell") and (
+                bi in self._boolean_targets
+            ):
+                violation = (
+                    f"Элемент '{kind}' на body_index={bi} объявлен после булевой операции (fuse/cut). "
+                    "Ядро FreeCAD применяет локальные элементы ДО булевых операций. Объяви элемент "
+                    "раньше (до второго базового примитива) или строй форму через CSG-примитивы "
+                    "(cad.cylinder(..., op='add'|'cut') / cad.box(..., op='add'|'cut') / cad.prism(..., op='add'|'cut'))."
+                )
+            if violation is not None:
+                if self._soft_mode:
+                    self.soft_warnings.append(violation)
+                    self._notes.append(violation)
+                    return
+                raise CadApiScriptError(violation)
         self._features.append(
             Feature3D(
                 kind=kind,  # type: ignore[arg-type]
                 params=params,
                 param_provenance=_prov(params, detail),
                 confidence=0.9,
-                body_index=int(body_index),
+                body_index=bi,
             )
         )
 
@@ -793,10 +897,35 @@ class CadBuilder:
         z_max = max(p["z"] for p in outer_pts)
         z_min = min(p["z"] for p in outer_pts)
         params: dict[str, Any] = {"profile_points": outer_pts}
+
+        def _validate_bore_wall(bp: list[dict[str, float]], label: str) -> list[dict[str, float]]:
+            for idx in range(len(bp) - 1):
+                bz0, br0 = bp[idx]["z"], bp[idx]["r"]
+                bz1, br1 = bp[idx + 1]["z"], bp[idx + 1]["r"]
+                z_mid = 0.5 * (bz0 + bz1)
+                outer_r = _interp_radius_at(outer_pts, z_mid)
+                bore_r_max = max(br0, br1)
+                if outer_r is not None and bore_r_max >= outer_r - 0.1:
+                    if not self._soft_mode:
+                        raise CadApiScriptError(
+                            f"At z={bz0:g}..{bz1:g} mm in {label}, bore Ø{2 * bore_r_max:g} >= "
+                            f"outer Ø{2 * outer_r:g} (zero/negative wall thickness)"
+                        )
+                    safe_r = max(0.5, round(outer_r - 1.0, 4))
+                    bp[idx]["r"] = min(br0, safe_r)
+                    bp[idx + 1]["r"] = min(br1, safe_r)
+                    warn = (
+                        f"на участке z={bz0:g}..{bz1:g} мм расточка Ø{2 * bore_r_max:g} >= "
+                        f"наружного Ø{2 * outer_r:g} — ограничена до Ø{2 * safe_r:g}"
+                    )
+                    self.soft_warnings.append(warn)
+                    self._notes.append(warn)
+            return bp
+
         if bore_runs:
             runs = []
             for idx, run in enumerate(bore_runs):
-                bp = _conv(run, f"bore_runs[{idx}]")
+                bp = _validate_bore_wall(_conv(run, f"bore_runs[{idx}]"), f"bore_runs[{idx}]")
                 if bp[0]["z"] <= z_min + 0.05:
                     bp[0]["z"] = round(z_min - 0.05, 4)
                 if bp[-1]["z"] >= z_max - 0.05:
@@ -804,7 +933,7 @@ class CadBuilder:
                 runs.append(bp)
             params["bore_runs"] = runs
         elif bore_rz:
-            bp = _conv(bore_rz, "bore_rz")
+            bp = _validate_bore_wall(_conv(bore_rz, "bore_rz"), "bore_rz")
             if bp[0]["z"] <= z_min + 0.05:
                 bp[0]["z"] = round(z_min - 0.05, 4)
             if bp[-1]["z"] >= z_max - 0.05:
@@ -990,14 +1119,16 @@ class CadBuilder:
             )
             for k in range(n)
         ]
-        self.extrude_sketch(pts, depth_mm=depth, body_index=body_index, placement=placement)
+        eff_body = self.extrude_sketch(
+            pts, depth_mm=depth, body_index=body_index, placement=placement
+        )
         if bore_diameter_mm is not None and float(bore_diameter_mm) > 0:
             self.hole(
                 diameter_mm=_f(bore_diameter_mm, "bore_diameter_mm", positive=True),
                 center_x_mm=0.0,
                 center_y_mm=0.0,
                 through=True,
-                body_index=body_index,
+                body_index=eff_body,
             )
 
     def extrude_sketch(
@@ -1009,7 +1140,7 @@ class CadBuilder:
         placement: dict[str, Any] | None = None,
         points: list[Any] | None = None,
         boolean_op: str = "fuse",
-    ) -> None:
+    ) -> int:
         raw_contour = contour if contour is not None else points
         depth = _f(depth_mm, "depth_mm", positive=True)
         sketch_start, segments = _contour_to_sketch(raw_contour, start=start)
@@ -1037,6 +1168,225 @@ class CadBuilder:
                 "z_max": depth,
             }
         self._add("extrude", params, "extrude_sketch via CAD API", body_index=eff_body)
+        return eff_body
+
+    # ── Global-coordinate CSG primitives (strict call-order fuse/cut) ────
+
+    @staticmethod
+    def _validate_csg_op(op: str) -> str:
+        val = str(op or "add").strip().lower()
+        if val not in ("add", "cut"):
+            raise CadApiScriptError(f"Parameter 'op' must be 'add' or 'cut', got {op!r}")
+        return "fuse" if val == "add" else "cut"
+
+    def cylinder(
+        self,
+        diameter_mm: float,
+        height_mm: float,
+        base: list[float] | tuple[float, float, float] = (0.0, 0.0, 0.0),
+        direction: list[float] | tuple[float, float, float] = (0.0, 0.0, 1.0),
+        op: str = "add",
+        bore_diameter_mm: float | None = None,
+        body_index: int = 0,
+    ) -> None:
+        """Add or cut a cylinder along any 3D direction in global mm coordinates."""
+        bool_op = self._validate_csg_op(op)
+        d = _f(diameter_mm, "diameter_mm", positive=True)
+        h = _f(height_mm, "height_mm", positive=True)
+        bx, by, bz = _vec3(base, "base")
+        axis, angle = _axis_angle_from_z(direction)
+        r = round(d / 2.0, 4)
+        params: dict[str, Any] = {
+            "profile_points": [{"r": r, "z": 0.0}, {"r": r, "z": round(h, 4)}],
+            "placement": {
+                "position_mm": [round(bx, 6), round(by, 6), round(bz, 6)],
+                "axis": axis,
+                "angle_deg": angle,
+            },
+        }
+        if bore_diameter_mm is not None and float(bore_diameter_mm) > 0:
+            bd = _f(bore_diameter_mm, "bore_diameter_mm", positive=True)
+            if bd >= d:
+                raise CadApiScriptError("bore_diameter_mm must be smaller than diameter_mm")
+            rb = round(bd / 2.0, 4)
+            params["bore_points"] = [{"r": rb, "z": -0.05}, {"r": rb, "z": round(h + 0.05, 4)}]
+        if self.part_info.get("archetype") == "other":
+            self.part_info["archetype"] = "prismatic"
+        eff_body, _is_aux = self._claim_base_body(body_index, boolean_op=bool_op)
+        self._add("revolve", params, f"cylinder ({op}) via CAD API", body_index=eff_body)
+
+    def cone(
+        self,
+        diameter1_mm: float,
+        diameter2_mm: float,
+        height_mm: float,
+        base: list[float] | tuple[float, float, float] = (0.0, 0.0, 0.0),
+        direction: list[float] | tuple[float, float, float] = (0.0, 0.0, 1.0),
+        op: str = "add",
+        body_index: int = 0,
+    ) -> None:
+        """Add or cut a cone/frustum along any 3D direction in global mm coordinates."""
+        bool_op = self._validate_csg_op(op)
+        d1 = _f(diameter1_mm, "diameter1_mm")
+        d2 = _f(diameter2_mm, "diameter2_mm")
+        if d1 < 0 or d2 < 0 or (d1 <= 0 and d2 <= 0):
+            raise CadApiScriptError(
+                "cone requires non-negative diameter1_mm and diameter2_mm with at least one > 0"
+            )
+        h = _f(height_mm, "height_mm", positive=True)
+        bx, by, bz = _vec3(base, "base")
+        axis, angle = _axis_angle_from_z(direction)
+        params: dict[str, Any] = {
+            "profile_points": [
+                {"r": round(d1 / 2.0, 4), "z": 0.0},
+                {"r": round(d2 / 2.0, 4), "z": round(h, 4)},
+            ],
+            "placement": {
+                "position_mm": [round(bx, 6), round(by, 6), round(bz, 6)],
+                "axis": axis,
+                "angle_deg": angle,
+            },
+        }
+        if self.part_info.get("archetype") == "other":
+            self.part_info["archetype"] = "prismatic"
+        eff_body, _is_aux = self._claim_base_body(body_index, boolean_op=bool_op)
+        self._add("revolve", params, f"cone ({op}) via CAD API", body_index=eff_body)
+
+    def box(
+        self,
+        size_x_mm: float,
+        size_y_mm: float,
+        size_z_mm: float,
+        base: list[float] | tuple[float, float, float] = (0.0, 0.0, 0.0),
+        centered: bool = False,
+        op: str = "add",
+        body_index: int = 0,
+    ) -> None:
+        """Add or cut an axis-aligned box in global mm coordinates."""
+        bool_op = self._validate_csg_op(op)
+        sx = _f(size_x_mm, "size_x_mm", positive=True)
+        sy = _f(size_y_mm, "size_y_mm", positive=True)
+        sz = _f(size_z_mm, "size_z_mm", positive=True)
+        bx, by, bz = _vec3(base, "base")
+        if centered:
+            pos = [round(bx - sx / 2.0, 6), round(by - sy / 2.0, 6), round(bz - sz / 2.0, 6)]
+        else:
+            pos = [round(bx, 6), round(by, 6), round(bz, 6)]
+        params: dict[str, Any] = {
+            "width_mm": sx,
+            "height_mm": sy,
+            "depth_mm": sz,
+            "placement": {
+                "position_mm": pos,
+                "axis": [0.0, 0.0, 1.0],
+                "angle_deg": 0.0,
+            },
+        }
+        if self.part_info.get("archetype") == "other":
+            self.part_info["archetype"] = "prismatic"
+        eff_body, _is_aux = self._claim_base_body(body_index, boolean_op=bool_op)
+        self._add("extrude", params, f"box ({op}) via CAD API", body_index=eff_body)
+
+    def revolve(
+        self,
+        profile_rz: list[Any],
+        base: list[float] | tuple[float, float, float] = (0.0, 0.0, 0.0),
+        direction: list[float] | tuple[float, float, float] = (0.0, 0.0, 1.0),
+        op: str = "add",
+        bore_rz: list[Any] | None = None,
+        body_index: int = 0,
+    ) -> None:
+        """Add or cut a revolved (r, z) profile along any 3D direction."""
+        bool_op = self._validate_csg_op(op)
+
+        def _conv_rz(raw_pts: list[Any], label: str) -> list[dict[str, float]]:
+            out: list[dict[str, float]] = []
+            for p in raw_pts:
+                if isinstance(p, dict):
+                    r_val, z_val = _f(p["r"], f"{label}.r"), _f(p["z"], f"{label}.z")
+                elif isinstance(p, (list, tuple)) and len(p) == 2:
+                    r_val, z_val = _f(p[0], f"{label}.r"), _f(p[1], f"{label}.z")
+                else:
+                    raise CadApiScriptError(f"Invalid (r, z) point in {label}: {p!r}")
+                if r_val < 0:
+                    raise CadApiScriptError(f"Negative radius in {label}: {r_val}")
+                out.append({"r": round(r_val, 4), "z": round(z_val, 4)})
+            if len(out) < 2:
+                raise CadApiScriptError(f"{label} needs at least 2 points")
+            return out
+
+        outer_pts = _conv_rz(profile_rz, "profile_rz")
+        z_min = min(p["z"] for p in outer_pts)
+        z_max = max(p["z"] for p in outer_pts)
+        bx, by, bz = _vec3(base, "base")
+        axis, angle = _axis_angle_from_z(direction)
+        params: dict[str, Any] = {
+            "profile_points": outer_pts,
+            "placement": {
+                "position_mm": [round(bx, 6), round(by, 6), round(bz, 6)],
+                "axis": axis,
+                "angle_deg": angle,
+            },
+        }
+        if bore_rz:
+            bp = _conv_rz(bore_rz, "bore_rz")
+            for idx in range(len(bp) - 1):
+                bz0, br0 = bp[idx]["z"], bp[idx]["r"]
+                bz1, br1 = bp[idx + 1]["z"], bp[idx + 1]["r"]
+                z_mid = 0.5 * (bz0 + bz1)
+                outer_r = _interp_radius_at(outer_pts, z_mid)
+                bore_r_max = max(br0, br1)
+                if outer_r is not None and bore_r_max >= outer_r - 0.1:
+                    if not self._soft_mode:
+                        raise CadApiScriptError(
+                            f"At z={bz0:g}..{bz1:g} mm in bore_rz, bore Ø{2 * bore_r_max:g} >= "
+                            f"outer Ø{2 * outer_r:g} (zero/negative wall thickness)"
+                        )
+                    safe_r = max(0.5, round(outer_r - 1.0, 4))
+                    bp[idx]["r"] = min(br0, safe_r)
+                    bp[idx + 1]["r"] = min(br1, safe_r)
+                    warn = (
+                        f"на участке z={bz0:g}..{bz1:g} мм расточка Ø{2 * bore_r_max:g} >= "
+                        f"наружного Ø{2 * outer_r:g} — ограничена до Ø{2 * safe_r:g}"
+                    )
+                    self.soft_warnings.append(warn)
+                    self._notes.append(warn)
+            if bp[0]["z"] <= z_min + 0.05:
+                bp[0]["z"] = round(z_min - 0.05, 4)
+            if bp[-1]["z"] >= z_max - 0.05:
+                bp[-1]["z"] = round(z_max + 0.05, 4)
+            params["bore_points"] = bp
+        if self.part_info.get("archetype") == "other":
+            self.part_info["archetype"] = "prismatic"
+        eff_body, _is_aux = self._claim_base_body(body_index, boolean_op=bool_op)
+        self._add("revolve", params, f"revolve ({op}) via CAD API", body_index=eff_body)
+
+    def prism(
+        self,
+        points: list[Any],
+        depth_mm: float,
+        plane: str = "XY",
+        offset_mm: float = 0.0,
+        centered: bool = False,
+        op: str = "add",
+        body_index: int = 0,
+    ) -> None:
+        """Add or cut an extruded 2D polygon on plane XY (+Z), YZ (+X), or XZ (-Y)."""
+        bool_op = self._validate_csg_op(op)
+        d = _f(depth_mm, "depth_mm", positive=True)
+        off = _f(offset_mm, "offset_mm")
+        sketch_start, segments = _contour_to_sketch(points)
+        placement = _plane_frame_for_prism(plane, off, d, bool(centered))
+        params: dict[str, Any] = {
+            "sketch_start": sketch_start,
+            "sketch_profile": segments,
+            "depth_mm": d,
+            "placement": placement,
+        }
+        if self.part_info.get("archetype") == "other":
+            self.part_info["archetype"] = "prismatic"
+        eff_body, _is_aux = self._claim_base_body(body_index, boolean_op=bool_op)
+        self._add("extrude", params, f"prism ({op}) via CAD API", body_index=eff_body)
 
     def sheet_metal_bend(
         self,
@@ -1362,48 +1712,89 @@ class CadBuilder:
             }
             if not eff_through and eff_depth is not None:
                 meta_entry["depth_mm"] = float(eff_depth)
-            if counterbore_diameter_mm and counterbore_depth_mm:
-                cbd = _f(counterbore_diameter_mm, "counterbore_diameter_mm", positive=True)
-                cbh = _f(counterbore_depth_mm, "counterbore_depth_mm", positive=True)
-                self._extra_diam_dims.append(cbd)
-                self._extra_linear_dims.append(cbh)
-                meta_entry["counterbore_diameter_mm"] = cbd
-                meta_entry["counterbore_depth_mm"] = cbh
-                cb_params: dict[str, Any] = {
-                    "axis": "radial",
-                    "diameter_mm": cbd,
-                    "center_x_mm": 0.0,
-                    "center_y_mm": 0.0,
-                    "axial_position_mm": z,
-                    "angle_deg": ang,
-                    "through": False,
-                    "depth_mm": cbh,
-                }
-                self._add(
-                    "hole", cb_params, "cross_hole counterbore via CAD API", body_index=body_index
-                )
-            if inner_counterbore_diameter_mm and inner_counterbore_depth_mm:
-                icbd = _f(
-                    inner_counterbore_diameter_mm, "inner_counterbore_diameter_mm", positive=True
-                )
-                icbh = _f(inner_counterbore_depth_mm, "inner_counterbore_depth_mm", positive=True)
-                self._extra_diam_dims.append(icbd)
-                self._extra_linear_dims.append(icbh)
-                meta_entry["inner_counterbore_diameter_mm"] = icbd
-                meta_entry["inner_counterbore_depth_mm"] = icbh
-                rb_local = float(r_bore or 0.0)
-                if rb_local > 0.0:
-                    rad_ang = math.radians(ang)
-                    # Rotate +Z by +90 deg around (-sin(a), cos(a), 0) -> (cos(a), sin(a), 0)
-                    ax_x, ax_y = -math.sin(rad_ang), math.cos(rad_ang)
-                    self.cut_cylinder(
-                        diameter_mm=round(icbd, 4),
-                        depth_mm=round(rb_local + icbh, 4),
-                        position_mm=[0.0, 0.0, round(z, 4)],
-                        axis=[round(ax_x, 6), round(ax_y, 6), 0.0],
-                        angle_deg=90.0,
+            if counterbore_diameter_mm is not None or counterbore_depth_mm is not None:
+                if counterbore_diameter_mm is None or counterbore_depth_mm is None:
+                    if not self._soft_mode:
+                        raise CadApiScriptError(
+                            "cross_hole counterbore requires both counterbore_diameter_mm "
+                            "and counterbore_depth_mm"
+                        )
+                    if counterbore_diameter_mm is not None:
+                        cbd = _f(counterbore_diameter_mm, "counterbore_diameter_mm", positive=True)
+                        cbh = round(min(2.5, max(0.5, 0.2 * cbd)), 4)
+                        warn = f"цековка Ø{cbd:g} без глубины — принята глубина {cbh:g} мм"
+                        self.soft_warnings.append(warn)
+                        self._notes.append(warn)
+                    else:
+                        cbd = cbh = 0.0
+                else:
+                    cbd = _f(counterbore_diameter_mm, "counterbore_diameter_mm", positive=True)
+                    cbh = _f(counterbore_depth_mm, "counterbore_depth_mm", positive=True)
+                if cbd > d + 1e-3 and cbh > 0.0:
+                    self._extra_diam_dims.append(cbd)
+                    self._extra_linear_dims.append(cbh)
+                    meta_entry["counterbore_diameter_mm"] = cbd
+                    meta_entry["counterbore_depth_mm"] = cbh
+                    cb_params: dict[str, Any] = {
+                        "axis": "radial",
+                        "diameter_mm": cbd,
+                        "center_x_mm": 0.0,
+                        "center_y_mm": 0.0,
+                        "axial_position_mm": z,
+                        "angle_deg": ang,
+                        "through": False,
+                        "depth_mm": cbh,
+                    }
+                    self._add(
+                        "hole",
+                        cb_params,
+                        "cross_hole counterbore via CAD API",
                         body_index=body_index,
                     )
+            if inner_counterbore_diameter_mm is not None or inner_counterbore_depth_mm is not None:
+                icbd_check = (
+                    _f(
+                        inner_counterbore_diameter_mm,
+                        "inner_counterbore_diameter_mm",
+                        positive=True,
+                    )
+                    if inner_counterbore_diameter_mm is not None
+                    else None
+                )
+                # Ignore redundant inner counterbore when VLM sets inner_counterbore_diameter_mm <= d.
+                if icbd_check is not None and icbd_check <= d + 1e-3:
+                    icbd = icbh = 0.0
+                elif icbd_check is None or inner_counterbore_depth_mm is None:
+                    if not self._soft_mode:
+                        raise CadApiScriptError(
+                            "cross_hole inner counterbore requires both "
+                            "inner_counterbore_diameter_mm and inner_counterbore_depth_mm"
+                        )
+                    icbd = icbd_check or 0.0
+                    icbh = round(min(2.5, max(0.5, 0.2 * icbd)), 4) if icbd > 0 else 0.0
+                else:
+                    icbd = icbd_check
+                    icbh = _f(
+                        inner_counterbore_depth_mm, "inner_counterbore_depth_mm", positive=True
+                    )
+                if icbd > d + 1e-3 and icbh > 0.0:
+                    self._extra_diam_dims.append(icbd)
+                    self._extra_linear_dims.append(icbh)
+                    meta_entry["inner_counterbore_diameter_mm"] = icbd
+                    meta_entry["inner_counterbore_depth_mm"] = icbh
+                    rb_local = float(r_bore or 0.0)
+                    if rb_local > 0.0:
+                        rad_ang = math.radians(ang)
+                        # Rotate +Z by +90 deg around (-sin(a), cos(a), 0) -> (cos(a), sin(a), 0)
+                        ax_x, ax_y = -math.sin(rad_ang), math.cos(rad_ang)
+                        self.cut_cylinder(
+                            diameter_mm=round(icbd, 4),
+                            depth_mm=round(rb_local + icbh, 4),
+                            position_mm=[0.0, 0.0, round(z, 4)],
+                            axis=[round(ax_x, 6), round(ax_y, 6), 0.0],
+                            angle_deg=90.0,
+                            body_index=body_index,
+                        )
             self._cross_hole_meta.append(meta_entry)
 
     def _add_profile_op(
@@ -1705,7 +2096,7 @@ class CadBuilder:
                 else max(1.0, float(ext.get("z_max", 10.0)) - z0)
             )
         self._extra_diam_dims.extend([d_p, d_a, d_f])
-        self._extra_linear_dims.extend([m, float(z), d_p])
+        self._extra_linear_dims.extend([m, d_p])
 
         z_mid = z0 + 0.5 * w
         r_local = _interp_radius_at(outer_pts, z_mid) if outer_pts else None
@@ -1800,7 +2191,7 @@ class CadBuilder:
         )
         r_in, r_out = d_in / 2.0, d_out / 2.0
         self._extra_diam_dims.extend([d_in, d_out])
-        self._extra_linear_dims.extend([b, float(n)])
+        self._extra_linear_dims.append(b)
         if tolerance:
             self.add_tolerance(f"splines {n}x{d_in:g}x{d_out:g}", str(tolerance))
         if roughness:
@@ -2009,13 +2400,32 @@ class CadBuilder:
             raise CadApiScriptError(f"Invalid thread spec: {spec!r}")
         if tolerance:
             self.add_tolerance(f"thread {t_spec}", str(tolerance))
+        d_thr = _f(diameter_mm, "diameter_mm", positive=True)
+        l_thr = _f(length_mm, "length_mm", positive=True)
+        z_thr = max(0.0, round(_f(axial_start_mm, "axial_start_mm"), 4))
         params: dict[str, Any] = {
             "spec": t_spec,
-            "diameter_mm": _f(diameter_mm, "diameter_mm", positive=True),
-            "length_mm": _f(length_mm, "length_mm", positive=True),
-            "axial_start_mm": max(0.0, round(_f(axial_start_mm, "axial_start_mm"), 4)),
+            "diameter_mm": d_thr,
+            "length_mm": l_thr,
+            "axial_start_mm": z_thr,
             "internal": bool(internal),
         }
+        if int(body_index) in self._revolve_profiles:
+            z_mid = z_thr + 0.5 * l_thr
+            pts = (
+                self._revolve_bore_profiles.get(int(body_index))
+                if internal
+                else self._revolve_profiles.get(int(body_index))
+            )
+            r_local = _interp_radius_at(pts, z_mid) if pts else None
+            if r_local is not None and abs(d_thr - 2.0 * r_local) > max(3.0, 0.15 * d_thr):
+                warn = (
+                    f"резьба {t_spec} (Ø{d_thr:g}) не совпадает с диаметром тела "
+                    f"Ø{2.0 * r_local:g} на z={z_mid:g} мм"
+                )
+                self.soft_warnings.append(warn)
+                self._notes.append(warn)
+                params["unmatched_geometry"] = True
         eff_pitch = pitch_mm if pitch_mm is not None else (parsed[2] if parsed else None)
         if eff_pitch is not None:
             params["pitch_mm"] = _f(eff_pitch, "pitch_mm", positive=True)
@@ -2089,7 +2499,7 @@ class CadBuilder:
         pts = [[round(_f(p[0], "u"), 4), round(_f(p[1], "v"), 4)] for p in outline]
         self._add(
             "intersect",
-            {"normal": n, "outline": pts},
+            {"normal": n, "polygon_mm": pts},
             "intersect_view via CAD API",
             body_index=body_index,
         )
@@ -2105,7 +2515,7 @@ class CadBuilder:
         if n not in ("x", "y", "z"):
             raise CadApiScriptError(f"cut_prism normal must be x|y|z, got {normal!r}")
         pts = [[round(_f(p[0], "u"), 4), round(_f(p[1], "v"), 4)] for p in outline]
-        params: dict[str, Any] = {"normal": n, "outline": pts}
+        params: dict[str, Any] = {"normal": n, "polygon_mm": pts}
         if range_mm is not None:
             params["range_mm"] = [round(_f(range_mm[0], "lo"), 4), round(_f(range_mm[1], "hi"), 4)]
         self._add("cut_prism", params, "cut_prism via CAD API", body_index=body_index)
@@ -2114,15 +2524,19 @@ class CadBuilder:
         op = str(operation).lower()
         if op not in ("fuse", "cut", "common"):
             raise CadApiScriptError(f"boolean operation must be fuse|cut|common, got {operation!r}")
+        target = int(target_body)
+        self._boolean_targets.add(target)
+        if op == "fuse":
+            self._fuse_targets.add(target)
         self._add(
             "boolean",
             {
                 "operation": op,
-                "target_body_index": int(target_body),
+                "target_body_index": target,
                 "tool_body_index": int(tool_body),
             },
             f"boolean {op} via CAD API",
-            body_index=int(target_body),
+            body_index=target,
         )
 
     def _build_compat_spec(
@@ -2869,7 +3283,28 @@ class _SafeAstEvaluator:
             try:
                 return getattr(obj, node.attr)
             except AttributeError as exc:
-                raise CadApiScriptError(f"Unknown method/attribute '{node.attr}': {exc}") from exc
+                msg = f"Unknown method/attribute '{node.attr}': {exc}"
+                if isinstance(obj, CadBuilder):
+                    pub_methods = [m for m in dir(CadBuilder) if not m.startswith("_")]
+                    close = difflib.get_close_matches(node.attr, pub_methods, n=5, cutoff=0.5)
+                    if close:
+                        msg += f". Похожие методы: {', '.join(close)}"
+                    if node.attr in {
+                        "Placement",
+                        "Vector",
+                        "Rotation",
+                        "Part",
+                        "App",
+                        "FreeCAD",
+                        "makeCylinder",
+                        "makeBox",
+                    }:
+                        msg += (
+                            ". Подсказка: объекты FreeCAD недоступны; размещение задаётся словарём "
+                            'placement={"position_mm":[x,y,z],"axis":[ax,ay,az],"angle_deg":a} '
+                            "или CSG-методами cad.cylinder/cone/box/prism/revolve(base=..., direction=...)"
+                        )
+                raise CadApiScriptError(msg) from exc
         if isinstance(node, ast.Call):
             fn = self._eval_expr(node.func)
             args = [self._eval_expr(a) for a in node.args]
@@ -2890,7 +3325,20 @@ class _SafeAstEvaluator:
                 try:
                     return fn(*args, **kwargs)
                 except TypeError as exc:
-                    raise CadApiScriptError(f"Invalid call arguments: {exc}") from exc
+                    msg = f"Invalid call arguments: {exc}"
+                    if isinstance(bound_self, CadBuilder):
+                        fn_name = getattr(fn, "__name__", "")
+                        sig_target = (
+                            bound_self._add_profile_op
+                            if fn_name in ("pocket", "boss", "rib")
+                            else fn
+                        )
+                        try:
+                            sig_str = str(inspect.signature(sig_target))[:400]
+                            msg += f". Сигнатура {fn_name or 'method'}{sig_str}"
+                        except (TypeError, ValueError):
+                            pass
+                    raise CadApiScriptError(msg) from exc
             raise CadApiScriptError(f"Calling {fn!r} is not allowed")
         if isinstance(node, ast.JoinedStr):
             return "".join(

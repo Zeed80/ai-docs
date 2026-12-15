@@ -209,44 +209,55 @@ def _top_z_at(shape: Part.Shape, x: float, y: float) -> float:
         App.Vector(x, y, shape.BoundBox.ZMin - 1.0),
         App.Vector(x, y, shape.BoundBox.ZMax + 1.0),
     )
-    section = shape.section(probe)
+    section = shape.copy().section(probe)
     levels = [vertex.Point.z for vertex in section.Vertexes]
     if not levels:
         raise HTTPException(422, "Hole center has no supporting material")
     return max(levels)
 
 
+def _heal_and_check_solid(cand: Part.Shape) -> Part.Shape | None:
+    """Verify a solid satisfies full B-Rep manifold/validity invariants, healing if needed."""
+    def _ok(s: Part.Shape) -> bool:
+        return (
+            not s.isNull()
+            and s.Volume > 1e-6
+            and len(s.Solids) >= 1
+            and s.isClosed()
+            and s.isValid()
+        )
+
+    if _ok(cand):
+        return cand
+    try:
+        cleaned = cand.removeSplitter()
+        if _ok(cleaned):
+            return cleaned
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        healed = cand.copy()
+        healed.fix(1e-4, 1e-4, 1e-4)
+        healed = _clean_boolean_shape(healed)
+        if _ok(healed):
+            return healed
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 def _cut_feature(
     shape: Part.Shape, tool: Part.Shape, label: str, warnings: list[str]
 ) -> Part.Shape:
-    """Subtract one feature, and never let it cost the whole part.
-
-    OpenCascade's boolean is order-sensitive in ways nothing here controls:
-    measured on the reference spindle, cutting three cross-holes as Ø14, Ø10,
-    Ø9 produces an invalid solid, while the SAME three cut in the reverse order
-    produce a valid one. Each cut on its own is fine. There is no reordering
-    rule that is right in general, and a part that fails to build is worth far
-    less to the person waiting for it than a part missing one oil way and
-    saying so.
-
-    So: cut, then check. If the result is unusable, try the standard cleanup,
-    and failing that keep the previous solid and report the feature as not
-    built. removeSplitter alone does not rescue this case (measured), which is
-    why the fallback is a rollback rather than a repair.
-    """
+    """Subtract one feature, and never let it cost the whole part."""
     try:
-        candidate = shape.cut(tool)
+        candidate = shape.copy().cut(tool)
     except Exception as exc:  # noqa: BLE001
         warnings.append(f"{label} not built: OpenCascade rejected the cut ({str(exc)[:100]})")
         return shape
-    if not candidate.isNull() and candidate.isValid() and candidate.Volume > 0:
-        return candidate
-    try:
-        cleaned = candidate.removeSplitter()
-        if not cleaned.isNull() and cleaned.isValid() and cleaned.Volume > 0:
-            return cleaned
-    except Exception:  # noqa: BLE001 — cleanup is best effort
-        pass
+    healed = _heal_and_check_solid(candidate)
+    if healed is not None:
+        return healed
     warnings.append(
         f"{label} not built: OpenCascade returned invalid geometry for this cut"
     )
@@ -263,7 +274,7 @@ def _bottom_z_at(shape: Part.Shape, x: float, y: float) -> float:
         App.Vector(x, y, shape.BoundBox.ZMin - 1.0),
         App.Vector(x, y, shape.BoundBox.ZMax + 1.0),
     )
-    section = shape.section(probe)
+    section = shape.copy().section(probe)
     levels = [vertex.Point.z for vertex in section.Vertexes]
     if not levels:
         raise HTTPException(422, "Hole center has no supporting material")
@@ -373,7 +384,7 @@ def _view_prism(shape: Part.Shape, feature: "Feature") -> Part.Shape:
     normal = feature.params.get("normal")
     if normal not in ("x", "y", "z"):
         raise HTTPException(422, f"{feature.kind}.normal must be 'x', 'y' or 'z'")
-    raw = feature.params.get("polygon_mm")
+    raw = feature.params.get("polygon_mm") or feature.params.get("outline")
     if not isinstance(raw, list) or not (3 <= len(raw) <= 400):
         raise HTTPException(422, "intersect.polygon_mm must list 3..400 points")
     points = [_sketch_point(item, f"intersect.polygon_mm[{i}]") for i, item in enumerate(raw)]
@@ -928,6 +939,64 @@ def _resolve_edge(shape: Part.Shape, params: dict[str, Any]) -> Part.Edge:
     return candidates[0][2]
 
 
+def _resolve_edges(shape: Part.Shape, params: dict[str, Any]) -> list[Part.Edge]:
+    """Resolve one edge or a co-ring set of circular arcs split by a hole/keyway."""
+    key = params.get("edge_key")
+    if isinstance(key, str) and key:
+        return [_find_edge(shape, key)]
+    selector = params.get("edge_selector")
+    if not isinstance(selector, dict):
+        raise HTTPException(422, "Edge operation requires edge_key or edge_selector")
+    index = selector.get("index")
+    if isinstance(index, int) and not isinstance(index, bool):
+        return [_resolve_edge(shape, params)]
+
+    tolerance = selector.get("tolerance_mm")
+    tolerance = float(tolerance) if isinstance(tolerance, (int, float)) else 0.25
+    wanted_curve = selector.get("curve")
+    at_z = selector.get("at_z_mm")
+    diameter = selector.get("diameter_mm")
+
+    candidates: list[tuple[float, float, Part.Edge]] = []
+    for edge in shape.Edges:
+        curve = edge.Curve.__class__.__name__
+        if wanted_curve and curve != wanted_curve:
+            continue
+        centre = edge.BoundBox.Center
+        edge_z = centre.z
+        edge_diameter = 2.0 * getattr(edge.Curve, "Radius", 0.0) if curve == "Circle" else 0.0
+        if at_z is not None and abs(edge_z - float(at_z)) > tolerance:
+            continue
+        if diameter is not None and abs(edge_diameter - float(diameter)) > tolerance:
+            continue
+        candidates.append((edge_z, edge_diameter, edge))
+
+    if not candidates:
+        raise HTTPException(
+            422,
+            "No edge matches the selector "
+            f"{ {k: v for k, v in selector.items() if k != 'tolerance_mm'} }",
+        )
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    if len(candidates) == 1:
+        return [candidates[0][2]]
+    zs = [item[0] for item in candidates]
+    ds = [item[1] for item in candidates]
+    if (
+        at_z is not None
+        and diameter is not None
+        and (max(zs) - min(zs)) <= tolerance * 2.0
+        and (max(ds) - min(ds)) <= tolerance * 2.0
+    ):
+        return [item[2] for item in candidates]
+    described = ", ".join(f"(z={z:.3f}, Ø{d:.3f})" for z, d, _edge in candidates[:8])
+    raise HTTPException(
+        422,
+        f"Edge selector matches {len(candidates)} edges: {described}. "
+        "Add index or narrow at_z_mm/diameter_mm.",
+    )
+
+
 def _groove_tool(shape: Part.Shape, feature: "Feature") -> Part.Shape:
     """The material an annular groove removes (ГОСТ 8820 and friends).
 
@@ -1047,7 +1116,7 @@ def _radius_at(shape: Part.Shape, z: float, *, inner: bool) -> float:
             z,
         ),
     )
-    section = shape.section(plane)
+    section = shape.copy().section(plane)
     radii = [
         math.hypot(vertex.Point.x, vertex.Point.y) for vertex in section.Vertexes
     ]
@@ -1446,8 +1515,8 @@ def _operation_localization(
         expected = None
         if expected_tool is not None:
             expected = (
-                before.common(expected_tool)
-                if mode == "cut" else expected_tool.cut(before)
+                before.copy().common(expected_tool.copy())
+                if mode == "cut" else expected_tool.copy().cut(before.copy())
             )
         expected_volume = float(expected.Volume) if expected is not None else None
         volume_ok = actual_volume > 1e-6
@@ -1462,7 +1531,10 @@ def _operation_localization(
             changed_bounds = _shape_bounds(expected)
         elif expected is None and (len(before.Faces) + len(after.Faces) <= 120):
             try:
-                actual = before.cut(after) if mode == "cut" else after.cut(before)
+                actual = (
+                    before.copy().cut(after.copy())
+                    if mode == "cut" else after.copy().cut(before.copy())
+                )
                 if abs(float(actual.Volume) - actual_volume) <= max(
                     1e-5, actual_volume * 0.005
                 ):
@@ -1661,6 +1733,11 @@ def _build_shape(
 
     if len(built) == 1:
         single_shape, single_warnings, single_audit = built[0]
+        base_placement = bases[0][1].params.get("placement")
+        if base_placement is not None:
+            single_shape = single_shape.copy().transformShape(
+                _placement_matrix(base_placement), True
+            )
         if body_shapes_out is not None:
             body_shapes_out.append((body_indices[0], single_shape))
         return single_shape, single_warnings, single_audit
@@ -1680,21 +1757,32 @@ def _build_shape(
         feature.body_index: feature.params.get("placement")
         for _index, feature in bases
     }
+    boolean_bodies: set[int] = set()
+    for _feature_index, feature in enumerate(request.candidate.features):
+        if feature.kind != "boolean":
+            continue
+        target_raw = feature.params.get("target_body_index")
+        target_idx = int(target_raw) if target_raw is not None else int(feature.body_index)
+        boolean_bodies.add(target_idx)
+        tool_raw = feature.params.get("tool_body_index")
+        if tool_raw is not None:
+            boolean_bodies.add(int(tool_raw))
     for body_index, (shape, body_warnings, body_audit) in zip(body_indices, built, strict=True):
         placed = shape.copy()
         placement = placements.get(body_index)
         # Первое тело — опорное: остальные размещены относительно него, и без
         # собственного размещения оно стоит в начале координат, а не
-        # «раскладывается».
+        # «раскладывается». Тела, участвующие в булевых операциях, также не
+        # раскладываются искусственным сдвигом по Y.
         reference = body_index == body_indices[0] and any(
             placements.get(other) is not None for other in body_indices[1:]
         )
-        if reference:
-            pass
-        elif placement is not None:
-            # X3: размещение тела прочитано (сварной узел, сборка) — тело
-            # ставится туда, где его показывает лист, а не раскладочным сдвигом.
+        if placement is not None:
+            # X3: размещение тела прочитано (сварной узел, сборка, составная деталь) —
+            # тело ставится туда, где его показывает лист, а не раскладочным сдвигом.
             placed = placed.transformShape(_placement_matrix(placement), True)
+        elif reference or body_index in boolean_bodies:
+            pass
         else:
             unplaced += 1
             placed.translate(App.Vector(0.0, offset_y, 0.0))
@@ -1785,10 +1873,17 @@ def _build_shape(
 
 
 def _placement_matrix(placement: Any) -> App.Matrix:
-    """Жёсткое размещение тела: сдвиг position_mm и поворот angle_deg вокруг axis."""
+    """Жёсткое размещение тела: сдвиг position_mm и поворот angle_deg вокруг axis,
+    либо локальный кадр {origin, axis, ref} (локальная Z -> axis, X -> ref)."""
     if not isinstance(placement, dict):
         raise HTTPException(422, "placement must be an object")
-    position = placement.get("position_mm") or [0.0, 0.0, 0.0]
+    if "origin" in placement and "position_mm" not in placement:
+        return _feature_frame_matrix({"placement": placement})
+    if "position_mm" not in placement:
+        raise HTTPException(
+            422, "placement must specify either 'position_mm' or 'origin'"
+        )
+    position = placement.get("position_mm")
     axis = placement.get("axis") or [0.0, 0.0, 1.0]
     angle = placement.get("angle_deg") or 0.0
     try:
@@ -2066,6 +2161,10 @@ def _build_one_body(
             tool = _view_prism(shape, feature)
             previous = shape
             shape = shape.common(tool) if feature.kind == "intersect" else shape.cut(tool)
+            if not shape.isNull() and shape.Volume > 1e-6 and (not shape.isValid() or not shape.isClosed()):
+                healed = _heal_and_check_solid(shape)
+                if healed is not None:
+                    shape = healed
             if shape.isNull() or shape.Volume <= 1e-6:
                 raise HTTPException(422, f"{feature.kind} removed the whole body")
             if feature.kind == "cut_prism" and previous.Volume - shape.Volume <= 1e-6:
@@ -2086,6 +2185,10 @@ def _build_one_body(
             tool = _placed_tool(shape, feature, adds_material=adds_material)
             previous = shape
             shape = shape.fuse(tool) if adds_material else shape.cut(tool)
+            if not shape.isNull() and shape.Volume > 1e-6 and (not shape.isValid() or not shape.isClosed()):
+                healed = _heal_and_check_solid(shape)
+                if healed is not None:
+                    shape = healed
             operation_audit.append({
                 "feature_index": feature_index,
                 "kind": feature.kind,
@@ -2527,7 +2630,7 @@ def _build_one_body(
         # chamfer whose diameter the reader got wrong — measured on a real
         # sheet, where the rest of the reading was fine.
         try:
-            edge = _resolve_edge(shape, feature.params)
+            edges = _resolve_edges(shape, feature.params)
         except HTTPException as exc:
             warnings.append(f"{feature.kind} not built: {exc.detail}")
             operation_audit.append({
@@ -2541,33 +2644,61 @@ def _build_one_body(
             save_checkpoint("edge_operations", feature_index, already_validated=True)
             continue
         size = _number(feature.params, "size_mm", maximum=max(width, height, depth))
-        # A refused edge operation must not cost the part. OpenCascade declines
-        # these routinely — an edge too short for the radius, a fillet across a
-        # groove it cannot blend — and losing a whole shaft over a 1x45° corner
-        # is the wrong trade. It declines in TWO ways, measured on this build:
-        # it raises (StdFail_NotDone), or it returns a shape that is simply not
-        # valid. Both mean the same thing, so both keep the previous solid and
-        # report the feature as not built.
         previous = shape
+        candidate = None
+        last_edge_exc: Exception | None = None
         try:
             candidate = (
-                shape.makeFillet(size, [edge])
+                shape.makeFillet(size, edges)
                 if feature.kind == "fillet"
-                else shape.makeChamfer(size, [edge])
+                else shape.makeChamfer(size, edges)
             )
         except Exception as exc:
+            last_edge_exc = exc
+            if len(edges) > 1:
+                # Fallback: apply sequentially by re-resolving remaining edges on `cur`.
+                cur = shape
+                applied_any = False
+                for _step in range(len(edges)):
+                    try:
+                        rem_edges = _resolve_edges(cur, feature.params)
+                    except HTTPException:
+                        break
+                    step_ok = False
+                    for single_edge in rem_edges:
+                        try:
+                            nxt = (
+                                cur.makeFillet(size, [single_edge])
+                                if feature.kind == "fillet"
+                                else cur.makeChamfer(size, [single_edge])
+                            )
+                            healed_nxt = _heal_and_check_solid(nxt)
+                            if healed_nxt is not None:
+                                cur = healed_nxt
+                                applied_any = True
+                                step_ok = True
+                                break
+                        except Exception:  # noqa: BLE001
+                            continue
+                    if not step_ok:
+                        break
+                if applied_any:
+                    candidate = cur
+                    last_edge_exc = None
+        if candidate is None:
             warnings.append(
-                f"{feature.kind} not built: OpenCascade rejected it ({str(exc)[:120]})"
+                f"{feature.kind} not built: OpenCascade rejected it ({str(last_edge_exc)[:120]})"
             )
             operation_audit.append({
                 "feature_index": feature_index, "kind": feature.kind,
                 "localization_kind": "edge_delta", "localization_ok": False,
-                "localization_error": str(exc)[:200],
+                "localization_error": str(last_edge_exc)[:200],
                 "operation_warning": warnings[-1],
             })
             save_checkpoint("edge_operations", feature_index, already_validated=True)
             continue
-        if candidate.isNull() or not candidate.isValid():
+        healed_candidate = _heal_and_check_solid(candidate)
+        if healed_candidate is None:
             shape = previous
             warnings.append(
                 f"{feature.kind} not built: OpenCascade returned invalid geometry "
@@ -2581,7 +2712,7 @@ def _build_one_body(
             })
             save_checkpoint("edge_operations", feature_index, already_validated=True)
             continue
-        shape = candidate
+        shape = healed_candidate
         operation_audit.append({
             "feature_index": feature_index,
             "kind": feature.kind,
@@ -2608,6 +2739,12 @@ def _build_one_body(
         })
         save_checkpoint("shell", feature_index)
 
+    # Clean and heal before cosmetic thread annotations so B-Rep checkpoints
+    # never fail spuriously on non-geometric annotation steps.
+    healed_pre_ann = _heal_and_check_solid(shape)
+    if healed_pre_ann is not None:
+        shape = healed_pre_ann
+
     for feature_index, feature in body_features:
         if feature.kind == "thread":
             if feature_index in reused_index_set:
@@ -2620,9 +2757,13 @@ def _build_one_body(
                 "changed_volume_mm3": 0.0,
                 "changed_bounds_mm": None,
             })
-            save_checkpoint("annotations", feature_index)
+            save_checkpoint("annotations", feature_index, already_validated=True)
 
-    shape = shape.removeSplitter()
+    shape = _clean_boolean_shape(shape)
+    if shape.isNull() or not shape.isValid() or shape.Volume <= 0:
+        healed_final = _heal_and_check_solid(shape)
+        if healed_final is not None:
+            shape = healed_final
     if shape.isNull() or not shape.isValid() or shape.Volume <= 0:
         raise HTTPException(422, "OpenCascade produced an invalid or empty solid")
     if checkpoint_report is not None:
