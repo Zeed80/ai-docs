@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import hashlib
 import io
 import json
+import threading
 import zipfile
+import zlib
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -44,6 +49,79 @@ _EXPECTED_FILES = {"model.step", "model.FCStd", "model.stl", "report.json"}
 _OPTIONAL_FILES = {"model.iges", "topology.json"}
 _MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
 _MAX_MEMBER_BYTES = 80 * 1024 * 1024
+
+_BREP_ZLIB_CACHE_MAX = 16
+_BREP_ZLIB_CACHE: OrderedDict[str, str] = OrderedDict()
+_BREP_CACHE_LOCK = threading.Lock()
+
+
+def _brep_cache_get(sha256_hex: str) -> str | None:
+    with _BREP_CACHE_LOCK:
+        val = _BREP_ZLIB_CACHE.get(sha256_hex)
+        if val is not None:
+            _BREP_ZLIB_CACHE.move_to_end(sha256_hex)
+        return val
+
+
+def _brep_cache_put(sha256_hex: str, b64_payload: str) -> None:
+    with _BREP_CACHE_LOCK:
+        _BREP_ZLIB_CACHE[sha256_hex] = b64_payload
+        _BREP_ZLIB_CACHE.move_to_end(sha256_hex)
+        while len(_BREP_ZLIB_CACHE) > _BREP_ZLIB_CACHE_MAX:
+            _BREP_ZLIB_CACHE.popitem(last=False)
+
+
+def _clear_brep_cache() -> None:
+    with _BREP_CACHE_LOCK:
+        _BREP_ZLIB_CACHE.clear()
+
+
+async def _kernel_candidate_json(candidate: FeatureTreeCandidate) -> dict[str, Any]:
+    """Serialize candidate for cad-kernel, resolving `brep_ref` from MinIO."""
+    data = candidate.model_dump(mode="json")
+    features = data.get("features")
+    if not isinstance(features, list):
+        return data
+
+    from app.storage import download_file
+
+    for feat in features:
+        if not isinstance(feat, dict) or feat.get("kind") != "brep":
+            continue
+        params = feat.get("params")
+        if not isinstance(params, dict):
+            continue
+        if params.get("brep_zlib_b64"):
+            continue
+        brep_ref = params.get("brep_ref")
+        if not isinstance(brep_ref, dict) or not brep_ref.get("path"):
+            raise CadKernelError("BREP недоступен: отсутствует brep_ref.path")
+
+        path = str(brep_ref["path"])
+        expected_sha = str(brep_ref.get("sha256") or "").strip().lower()
+
+        cached = _brep_cache_get(expected_sha) if expected_sha else None
+        if cached is not None:
+            params["brep_zlib_b64"] = cached
+            continue
+
+        try:
+            raw_brep = await asyncio.to_thread(download_file, path)
+        except Exception as exc:  # noqa: BLE001
+            raise CadKernelError(f"BREP недоступен: не удалось загрузить {path}: {exc}") from exc
+
+        actual_sha = hashlib.sha256(raw_brep).hexdigest().lower()
+        if expected_sha and actual_sha != expected_sha:
+            raise CadKernelError(
+                f"BREP недоступен: несовпадение sha256 для {path} "
+                f"(ожидалось {expected_sha[:12]}, получено {actual_sha[:12]})"
+            )
+
+        b64_payload = base64.b64encode(zlib.compress(raw_brep, level=6)).decode("ascii")
+        _brep_cache_put(actual_sha, b64_payload)
+        params["brep_zlib_b64"] = b64_payload
+
+    return data
 
 
 def _error_tail(response: Any, limit: int = 600) -> str:
@@ -107,11 +185,12 @@ async def compile_candidate(
     confirm_assumptions: bool,
     metadata: dict[str, str | int | float | bool | None],
 ) -> CadKernelArtifacts:
-    payload = candidate_compile_payload(
-        candidate,
-        confirm_assumptions=confirm_assumptions,
-        metadata=metadata,
-    )["payload"]
+    cand_json = await _kernel_candidate_json(candidate)
+    payload = {
+        "candidate": cand_json,
+        "confirm_assumptions": confirm_assumptions,
+        "metadata": metadata,
+    }
     from app.core import metrics
 
     try:
@@ -176,8 +255,9 @@ async def project_candidate(
     a deployment mid-upgrade degrades to "no derived views" instead of failing
     the whole digitization.
     """
+    cand_json = await _kernel_candidate_json(candidate)
     payload = {
-        "candidate": candidate.model_dump(mode="json"),
+        "candidate": cand_json,
         "views": list(views),
         "confirm_assumptions": True,
     }
@@ -225,8 +305,9 @@ async def draw_candidate_sheet(
     without ``/drawing`` so a deployment mid-upgrade degrades to the older
     projections instead of failing the digitization.
     """
+    cand_json = await _kernel_candidate_json(candidate)
     payload = {
-        "candidate": candidate.model_dump(mode="json"),
+        "candidate": cand_json,
         "views": views,
         "scale": scale,
         "hidden_lines": hidden_lines,

@@ -262,6 +262,8 @@ class Settings(BaseSettings):
     # Headless FreeCAD/OpenCascade service. The backend sends only a
     # human-confirmed feature tree; the kernel has no DB or object-storage access.
     cad_kernel_url: str = "http://cad-kernel:8092"
+    # Isolated FreeCAD Part Python runner for the `cad_native` engine.
+    cad_freecad_runner_url: str = "http://cad-freecad-runner:8095"
     # Multimodal embedding sidecar (Qwen3-VL-Embedding): pictures and text in
     # ONE vector space, which is what makes "find this tool by its photo" work.
     # Ollama cannot serve this — its embedding API takes `images` and ignores

@@ -50,6 +50,9 @@ services:
   cad-kernel:
     restart: unless-stopped
 
+  cad-freecad-runner:
+    restart: unless-stopped
+
   ollama-cpu:
     restart: unless-stopped
 

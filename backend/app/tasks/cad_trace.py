@@ -832,7 +832,7 @@ async def _add_feature_to_graph(
 
     params_clean = dict(feature_params)
     raw_body_index = params_clean.pop("body_index", None)
-    if feature_kind in ("extrude", "revolve", "loft", "sweep"):
+    if feature_kind in ("extrude", "revolve", "loft", "sweep", "brep"):
         existing_bodies = {int(f.body_index) for f in base_candidate.features}
         target_body_index = (
             int(raw_body_index)
@@ -859,6 +859,7 @@ async def _add_feature_to_graph(
         "revolve",
         "loft",
         "sweep",
+        "brep",
         "boolean",
         "fillet",
         "chamfer",
@@ -3298,6 +3299,180 @@ async def _run_cad_api_method(
     }
 
 
+async def _run_cad_native_method(
+    content: bytes,
+    generation_id: str,
+    owner_sub: str | None,
+    record,
+    *,
+    seed_passport: dict[str, Any] | None = None,
+    digitization_type: str | None = None,
+) -> dict:
+    """Native FreeCAD Part Python 3D reconstruction engine (`cad_native`).
+
+    Runs LLM-generated FreeCAD Part scripts inside `cad-freecad-runner`,
+    stores raw BREP in MinIO (`<prefix>.brep`), and persists ONLY `brep_ref`
+    (path + sha256) in `solid_3d.feature_tree` and EMG.
+    """
+    import hashlib
+    import json
+
+    import numpy as np
+
+    from app.ai.cad_native.pipeline import run_cad_native_pipeline
+    from app.storage import upload_file
+
+    gray = np.asarray(_gray_sheet(content))
+    res = await run_cad_native_pipeline(
+        gray,
+        seed_passport=seed_passport,
+        digitization_type=digitization_type,
+        record=record,
+    )
+    report: dict[str, Any] = {
+        "method": "cad_native",
+        "engine": "cad_native",
+        "ok": res.ok,
+        "reason": res.reason,
+        "profile": {
+            "kind": "cad_native",
+            "part_name": (res.part_info or {}).get("name") or "Деталь",
+            "archetype": (res.part_info or {}).get("archetype") or "other",
+            "bounds_mm": (
+                [
+                    (res.kernel_report.get("bounds_mm") or {}).get("x"),
+                    (res.kernel_report.get("bounds_mm") or {}).get("y"),
+                    (res.kernel_report.get("bounds_mm") or {}).get("z"),
+                ]
+                if isinstance(res.kernel_report.get("bounds_mm"), dict)
+                else None
+            ),
+        },
+        "features": [],
+        "scales": {},
+        "notes": res.notes,
+        "regions": res.regions,
+        "labels": res.labels,
+        "sheet_kind": res.sheet_kind,
+        "coverage": res.coverage,
+        "cad_api_code": res.code,
+        "part_info": res.part_info,
+        "pmi": res.pmi,
+        "degraded": res.degraded,
+        "review_reasons": res.review_reasons,
+        "turns": res.turns,
+    }
+    if not res.ok or res.candidate is None or res.artifacts is None:
+        return {
+            "views_reading": report,
+            "solid_3d": {
+                "built": False,
+                "build_status": "blocked",
+                "error": res.reason or "FreeCAD Python (нативный): тело не построено",
+                "method": "cad_native",
+            },
+        }
+    if not res.brep_bytes:
+        report["ok"] = False
+        report["reason"] = "BREP не получен от cad-freecad-runner"
+        return {
+            "views_reading": report,
+            "solid_3d": {
+                "built": False,
+                "build_status": "blocked",
+                "error": "BREP не получен",
+                "method": "cad_native",
+            },
+        }
+
+    artifacts = res.artifacts
+    candidate = res.candidate
+    kernel_report = res.kernel_report or {}
+    prefix = f"image-gen/{owner_sub or 'shared'}/{generation_id}_cad_native"
+    paths: dict[str, str] = {}
+
+    brep_path = f"{prefix}.brep"
+    brep_sha256 = hashlib.sha256(res.brep_bytes).hexdigest()
+    upload_file(res.brep_bytes, brep_path, "application/octet-stream")
+    paths["brep"] = brep_path
+
+    ft = candidate.model_dump(mode="json")
+    for feat in ft.get("features") or []:
+        if isinstance(feat, dict) and feat.get("kind") == "brep":
+            f_params = feat.get("params")
+            if isinstance(f_params, dict):
+                f_params.pop("brep_zlib_b64", None)
+                f_params["brep_ref"] = {"path": brep_path, "sha256": brep_sha256}
+    assert "brep_zlib_b64" not in json.dumps(ft)
+    report["features"] = list(ft.get("features") or [])
+
+    for suffix, extension, payload, content_type in (
+        ("step", "step", artifacts.step, "application/step"),
+        ("iges", "iges", artifacts.iges, "application/iges"),
+        ("stl", "stl", artifacts.stl, "model/stl"),
+        ("topology", "topology.json", getattr(artifacts, "topology", None), "application/json"),
+    ):
+        if payload:
+            raw_bytes = (
+                json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                if isinstance(payload, (dict, list))
+                else payload
+            )
+            path = f"{prefix}.{extension}"
+            upload_file(raw_bytes, path, content_type)
+            paths[suffix] = path
+    if res.overlay_png:
+        overlay_path = f"{prefix}_overlay.png"
+        upload_file(res.overlay_png, overlay_path, "image/png")
+        paths["overlay"] = overlay_path
+        report["reprojection"] = {"status": "passed", "ok": True, "overlay_available": True}
+
+    compat_spec = res.compatibility_spec
+    if compat_spec and isinstance(seed_passport, dict):
+        tb = dict(compat_spec.get("title_block") or {})
+        part_name = str(seed_passport.get("part_name") or seed_passport.get("name") or "").strip()
+        if part_name and not compat_spec.get("part"):
+            compat_spec["part"] = part_name
+            tb.setdefault("name", part_name)
+        for src_k, dst_k in (
+            ("designation", "designation"),
+            ("material", "material"),
+            ("scale", "scale"),
+        ):
+            val = str(seed_passport.get(src_k) or "").strip()
+            if val and not tb.get(dst_k):
+                tb[dst_k] = val
+        if tb:
+            compat_spec["title_block"] = tb
+
+    return {
+        "views_reading": report,
+        **({"views_spec": compat_spec} if compat_spec else {}),
+        "solid_3d": {
+            "built": True,
+            "build_status": "preview_review_required" if res.degraded else "built_unverified",
+            "complete": not res.degraded,
+            "method": "cad_native",
+            "label": candidate.label,
+            "paths": paths,
+            "volume_mm3": kernel_report.get("volume_mm3"),
+            "bounds_mm": kernel_report.get("bounds_mm"),
+            "kernel_report": {
+                "bounds_mm": kernel_report.get("bounds_mm"),
+                "volume_mm3": kernel_report.get("volume_mm3"),
+                "surface_area_mm2": kernel_report.get("surface_area_mm2"),
+                "bodies": kernel_report.get("bodies") or [],
+                "edges": kernel_report.get("edges") or [],
+                "faces": kernel_report.get("faces") or [],
+                "feature_results": kernel_report.get("feature_results") or [],
+                "cosmetic_threads": kernel_report.get("cosmetic_threads") or [],
+            },
+            "feature_tree": ft,
+            "blockers": list(res.review_reasons),
+        },
+    }
+
+
 async def _run_views_method(
     content: bytes,
     generation_id: str,
@@ -4653,7 +4828,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
         upscale_report: dict[str, Any] | None = None
         # Метод `views` меряет контуры и надписи по тому же листу: на грубом
         # (планка 600 px, линия 2 px) замкнутого контура не находилось вовсе.
-        if content and vectorize_method in ("spec", "views", "cad_api"):
+        if content and vectorize_method in ("spec", "views", "cad_api", "cad_native"):
             import asyncio as _asyncio
 
             from app.ai.cad_recognize.sheet_upscale import upscale_options, upscale_sheet
@@ -4681,7 +4856,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             else:
                 _skip_cad_api_highres = False
                 _src_w, _src_h = 0, 0
-                if vectorize_method == "cad_api":
+                if vectorize_method in ("cad_api", "cad_native"):
                     try:
                         import io as _io
 
@@ -4798,7 +4973,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
         # spec drafter cannot express yet and as a verification surface, not as
         # the way to reach an exact ЕСКД redraw.
         if (
-            vectorize_method in ("spec", "views", "cad_api")
+            vectorize_method in ("spec", "views", "cad_api", "cad_native")
             and digitization_type.normalized == "mechanical_assembly"
         ):
             # Сборка (план, X5/Ф6): по сборочному чертежу 3D сборки не
@@ -4885,7 +5060,11 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
         # Non-3D schematic types (P&ID, electrical, hydraulic) requested with
         # `views` cannot form a 3D solid: route them cleanly to flat 2D drafting
         # instead of failing with "rotation body not found".
-        if vectorize_method in ("views", "cad_api") and digitization_type.normalized in (
+        if vectorize_method in (
+            "views",
+            "cad_api",
+            "cad_native",
+        ) and digitization_type.normalized in (
             "electrical_scheme",
             "hydraulic_scheme",
             "pid_scheme",
@@ -5183,7 +5362,10 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             res_flat = await _execute_flat_svg()
             await _sync_vectorize_result_to_document("flat_svg", res_flat)
             return res_flat
-        if vectorize_method in ("spec", "views", "cad_api") and domain_reader is not None:
+        if (
+            vectorize_method in ("spec", "views", "cad_api", "cad_native")
+            and domain_reader is not None
+        ):
             # Строительные и схемы (план, X5/Ф7): у них не B-Rep, а модель
             # здания или системы (EMG). Ридеры `construction_reader` и
             # `system_reader` были, но в /cad не подключены — прогон отказывал.
@@ -5261,7 +5443,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             )
             await _record("pipeline", "completed", summary, {"terminal": True})
             return {"domain_model": domain_reader[0]}
-        if vectorize_method in ("views", "cad_api"):
+        if vectorize_method in ("views", "cad_api", "cad_native"):
             from app.ai.gpu_auto_switch import precision_task_session
             from app.ai.gpu_runtime import GpuRuntimeUnavailable
             from app.ai.router import AIConfidentialityPolicyError, AIGpuBusyError
@@ -5279,12 +5461,23 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 else None
             )
             _method_label = (
-                "CAD API (FreeCAD)" if vectorize_method == "cad_api" else "Метод «по видам»"
+                "FreeCAD Python (нативный)"
+                if vectorize_method == "cad_native"
+                else ("CAD API (FreeCAD)" if vectorize_method == "cad_api" else "Метод «по видам»")
             )
             try:
                 async with precision_task_session(_views_task, reason=f"cad_{vectorize_method}"):
                     if vectorize_method == "cad_api":
                         views_result = await _run_cad_api_method(
+                            content,
+                            generation_id,
+                            owner_sub,
+                            _record,
+                            seed_passport=_seed_passport,
+                            digitization_type=digitization_type.normalized,
+                        )
+                    elif vectorize_method == "cad_native":
+                        views_result = await _run_cad_native_method(
                             content,
                             generation_id,
                             owner_sub,

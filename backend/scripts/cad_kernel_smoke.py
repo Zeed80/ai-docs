@@ -1677,12 +1677,98 @@ def main() -> int:
     _check_housing_section_hatch()
     _check_work_plane_features()
     _check_body_placement()
+    _check_brep_base()
 
     failed = [name for ok, name, _detail in _results if not ok]
     print(f"\n{len(_results) - len(failed)}/{len(_results)} passed")
     if failed:
         print("failed: " + ", ".join(failed))
     return 1 if failed else 0
+
+
+def _check_brep_base() -> None:
+    """Verify `brep` base feature end-to-end: runner -> /compile -> /project -> /drawing."""
+    import os
+    import urllib.request
+
+    runner_url = os.environ.get("CAD_FREECAD_RUNNER_URL", "http://cad-freecad-runner:8095").rstrip(
+        "/"
+    )
+    script = (
+        "import Part\n"
+        "outer = Part.makeCylinder(30.0, 50.0)\n"
+        "hole = Part.makeCylinder(10.0, 60.0, Vector(0, 0, -5))\n"
+        "result = outer.cut(hole)\n"
+    )
+    try:
+        req = urllib.request.Request(
+            f"{runner_url}/execute",
+            data=json.dumps({"code": script, "timeout_s": 30.0}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            run_data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        check("brep base via cad-freecad-runner -> kernel", False, f"runner failed: {exc}")
+        return
+
+    if not run_data.get("ok") or not (run_data.get("result") or {}).get("brep_zlib_b64"):
+        check(
+            "brep base via cad-freecad-runner -> kernel",
+            False,
+            f"runner returned error: {run_data.get('error')}",
+        )
+        return
+
+    res = run_data["result"]
+    cand = _candidate(
+        {
+            "kind": "brep",
+            "body_index": 0,
+            "source_entity_ids": [],
+            "params": {
+                "brep_zlib_b64": res["brep_zlib_b64"],
+                "brep_ref": {"sha256": res["brep_sha256"]},
+            },
+            "confidence": 0.95,
+        }
+    )
+    status_c, compiled = _post(
+        "/compile",
+        {"candidate": cand, "confirm_assumptions": True, "metadata": {"source": "smoke"}},
+    )
+    report = _report_from_zip(compiled) if status_c == 200 and isinstance(compiled, bytes) else {}
+    status_p, projected = _post(
+        "/project",
+        {"candidate": cand, "views": ["front", "top", "side"], "confirm_assumptions": True},
+    )
+    status_d, drawn = _post(
+        "/drawing",
+        {
+            "candidate": cand,
+            "confirm_assumptions": True,
+            "views": [{"kind": "front"}, {"kind": "top"}],
+            "scale": 1.0,
+            "hidden_lines": True,
+            "dimensions": [],
+        },
+    )
+    ok = (
+        status_c == 200
+        and report.get("valid") is True
+        and int(report.get("solid_count") or 0) == 1
+        and status_p == 200
+        and isinstance(projected, dict)
+        and bool(projected.get("views"))
+        and status_d == 200
+        and isinstance(drawn, dict)
+        and len(drawn.get("views") or []) >= 2
+    )
+    check(
+        "brep base via cad-freecad-runner -> kernel (/compile, /project, /drawing)",
+        ok,
+        f"compile={status_c} valid={report.get('valid')} project={status_p} drawing={status_d}",
+    )
 
 
 if __name__ == "__main__":

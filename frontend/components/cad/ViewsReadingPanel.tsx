@@ -22,11 +22,11 @@ import {
  */
 
 export type ViewsReading = {
-  method?: "views" | "cad_api";
+  method?: "views" | "cad_api" | "cad_native";
   ok?: boolean;
   reason?: string;
   profile?: {
-    kind?: "extrude" | "prismatic" | "cad_api";
+    kind?: "extrude" | "prismatic" | "cad_api" | "cad_native";
     part_name?: string;
     archetype?: string;
     main_view?: string | number;
@@ -88,8 +88,15 @@ export default function ViewsReadingPanel({
   const [draftValue, setDraftValue] = useState("");
   const [resolveError, setResolveError] = useState<string | null>(null);
 
-  if (!reading || (reading.method !== "views" && reading.method !== "cad_api")) return null;
-  const isCadApi = reading.method === "cad_api";
+  if (
+    !reading ||
+    (reading.method !== "views" &&
+      reading.method !== "cad_api" &&
+      reading.method !== "cad_native")
+  )
+    return null;
+  const isCadApi =
+    reading.method === "cad_api" || reading.method === "cad_native";
   const coverage = reading.coverage ?? {};
   const found = coverage.explained?.length ?? 0;
   const missing = coverage.missing ?? [];

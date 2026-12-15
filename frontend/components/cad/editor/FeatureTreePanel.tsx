@@ -25,6 +25,7 @@ const KIND_ICON: Record<string, string> = {
   intersect: "∩",
   cut_prism: "◫",
   boolean: "⊕",
+  brep: "◆",
   section_outer: "◐",
   section_bore: "◑",
   cross_hole: "◍",

@@ -197,6 +197,123 @@ class CadApiPipelineResult:
     degraded: bool = False
     review_reasons: list[str] = field(default_factory=list)
     turns: int = 0
+    brep_bytes: bytes | None = None
+
+
+@dataclass
+class SheetReading:
+    """Shared Stage-1 output: oriented raster, zone notes, labels, and regions."""
+
+    arr: Any
+    pil_full: Any
+    overview_b64: str
+    merged_notes: str
+    extracted_labels: list[str]
+    detected_regions: list[dict[str, Any]]
+    notes: list[str]
+    is_scheme: bool
+    vlm_model_name: str
+
+
+def _envelope_penalty(disc_list: list[str]) -> int:
+    return sum(1 for d_line in disc_list if "КРИТИЧНО" in d_line)
+
+
+def compute_hard_discrepancies(
+    b_sum: dict[str, Any],
+    cov_dict: dict[str, Any],
+    *,
+    extracted_labels: list[str],
+    part_info: dict[str, Any] | None,
+    merged_notes: str,
+    soft_warnings: list[str] | tuple[str, ...] = (),
+    drop_list: list[str] | tuple[str, ...] = (),
+) -> list[str]:
+    """Compare compiled B-Rep measurements against read drawing labels and stamp mass."""
+    from app.ai.cad_views.labels import parse_label
+
+    disc: list[str] = []
+    cov_m = cov_dict.get("missing") or []
+    b_max_d = max(b_sum.get("diameters_mm") or [0.0])
+    b_max_b = max(b_sum.get("bounds_mm") or [0.0])
+    m_big_d = [
+        lab.value
+        for t in cov_m
+        for lab in (parse_label(t),)
+        if lab.kind == "diameter" and lab.value and lab.value > b_max_d * 1.05
+    ]
+    m_big_l = [
+        lab.value
+        for t in cov_m
+        for lab in (parse_label(t),)
+        if lab.kind == "linear" and lab.value and b_max_b * 1.05 < lab.value <= 1500.0
+    ]
+    sheet_spans = [
+        lab.value
+        for t in extracted_labels
+        for lab in (parse_label(t),)
+        if lab.kind in ("linear", "diameter") and lab.value and 2.0 <= lab.value <= 2500.0
+    ]
+    if m_big_d:
+        disc.append(
+            f"- КРИТИЧНО (РАСХОЖДЕНИЕ ДИАМЕТРА): на чертеже прочитан диаметр Ø{max(m_big_d):g}, "
+            f"но максимальный диаметр построенного тела всего Ø{b_max_d:g} — обязательно добавь наружный бурт/фланец!"
+        )
+    if m_big_l:
+        disc.append(
+            f"- КРИТИЧНО (РАСХОЖДЕНИЕ ДЛИНЫ/ГАБАРИТА): на чертеже прочитан размер {max(m_big_l):g} мм, "
+            f"но максимальный габарит построенного тела всего {b_max_b:g} мм — исправь замыкающее звено размерной цепи!"
+        )
+    if sheet_spans and b_max_b > max(sheet_spans) * 1.06:
+        disc.append(
+            f"- КРИТИЧНО (ПРЕВЫШЕНИЕ ПОЛНОЙ ДЛИНЫ ДЕТАЛИ): построенный габарит {b_max_b:g} мм "
+            f"БОЛЬШЕ максимального размера на всём чертеже ({max(sheet_spans):g} мм) — параллельные размеры "
+            f"от одной базы были ошибочно сложены вместо вычитания! Полная длина обязана равняться общему габариту чертежа."
+        )
+    mass_kg, expected_vol, mat_label = _estimate_expected_volume_mm3(part_info, merged_notes)
+    built_vol = float(b_sum.get("volume_mm3") or 0.0)
+    if (
+        mass_kg is not None
+        and expected_vol is not None
+        and mass_kg >= 0.01
+        and built_vol > 0.0
+        and (built_vol < 0.25 * expected_vol or built_vol > 3.8 * expected_vol)
+    ):
+        est_mass = mass_kg * (built_vol / expected_vol)
+        disc.append(
+            f"- КРИТИЧНО (НЕСООТВЕТСТВИЕ МАССЫ И ОБЪЁМА ДЕТАЛИ): по штампу масса "
+            f"{mass_kg:g} кг ({mat_label}, ожидаемый объём ~{expected_vol:.0f} мм³), "
+            f"а построенное тело имеет объём {built_vol:.0f} мм³ (оценка массы ~{est_mass:.3f} кг) — "
+            f"пропущен корпус/фланец/бобышка или деталь ошибочно сведена к тонкой трубке!"
+        )
+    if soft_warnings:
+        disc.append(
+            "- КРИТИЧНО (ПРЕДУПРЕЖДЕНИЕ САМОПРОВЕРКИ СКРИПТА): " + "; ".join(soft_warnings[:3])
+        )
+    oob_drops = [
+        d_msg
+        for d_msg in drop_list
+        if "past the end" in d_msg.lower() or "past the turned outer radius" in d_msg.lower()
+    ]
+    if oob_drops:
+        disc.append(
+            "- КРИТИЧНО (ЭЛЕМЕНТЫ ВЫШЛИ ЗА ГАБАРИТ ТЕЛА): "
+            + "; ".join(oob_drops[:3])
+            + " — проверь наружные диаметры (фланец) и полную длину!"
+        )
+    missing_callouts = [
+        t for t in cov_m if parse_label(t).kind in ("diameter", "thread") or "отв" in t.lower()
+    ]
+    if missing_callouts:
+        disc.append(
+            "- ВНИМАНИЕ (ПРОПУЩЕННЫЕ ДИАМЕТРЫ/РЕЗЬБЫ/ОТВЕРСТИЯ С ЧЕРТЕЖА): на 3D-теле не найдены "
+            + ", ".join(missing_callouts[:10])
+            + " — проверь по чертежу слева, к какому РЕАЛЬНОМУ элементу они относятся "
+            "(наружный диаметр фланца/корпуса/ступени, внутренняя расточка/проточка, "
+            "бобышка/прилив, шлицы, зубья, внутренний паз или реальное отверстие) — "
+            "НЕ выдумывай фиктивные отверстия, если на чертеже их нет!"
+        )
+    return disc
 
 
 def _estimate_expected_volume_mm3(
@@ -588,7 +705,16 @@ async def _compile_with_isolation(
     except CadKernelRejected as root_err:
         if len(candidate.features) <= 1:
             raise
-        base_kinds = {"extrude", "revolve", "loft", "sweep", "intersect", "cut_prism", "boolean"}
+        base_kinds = {
+            "extrude",
+            "revolve",
+            "loft",
+            "sweep",
+            "brep",
+            "intersect",
+            "cut_prism",
+            "boolean",
+        }
         bases = [f for f in candidate.features if f.kind in base_kinds]
         secondary = [f for f in candidate.features if f.kind not in base_kinds]
         if not bases or not secondary:
@@ -633,36 +759,21 @@ async def _compile_with_isolation(
         return kept_artifacts, candidate.model_copy(update={"features": kept}), dropped
 
 
-async def run_cad_api_pipeline(
+async def read_drawing_sheet(
     gray: Any,
     *,
-    router: Any | None = None,
+    router: Any,
     confidential: bool = True,
     seed_passport: dict[str, Any] | None = None,
-    digitization_type: str | None = None,
     record: Any | None = None,
-    enable_visual_audit: bool = True,
-    budget_s: float = 600.0,
-) -> CadApiPipelineResult:
-    """Run the full Hermes-style FreeCAD API 3D construction pipeline on a raster sheet."""
+    stage_prefix: str = "cad_api",
+    vlm_model_name: str | None = None,
+) -> SheetReading:
+    """Shared Stage 1: rotated vertical readout, auto-rotation, and zone OCR/VLM reading."""
     import numpy as np
     from PIL import Image
 
-    from app.services.cad_kernel import (
-        CadKernelError,
-        CadKernelUnavailable,
-        compile_candidate,
-        project_candidate,
-    )
-
-    deadline = time.monotonic() + max(60.0, float(budget_s))
-
-    if router is None:
-        from app.ai.router import ai_router
-
-        router = ai_router
-
-    vlm_model_name = _resolve_cad_vlm_model()
+    model_name = vlm_model_name or _resolve_cad_vlm_model()
 
     async def _log(
         stage: str, status: str, msg: str, details: dict[str, Any] | None = None
@@ -674,11 +785,9 @@ async def run_cad_api_pipeline(
     pil_full = Image.fromarray(arr).convert("RGB")
     notes: list[str] = []
 
-    # Stage 1a: 90° CW rotated high-res readout — makes all vertical GOST
-    # dimensions (shaft/sleeve end Ø stacks, plate/housing heights) horizontal
-    # left-to-right text AND detects sideways-scanned A3/A4 sheets!
+    read_stage = f"{stage_prefix}.read"
     await _log(
-        "cad_api.read",
+        read_stage,
         "started",
         "Чтение чертежа в высоком разрешении (вертикальные размеры + зоны)",
     )
@@ -698,13 +807,13 @@ async def run_cad_api_pipeline(
             thinking=False,
         )
         await _log(
-            "cad_api.read",
+            read_stage,
             "running",
             "Прочитаны вертикальные размеры (поворот 90°)",
             {
                 "_model_output": {
-                    "kind": "cad_api.read",
-                    "model": vlm_model_name,
+                    "kind": read_stage,
+                    "model": model_name,
                     "prompt": _ROTATED_READ_PROMPT,
                     "answer": rot_txt,
                     "thinking": "",
@@ -747,13 +856,13 @@ async def run_cad_api_pipeline(
                 thinking=False,
             )
             await _log(
-                "cad_api.read",
+                read_stage,
                 "running",
                 f"Прочитана зона: {z_title[:80]}",
                 {
                     "_model_output": {
-                        "kind": "cad_api.read",
-                        "model": vlm_model_name,
+                        "kind": read_stage,
+                        "model": model_name,
                         "prompt": f"[{z_title}]\n{_ZONE_READ_PROMPT}",
                         "answer": txt,
                         "thinking": "",
@@ -779,8 +888,80 @@ async def run_cad_api_pipeline(
         re.search(r"(?im)^\s*(?:[-*]\s*)?SHEET_KIND\s*:\s*scheme\b", all_read_text)
     )
     has_mech_diams = any(t.startswith(("Ø", "ø", "⌀", "M", "М")) for t in extracted_labels)
-    if is_scheme_decl and not has_mech_diams:
-        await _log("cad_api.read", "completed", "Обнаружена 2D-схема (не 3D-деталь)")
+    is_scheme = is_scheme_decl and not has_mech_diams
+    if is_scheme:
+        await _log(read_stage, "completed", "Обнаружена 2D-схема (не 3D-деталь)")
+    else:
+        await _log(
+            read_stage,
+            "completed",
+            f"Прочитано зон: {len(vlm_texts)}, извлечено размерных обозначений: {len(extracted_labels)}",
+            {"zones": len(vlm_texts), "labels_count": len(extracted_labels)},
+        )
+
+    overview_b64 = _encode_pil_png(pil_full, 2048)
+    return SheetReading(
+        arr=arr,
+        pil_full=pil_full,
+        overview_b64=overview_b64,
+        merged_notes=merged_notes,
+        extracted_labels=extracted_labels,
+        detected_regions=detected_regions,
+        notes=notes,
+        is_scheme=is_scheme,
+        vlm_model_name=model_name,
+    )
+
+
+async def run_cad_api_pipeline(
+    gray: Any,
+    *,
+    router: Any | None = None,
+    confidential: bool = True,
+    seed_passport: dict[str, Any] | None = None,
+    digitization_type: str | None = None,
+    record: Any | None = None,
+    enable_visual_audit: bool = True,
+    budget_s: float = 600.0,
+) -> CadApiPipelineResult:
+    """Run the full Hermes-style FreeCAD API 3D construction pipeline on a raster sheet."""
+    from app.services.cad_kernel import (
+        CadKernelError,
+        CadKernelUnavailable,
+        compile_candidate,
+        project_candidate,
+    )
+
+    deadline = time.monotonic() + max(60.0, float(budget_s))
+
+    if router is None:
+        from app.ai.router import ai_router
+
+        router = ai_router
+
+    vlm_model_name = _resolve_cad_vlm_model()
+
+    async def _log(
+        stage: str, status: str, msg: str, details: dict[str, Any] | None = None
+    ) -> None:
+        if record is not None:
+            await record(stage, status, msg, details or {})
+
+    reading = await read_drawing_sheet(
+        gray,
+        router=router,
+        confidential=confidential,
+        seed_passport=seed_passport,
+        record=record,
+        stage_prefix="cad_api",
+        vlm_model_name=vlm_model_name,
+    )
+    arr = reading.arr
+    notes = list(reading.notes)
+    merged_notes = reading.merged_notes
+    extracted_labels = reading.extracted_labels
+    detected_regions = reading.detected_regions
+    if reading.is_scheme:
         return CadApiPipelineResult(
             ok=False,
             refused=True,
@@ -788,15 +969,9 @@ async def run_cad_api_pipeline(
             sheet_kind="scheme",
             notes=notes,
         )
-    await _log(
-        "cad_api.read",
-        "completed",
-        f"Прочитано зон: {len(vlm_texts)}, извлечено размерных обозначений: {len(extracted_labels)}",
-        {"zones": len(vlm_texts), "labels_count": len(extracted_labels)},
-    )
 
     # Stage 2: Turn 1 CadBuilder script synthesis on full overview (2048 px) + high-res notes
-    overview_b64 = _encode_pil_png(pil_full, 2048)
+    overview_b64 = reading.overview_b64
     synth_prompt = _SYNTHESIS_PROMPT.format(
         digitization_hint=_digitization_type_hint(digitization_type),
         cheatsheet=_CAD_API_CHEATSHEET,
@@ -1014,103 +1189,21 @@ async def run_cad_api_pipeline(
     except Exception as proj_exc:  # noqa: BLE001
         logger.warning("cad_api_project_failed", error=str(proj_exc)[:200])
 
-    from app.ai.cad_views.labels import parse_label
-
     def _compute_hard_discrepancies(
         b_sum: dict[str, Any],
         cov_dict: dict[str, Any],
         b_res: CadApiBuildResult,
         drop_list: list[str],
     ) -> list[str]:
-        disc: list[str] = []
-        cov_m = cov_dict.get("missing") or []
-        b_max_d = max(b_sum.get("diameters_mm") or [0.0])
-        b_max_b = max(b_sum.get("bounds_mm") or [0.0])
-        m_big_d = [
-            lab.value
-            for t in cov_m
-            for lab in (parse_label(t),)
-            if lab.kind == "diameter" and lab.value and lab.value > b_max_d * 1.05
-        ]
-        m_big_l = [
-            lab.value
-            for t in cov_m
-            for lab in (parse_label(t),)
-            if lab.kind == "linear" and lab.value and b_max_b * 1.05 < lab.value <= 1500.0
-        ]
-        sheet_spans = [
-            lab.value
-            for t in extracted_labels
-            for lab in (parse_label(t),)
-            if lab.kind in ("linear", "diameter") and lab.value and 2.0 <= lab.value <= 2500.0
-        ]
-        if m_big_d:
-            disc.append(
-                f"- КРИТИЧНО (РАСХОЖДЕНИЕ ДИАМЕТРА): на чертеже прочитан диаметр Ø{max(m_big_d):g}, "
-                f"но максимальный диаметр построенного тела всего Ø{b_max_d:g} — обязательно добавь наружный бурт/фланец!"
-            )
-        if m_big_l:
-            disc.append(
-                f"- КРИТИЧНО (РАСХОЖДЕНИЕ ДЛИНЫ/ГАБАРИТА): на чертеже прочитан размер {max(m_big_l):g} мм, "
-                f"но максимальный габарит построенного тела всего {b_max_b:g} мм — исправь замыкающее звено размерной цепи!"
-            )
-        if sheet_spans and b_max_b > max(sheet_spans) * 1.06:
-            disc.append(
-                f"- КРИТИЧНО (ПРЕВЫШЕНИЕ ПОЛНОЙ ДЛИНЫ ДЕТАЛИ): построенный габарит {b_max_b:g} мм "
-                f"БОЛЬШЕ максимального размера на всём чертеже ({max(sheet_spans):g} мм) — параллельные размеры "
-                f"от одной базы были ошибочно сложены вместо вычитания! Полная длина обязана равняться общему габариту чертежа."
-            )
-        mass_kg, expected_vol, mat_label = _estimate_expected_volume_mm3(
-            b_res.part_info, merged_notes
+        return compute_hard_discrepancies(
+            b_sum,
+            cov_dict,
+            extracted_labels=extracted_labels,
+            part_info=b_res.part_info,
+            merged_notes=merged_notes,
+            soft_warnings=b_res.soft_warnings,
+            drop_list=drop_list,
         )
-        built_vol = float(b_sum.get("volume_mm3") or 0.0)
-        if (
-            mass_kg is not None
-            and expected_vol is not None
-            and mass_kg >= 0.01
-            and built_vol > 0.0
-            and (built_vol < 0.25 * expected_vol or built_vol > 3.8 * expected_vol)
-        ):
-            est_mass = mass_kg * (built_vol / expected_vol)
-            disc.append(
-                f"- КРИТИЧНО (НЕСООТВЕТСТВИЕ МАССЫ И ОБЪЁМА ДЕТАЛИ): по штампу масса "
-                f"{mass_kg:g} кг ({mat_label}, ожидаемый объём ~{expected_vol:.0f} мм³), "
-                f"а построенное тело имеет объём {built_vol:.0f} мм³ (оценка массы ~{est_mass:.3f} кг) — "
-                f"пропущен корпус/фланец/бобышка или деталь ошибочно сведена к тонкой трубке!"
-            )
-        if b_res.soft_warnings:
-            disc.append(
-                "- КРИТИЧНО (ПРЕДУПРЕЖДЕНИЕ САМОПРОВЕРКИ СКРИПТА): "
-                + "; ".join(b_res.soft_warnings[:3])
-            )
-        oob_drops = [
-            d_msg
-            for d_msg in drop_list
-            if "past the end" in d_msg.lower() or "past the turned outer radius" in d_msg.lower()
-        ]
-        if oob_drops:
-            disc.append(
-                "- КРИТИЧНО (ЭЛЕМЕНТЫ ВЫШЛИ ЗА ГАБАРИТ ТЕЛА): "
-                + "; ".join(oob_drops[:3])
-                + " — проверь наружные диаметры (фланец) и полную длину!"
-            )
-        missing_callouts = [
-            t for t in cov_m if parse_label(t).kind in ("diameter", "thread") or "отв" in t.lower()
-        ]
-        if missing_callouts:
-            disc.append(
-                "- ВНИМАНИЕ (ПРОПУЩЕННЫЕ ДИАМЕТРЫ/РЕЗЬБЫ/ОТВЕРСТИЯ С ЧЕРТЕЖА): на 3D-теле не найдены "
-                + ", ".join(missing_callouts[:10])
-                + " — проверь по чертежу слева, к какому РЕАЛЬНОМУ элементу они относятся "
-                "(наружный диаметр фланца/корпуса/ступени, внутренняя расточка/проточка, "
-                "бобышка/прилив, шлицы splines, зубья gear_teeth, внутренний паз internal_keyway "
-                "или реальное отверстие) — НЕ выдумывай фиктивные радиальные отверстия cross_hole, "
-                "если на чертеже их нет!"
-            )
-        return disc
-
-    def _envelope_penalty(disc_list: list[str]) -> int:
-        return sum(1 for d_line in disc_list if "КРИТИЧНО" in d_line)
 
     # Stage 4: Closed-loop visual orthographic self-audit (up to 2 refinement rounds)
     if enable_visual_audit and overlay_png and (deadline - time.monotonic()) < 110.0:

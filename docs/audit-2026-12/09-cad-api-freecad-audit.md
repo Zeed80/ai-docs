@@ -112,3 +112,50 @@
 2. **Ограничения промежуточного DSL `CadBuilder`:** на сложных деталях модель периодически пытается вызывать методы вроде `add_dimension` / `set_dimensions` или упирается в `Mechanical STEP reopen failed` на нетривиальных пересечениях до исправления.
 3. **Рекомендация — пакет B (на решение владельца):**  
    Для выхода на уровень качества «как на ПК через MCP + FreeCAD/SolidWorks» целесообразно внедрить итеративный контур **нативного FreeCAD Python в изолированной песочнице** (отдельный контейнер по образцу `infra/cad-code-runner`: `network: none`, RO-корень, non-root, жёсткий лимит памяти/CPU/времени) с пошаговой визуальной обратной связью (рендер проекций после каждого шага) и новым базовым типом фичи `brep` в `cad-kernel`, чтобы сохранить полную совместимость с EMG, редактором `/cad/[id]/editor` и построением 2D-листа ЕСКД.
+
+---
+
+## Пакет B — Нативный движок FreeCAD `Part` Python (`cad_native`) и песочница `cad-freecad-runner`
+
+### 1. Архитектура
+Реализован второй 3D-движок **`cad_native`** рядом с `cad_api` (`cad_api` сохранён как движок по умолчанию и для режима `auto`):
+- **`infra/cad-freecad-runner/`** (`Dockerfile`, `runner.py`, `harness.py`, `test_runner.py`): изолированный HTTP-сервис на FreeCAD 1.1.4 (порт `8095`), исполняющий сгенерированный VLM чистый Python-скрипт на модуле `Part` и возвращающий сжатый `zlib + base64` B-Rep одного связного валидного твёрдого тела (`result.Solids`) вместе с точными геометрическими измерениями (`bbox`, `volume_mm3`, `area_mm2`, `faces`, `edges`, `cylinder_diameters_mm`, `inner_cylinder_diameters_mm`, `planar_levels_mm`) и метаданными `PART`/`PMI`.
+- **Базовый признак `brep`**: добавлен в `infra/cad-kernel/server.py` (`Feature.kind`, `_brep_base`, `_build_shape`, `_build_one_body`), `backend/app/ai/cad_ir/feature_tree.py` (`Feature3D.kind`), `pipeline.py`, `builder.py`, `cad_trace.py` и UI-карты редактора (`FeatureTreePanel.tsx`, `emg-tree.ts`). Это позволяет всему downstream-контуру (`/compile` → STEP/STL/IGES/FCStd/topology, `/project`, `/drawing`, `build_sheet_from_solid`, EMG и 3D-редактор) работать с результатом `cad_native` без изменений.
+- **Хранение B-Rep по ссылке (`brep_ref`)**: инлайн-строка `brep_zlib_b64` **никогда** не сохраняется в Postgres или EMG. В `_run_cad_native_method` (`backend/app/tasks/cad_trace.py`) сырой B-Rep загружается в MinIO (`image-gen/<owner>/<id>_cad_native.brep`), а в `solid_3d.feature_tree` и EMG записывается только `brep_ref = {"path": ..., "sha256": ...}`. Перед вызовом `cad-kernel` клиент `backend/app/services/cad_kernel.py` (`_kernel_candidate_json`) подгружает B-Rep из MinIO, проверяет SHA-256 и кэширует сжатый payload в 16-элементном LRU-кэше.
+- **Итеративный контур (`backend/app/ai/cad_native/`)**: общий этап чтения листа `read_drawing_sheet` (из `cad_api_constructor/pipeline.py`) → синтез нативного FreeCAD `Part`-скрипта → выполнение в `cad-freecad-runner` + компиляция на `cad-kernel` (до 4 циклов автоисправления по traceback/отказу ядра) → визуальная сверка ортогональных проекций VLM с thinking (до 3 раундов) с сохранением сборки с лучшим скором (`compute_hard_discrepancies` + `_envelope_penalty`).
+- **UI**: на `/cad` в выпадающем списке 3D-движка добавлен пункт `FreeCAD Python (нативный, ИИ-скрипт)` (`cad_native`), а `ViewsReadingPanel.tsx` отображает отчёт, покрытие размеров, код скрипта и оверлей проекций для обоих движков.
+
+### 2. Модель безопасности `cad-freecad-runner`
+Песочница защищена на нескольких независимых уровнях (подтверждено живыми проверками):
+1. **gVisor (`runtime: runsc`)**: контейнер `infra-cad-freecad-runner-1` успешно запущен и работает под `runsc` с `read_only: true`, `tmpfs /tmp:size=256m,mode=1777`, `no-new-privileges:true`, `mem_limit: 2g`, `cpus: 2.0`, `pids_limit: 128`, non-root пользователем `cadrunner` (uid `10002`).
+2. **Внутренняя сеть `freecad_sandbox` (`internal: true`)**: к ней подключены только `cad-freecad-runner`, `backend` и `celery-worker`. Изнутри `cad-freecad-runner` нет доступа ни к интернету, ни к Postgres/Redis/MinIO/Qdrant (проверено: `http://minio:9000` → `URLError: Temporary failure in name resolution`).
+3. **AST-гейт (`_ast_gate`)**: до запуска подпроцесса разрешены только импорты `FreeCAD`, `Part`, `math`; запрещены любые `_`-атрибуты, `__`-имена, `eval`/`exec`/`compile`/`open`/`getattr`/`setattr`/`__import__` и файловые/конфигурационные методы FreeCAD (`openDocument`, `export*`, `read`, `write`, `ParamGet` и др.).
+4. **Изоляция подпроцесса (`harness.py`)**: ограниченный `__builtins__` с `_safe_import`, `RLIMIT_CPU`, `RLIMIT_FSIZE=64MB`, `RLIMIT_NOFILE=64` (`RLIMIT_AS` не задаётся из-за виртуального резервирования OCCT — память ограничивает cgroup `2g`), `start_new_session=True` и `os.killpg(..., SIGKILL)` при таймауте (`while True: pass` с `timeout_s=5` завершается за `5.09 с`).
+5. **Ограничения на стороне `cad-kernel`**: `_brep_base` ограничивает `brep_zlib_b64` до 16 МБ, распакованный B-Rep до 128 МБ, проверяет `brep_ref.sha256` и валидность ровно одного твёрдого тела (`Volume > 0`).
+
+### 3. Верификация и сравнение на корпусе из 13 чертежей (`cad_api (after)` vs `cad_native (native)`)
+- **Юнит-тесты**: `72 passed` (`test_cad_api_constructor.py`, `test_cad_native.py`, `test_feature_kind_boundary.py`, `test_cad_body_placement.py`, `test_cad_digitization_type.py`, `infra/cad-freecad-runner/test_runner.py`).
+- **Фронтенд**: `tsc --noEmit`, `eslint` (0 ошибок), `vitest run` (`28 files / 164 tests passed`).
+- **Живые проверки**: `cad_kernel_smoke.py` — `55/55 passed` (включая `_check_brep_base`: `cad-freecad-runner` → `/compile`, `/project`, `/drawing`); живой probe MinIO `brep_ref` → `compile_candidate` → `build_sheet_from_solid` — PASS (`valid=True`, `sheet_entities=8`); враждебные скрипты (`import os`, `open`, `().__class__`, `App.openDocument`, `getattr(Part, 'read')`, бесконечный цикл) — 100% заблокированы.
+- **E2E HTTP API**: не запускался отдельно (эндпоинты за SSO Authentik); сквозная цепочка `cad_trace` + MinIO `brep_ref` + `build_sheet_from_solid` проверена напрямую в prod-контейнере.
+
+| Чертёж (`stem`) | `cad_api (after)` ok | `cad_api` время | `cad_api` габариты (мм) | `cad_api` cov | `cad_api` deg | `cad_native` ok | `cad_native` время | `cad_native` габариты (мм) | `cad_native` cov | `cad_native` deg |
+| --- | --- | ---: | --- | ---: | --- | --- | ---: | --- | ---: | --- |
+| `bearing_housing_section` | yes | 108.8 с | 200.0×199.9×80.0 | 93.8% | no | yes | 207.0 с | 200.0×199.9×200.0 | 53.8% | no |
+| `detal_126` | yes | 287.5 с | 102.0×102.0×470.0 | 66.3% | yes | yes | 241.9 с | 102.0×102.0×470.0 | 63.2% | **no** |
+| `flange_detail` | yes | 33.8 с | 560.0×560.0×20.0 | 72.7% | no | yes | 35.3 с | 560.0×560.0×20.0 | 63.6% | no |
+| `part_01_shaft_wikimedia` | yes | 167.7 с | 42.0×42.0×182.0 | 81.8% | yes | yes | 225.0 с | 42.0×42.0×186.5 | **83.6%** | yes |
+| `part_02_val_gost` | yes | 168.5 с | 60.0×60.0×58.0 | 44.0% | no | yes | 195.4 с | 45.0×45.0×58.0 | **63.0%** | yes |
+| `part_03_vtulka_gost` | yes | 88.5 с | 55.0×55.0×20.0 | 45.8% | no | yes | 187.3 с | 55.0×55.0×24.0 | **61.8%** | yes |
+| `part_04_planka_gost` | yes | 107.0 с | 90.0×100.0×3.0 | 50.0% | yes | yes | **95.2 с** | 90.0×100.0×3.0 | **62.5%** | **no** |
+| `part_05_krishka_gost` | yes | 117.5 с | 115.0×65.0×70.0 | 55.8% | yes | yes | 163.4 с | 115.0×65.0×70.0 | **81.4%** | **no** |
+| `part_06_gear_gost` | yes | 155.2 с | 46.0×46.0×15.0 | 88.2% | yes | yes | 186.5 с | 46.0×46.0×15.0 | 78.9% | yes |
+| `part_07_korpus_gost` | yes | 213.6 с | 125.0×74.0×72.0 | 81.0% | no | yes | 217.2 с | 125.0×50.0×70.0 | **87.9%** | no |
+| `shaft_detail` | yes | 102.6 с | 50.0×50.0×840.0 | 66.7% | no | yes | **80.2 с** | 50.0×50.0×840.0 | **80.0%** | no |
+| `src1` | yes | 137.6 с | 108.0×64.0×215.0 | 70.8% | no | yes | 253.6 с | 215.0×80.0×138.0 | **86.9%** | no |
+| `welded_bracket` | yes | 218.5 с | 600.0×60.0×380.0 | 36.4% | no | yes | **192.1 с** | 600.0×20.0×380.0 | 36.4% | no |
+| **Итого / Среднее** | **13/13** | **146.7 с** | — | **65.6%** | **5/13** | **13/13** | **175.4 с** | — | **69.5%** | **4/13** |
+
+### 4. Выводы: когда какой движок сильнее
+- **`cad_native` (`FreeCAD Part` Python)** заметно выигрывает на **корпусных, литых, крышечных и сложных многоосевых деталях**, где свободный OpenCascade (`Part.Wire`/`Face.extrude`, произвольные булевы `fuse`/`cut`, `makeCone`, дуги) снимает ограничения параметрического DSL: `src1` (`70.8% → 86.9%`), `part_05_krishka_gost` (`55.8% degraded → 81.4% clean`), `part_07_korpus_gost` (`81.0% → 87.9%`), `part_04_planka_gost` (`50.0% degraded → 62.5% clean`), а также убирает `degraded` на сложном шпинделе `detal_126` (`102.0×102.0×470.0 мм`).
+- **`cad_api` (`CadBuilder`)** остаётся предпочтительным по умолчанию для **стандартных тел вращения, фланцев и зубчатых колёс** (`flange_detail`, `part_06_gear_gost`, `bearing_housing_section`): он быстрее (~147 с против ~175 с), имеет встроенные ГОСТ-примитивы (зубья, шлицы, шпонки, резьбы с локализацией) и выдаёт **полностью редактируемое параметрическое дерево операций** в 3D-редакторе (тогда как `cad_native` хранит единое базовое тело `brep`, поверх которого можно добавлять новые операции).

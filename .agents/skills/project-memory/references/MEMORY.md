@@ -4,6 +4,7 @@
 - [ТОЧКА ВОЗВРАТА: план сотрудника (обновлено 2026-10-16)](project_agent_employee_plan_checkpoint_2026_10_06.md) — E52 №4 90,5%, 100/120, files 84,5%, атаки 2 без эффекта; решение о выпуске за владельцем; E43 отменён; mailcow удалён 2026-10-16; T7–T9 сделаны; ВЫПУЩЕН 2026-10-16
 
 ## Оцифровка: переделка «от видов листа» (ACTIVE, 2026-09-26) — CAD_DIGITIZATION_AUDIT.md
+- [CAD API аудит + нативный движок cad_native / cad-freecad-runner (2026-12-15)](project_cad_native_freecad_runner_2026_12_15.md) — cad_api 13/13 cov 65.6%; cad_native 13/13 cov 69.5%, лучше на корпусах; brep_ref в MinIO, не инлайн; runsc работает
 - [Профиль py-spy оцифровки: Rust не нужен (2026-10-23)](project_digitization_profile_before_rust.md) — 64 % модель, 17 % увеличение, 19 % CPU; _circles векторизован 454→281 с; чтения 20 листов на томе
 - [FLUX 3 Klein: очистка да, слои нет, текст портит (2026-10-23)](project_flux3_klein_drawing_prep_2026_10_23.md) — views 24→26/61 на геометрии Klein; тихий сдвиг до 8 px; только гибрид со сторожем
 - [Провалы views на 20 листах: разброс чтений, 24→27/61 (2026-10-23)](project_views_failures_breakdown_2026_10_23.md) — 35→24 дали чтения, не код; остаток по причинам; гейт IoU потерян

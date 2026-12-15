@@ -40,10 +40,12 @@ async def _eval_one(
     img_path: Path,
     out_dir: Path,
     *,
+    method: str = "cad_api",
     digitization_type: str | None = None,
     budget_s: float = 600.0,
 ) -> dict[str, Any]:
     import app.ai.cad_api_constructor.pipeline as pipeline_mod
+    from app.ai.cad_native.pipeline import run_cad_native_pipeline
 
     gray = np.asarray(Image.open(img_path).convert("L"))
     llm_calls: list[dict[str, Any]] = []
@@ -76,7 +78,10 @@ async def _eval_one(
     pipeline_mod._ask_vlm_free = _spy_ask
     started = time.monotonic()
     try:
-        sig = inspect.signature(pipeline_mod.run_cad_api_pipeline)
+        runner_fn = (
+            run_cad_native_pipeline if method == "cad_native" else pipeline_mod.run_cad_api_pipeline
+        )
+        sig = inspect.signature(runner_fn)
         call_kwargs: dict[str, Any] = {
             "enable_visual_audit": True,
             "budget_s": budget_s,
@@ -84,7 +89,7 @@ async def _eval_one(
         if digitization_type is not None and "digitization_type" in sig.parameters:
             call_kwargs["digitization_type"] = digitization_type
         filtered_kwargs = {k: v for k, v in call_kwargs.items() if k in sig.parameters}
-        res = await pipeline_mod.run_cad_api_pipeline(gray, **filtered_kwargs)
+        res = await runner_fn(gray, **filtered_kwargs)
         elapsed_s = round(time.monotonic() - started, 2)
 
         kr = res.kernel_report or {}
@@ -99,6 +104,7 @@ async def _eval_one(
         record: dict[str, Any] = {
             "file": str(img_path),
             "stem": img_path.stem,
+            "method": method,
             "digitization_type": digitization_type,
             "ok": bool(res.ok),
             "refused": bool(res.refused),
@@ -127,6 +133,8 @@ async def _eval_one(
         }
         if res.overlay_png:
             (out_dir / f"{img_path.stem}_overlay.png").write_bytes(res.overlay_png)
+        if getattr(res, "brep_bytes", None):
+            (out_dir / f"{img_path.stem}.brep").write_bytes(res.brep_bytes)
         return record
     except Exception as exc:  # noqa: BLE001
         elapsed_s = round(time.monotonic() - started, 2)
@@ -203,10 +211,13 @@ async def _main_async(args: argparse.Namespace) -> int:
             or type_map.get(img_path.name)
             or type_map.get(img_path.stem)
         )
-        print(f"[RUN] {img_path.name} (type={dtype or 'auto'}) ...", flush=True)
+        print(
+            f"[RUN] {img_path.name} (method={args.method}, type={dtype or 'auto'}) ...", flush=True
+        )
         rec = await _eval_one(
             img_path,
             out_dir,
+            method=args.method,
             digitization_type=dtype,
             budget_s=float(args.budget),
         )
@@ -229,7 +240,13 @@ async def _main_async(args: argparse.Namespace) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate CAD API pipeline on a drawing corpus.")
-    parser.add_argument("--tag", required=True, help="Run tag (e.g. baseline, after)")
+    parser.add_argument("--tag", required=True, help="Run tag (e.g. baseline, after, native)")
+    parser.add_argument(
+        "--method",
+        choices=("cad_api", "cad_native"),
+        default="cad_api",
+        help="3D digitization engine to evaluate",
+    )
     parser.add_argument("--out", default="/tmp/cad_api_eval", help="Output base directory")
     parser.add_argument("--budget", type=float, default=600.0, help="Per-drawing time budget (s)")
     parser.add_argument(

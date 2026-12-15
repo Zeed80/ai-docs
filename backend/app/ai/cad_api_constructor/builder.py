@@ -588,7 +588,7 @@ class CadBuilder:
 
     def _add(self, kind: str, params: dict[str, Any], detail: str, body_index: int = 0) -> None:
         bi = int(body_index)
-        if kind not in ("extrude", "revolve", "loft", "sweep", "boolean", "thread"):
+        if kind not in ("extrude", "revolve", "loft", "sweep", "brep", "boolean", "thread"):
             violation: str | None = None
             if kind in ("hole", "groove", "keyway", "pocket", "intersect", "cut_prism") and (
                 bi in self._fuse_targets
@@ -2845,7 +2845,7 @@ class CadBuilder:
             )
         if not self._features:
             raise CadApiScriptError("Script completed without creating any 3D base feature")
-        base_kinds = {"extrude", "revolve", "loft", "sweep"}
+        base_kinds = {"extrude", "revolve", "loft", "sweep", "brep"}
         if not any(f.kind in base_kinds for f in self._features):
             raise CadApiScriptError(
                 "Feature tree must include at least one base feature (revolve/extrude)"

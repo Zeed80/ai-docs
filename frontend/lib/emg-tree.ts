@@ -59,6 +59,8 @@ const KIND_LABELS_RU: Record<string, string> = {
   revolve: "Вращение",
   loft: "Лофт",
   sweep: "Протягивание",
+  boolean: "Булева операция",
+  brep: "Тело FreeCAD (B-Rep)",
   shell: "Оболочка",
   thread: "Резьба",
   hole: "Отверстие",

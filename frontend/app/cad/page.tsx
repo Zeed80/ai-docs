@@ -72,9 +72,9 @@ export default function CadListPage() {
   // 3D mode defaults to "cad_api" (Hermes-style FreeCAD API constructor),
   // with optional "views" (CV sheet-views), plus 2D drawing mode ("flat_svg").
   const [build3d, setBuild3d] = useState(true);
-  const [engine3d, setEngine3d] = useState<"cad_api" | "views">("cad_api");
+  const [engine3d, setEngine3d] = useState<"cad_api" | "cad_native" | "views">("cad_api");
   const canBuild3d = supports3dDigitization(digitizationType);
-  const effectiveMethod: "flat_svg" | "views" | "cad_api" =
+  const effectiveMethod: "flat_svg" | "views" | "cad_api" | "cad_native" =
     build3d && canBuild3d ? engine3d : "flat_svg";
   // Улучшение грубого листа перед чтением: начальное значение — из настроек
   // (Настройки → Данные); галочка решает для этого прогона. null — настройки
@@ -290,11 +290,14 @@ export default function CadListPage() {
           {canBuild3d && build3d && (
             <select
               value={engine3d}
-              onChange={(e) => setEngine3d(e.target.value as "cad_api" | "views")}
+              onChange={(e) =>
+                setEngine3d(e.target.value as "cad_api" | "cad_native" | "views")
+              }
               aria-label={t("vectorize_method")}
               className="rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
             >
               <option value="cad_api">{t("method_cad_api")}</option>
+              <option value="cad_native">{t("method_cad_native")}</option>
               <option value="views">{t("method_views")}</option>
             </select>
           )}

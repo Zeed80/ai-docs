@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import threading
 import zipfile
+import zlib
 from collections import OrderedDict
 from copy import deepcopy
 from pathlib import Path
@@ -58,6 +60,8 @@ class Feature(BaseModel):
         "intersect", "cut_prism",
         # Multi-body boolean operations (fuse / cut / common between bodies).
         "boolean",
+        # Pre-built OpenCascade B-Rep solid from sandboxed FreeCAD Python (`cad_native`).
+        "brep",
     ]
     source_entity_ids: list[str] = Field(default_factory=list, max_length=500)
     # Ф2.6c: native EMG Feature node id(s) this operation realizes — a
@@ -1593,10 +1597,10 @@ def _build_shape(
     """
     bases = [
         (index, feature) for index, feature in enumerate(request.candidate.features)
-        if feature.kind in ("extrude", "revolve", "loft", "sweep")
+        if feature.kind in ("extrude", "revolve", "loft", "sweep", "brep")
     ]
     if not bases:
-        raise HTTPException(422, "Exactly one base feature (extrude, revolve or loft) is required")
+        raise HTTPException(422, "Exactly one base feature (extrude, revolve, loft, sweep or brep) is required")
     if request.candidate.missing_data and not request.confirm_assumptions:
         raise HTTPException(409, "Explicit confirmation of feature-tree assumptions is required")
 
@@ -1623,7 +1627,7 @@ def _build_shape(
             if f.body_index == body_index
         ]
         base_index, base = next(
-            (i, f) for i, f in body_features if f.kind in ("extrude", "revolve", "loft", "sweep")
+            (i, f) for i, f in body_features if f.kind in ("extrude", "revolve", "loft", "sweep", "brep")
         )
         feature_indices = [index for index, _feature in body_features]
         if not cache_enabled:
@@ -1897,6 +1901,53 @@ def _placement_matrix(placement: Any) -> App.Matrix:
     return App.Placement(vector, App.Rotation(axis_vector, angle_value)).toMatrix()
 
 
+_MAX_BREP_B64_CHARS = 16 * 1024 * 1024
+_MAX_BREP_RAW_BYTES = 128 * 1024 * 1024
+
+
+def _brep_base(feature: Feature) -> Part.Shape:
+    """Import a pre-built OpenCascade B-Rep solid passed as zlib+base64."""
+    b64 = feature.params.get("brep_zlib_b64")
+    if not isinstance(b64, str) or not b64.strip():
+        raise HTTPException(422, "brep base feature requires non-empty 'brep_zlib_b64'")
+    if len(b64) > _MAX_BREP_B64_CHARS:
+        raise HTTPException(422, "brep_zlib_b64 exceeds 16 MB limit")
+    try:
+        compressed = base64.b64decode(b64.encode("ascii"), validate=True)
+    except Exception as exc:
+        raise HTTPException(422, f"Invalid base64 in brep_zlib_b64: {exc}") from exc
+    try:
+        decomp = zlib.decompressobj()
+        raw = decomp.decompress(compressed, _MAX_BREP_RAW_BYTES + 1)
+        if len(raw) > _MAX_BREP_RAW_BYTES or not decomp.eof:
+            raise HTTPException(422, "Decompressed BREP exceeds 128 MB limit")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(422, f"Failed to decompress brep_zlib_b64: {exc}") from exc
+
+    brep_ref = feature.params.get("brep_ref")
+    if isinstance(brep_ref, dict) and brep_ref.get("sha256"):
+        expected = str(brep_ref["sha256"]).strip().lower()
+        actual = hashlib.sha256(raw).hexdigest().lower()
+        if actual != expected:
+            raise HTTPException(422, f"BREP sha256 mismatch: expected {expected[:12]}, got {actual[:12]}")
+
+    try:
+        shape = Part.Shape()
+        shape.importBrepFromString(raw.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(422, f"Failed to import BREP solid: {exc}") from exc
+
+    solids = list(shape.Solids)
+    if len(solids) != 1:
+        raise HTTPException(422, f"BREP base must contain exactly 1 solid (got {len(solids)})")
+    solid = solids[0]
+    if not solid.isValid() or float(solid.Volume) <= 0.0:
+        raise HTTPException(422, "Imported BREP solid is invalid or has non-positive volume")
+    return solid
+
+
 def _build_one_body(
     request: CompileRequest,
     body_features: list[tuple[int, Feature]],
@@ -1937,7 +1988,7 @@ def _build_one_body(
     # need, kept separate from axis_centred/footprint_axis_centred because
     # a sweep's footprint approximation is corner-based (below), not the
     # simpler symmetric-about-origin one revolve/loft use.
-    z_from_material_end = base.kind in ("revolve", "loft", "sweep")
+    z_from_material_end = base.kind in ("revolve", "loft", "sweep", "brep")
     outer_radius = 0.0
     if base.kind == "revolve":
         shape = _revolve_base(base)
@@ -1945,12 +1996,14 @@ def _build_one_body(
         shape = _loft_base(base)
     elif base.kind == "sweep":
         shape = _sweep_base(base)
+    elif base.kind == "brep":
+        shape = _brep_base(base)
     if axis_centred:
         width = height = depth = max(
             shape.BoundBox.XLength, shape.BoundBox.YLength, shape.BoundBox.ZLength
         )
         outer_radius = max(shape.BoundBox.XLength, shape.BoundBox.YLength) / 2.0
-    elif base.kind == "sweep":
+    elif base.kind in ("sweep", "brep"):
         # A swept body has no fixed axis (its path can run anywhere in 3D,
         # not through the origin) — same bounding-circle-around-origin
         # approximation the sketch-profile extrude uses below; loose for a
