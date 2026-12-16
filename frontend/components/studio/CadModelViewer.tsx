@@ -143,6 +143,10 @@ export default function CadModelViewer({
   onBodiesLoadedRef.current = onBodiesLoaded;
   const onTopologyLoadedRef = useRef(onTopologyLoaded);
   onTopologyLoadedRef.current = onTopologyLoaded;
+  const onFaceSelectRef = useRef(onFaceSelect);
+  onFaceSelectRef.current = onFaceSelect;
+  const onEdgeSelectRef = useRef(onEdgeSelect);
+  onEdgeSelectRef.current = onEdgeSelect;
 
   const hitBoxesRef = useRef<Map<string, THREE.Box3>>(new Map());
   const overlayRef = useRef({
@@ -437,6 +441,9 @@ export default function CadModelViewer({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.shadowMap.enabled = true;
     renderer.domElement.dataset.testid = "cad-3d-canvas";
+    renderer.domElement.style.width = "100%";
+    renderer.domElement.style.height = "100%";
+    renderer.domElement.style.display = "block";
     host.appendChild(renderer.domElement);
 
     const controls = new OrbitControls(activeCameraRef.current, renderer.domElement);
@@ -484,9 +491,11 @@ export default function CadModelViewer({
 
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
-    const onClick = (event: PointerEvent) => {
+    const onClick = (event: MouseEvent) => {
       const { onOperationClick: opClick } = overlayRef.current;
-      if (!onFaceSelect && !opClick && !onEdgeSelect) return;
+      const faceSelect = onFaceSelectRef.current;
+      const edgeSelect = onEdgeSelectRef.current;
+      if (!faceSelect && !opClick && !edgeSelect) return;
       const cam = activeCameraRef.current;
       if (!cam) return;
       const rect = renderer.domElement.getBoundingClientRect();
@@ -494,14 +503,14 @@ export default function CadModelViewer({
       pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointer, cam);
 
-      if (onEdgeSelect) {
+      if (edgeSelect) {
         const edgeTargets = edgesRef.current
           ? Array.from(edgesRef.current.values()).filter((l) => l.visible)
           : [];
         const edgeHit = edgeTargets.length
           ? raycaster.intersectObjects(edgeTargets, false)[0]
           : undefined;
-        onEdgeSelect(
+        edgeSelect(
           edgeHit
             ? ((edgeHit.object as THREE.Line).userData.edgeKey as string)
             : null,
@@ -513,12 +522,12 @@ export default function CadModelViewer({
           ? [mergedMeshRef.current]
           : [];
       const hit = raycaster.intersectObjects(targets, false)[0];
-      if (onFaceSelect) {
+      if (faceSelect) {
         const hitKey =
           hit && facesRef.current
             ? ((hit.object as THREE.Mesh).userData.faceKey as string)
             : null;
-        onFaceSelect(hitKey);
+        faceSelect(hitKey);
       }
       if (opClick) {
         let bestId: string | null = null;
@@ -819,7 +828,7 @@ export default function CadModelViewer({
       modelBoxRef.current = null;
       rendererRef.current = null;
     };
-  }, [url, topologyUrl, onFaceSelect, onEdgeSelect]);
+  }, [url, topologyUrl]);
 
   // Switch between Orthographic and Perspective cameras smoothly without reloading.
   useEffect(() => {

@@ -317,7 +317,7 @@ export default function Viewport({
   );
 
   return (
-    <div className="relative min-h-0 flex-1 select-none">
+    <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden select-none">
       {/* Top-left CAD Display Style & Quick Tools HUD */}
       {hasModel && (
         <div className="absolute left-2.5 top-2.5 z-10 flex flex-wrap items-center gap-1.5">

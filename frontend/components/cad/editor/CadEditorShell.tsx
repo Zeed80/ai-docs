@@ -1087,7 +1087,7 @@ export default function CadEditorShell({
           />
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1">
+        <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
           <ResizablePane
             storageKey="cad-editor:treeWidth"
             defaultWidth={260}
@@ -1126,7 +1126,7 @@ export default function CadEditorShell({
             </aside>
           </ResizablePane>
 
-          <main className="flex min-w-0 flex-1 flex-col">
+          <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
             {ribbonTab === "spec" ? (
               <div className="min-h-0 flex-1 overflow-y-auto p-3">
                 <ProfileHolesEditor
@@ -1173,7 +1173,7 @@ export default function CadEditorShell({
               />
             ) : (
               <>
-                <div className="flex min-h-0 flex-1">
+                <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
                   {workspaceMode === "split" && (
                     <div className="flex w-1/2 flex-col border-r border-white/10 bg-zinc-950">
                       <div className="flex items-center justify-between border-b border-white/10 px-3 py-1.5 text-[11px] text-zinc-400">
