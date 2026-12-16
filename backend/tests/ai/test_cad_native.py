@@ -866,3 +866,110 @@ async def test_cad_native_assumptions_populate_provenance_and_degrade_pipeline(
     assert res.ok is True
     assert res.degraded is True
     assert any("Угаданные размеры" in r for r in res.review_reasons)
+
+
+@pytest.mark.asyncio
+async def test_cad_native_reuses_precomputed_reading_and_skips_audit_on_high_kcov(monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    from app.ai.cad_api_constructor import pipeline as api_pipeline
+    from app.ai.cad_native import pipeline as native_pipeline
+    from app.ai.cad_native.runner_client import NativeRunResult
+    from app.services import cad_kernel
+
+    arr = np.full((300, 400), 255, dtype=np.uint8)
+    reading = api_pipeline.SheetReading(
+        arr=arr,
+        pil_full=Image.fromarray(arr).convert("RGB"),
+        overview_b64="ZmFrZQ==",
+        merged_notes="100, 50, 20",
+        extracted_labels=["100", "50", "20"],
+        detected_regions=[],
+        notes=["precomputed"],
+        is_scheme=False,
+        vlm_model_name="test-vlm",
+    )
+
+    def _boom_read(*_a, **_k):
+        raise AssertionError(
+            "read_drawing_sheet must not be called when precomputed_reading is set"
+        )
+
+    ask_calls = {"n": 0}
+
+    async def _fake_ask(*_a, **_k):
+        ask_calls["n"] += 1
+        return (
+            "```python\n"
+            "PART = {'name': 'Плита', 'archetype': 'plate'}\n"
+            "result = Part.makeBox(100, 50, 20)\n"
+            "```"
+        )
+
+    async def _fake_exec(*_a, **_k):
+        return NativeRunResult(
+            ok=True,
+            brep_bytes=b"BREP",
+            brep_zlib_b64="eJw=",
+            brep_sha256="a" * 64,
+            measurements={
+                "bbox": {"x": 100.0, "y": 50.0, "z": 20.0},
+                "volume_mm3": 100000.0,
+                "faces": 6,
+                "edges": 12,
+                "diameters_mm": [],
+                "inner_diameters_mm": [],
+                "planar_levels_mm": {"x": [0.0, 100.0], "y": [0.0, 50.0], "z": [0.0, 20.0]},
+            },
+            part_meta={"name": "Плита", "archetype": "plate"},
+            pmi_meta={},
+        )
+
+    async def _fake_compile(*_a, **_k):
+        return SimpleNamespace(
+            step=b"STEP",
+            fcstd=b"FCSTD",
+            stl=b"\x00" * 84,
+            iges=None,
+            topology={},
+            report={
+                "bounds_mm": [100.0, 50.0, 20.0],
+                "volume_mm3": 100000.0,
+                "faces": [
+                    {"kind": "planar", "normal": [1, 0, 0], "center_mm": [0, 25, 10]},
+                    {"kind": "planar", "normal": [1, 0, 0], "center_mm": [100, 25, 10]},
+                    {"kind": "planar", "normal": [0, 1, 0], "center_mm": [50, 0, 10]},
+                    {"kind": "planar", "normal": [0, 1, 0], "center_mm": [50, 50, 10]},
+                    {"kind": "planar", "normal": [0, 0, 1], "center_mm": [50, 25, 0]},
+                    {"kind": "planar", "normal": [0, 0, 1], "center_mm": [50, 25, 20]},
+                ],
+                "warnings": [],
+            },
+        )
+
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(api_pipeline, "read_drawing_sheet", _boom_read)
+    monkeypatch.setattr(api_pipeline, "_ask_vlm_free", _fake_ask)
+    monkeypatch.setattr(api_pipeline, "_cad_thinking_enabled", lambda: False)
+    monkeypatch.setattr(api_pipeline, "_resolve_cad_vlm_model", lambda: "test-vlm")
+    monkeypatch.setattr(native_pipeline, "execute_freecad_script", _fake_exec)
+    monkeypatch.setattr(cad_kernel, "compile_candidate", _fake_compile)
+    monkeypatch.setattr(cad_kernel, "project_candidate", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        native_pipeline, "render_orthographic_audit_panel", lambda *_a, **_k: b"PNG"
+    )
+
+    res = await native_pipeline.run_cad_native_pipeline(
+        arr,
+        router=object(),
+        enable_visual_audit=True,
+        precomputed_reading=reading,
+    )
+    assert res.ok is True
+    assert ask_calls["n"] == 1
+    assert any("повторно использованы прочитанные зоны Stage 1" in n for n in res.notes)
+    assert any("визуальная сверка пропущена" in n for n in res.notes)

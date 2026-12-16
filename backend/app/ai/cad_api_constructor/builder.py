@@ -460,15 +460,26 @@ class CadBuilder:
     def note_assumption(
         self,
         parameter: str,
-        assumed_mm: float | None = None,
+        assumed_mm: float | int | str | None = None,
         reason: str = "",
     ) -> None:
         """Record an explicit dimension assumption when a single-view drawing omits depth/thickness."""
         param_str = str(parameter or "").strip() or "параметр"
         reason_str = str(reason or "").strip()
         if assumed_mm is not None:
-            val = _f(assumed_mm, "assumed_mm")
-            text = f"Угадан размер '{param_str}' = {val:g} мм"
+            if isinstance(assumed_mm, str):
+                raw_str = assumed_mm.strip()
+                if raw_str:
+                    try:
+                        val = _f(float(raw_str.replace(",", ".")), "assumed_mm")
+                        text = f"Угадан размер '{param_str}' = {val:g} мм"
+                    except ValueError:
+                        text = f"Угадан размер '{param_str}' = {raw_str}"
+                else:
+                    text = f"Угадан размер '{param_str}'"
+            else:
+                val = _f(assumed_mm, "assumed_mm")
+                text = f"Угадан размер '{param_str}' = {val:g} мм"
         else:
             text = f"Угадан размер '{param_str}'"
         if reason_str:

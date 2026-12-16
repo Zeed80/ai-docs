@@ -478,6 +478,7 @@ async def run_cad_native_pipeline(
     record: Any | None = None,
     enable_visual_audit: bool = True,
     budget_s: float = 720.0,
+    precomputed_reading: _api.SheetReading | None = None,
 ) -> _api.CadApiPipelineResult:
     """Run the native FreeCAD Part Python 3D reconstruction pipeline on a raster sheet."""
     from app.services.cad_kernel import (
@@ -503,17 +504,28 @@ async def run_cad_native_pipeline(
             await record(stage, status, msg, details or {})
 
     # Stage 1: Shared high-res drawing reading (rotated vertical dims + zones)
-    reading = await _api.read_drawing_sheet(
-        gray,
-        router=router,
-        confidential=confidential,
-        seed_passport=seed_passport,
-        record=record,
-        stage_prefix="cad_native",
-        vlm_model_name=vlm_model_name,
-    )
+    if precomputed_reading is not None:
+        reading = precomputed_reading
+        notes = list(reading.notes)
+        notes.append("повторно использованы прочитанные зоны Stage 1")
+        await _log(
+            "cad_native.read",
+            "completed",
+            "Повторно использованы прочитанные зоны Stage 1",
+            {"reused": True},
+        )
+    else:
+        reading = await _api.read_drawing_sheet(
+            gray,
+            router=router,
+            confidential=confidential,
+            seed_passport=seed_passport,
+            record=record,
+            stage_prefix="cad_native",
+            vlm_model_name=vlm_model_name,
+        )
+        notes = list(reading.notes)
     arr = reading.arr
-    notes = list(reading.notes)
     merged_notes = reading.merged_notes
     extracted_labels = reading.extracted_labels
     detected_regions = reading.detected_regions
@@ -724,6 +736,8 @@ async def run_cad_native_pipeline(
         kernel_report,
         extra_dims=_extra_dims_from_measurements(run_res.measurements),
     )
+    kernel_only_cov = evaluate_unified_kernel_coverage(extracted_labels, kernel_report)
+    coverage = {**coverage, "kernel_only": kernel_only_cov}
     projected_views = None
     overlay_png: bytes | None = None
     try:
@@ -754,9 +768,18 @@ async def run_cad_native_pipeline(
         return hard, score
 
     best_hard, best_score = _score_state(brep_summary, coverage, kernel_report, part_info)
+    kernel_only_share = float((coverage.get("kernel_only") or {}).get("share") or 0.0)
 
     # Stage 4: Closed-loop visual orthographic self-audit (up to 3 rounds), keeping best score
-    if enable_visual_audit and overlay_png and (deadline - time.monotonic()) < 120.0:
+    if enable_visual_audit and not best_hard and kernel_only_share >= 0.75:
+        notes.append("визуальная сверка пропущена: критичных расхождений нет, покрытие ядра >= 75%")
+        await _log(
+            "cad_native.audit",
+            "completed",
+            "Визуальная сверка пропущена (нет критичных расхождений, покрытие ядра >= 75%)",
+            {"skipped": True, "kernel_only_share": round(kernel_only_share, 4)},
+        )
+    elif enable_visual_audit and overlay_png and (deadline - time.monotonic()) < 120.0:
         notes.append(
             "визуальная сверка пропущена по бюджету времени — сохранена валидная 3D-сборка"
         )
@@ -876,7 +899,10 @@ async def run_cad_native_pipeline(
                     part_info = rev_part
                     pmi = rev_pmi
                     brep_summary = rev_sum
-                    coverage = rev_cov
+                    coverage = {
+                        **rev_cov,
+                        "kernel_only": evaluate_unified_kernel_coverage(extracted_labels, rev_rep),
+                    }
                     code = rev_code
                     best_hard = rev_hard
                     best_score = rev_score
@@ -934,7 +960,8 @@ async def run_cad_native_pipeline(
     )
     coverage = {
         **coverage,
-        "kernel_only": evaluate_unified_kernel_coverage(extracted_labels, kernel_report),
+        "kernel_only": coverage.get("kernel_only")
+        or evaluate_unified_kernel_coverage(extracted_labels, kernel_report),
     }
     return _api.CadApiPipelineResult(
         ok=True,

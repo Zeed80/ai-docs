@@ -573,3 +573,12 @@
 ## Аудит CAD API (FreeCAD) — пакет A+ (2026-12-15)
 
 Проведён полный сквозной аудит конструктора `cad_api` (`backend/app/ai/cad_api_constructor/`, `infra/cad-kernel/server.py`, `backend/app/tasks/cad_trace.py`) на корпусе из 13 чертежей; подробный разбор 10 дефектов, результаты замеров `baseline` (12/13) vs `after` (13/13) и рекомендация по пакету B вынесены в [`docs/audit-2026-12/09-cad-api-freecad-audit.md`](./docs/audit-2026-12/09-cad-api-freecad-audit.md).
+
+## Движок `cad_native` (FreeCAD `Part` Python в песочнице, пакеты B / P0–P2)
+
+В качестве второго 3D-движка добавлен нативный конструктор `cad_native` (`backend/app/ai/cad_native/`, изолированный сервис `infra/cad-freecad-runner/` под gVisor):
+
+- **Исполнение и безопасность**: VLM генерирует чистый Python-скрипт на `FreeCAD Part`, который проверяется AST-allowlist (`ALLOWED_APP_ATTRS`, `ALLOWED_PART_ATTRS`, запрет `os`/файлов/`format`/`getattr`) и `ReadOnlyModuleProxy` (включая `PartEnums` FreeCAD 1.1), ограничивается семафором конкурентности (`HTTP 429` + `Retry-After` с ретраями в `runner_client.py`) и таймаутом.
+- **Хранение B-Rep и редактор**: ядро `cad-kernel` принимает базовый признак `brep` (`brep_zlib_b64` + проверка `sha256` из `brep_ref`), не сохраняет бинарный `brep_zlib_b64` в БД/EMG (`brep` хранится в MinIO) и поддерживает постоперации (`hole`, `pocket`, `boss`, `fillet`, `chamfer` по `edge_key`) поверх `brep`-базы, а также лист ЕСКД (`other` + привязка размеров/резьб `PMI["threads"]` + `verify_dxf_roundtrip=True`).
+- **Сравнение движков и маршрут `auto`**: по единой метрике ядра `kcov` на 13 реальных чертежах оба движка показали паритет (`64.7%` vs `64.7%`), а по 3D Volumetric STEP IoU (`/compare-step-iou`, 8 эталонных деталей) `cad_api` опередил `cad_native` во всех 4 классах (`0.8033` против `0.7858`, включая корпуса `0.375` против `0.197`). Поэтому `auto` по-прежнему маршрутизирует растровые чертежи и сканы на `cad_api`, а `cad_native` доступен явным выбором `method="cad_native"` в UI/API.
+- **Ускорение и переиспользование Stage 1**: оба пайплайна поддерживают `precomputed_reading` (повторное использование `read_drawing_sheet`), а `cad_native` пропускает раунды визуального аудита при отсутствии критичных расхождений и `kcov >= 75%`. Подробности и журналы прогонов — в [`docs/audit-2026-12/10-cad-native-next-steps.md`](./docs/audit-2026-12/10-cad-native-next-steps.md).

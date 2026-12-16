@@ -498,8 +498,12 @@ def _placed_tool(shape: Part.Shape, feature: "Feature", *, adds_material: bool) 
 
 def _edge_key(edge: Part.Edge) -> str:
     bounds = edge.BoundBox
+    try:
+        curve_name = edge.Curve.__class__.__name__
+    except Exception:  # noqa: BLE001
+        curve_name = "Degenerated" if getattr(edge, "Degenerated", False) else "Undefined"
     payload = {
-        "curve": edge.Curve.__class__.__name__,
+        "curve": curve_name,
         "length": round(edge.Length, 6),
         "bounds": [round(value, 6) for value in (
             bounds.XMin, bounds.YMin, bounds.ZMin,
@@ -1091,18 +1095,30 @@ def _keyway_tool(shape: Part.Shape, feature: "Feature") -> Part.Shape:
         x0 = outer_radius - depth
         height = depth + 1.0
     if end_type == "closed":
-        body_length = max(length - width, 0.0)
-        tool = Part.makeBox(
-            height, width, body_length,
-            App.Vector(x0, -width / 2.0, start + width / 2.0),
-        )
-        for centre_z in (start + width / 2.0, start + length - width / 2.0):
-            cap = Part.makeCylinder(
+        if length < width - 1e-6:
+            raise HTTPException(
+                422,
+                f"Closed keyway length_mm ({length:g}) must be >= width_mm ({width:g})",
+            )
+        body_length = length - width
+        if body_length > 1e-6:
+            tool = Part.makeBox(
+                height, width, body_length,
+                App.Vector(x0, -width / 2.0, start + width / 2.0),
+            )
+            for centre_z in (start + width / 2.0, start + length - width / 2.0):
+                cap = Part.makeCylinder(
+                    width / 2.0, height,
+                    App.Vector(x0, 0.0, centre_z),
+                    App.Vector(1.0, 0.0, 0.0),
+                )
+                tool = tool.fuse(cap)
+        else:
+            tool = Part.makeCylinder(
                 width / 2.0, height,
-                App.Vector(x0, 0.0, centre_z),
+                App.Vector(x0, 0.0, start + width / 2.0),
                 App.Vector(1.0, 0.0, 0.0),
             )
-            tool = tool.fuse(cap)
     else:
         # An open keyway runs out through the end face; no end radii.
         tool = Part.makeBox(

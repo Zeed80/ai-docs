@@ -1119,3 +1119,84 @@ cad.extrude_box(width_mm=100.0, height_mm=50.0, depth_mm=10.0)
     assert res.ok is True
     assert res.degraded is True
     assert any("Угаданные размеры (требуется подтверждение)" in r for r in res.review_reasons)
+
+
+def test_note_assumption_accepts_string_assumed_mm():
+    from app.ai.cad_api_constructor.builder import CadBuilder
+
+    cad = CadBuilder()
+    cad.note_assumption("overall_bounds", "80 x 50 x 80", "нет третьего вида")
+    cad.note_assumption("thickness_mm", "12,5", "условно")
+    assert any("80 x 50 x 80" in item for item in cad._assumptions)
+    assert any("= 12.5 мм" in item for item in cad._assumptions)
+
+
+@pytest.mark.asyncio
+async def test_cad_api_pipeline_reuses_precomputed_reading(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import numpy as np
+    from PIL import Image
+
+    from app.ai.cad_api_constructor import pipeline
+    from app.services import cad_kernel
+
+    def _boom_read(*_a, **_k):
+        raise AssertionError(
+            "read_drawing_sheet must not be called when precomputed_reading is set"
+        )
+
+    monkeypatch.setattr(pipeline, "read_drawing_sheet", _boom_read)
+    monkeypatch.setattr(pipeline, "_cad_thinking_enabled", lambda: False)
+    monkeypatch.setattr(pipeline, "_resolve_cad_vlm_model", lambda: "test-vlm")
+
+    arr = np.full((300, 400), 255, dtype=np.uint8)
+    reading = pipeline.SheetReading(
+        arr=arr,
+        pil_full=Image.fromarray(arr).convert("RGB"),
+        overview_b64="ZmFrZQ==",
+        merged_notes="40, 20, 10",
+        extracted_labels=["40", "20", "10"],
+        detected_regions=[],
+        notes=["precomputed"],
+        is_scheme=False,
+        vlm_model_name="test-vlm",
+    )
+
+    async def _fake_ask(*_a, **_k):
+        return (
+            "```python\n"
+            "cad.set_part(name='Пластина', archetype='plate')\n"
+            "cad.box(40, 20, 10)\n"
+            "```\n"
+        )
+
+    async def _fake_compile(_cand, **_k):
+        return SimpleNamespace(
+            step=b"STEP",
+            fcstd=b"FCSTD",
+            stl=b"\x00" * 84,
+            iges=None,
+            topology={},
+            report={
+                "bounds_mm": {"x": 40.0, "y": 20.0, "z": 10.0},
+                "volume_mm3": 8000.0,
+                "bodies": [{"index": 0}],
+                "faces": [],
+                "warnings": [],
+            },
+        )
+
+    monkeypatch.setattr(pipeline, "_ask_vlm_free", _fake_ask)
+    monkeypatch.setattr(cad_kernel, "compile_candidate", _fake_compile)
+    monkeypatch.setattr(cad_kernel, "project_candidate", AsyncMock(return_value={}))
+
+    res = await pipeline.run_cad_api_pipeline(
+        arr,
+        router=object(),
+        enable_visual_audit=False,
+        precomputed_reading=reading,
+    )
+    assert res.ok is True
+    assert any("повторно использованы прочитанные зоны Stage 1" in n for n in res.notes)

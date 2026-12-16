@@ -1780,6 +1780,94 @@ def _check_brep_base() -> None:
         f"compile={status_c} valid={report.get('valid')} project={status_p} drawing={status_d}",
     )
 
+    # Verify post-operations (hole, pocket, boss, fillet, chamfer) on top of a `brep` base.
+    box_script = "import Part\nresult = Part.makeBox(80.0, 60.0, 20.0)\n"
+    try:
+        box_req = urllib.request.Request(
+            f"{runner_url}/execute",
+            data=json.dumps({"code": box_script, "timeout_s": 30.0}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(box_req, timeout=45) as resp:
+            box_data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        check(
+            "brep post-features (hole/pocket/boss/fillet/chamfer)", False, f"runner failed: {exc}"
+        )
+        return
+    box_res = box_data.get("result") or {}
+    if not box_data.get("ok") or not box_res.get("brep_zlib_b64"):
+        check(
+            "brep post-features (hole/pocket/boss/fillet/chamfer)",
+            False,
+            f"runner returned error: {box_data.get('error')}",
+        )
+        return
+    brep_base_feat = {
+        "kind": "brep",
+        "body_index": 0,
+        "source_entity_ids": [],
+        "params": {
+            "brep_zlib_b64": box_res["brep_zlib_b64"],
+            "brep_ref": {"sha256": box_res["brep_sha256"]},
+        },
+        "confidence": 0.95,
+    }
+    post_cand = _candidate(
+        brep_base_feat,
+        _feature(
+            "hole",
+            diameter_mm=10.0,
+            center_x_mm=15.0,
+            center_y_mm=15.0,
+            through=True,
+        ),
+        _feature(
+            "pocket",
+            profile="rectangle",
+            width_mm=20.0,
+            height_mm=16.0,
+            depth_mm=5.0,
+            center_x_mm=40.0,
+            center_y_mm=30.0,
+        ),
+        _feature(
+            "boss",
+            profile="circle",
+            diameter_mm=14.0,
+            depth_mm=8.0,
+            center_x_mm=65.0,
+            center_y_mm=45.0,
+        ),
+        _feature("fillet", radius_mm=1.0),
+        _feature("chamfer", size_mm=1.0),
+    )
+    status_post, compiled_post = _post(
+        "/compile",
+        {"candidate": post_cand, "confirm_assumptions": True, "metadata": {"source": "smoke"}},
+    )
+    post_rep = (
+        _report_from_zip(compiled_post)
+        if status_post == 200 and isinstance(compiled_post, bytes)
+        else {}
+    )
+    built_kinds = [
+        item.get("kind")
+        for item in (post_rep.get("feature_results") or [])
+        if item.get("status") == "built"
+    ]
+    post_ok = (
+        status_post == 200
+        and post_rep.get("valid") is True
+        and int(post_rep.get("solid_count") or 0) == 1
+        and all(k in built_kinds for k in ("brep", "hole", "pocket", "boss"))
+    )
+    check(
+        "brep post-features (hole/pocket/boss/fillet/chamfer)",
+        post_ok,
+        f"compile={status_post} valid={post_rep.get('valid')} built={built_kinds}",
+    )
+
 
 def _check_step_iou() -> None:
     """Verify exact 3D STEP volumetric IoU endpoint on identical, rotated, and scaled boxes."""

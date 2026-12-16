@@ -50,7 +50,7 @@ _ZONE_READ_PROMPT = """Ты — инженер-конструктор. Пере�
 
 _CAD_API_CHEATSHEET = """ДОСТУПНЫЙ API `cad` (Python + `math`, уже создан объект `cad = CadBuilder()`):
 - `cad.set_part(name="...", designation=None, material=None, scale=None, archetype="rotation"|"plate"|"prismatic"|"weldment"|"sheet_metal"|"assembly", default_roughness=None, mass_kg=None, sheet_format=None, assumptions=None)`
-- `cad.note_assumption(parameter="thickness_mm", assumed_mm=10.0, reason="один вид без толщины")` — ОБЯЗАТЕЛЬНО вызывай для КАЖДОГО угаданного размера (толщины/глубины), если на листе один плоский вид без `s...` и без второго вида, а ты строишь предварительный 3D-черновик вместо `cad.refuse(...)`.
+- `cad.note_assumption(parameter="thickness_mm", assumed_mm=10.0, reason="один вид без толщины")` — вызывай ТОЛЬКО для размеров/координат, которых ВООБЩЕ НЕТ ни на одном виде чертежа и которые пришлось угадать (например, толщину на однопроекционном листе без `s...`). НЕ пиши сюда комментарии или пересказ размеров, которые прочитаны с чертежа!
 - `cad.refuse(reason="...")` — ТОЛЬКО если это 2D-схема или на чертеже ровно ОДИН плоский вид без второго вида/разреза и без указанной толщины/глубины (3D принципиально неопределимо).
 
 1) УНИВЕРСАЛЬНЫЙ CSG В ГЛОБАЛЬНЫХ КООРДИНАТАХ (мм) — ЛУЧШИЙ ВЫБОР ДЛЯ КОРПУСОВ, ЛИТЫХ ДЕТАЛЕЙ, ФЛАНЦЕВ, ПАТРУБКОВ ПО РАЗНЫМ ОСЯМ X/Y/Z:
@@ -123,7 +123,7 @@ _SYNTHESIS_PROMPT = """Ты — главный инженер-конструкт
 6. ПРАВИЛО ЛИТЫХ / ФЛАНЦЕВЫХ КОРПУСОВ, КРОНШТЕЙНОВ И ОДНОГО ВИДА ПО ГОСТ 2.307:
    - Если это ЛИТОЙ, ФЛАНЦЕВЫЙ или ПРИЗМАТИЧЕСКИЙ КОРПУС (несколько ортогональных видов с разными габаритами по X/Y/Z, патрубки/уши/фланцы по разным осям, рёбра, чугун `СЧ...`) — НИКОГДА не сжимай деталь в одну трубку `revolve_steps`! Строй реальный 3D-корпус универсальными CSG-примитивами (`cad.cylinder`, `cad.cone`, `cad.box`, `cad.prism`, `cad.revolve`) с `op="add"` (с взаимным перекрытием деталей для единого тела) и вырезами каналов/отверстий `op="cut"` в нужных осях X/Y/Z, проверяя, чтобы габариты `X × Y × Z` и объём соответствовали видам и массе в штампе!
    - Если на чертеже плоская деталь/планка в ОДНОМ виде, НО указана толщина `s...` (`s3`, `s2,5`) — строй её через `cad.extrude_sketch(..., depth_mm=...)` + `cad.hole(...)` (или `cad.prism`).
-   - Если на листе ровно ОДИН плоский вид не-тела-вращения БЕЗ `s...`, БЕЗ глубины и БЕЗ второго вида/разреза — либо честно откажись `cad.refuse("UNDERDETERMINED_SINGLE_VIEW: на листе один вид без толщины/глубины")`, либо (если строишь предварительный 3D-черновик) ОБЯЗАТЕЛЬНО задекларируй КАЖДЫЙ угаданный размер через `cad.note_assumption(parameter=..., assumed_mm=..., reason=...)` (НИКОГДА не выдумывай толщину/глубину молча!).
+   - Если на листе ровно ОДИН плоский вид не-тела-вращения БЕЗ `s...`, БЕЗ глубины и БЕЗ второго вида/разреза — либо честно откажись `cad.refuse("UNDERDETERMINED_SINGLE_VIEW: на листе один вид без толщины/глубины")`, либо (если строишь предварительный 3D-черновик) задекларируй ТОЛЬКО действительно отсутствующие/угаданные размеры через `cad.note_assumption(parameter=..., assumed_mm=..., reason=...)` (НИКОГДА не выдумывай толщину/глубину молча и не записывай в `note_assumption` размеры, которые есть на чертеже).
 7. ИНЖЕНЕРНЫЕ ДАННЫЕ (PMI) — СТРОГО БЕЗ ВЫДУМОК:
    - Переноси ТОЛЬКО те допуски, шероховатости, базы, биения, твёрдость и пункты ТТ, которые РЕАЛЬНО написаны на чертеже. Лучше пропустить, чем придумать! Ничего не добавляй «по аналогии» (не выдумывай `HB`, `HRC`, посадки `H8/h11` или биения, если их нет на листе).
 8. ЗАПРЕЩЕНО делать `import FreeCAD`, `import Part` и любые импорты кроме `math` — объект `cad` УЖЕ создан!
@@ -1016,6 +1016,7 @@ async def run_cad_api_pipeline(
     record: Any | None = None,
     enable_visual_audit: bool = True,
     budget_s: float = 600.0,
+    precomputed_reading: SheetReading | None = None,
 ) -> CadApiPipelineResult:
     """Run the full Hermes-style FreeCAD API 3D construction pipeline on a raster sheet."""
     from app.services.cad_kernel import (
@@ -1040,17 +1041,28 @@ async def run_cad_api_pipeline(
         if record is not None:
             await record(stage, status, msg, details or {})
 
-    reading = await read_drawing_sheet(
-        gray,
-        router=router,
-        confidential=confidential,
-        seed_passport=seed_passport,
-        record=record,
-        stage_prefix="cad_api",
-        vlm_model_name=vlm_model_name,
-    )
+    if precomputed_reading is not None:
+        reading = precomputed_reading
+        notes = list(reading.notes)
+        notes.append("повторно использованы прочитанные зоны Stage 1")
+        await _log(
+            "cad_api.read",
+            "completed",
+            "Повторно использованы прочитанные зоны Stage 1",
+            {"reused": True},
+        )
+    else:
+        reading = await read_drawing_sheet(
+            gray,
+            router=router,
+            confidential=confidential,
+            seed_passport=seed_passport,
+            record=record,
+            stage_prefix="cad_api",
+            vlm_model_name=vlm_model_name,
+        )
+        notes = list(reading.notes)
     arr = reading.arr
-    notes = list(reading.notes)
     merged_notes = reading.merged_notes
     extracted_labels = reading.extracted_labels
     detected_regions = reading.detected_regions
