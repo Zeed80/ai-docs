@@ -1497,3 +1497,93 @@ def test_sheet_metal_unfolded_flat_pattern_does_not_trigger_hard_length_discrepa
         merged_notes="Кронштейн гнутый 43, 46, 33, 60. Развёртка 117.9",
     )
     assert disc == []
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_vision_applies_ling32_sampling_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenAICompatibleProvider.vision() must apply Ling-3.2-Air sampling guards on Strata."""
+    import httpx
+
+    from app.ai.providers.base import ProviderConfig
+    from app.ai.providers.openai_compatible import OpenAICompatibleProvider
+    from app.ai.schemas import AIRequest, AITask, ChatMessage, ProviderKind
+
+    captured: dict[str, object] = {}
+
+    class _FakeResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, object]:
+            return {
+                "choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+            }
+
+    async def _fake_post(self, url, *, headers=None, json=None):  # noqa: A002
+        captured["url"] = url
+        captured["payload"] = json
+        return _FakeResp()
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post)
+
+    provider = OpenAICompatibleProvider(
+        ProviderConfig(kind=ProviderKind.STRATA, base_url="http://maya:8080")
+    )
+    req = AIRequest(
+        task=AITask.CAD_SPEC_READ,
+        messages=[ChatMessage(role="user", content="Read")],
+        images=["AAAA"],
+        metadata={"inference_params": {"min_p": 0.05}},
+    )
+    resp = await provider.vision(req, "ling-3.2-air")
+    assert resp.text == "OK"
+    payload = captured["payload"]
+    assert isinstance(payload, dict)
+    assert payload["temperature"] == 0.6
+    assert payload["top_p"] == 0.95
+    assert payload["top_k"] == 20
+    assert "min_p" not in payload
+
+
+@pytest.mark.asyncio
+async def test_ask_vlm_free_raises_max_tokens_and_omits_low_temp_for_ling32(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_ask_vlm_free must give thinking headroom >=24576 and let Ling-3.2-Air guards set temp."""
+    from types import SimpleNamespace
+
+    from app.ai.cad_api_constructor import pipeline
+    from app.ai.cad_recognize import spec_vectorize
+
+    seen_req: list[object] = []
+
+    class _FakeRouter:
+        async def run(self, req):
+            seen_req.append(req)
+            return SimpleNamespace(text="OK")
+
+    monkeypatch.setattr(
+        spec_vectorize,
+        "_first_vision_model",
+        lambda _task: ("strata_maya_ling_3_2_air", True),
+    )
+    monkeypatch.setattr(spec_vectorize, "_model_supports_thinking", lambda _m: True)
+
+    out = await pipeline._ask_vlm_free(
+        "Read drawing",
+        "AAAA",
+        router=_FakeRouter(),
+        max_tokens=4096,
+        temperature=0.1,
+        thinking=True,
+    )
+    assert out == "OK"
+    assert len(seen_req) == 1
+    req = seen_req[0]
+    assert req.max_output_tokens >= 24576
+    assert "temperature" not in (req.inference_params or {})

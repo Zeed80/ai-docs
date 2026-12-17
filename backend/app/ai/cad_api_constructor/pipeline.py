@@ -782,6 +782,13 @@ async def _ask_vlm_free(
     if thinking and not _model_supports_thinking(seeing_model):
         eff_thinking = None
 
+    is_ling32 = any(tag in str(seeing_model or "").lower() for tag in ("ling_3_2", "ling-3.2"))
+    eff_max_tokens = max(int(max_tokens), 24576) if eff_thinking else int(max_tokens)
+    eff_timeout_s = max(float(timeout_s), 600.0 if eff_thinking else 300.0)
+    inf_params: dict[str, Any] = {"num_ctx": 12288}
+    if not is_ling32:
+        inf_params["temperature"] = temperature
+
     req = AIRequest(
         task=read_task,
         messages=[ChatMessage(role="user", content=prompt)],
@@ -790,11 +797,11 @@ async def _ask_vlm_free(
         allow_cloud=False,
         preferred_model=seeing_model,
         thinking=eff_thinking,
-        max_output_tokens=max_tokens,
-        inference_params={"temperature": temperature, "num_ctx": 12288},
+        max_output_tokens=eff_max_tokens,
+        inference_params=inf_params,
         metadata={},
     )
-    async with asyncio.timeout(timeout_s):
+    async with asyncio.timeout(eff_timeout_s):
         resp = await router.run(req)
     return (resp.text or "").strip()
 
@@ -1130,7 +1137,7 @@ async def run_cad_api_pipeline(
     digitization_type: str | None = None,
     record: Any | None = None,
     enable_visual_audit: bool = True,
-    budget_s: float = 600.0,
+    budget_s: float = 1800.0,
     precomputed_reading: SheetReading | None = None,
 ) -> CadApiPipelineResult:
     """Run the full Hermes-style FreeCAD API 3D construction pipeline on a raster sheet."""

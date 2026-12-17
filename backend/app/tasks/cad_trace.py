@@ -1931,8 +1931,8 @@ async def _restore_design_revision(
     # build, redraw, crosscheck) even starts — raised from 600/660 alongside
     # the pass-count bump so a slower, more thorough read doesn't just get
     # killed mid-flight instead of failing gracefully.
-    soft_time_limit=960,
-    time_limit=1020,
+    soft_time_limit=2400,
+    time_limit=2520,
 )
 def run_cad_trace(self, generation_id: str) -> dict:
     import time as _time
@@ -1949,7 +1949,7 @@ def run_cad_trace(self, generation_id: str) -> dict:
         # Persist a terminal state here so the generation never remains
         # permanently ``running`` after the worker has stopped.
         message = (
-            f"Оцифровка остановлена по лимиту времени ({self.soft_time_limit or 960} с). "
+            f"Оцифровка остановлена по лимиту времени ({self.soft_time_limit or 2400} с). "
             "Откройте журнал этапов: последний running-этап показывает место задержки."
             if type(exc).__name__ == "SoftTimeLimitExceeded"
             else f"{type(exc).__name__}: {exc}"

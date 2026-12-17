@@ -408,6 +408,12 @@ class OpenAICompatibleProvider(AIProvider):
             **_loop_params(request, self.config.kind.value, self.config.base_url),
             **_response_format(request),
         }
+        apply_ling32_sampling_guards(
+            payload,
+            provider=self.config.kind.value,
+            model=model,
+            explicit_temp="temperature" in ((request.metadata or {}).get("inference_params") or {}),
+        )
         from app.domain.work_budget_usage import (
             record_ollama_http_error,
             record_openai_compatible_body,

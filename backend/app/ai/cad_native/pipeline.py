@@ -477,7 +477,7 @@ async def run_cad_native_pipeline(
     digitization_type: str | None = None,
     record: Any | None = None,
     enable_visual_audit: bool = True,
-    budget_s: float = 720.0,
+    budget_s: float = 1800.0,
     precomputed_reading: _api.SheetReading | None = None,
 ) -> _api.CadApiPipelineResult:
     """Run the native FreeCAD Part Python 3D reconstruction pipeline on a raster sheet."""
