@@ -2088,3 +2088,116 @@ def test_classify_part_routes_cad_api_csg_to_other():
         classify_part({"engine": "cad_api_csg"}, {"bounds_mm": {"x": 90.0, "y": 80.0, "z": 215.0}})
         == "other"
     )
+
+
+def test_assemble_prevents_technical_requirements_overlap_with_bottom_view():
+    """3-view sheet on A4 with many technical requirements must shift/upgrade to A3 without overlap."""
+    from app.ai.cad_ir.sheet_from_solid import PAPER_PX_PER_MM, SheetPlan, _entity_points
+
+    spec = {
+        "part": "Корпус",
+        "title_block": {"name": "Корпус", "material": "СЧ18"},
+        "technical_requirements": [f"Требование номер {i} по ГОСТ 2.316" for i in range(1, 13)],
+    }
+    views = [
+        {
+            "kind": "front",
+            "bounds_mm": {"u_min": -50.0, "u_max": 50.0, "v_min": -30.0, "v_max": 30.0},
+            "visible": [{"type": "line", "points": [[-50.0, -30.0], [50.0, 30.0]]}],
+            "hidden": [],
+            "hatch": [],
+        },
+        {
+            "kind": "top",
+            "bounds_mm": {"u_min": -50.0, "u_max": 50.0, "v_min": -30.0, "v_max": 30.0},
+            "visible": [{"type": "line", "points": [[-50.0, -30.0], [50.0, 30.0]]}],
+            "hidden": [],
+            "hatch": [],
+        },
+    ]
+    plan = SheetPlan(
+        part_class="other",
+        views=views,
+        sheet_format="A4",
+        landscape=True,
+        ratio=1.0,
+        scale_label="1:1",
+        layout_w_mm=120.0,
+        layout_h_mm=150.0,
+        below_views={1},
+        geometry_only=False,
+    )
+    ir, _extent = _assemble({"views": views, "dimensions": []}, spec, plan)
+    assert plan.sheet_format == "A3"
+    assert ir.sheet is not None and ir.sheet.format == "A3"
+    # Verify non-frame drawing entities stay clear of the right-hand stamp/TT column
+    part_entities = [e for e in ir.entities if "sheet_frame" not in (e.evidence or [])]
+    pts_mm = [(x / PAPER_PX_PER_MM, y / PAPER_PX_PER_MM) for x, y in _entity_points(part_entities)]
+    assert pts_mm
+    assert not any(x >= 206.0 and y >= 150.0 for x, y in pts_mm)
+
+
+def test_title_block_mass_cell_shrinks_long_text_inside_15mm_column():
+    """Long mass text must scale down to fit strictly inside the 15 mm GOST Масса column."""
+    from app.ai.cad_ir.blank_sheet import frame_and_title_block_entities
+
+    ppp = 4.0
+    entities = frame_and_title_block_entities(
+        297.0, 210.0, ppp, name="Шпиндель", mass="11.751 кг", scale="1:2.5"
+    )
+    mass_texts = [e for e in entities if getattr(e, "text", None) == "11.751 кг"]
+    assert len(mass_texts) == 1
+    height_mm = mass_texts[0].height / ppp
+    assert len("11.751 кг") * height_mm * 0.6 <= 13.5
+
+
+def test_candidate_feature_dimensions_caps_concentric_circles_and_radius_notes():
+    """Circular view must cap concentric diameters at <=3 and avoid multiple 'Неуказанные радиусы'."""
+    from types import SimpleNamespace
+
+    from app.ai.cad_ir.sheet_from_solid import SheetPlan, _candidate_feature_dimensions
+
+    circles = [
+        {"type": "circle", "center": [0.0, 0.0], "radius": r}
+        for r in (5.0, 8.0, 11.0, 14.0, 18.0, 22.0)
+    ]
+    drawing = {
+        "views": [
+            {
+                "kind": "side",
+                "bounds_mm": {"u_min": -25.0, "u_max": 25.0, "v_min": -25.0, "v_max": 25.0},
+                "visible": circles,
+                "hidden": [],
+            }
+        ],
+        "dimensions": [],
+    }
+    spec = {
+        "engine": "cad_api_csg",
+        "dimensions": [
+            {"kind": "diameter", "value_mm": float(2 * r), "label": f"Ø{int(2 * r)}"}
+            for r in (5.0, 8.0, 11.0, 14.0, 18.0, 22.0)
+        ]
+        + [
+            {"kind": "radius", "value_mm": 0.5, "label": "R0.5"},
+            {"kind": "radius", "value_mm": 2.0, "label": "R2"},
+            {"kind": "radius", "value_mm": 16.0, "label": "R16"},
+        ],
+    }
+    plan = SheetPlan(
+        part_class="other",
+        views=drawing["views"],
+        sheet_format="A4",
+        landscape=True,
+        ratio=1.0,
+        scale_label="1:1",
+        layout_w_mm=80.0,
+        layout_h_mm=80.0,
+    )
+    _candidate_feature_dimensions(drawing, SimpleNamespace(features=[]), spec, {}, plan)
+    circle_diams = [d for d in drawing["dimensions"] if d.get("kind") == "Diameter"]
+    assert len(circle_diams) <= 3
+    radius_notes = [
+        a for a in (spec.get("annotations") or []) if "Неуказанные радиусы" in str(a.get("text"))
+    ]
+    assert radius_notes == []

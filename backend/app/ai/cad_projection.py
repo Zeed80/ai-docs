@@ -797,7 +797,7 @@ def dimensions_from_kernel(
                     # Обе стороны заняты — полка удлиняется, пока подпись не
                     # выйдет из помех (M5 на plate-1: вперёд кромка, назад Ø11).
                     options = []
-                    for extra in (0.0, 3.0, 6.0, 9.0, 12.0, 18.0, 24.0, 30.0):
+                    for extra in (0.0, 3.0, 6.0, 9.0, 12.0):
                         longer = reach + extra
                         forward_hits = _label_on_circles(
                             circles,

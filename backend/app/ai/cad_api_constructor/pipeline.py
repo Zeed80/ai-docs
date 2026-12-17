@@ -242,6 +242,16 @@ def compute_hard_discrepancies(
     cov_m = cov_dict.get("missing") or []
     b_max_d = max(b_sum.get("diameters_mm") or [0.0])
     b_max_b = max(b_sum.get("bounds_mm") or [0.0])
+    notes_low = (merged_notes or "").lower()
+    is_sheet_metal_unfolded = (
+        (part_info or {}).get("archetype") == "sheet_metal"
+        or "развёртк" in notes_low
+        or "развертк" in notes_low
+    )
+    unfolded_cap = (
+        sum(float(v) for v in (b_sum.get("bounds_mm") or [0.0]) if isinstance(v, (int, float)))
+        * 1.15
+    )
     m_big_d = [
         lab.value
         for t in cov_m
@@ -252,7 +262,10 @@ def compute_hard_discrepancies(
         lab.value
         for t in cov_m
         for lab in (parse_label(t),)
-        if lab.kind == "linear" and lab.value and b_max_b * 1.05 < lab.value <= 1500.0
+        if lab.kind == "linear"
+        and lab.value
+        and b_max_b * 1.05 < lab.value <= 1500.0
+        and not (is_sheet_metal_unfolded and lab.value <= unfolded_cap)
     ]
     parsed_labels = [(t, parse_label(t)) for t in extracted_labels]
     linear_vals = [
@@ -274,7 +287,6 @@ def compute_hard_discrepancies(
         and lab.value is not None
         and 2.0 <= float(lab.value) <= 2500.0
     ]
-    notes_low = (merged_notes or "").lower()
     has_sphere = (
         any(lab.kind == "sphere" for _, lab in parsed_labels)
         or "шар" in notes_low
@@ -664,7 +676,7 @@ def _digitization_type_hint(digitization_type: str | None) -> str:
     )
 
 
-def _extract_labels_from_notes(notes_text: str) -> list[str]:
+def _extract_labels_from_notes(notes_text: str, *, structured_only: bool = False) -> list[str]:
     """Pull verbatim dimension tokens from high-res zone notes without tolerance/GOST noise."""
     found: list[str] = []
     seen: set[str] = set()
@@ -681,6 +693,8 @@ def _extract_labels_from_notes(notes_text: str) -> list[str]:
             if tok and tok not in seen:
                 seen.add(tok)
                 found.append(tok)
+    if structured_only:
+        return found[:160]
 
     # Mask GOST citations, hardness ranges (HRC/HB/HV), scale/taper ratios (1:2, 7:24, 1:20),
     # inspection-length prose ("на длине 300 мм"), ISO tolerance grades (IT14/2, H14, h14, АТ6),
@@ -719,6 +733,7 @@ def _extract_labels_from_notes(notes_text: str) -> list[str]:
     cleaned = re.sub(r"(?m)^\s*\d+\.\s+", " ", cleaned)
     cleaned = re.sub(r"[±+\-]\s*0[.,]\d+", " ", cleaned)
     cleaned = re.sub(r"\b0[.,]\d+\b", " ", cleaned)
+    cleaned = re.sub(r"\b\d+(?:[.,]\d+)?\s*(?:°|град\.?)", " ", cleaned, flags=re.IGNORECASE)
 
     for m in re.finditer(
         r"(?<![A-Za-zА-Яа-я0-9.,])\d+(?:[.,]\d+)?(?![A-Za-zА-Яа-я0-9]|[.,]\d)", cleaned
@@ -854,6 +869,45 @@ async def _compile_with_isolation(
         return kept_artifacts, candidate.model_copy(update={"features": kept}), dropped
 
 
+def _detect_portrait_gost_rotation(arr: Any) -> str | None:
+    """Detect whether a portrait GOST drawing is an upright A4 sheet or a sideways landscape scan.
+
+    Returns ``"NONE"`` (upright portrait A4 with horizontal bottom stamp), ``"90_CW"`` (landscape
+    scanned 90° CCW, vertical stamp in top-right), ``"90_CCW"`` (landscape scanned 90° CW, vertical
+    stamp in bottom-left), or ``None`` when no clear GOST stamp ruling grid is present.
+    """
+    import cv2
+    import numpy as np
+
+    gray = np.asarray(arr)
+    if gray.ndim == 3:
+        gray = cv2.cvtColor(gray, cv2.COLOR_RGB2GRAY)
+    h, w = gray.shape[:2]
+    if h < 200 or w < 200:
+        return None
+    ink = (gray < 200).astype(np.uint8)
+    hk = cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, w // 8), 1))
+    vk = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(25, h // 8)))
+    hlines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, hk)
+    vlines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, vk)
+
+    bot_h = float(hlines[int(h * 0.76) : int(h * 0.99), int(w * 0.08) : int(w * 0.99)].mean())
+    tr_v = float(vlines[int(h * 0.01) : int(h * 0.52), int(w * 0.66) : int(w * 0.99)].mean())
+    tr_h = float(hlines[int(h * 0.01) : int(h * 0.52), int(w * 0.66) : int(w * 0.99)].mean())
+    bl_v = float(vlines[int(h * 0.48) : int(h * 0.99), int(w * 0.01) : int(w * 0.34)].mean())
+    bl_h = float(hlines[int(h * 0.48) : int(h * 0.99), int(w * 0.01) : int(w * 0.34)].mean())
+
+    if max(bot_h, tr_v, bl_v) < 0.008:
+        return None
+    if tr_v > bot_h * 1.15 and tr_v > tr_h * 1.25 and tr_v > bl_v * 1.15:
+        return "90_CW"
+    if bl_v > bot_h * 1.15 and bl_v > bl_h * 1.25 and bl_v > tr_v * 1.15:
+        return "90_CCW"
+    if bot_h >= max(tr_v, bl_v):
+        return "NONE"
+    return None
+
+
 async def read_drawing_sheet(
     gray: Any,
     *,
@@ -888,6 +942,8 @@ async def read_drawing_sheet(
     )
     zone_texts: list[str] = []
     vlm_texts: list[str] = []
+    rotated_vlm_texts: list[str] = []
+    upright_vlm_texts: list[str] = []
     rotated_90_cw = pil_full.transpose(Image.Transpose.ROTATE_270)
     rot_txt = ""
     try:
@@ -922,8 +978,15 @@ async def read_drawing_sheet(
     rot_match = re.search(
         r"(?im)^\s*(?:[-*]\s*)?SHEET_ROTATION_NEEDED\s*:\s*(90_CW|90_CCW)\b", rot_txt
     )
-    if pil_full.height > pil_full.width * 1.15 and rot_match:
-        rot_dir = rot_match.group(1).upper()
+    effective_rot = "NONE"
+    if pil_full.height > pil_full.width * 1.15:
+        cv_rot = _detect_portrait_gost_rotation(arr)
+        if cv_rot is not None:
+            effective_rot = cv_rot
+        elif rot_match:
+            effective_rot = rot_match.group(1).upper()
+    if effective_rot in ("90_CW", "90_CCW"):
+        rot_dir = effective_rot
         if rot_dir == "90_CW":
             pil_full = rotated_90_cw
             arr = np.rot90(arr, k=-1).copy()
@@ -952,6 +1015,7 @@ async def read_drawing_sheet(
                     f"=== ВЕРТИКАЛЬНЫЕ РАЗМЕРЫ ЛИСТА (после выравнивания, поворот 90°) ===\n{vert_after_rot}"
                 )
                 vlm_texts.append(vert_after_rot)
+                rotated_vlm_texts.append(vert_after_rot)
         except Exception as exc:  # noqa: BLE001
             logger.warning("cad_api_post_rotate_read_failed", error=str(exc)[:200])
     elif rot_txt:
@@ -959,6 +1023,7 @@ async def read_drawing_sheet(
             f"=== ВЕРТИКАЛЬНЫЕ РАЗМЕРЫ ЛИСТА (прочитано с поворотом 90°) ===\n{rot_txt}"
         )
         vlm_texts.append(rot_txt)
+        rotated_vlm_texts.append(rot_txt)
 
     sheet_analysis = _analyze_sheet_regions_and_geometry(arr, pil_full)
     zones = sheet_analysis["zones"]
@@ -997,6 +1062,7 @@ async def read_drawing_sheet(
             if txt:
                 zone_texts.append(f"=== {z_title} ===\n{txt}")
                 vlm_texts.append(txt)
+                upright_vlm_texts.append(txt)
         except Exception as exc:  # noqa: BLE001
             logger.warning("cad_api_zone_read_failed", zone=z_title, error=str(exc)[:200])
 
@@ -1007,11 +1073,29 @@ async def read_drawing_sheet(
             + merged_notes
         )
     all_read_text = f"{rot_txt}\n" + "\n\n".join(vlm_texts)
-    extracted_labels = _collect_vlm_labels(vlm_texts)
+    if upright_vlm_texts:
+        # Take bare linear numbers strictly from upright zone passes so sideways OCR typos
+        # on the 90°-rotated pass (e.g. reading horizontal 185 as 195) never pollute hard checks,
+        # while still keeping vertical structured callouts (Ø..., M..., R..., N отв., c×45°).
+        merged_labels: list[str] = []
+        seen_labels: set[str] = set()
+        for tok in [
+            *_extract_labels_from_notes("\n\n".join(upright_vlm_texts), structured_only=False),
+            *_extract_labels_from_notes("\n\n".join(rotated_vlm_texts), structured_only=True),
+        ]:
+            if tok not in seen_labels:
+                seen_labels.add(tok)
+                merged_labels.append(tok)
+        extracted_labels = merged_labels[:160]
+    else:
+        extracted_labels = _collect_vlm_labels(vlm_texts)
     is_scheme_decl = bool(
         re.search(r"(?im)^\s*(?:[-*]\s*)?SHEET_KIND\s*:\s*scheme\b", all_read_text)
     )
-    has_mech_diams = any(t.startswith(("Ø", "ø", "⌀", "M", "М")) for t in extracted_labels)
+    all_read_low = all_read_text.lower()
+    has_mech_diams = any(
+        t.startswith(("Ø", "ø", "⌀", "M", "М", "R")) for t in extracted_labels
+    ) or ("развёртк" in all_read_low or "развертк" in all_read_low)
     is_scheme = is_scheme_decl and not has_mech_diams
     if is_scheme:
         await _log(read_stage, "completed", "Обнаружена 2D-схема (не 3D-деталь)")

@@ -3281,6 +3281,8 @@ def _match_circle_diameter(
     import math
 
     for v_idx, _view in non_scaffold:
+        if concentric_by_view.get(v_idx, 0) >= 3:
+            continue
         circles = geom_cache[v_idx][0]
         for cu, cv, r in circles:
             diam_mm = 2.0 * r / ratio
@@ -3397,7 +3399,7 @@ def _candidate_feature_dimensions(
         if isinstance(tb, dict) and not tb.get("mass") and not tb.get("mass_kg"):
             mass = estimate_mass_kg(report.get("volume_mm3"), tb.get("material"))
             if mass is not None:
-                tb["mass"] = f"{mass:g} кг"
+                tb["mass"] = f"{round(mass, 2 if mass >= 1.0 else 3):g}"
 
     dims: list[dict[str, Any]] = drawing.setdefault("dimensions", [])
     views = drawing.get("views") or []
@@ -3424,19 +3426,22 @@ def _candidate_feature_dimensions(
                 fillet_sizes_rot.add(round(float(fparams["size_mm"]), 2))
         if chamfer_sizes_rot or fillet_sizes_rot:
             notes = list(spec.get("annotations") or [])
-            existing_texts = " ".join(
-                str(a.get("text") or "") for a in notes if isinstance(a, dict)
-            )
-            for c in sorted(chamfer_sizes_rot):
-                txt = f"Фаски {c:g}×45°"
-                if f"{c:g}" not in existing_texts:
-                    notes.append({"text": txt})
-                    existing_texts += f" {txt}"
-            for r in sorted(fillet_sizes_rot):
-                txt = f"Неуказанные радиусы скруглений R{r:g}"
-                if f"R{r:g}" not in existing_texts:
-                    notes.append({"text": txt})
-                    existing_texts += f" {txt}"
+            existing_reqs_low = " ".join(
+                [
+                    *(str(r) for r in (spec.get("technical_requirements") or [])),
+                    *(str(a.get("text") or "") for a in notes if isinstance(a, dict)),
+                ]
+            ).lower()
+            if len(chamfer_sizes_rot) == 1 and "фаск" not in existing_reqs_low:
+                c = next(iter(chamfer_sizes_rot))
+                notes.append({"text": f"Фаски {c:g}×45°"})
+            if (
+                len(fillet_sizes_rot) == 1
+                and "радиус" not in existing_reqs_low
+                and "скругл" not in existing_reqs_low
+            ):
+                r = next(iter(fillet_sizes_rot))
+                notes.append({"text": f"Неуказанные радиусы скруглений R{r:g}"})
             spec["annotations"] = notes
         return
 
@@ -3512,16 +3517,14 @@ def _candidate_feature_dimensions(
                 if d_kind != "diameter" or any(m in raw_label for m in diameter_marks)
                 else f"Ø{raw_label}"
             )
-            circle_hit = _match_circle_diameter(
-                non_scaffold, geom_cache, targets, ratio, concentric_by_view
-            )
-            if circle_hit is not None:
-                v_idx, anchors = circle_hit
+            # GOST 2.307: prefer longitudinal parallel-line cylinder diameters before
+            # crowding concentric circle rays onto a circular end view.
+            line_hit = _match_parallel_line_diameter(non_scaffold, geom_cache, targets, ratio)
+            if line_hit is not None:
+                v_idx = int(line_hit["view_index"])
                 dims.append(
                     {
-                        "view_index": v_idx,
-                        "kind": "Diameter",
-                        "anchors_mm": anchors,
+                        **line_hit,
                         "value_mm": round(val_mm, 3),
                         "label": diam_label,
                         "measured_by": "candidate_auto",
@@ -3532,12 +3535,16 @@ def _candidate_feature_dimensions(
                 view_seen.setdefault(v_idx, set()).add(val_mm)
                 spec_bound_added += 1
                 continue
-            line_hit = _match_parallel_line_diameter(non_scaffold, geom_cache, targets, ratio)
-            if line_hit is not None:
-                v_idx = int(line_hit["view_index"])
+            circle_hit = _match_circle_diameter(
+                non_scaffold, geom_cache, targets, ratio, concentric_by_view
+            )
+            if circle_hit is not None:
+                v_idx, anchors = circle_hit
                 dims.append(
                     {
-                        **line_hit,
+                        "view_index": v_idx,
+                        "kind": "Diameter",
+                        "anchors_mm": anchors,
                         "value_mm": round(val_mm, 3),
                         "label": diam_label,
                         "measured_by": "candidate_auto",
@@ -3675,21 +3682,27 @@ def _candidate_feature_dimensions(
 
     if chamfer_sizes or fillet_sizes or chamfer_notes or radius_notes:
         notes = list(spec.get("annotations") or [])
-        existing_texts = " ".join(str(a.get("text") or "") for a in notes if isinstance(a, dict))
-        for txt in chamfer_notes:
-            if txt not in existing_texts:
-                notes.append({"text": txt})
-                existing_texts += f" {txt}"
+        existing_reqs_low = " ".join(
+            [
+                *(str(r) for r in (spec.get("technical_requirements") or [])),
+                *(str(a.get("text") or "") for a in notes if isinstance(a, dict)),
+            ]
+        ).lower()
+        all_chamfer_notes: list[str] = list(dict.fromkeys(chamfer_notes))
         for c in sorted(chamfer_sizes):
             txt = f"Фаски {c:g}×45°"
-            if f"{c:g}" not in existing_texts:
-                notes.append({"text": txt})
-                existing_texts += f" {txt}"
-        for r in sorted(fillet_sizes | set(radius_notes)):
-            txt = f"Неуказанные радиусы скруглений R{r:g}"
-            if f"R{r:g}" not in existing_texts:
-                notes.append({"text": txt})
-                existing_texts += f" {txt}"
+            if not any(f"{c:g}" in existing for existing in all_chamfer_notes):
+                all_chamfer_notes.append(txt)
+        if len(all_chamfer_notes) == 1 and "фаск" not in existing_reqs_low:
+            notes.append({"text": all_chamfer_notes[0]})
+        all_radii = fillet_sizes | set(radius_notes)
+        if (
+            len(all_radii) == 1
+            and "радиус" not in existing_reqs_low
+            and "скругл" not in existing_reqs_low
+        ):
+            r = next(iter(all_radii))
+            notes.append({"text": f"Неуказанные радиусы скруглений R{r:g}"})
         spec["annotations"] = notes
 
 
@@ -3874,6 +3887,7 @@ def _assemble(drawing: dict, spec: dict, plan: SheetPlan) -> tuple[CadIR, tuple[
         _sheet_frame_entities,
         _sheet_info,
         technical_requirements_height_mm,
+        technical_requirements_lines,
     )
 
     views = drawing.get("views") or []
@@ -3949,8 +3963,86 @@ def _assemble(drawing: dict, spec: dict, plan: SheetPlan) -> tuple[CadIR, tuple[
     # планом корпуса уходили за верхний край листа («93» обрезан, габарит над
     # ним не виден), а метрика полноты этого не видит — размер в IR есть.
     shift = _fit_shift(entities, area_x0, area_y0, area_w, area_h)
+    cur_u = offset_u + shift[0]
+    cur_v = offset_v + shift[1]
     if shift != (0.0, 0.0):
-        entities, placements = draw(offset_u + shift[0], offset_v + shift[1])
+        entities, placements = draw(cur_u, cur_v)
+
+    if not plan.geometry_only:
+        tt_lines = technical_requirements_lines(spec, text_mm=3.5, column_mm=180.0)
+
+        def _tt_stamp_box_mm(pw: float, ph: float) -> tuple[float, float]:
+            col_x = min(pw - 25.0 - 185.0, max(22.0, pw - 5.0 - 183.0)) - 4.0
+            col_y = (
+                max(12.0, ph - 5.0 - 55.0 - len(tt_lines) * (3.5 * 1.55) - 9.0)
+                if tt_lines
+                else (ph - 10.0 - 55.0)
+            ) - 3.0
+            return col_x, col_y
+
+        def _has_tt_collision(ents: list[Any], pw: float, ph: float) -> bool:
+            col_x, col_y = _tt_stamp_box_mm(pw, ph)
+            return any(
+                (x / PAPER_PX_PER_MM) >= col_x and (y / PAPER_PX_PER_MM) >= col_y
+                for x, y in _entity_points(ents)
+            )
+
+        def _try_shift_left_of_tt(
+            ents: list[Any], pw: float, ph: float, ax0: float
+        ) -> float | None:
+            col_x, col_y = _tt_stamp_box_mm(pw, ph)
+            pts_mm = [(x / PAPER_PX_PER_MM, y / PAPER_PX_PER_MM) for x, y in _entity_points(ents)]
+            if not pts_mm:
+                return 0.0
+            low_band_x = [x for x, y in pts_mm if y >= col_y]
+            if not low_band_x:
+                return 0.0
+            needed_left = max(low_band_x) - (col_x - 2.0)
+            if needed_left <= 0.0:
+                return 0.0
+            min_x = min(x for x, _y in pts_mm)
+            if min_x - needed_left >= ax0 + 2.0:
+                return -needed_left
+            return None
+
+        if _has_tt_collision(entities, paper_w, paper_h):
+            dx_left = _try_shift_left_of_tt(entities, paper_w, paper_h, area_x0)
+            if dx_left is not None and dx_left < 0.0:
+                cur_u += dx_left
+                entities, placements = draw(cur_u, cur_v)
+            if (
+                _has_tt_collision(entities, paper_w, paper_h)
+                and plan.sheet_format.upper() == "A4"
+                and plan.landscape
+            ):
+                # Upgrade A4 -> A3 so 3-view drawings + Technical Requirements never collide.
+                plan.sheet_format = "A3"
+                paper_w, paper_h, area_x0, area_y0, area_w, area_h = _drawing_area_mm(
+                    "A3",
+                    plan.landscape,
+                    reserve_title_block=True,
+                    reserve_notes_mm=0.0,
+                )
+                col_x, col_y = _tt_stamp_box_mm(paper_w, paper_h)
+                left_zone_w = max(0.0, col_x - area_x0 - 4.0)
+                if extent_w <= left_zone_w:
+                    cur_u = area_x0 + max((left_zone_w - extent_w) / 2.0, 0.0)
+                    cur_v = area_y0 + max((paper_h - 2.0 * area_y0 - extent_h) / 2.0, 0.0)
+                else:
+                    cur_u = area_x0 + max((area_w - extent_w) / 2.0, 0.0)
+                    cur_v = area_y0 + max((max(col_y - area_y0, 1.0) - extent_h) / 2.0, 0.0)
+                entities, placements = draw(cur_u, cur_v)
+                s_a3 = _fit_shift(entities, area_x0, area_y0, area_w, paper_h - 2.0 * area_y0)
+                if s_a3 != (0.0, 0.0):
+                    cur_u += s_a3[0]
+                    cur_v += s_a3[1]
+                    entities, placements = draw(cur_u, cur_v)
+                if _has_tt_collision(entities, paper_w, paper_h):
+                    dx_a3 = _try_shift_left_of_tt(entities, paper_w, paper_h, area_x0)
+                    if dx_a3 is not None and dx_a3 < 0.0:
+                        cur_u += dx_a3
+                        entities, placements = draw(cur_u, cur_v)
+
     entities = _clear_hatch_under_text(entities)
     if plan.geometry_only:
         entities += _annotation_entities(

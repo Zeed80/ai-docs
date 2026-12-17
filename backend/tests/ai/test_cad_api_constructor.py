@@ -1428,3 +1428,72 @@ async def test_read_drawing_sheet_orientation_guard(monkeypatch: pytest.MonkeyPa
     reading_ccw = await pipeline.read_drawing_sheet(portrait, router=object())
     assert reading_ccw.pil_full.size == (1200, 800)
     assert any("автоматически выровнен" in n for n in reading_ccw.notes)
+
+
+def test_detect_portrait_gost_rotation_distinguishes_upright_a4_and_sideways_landscape():
+    """OpenCV GOST stamp ruling detector must keep upright A4 portrait and rotate sideways scans."""
+    import numpy as np
+
+    from app.ai.cad_api_constructor.pipeline import _detect_portrait_gost_rotation
+
+    # 1. Blank borderless canvas -> None (fallback to VLM)
+    blank = np.full((1200, 850), 255, dtype=np.uint8)
+    assert _detect_portrait_gost_rotation(blank) is None
+
+    # 2. Upright A4 portrait with horizontal stamp table across bottom -> "NONE"
+    upright_a4 = np.full((1200, 850), 255, dtype=np.uint8)
+    for y in range(960, 1180, 18):
+        upright_a4[y : y + 3, 80:830] = 0
+    assert _detect_portrait_gost_rotation(upright_a4) == "NONE"
+
+    # 3. Sideways landscape scanned 90 CCW (vertical stamp in top-right) -> "90_CW"
+    sideways_ccw = np.full((1200, 850), 255, dtype=np.uint8)
+    for x in range(600, 830, 18):
+        sideways_ccw[30:560, x : x + 3] = 0
+    assert _detect_portrait_gost_rotation(sideways_ccw) == "90_CW"
+
+    # 4. Sideways landscape scanned 90 CW (vertical stamp in bottom-left) -> "90_CCW"
+    sideways_cw = np.full((1200, 850), 255, dtype=np.uint8)
+    for x in range(20, 250, 18):
+        sideways_cw[640:1170, x : x + 3] = 0
+    assert _detect_portrait_gost_rotation(sideways_cw) == "90_CCW"
+
+
+@pytest.mark.asyncio
+async def test_rotated_read_does_not_leak_bare_linear_ocr_typos_or_angles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sideways rotated pass must not inject bare-number typos (195 vs 185) or angles (90°)."""
+    import numpy as np
+
+    from app.ai.cad_api_constructor import pipeline
+
+    async def _fake_ask(prompt: str, _img: str, **_kwargs) -> str:
+        if "повёрнутый на 90°" in prompt:
+            return "SHEET_ROTATION_NEEDED: NONE\nØ35\n195\n900"
+        return "Вал Ø35, общая длина 185, угол 90°, фаска 1,6×45°"
+
+    monkeypatch.setattr(pipeline, "_ask_vlm_free", _fake_ask)
+    monkeypatch.setattr(pipeline, "_resolve_cad_vlm_model", lambda: "test-vlm")
+
+    landscape = np.full((800, 1200), 255, dtype=np.uint8)
+    reading = await pipeline.read_drawing_sheet(landscape, router=object())
+    assert "185" in reading.extracted_labels
+    assert "Ø35" in reading.extracted_labels
+    assert "195" not in reading.extracted_labels
+    assert "900" not in reading.extracted_labels
+    assert "90" not in reading.extracted_labels
+
+
+def test_sheet_metal_unfolded_flat_pattern_does_not_trigger_hard_length_discrepancy():
+    """Developed flat-pattern length ('Развёртка' 117.9) must not trigger a 3D bbox discrepancy."""
+    from app.ai.cad_api_constructor.pipeline import compute_hard_discrepancies
+
+    disc = compute_hard_discrepancies(
+        {"bounds_mm": [85.0, 60.0, 60.0], "diameters_mm": [], "volume_mm3": 12000.0},
+        {"explained": ["43", "46", "33", "60"], "missing": ["117.9"]},
+        extracted_labels=["43", "46", "33", "60", "117.9"],
+        part_info={"archetype": "sheet_metal"},
+        merged_notes="Кронштейн гнутый 43, 46, 33, 60. Развёртка 117.9",
+    )
+    assert disc == []
