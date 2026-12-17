@@ -1869,6 +1869,14 @@ def _build_shape(
                     pass
         if combined.isNull() or not combined.isValid() or combined.Volume <= 1e-6:
             raise HTTPException(422, f"boolean {op_name} produced empty or invalid solid")
+        if op_name == "fuse":
+            prev_solids = max(1, len(target_shape.Solids))
+            new_solids = len(combined.Solids)
+            if new_solids > prev_solids:
+                warnings.append(
+                    f"boolean fuse (feature {feature_index}, tool_body={tool_idx}) did not "
+                    f"intersect target body — produced {new_solids} disconnected solids"
+                )
         positioned_by_body[target_idx] = combined
         positioned_by_body.pop(tool_idx, None)
         operation_audit.append(

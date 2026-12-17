@@ -1588,6 +1588,69 @@ class CadBuilder:
                         params["through"] = False
                         params["depth_mm"] = round((seg_z1 - seg_z0) + 1.0, 4)
 
+                # Guard against unrealistic L/D > 12 off-axis axial gun-barrel tunnels
+                # through a long stepped shaft when bolt_circle/hole omitted depth_mm.
+                if r_center > 0.5:
+                    tunnel_z0, tunnel_z1 = (
+                        (
+                            float(norm_place["origin"][2]) + 0.5,
+                            float(norm_place["origin"][2]) + float(params["depth_mm"]) - 0.5,
+                        )
+                        if norm_place is not None
+                        and isinstance(params.get("depth_mm"), (int, float))
+                        else (z_min, z_max)
+                    )
+                    tunnel_len = max(0.0, tunnel_z1 - tunnel_z0)
+                    max_sane_through = max(60.0, 12.0 * pilot_d)
+                    if tunnel_len > max_sane_through:
+                        step_segs: list[tuple[float, float, float]] = []
+                        for i in range(len(outer_pts) - 1):
+                            sz0, sr0 = float(outer_pts[i]["z"]), float(outer_pts[i]["r"])
+                            sz1, sr1 = float(outer_pts[i + 1]["z"]), float(outer_pts[i + 1]["r"])
+                            if sz1 > sz0 + 1e-4:
+                                step_segs.append((sz0, sz1, max(sr0, sr1)))
+                        flange_len: float | None = None
+                        if step_segs:
+                            ordered = (
+                                step_segs if eff_from_face == "zmin" else list(reversed(step_segs))
+                            )
+                            r_entry = ordered[0][2]
+                            acc_len = 0.0
+                            for sz0, sz1, sr in ordered:
+                                if sr <= r_entry - max(1.5, 0.06 * r_entry):
+                                    break
+                                acc_len += sz1 - sz0
+                            if 0.5 < acc_len <= max_sane_through:
+                                flange_len = acc_len
+                        clamped_len = (
+                            flange_len
+                            if flange_len is not None
+                            else min(tunnel_len, max(4.0 * pilot_d, 25.0))
+                        )
+                        if eff_from_face == "zmin":
+                            norm_place = {
+                                "origin": [cx, cy, round(z_min - 0.5, 4)],
+                                "axis": [0.0, 0.0, 1.0],
+                                "ref": [1.0, 0.0, 0.0],
+                            }
+                        else:
+                            norm_place = {
+                                "origin": [cx, cy, round(z_max + 0.5, 4)],
+                                "axis": [0.0, 0.0, -1.0],
+                                "ref": [1.0, 0.0, 0.0],
+                            }
+                        params["through"] = False
+                        params["depth_mm"] = round(clamped_len + 0.5, 4)
+                        warn = (
+                            f"осевое отверстие Ø{d:g} на радиусе {r_center:g} мм с through=True "
+                            f"давало нереалистичную сквозную глубину {tunnel_len:g} мм "
+                            f"(L/D={tunnel_len / pilot_d:.0f}) — глубина ограничена фланцем "
+                            f"({clamped_len:g} мм); укажите through=False, depth_mm=... или cross_hole"
+                        )
+                        if warn not in self.soft_warnings:
+                            self.soft_warnings.append(warn)
+                            self._notes.append(warn)
+
         if norm_place:
             params["placement"] = norm_place
         else:
@@ -2411,15 +2474,60 @@ class CadBuilder:
             self.add_tolerance(f"groove @ {axial_z_mm:g}", str(tolerance))
         if roughness:
             self.add_roughness(str(roughness), target=f"groove @ {axial_z_mm:g}")
+        z_pos = round(_f(axial_z_mm, "axial_z_mm"), 4)
+        w_val = _f(width_mm, "width_mm", positive=True)
         params: dict[str, Any] = {
-            "axial_position_mm": round(_f(axial_z_mm, "axial_z_mm"), 4),
-            "width_mm": _f(width_mm, "width_mm", positive=True),
+            "axial_position_mm": z_pos,
+            "width_mm": w_val,
             "internal": bool(internal),
         }
+        root_d: float | None = None
         if root_diameter_mm is not None:
-            params["root_diameter_mm"] = _f(root_diameter_mm, "root_diameter_mm", positive=True)
+            root_d = _f(root_diameter_mm, "root_diameter_mm", positive=True)
+            params["root_diameter_mm"] = root_d
         else:
             params["depth_mm"] = _f(depth_mm, "depth_mm", positive=True)
+
+        if int(body_index) in self._revolve_profiles:
+            outer_pts = self._revolve_profiles[int(body_index)]
+            z_lo = min(float(p["z"]) for p in outer_pts)
+            z_hi = max(float(p["z"]) for p in outer_pts)
+            if z_pos < z_lo - 0.5 or z_pos > z_hi + 0.5:
+                msg = (
+                    f"groove at axial_z_mm={z_pos:g} is outside revolved body span "
+                    f"[{z_lo:g}, {z_hi:g}] mm"
+                )
+                if not self._soft_mode:
+                    raise CadApiScriptError(msg)
+                self.soft_warnings.append(msg)
+                self._notes.append(msg)
+                return
+            if root_d is not None and not internal:
+                r_outer = _interp_radius_at(outer_pts, z_pos)
+                if r_outer is not None and root_d >= 2.0 * r_outer - 0.05:
+                    msg = (
+                        f"groove at axial_z_mm={z_pos:g} has root_diameter_mm={root_d:g} >= "
+                        f"local outer diameter Ø{2.0 * r_outer:g} — check axial_z_mm position "
+                        f"or step diameter"
+                    )
+                    if not self._soft_mode:
+                        raise CadApiScriptError(msg)
+                    self.soft_warnings.append(msg)
+                    self._notes.append(msg)
+                    return
+            elif root_d is not None and internal:
+                bore_pts = self._revolve_bore_profiles.get(int(body_index)) or []
+                r_bore = _interp_radius_at(bore_pts, z_pos) if bore_pts else None
+                if r_bore is not None and root_d <= 2.0 * r_bore + 0.05:
+                    msg = (
+                        f"internal groove at axial_z_mm={z_pos:g} has root_diameter_mm={root_d:g} <= "
+                        f"local bore diameter Ø{2.0 * r_bore:g} — check axial_z_mm or bore diameter"
+                    )
+                    if not self._soft_mode:
+                        raise CadApiScriptError(msg)
+                    self.soft_warnings.append(msg)
+                    self._notes.append(msg)
+                    return
         self._add("groove", params, "groove via CAD API", body_index=body_index)
 
     def thread(
@@ -2621,12 +2729,85 @@ class CadBuilder:
             {"kind": "side", "view_id": "cad-api-side"},
         ]
 
+        has_multi_body_fuse = any(
+            f.kind == "boolean" and (f.params or {}).get("operation") == "fuse"
+            for f in all_features
+        )
+        csg_dimensions: list[dict[str, Any]] = []
+        csg_threads: list[dict[str, Any]] = []
+        spec_engine: str | None = None
+
         if self._sheet_metal_meta is not None:
             main_view = {
                 "type": "sheet_metal",
                 "sheet_metal": dict(self._sheet_metal_meta),
             }
             views = [{"kind": "side"}, {"kind": "top"}]
+        elif has_multi_body_fuse:
+            # Multi-primitive CSG housings/brackets should render 3 orthographic views
+            # ("other" class) rather than being misclassified as a flat plate from feat[0].
+            spec_engine = "cad_api_csg"
+            main_view = None
+            views = [
+                {"kind": "front", "view_id": "cad-api-front", "relation": "primary"},
+                {"kind": "top", "view_id": "cad-api-top"},
+                {"kind": "side", "view_id": "cad-api-side"},
+            ]
+            seen_csg: set[tuple[str, float]] = set()
+            for feat in all_features:
+                fp = feat.params or {}
+                if feat.kind == "extrude":
+                    for k in ("width_mm", "height_mm", "depth_mm"):
+                        val = fp.get(k)
+                        if isinstance(val, (int, float)) and float(val) > 0.5:
+                            rv = round(float(val), 2)
+                            if ("linear", rv) not in seen_csg:
+                                seen_csg.add(("linear", rv))
+                                csg_dimensions.append(
+                                    {"kind": "linear", "value_mm": rv, "label": f"{rv:g}"}
+                                )
+                elif feat.kind == "revolve":
+                    pts = fp.get("profile_points") or []
+                    for pt in pts:
+                        if isinstance(pt, dict) and isinstance(pt.get("r"), (int, float)):
+                            dv = round(2.0 * float(pt["r"]), 2)
+                            if dv > 0.5 and ("diameter", dv) not in seen_csg:
+                                seen_csg.add(("diameter", dv))
+                                csg_dimensions.append(
+                                    {"kind": "diameter", "value_mm": dv, "label": f"Ø{dv:g}"}
+                                )
+                elif feat.kind == "hole":
+                    dv = fp.get("diameter_mm")
+                    if isinstance(dv, (int, float)) and float(dv) > 0.5:
+                        rv = round(float(dv), 2)
+                        if ("diameter", rv) not in seen_csg:
+                            seen_csg.add(("diameter", rv))
+                            csg_dimensions.append(
+                                {"kind": "diameter", "value_mm": rv, "label": f"Ø{rv:g}"}
+                            )
+                elif feat.kind == "thread":
+                    t_spec = str(fp.get("spec") or "").strip()
+                    t_d = fp.get("diameter_mm")
+                    if t_spec and isinstance(t_d, (int, float)) and float(t_d) > 0:
+                        rv = round(float(t_d), 2)
+                        csg_threads.append(
+                            {
+                                "designation": t_spec,
+                                "diameter_mm": rv,
+                                "pitch_mm": fp.get("pitch_mm"),
+                                "internal": bool(fp.get("internal", False)),
+                            }
+                        )
+                        if ("thread", rv) not in seen_csg:
+                            seen_csg.add(("thread", rv))
+                            csg_dimensions.append(
+                                {
+                                    "kind": "thread",
+                                    "value_mm": rv,
+                                    "label": t_spec,
+                                    "pitch_mm": fp.get("pitch_mm"),
+                                }
+                            )
         elif base_feat is not None and base_feat.kind == "revolve":
             p = base_feat.params or {}
             outer_pts = p.get("profile_points") or []
@@ -2860,6 +3041,12 @@ class CadBuilder:
             "views": views,
             "unresolved": [],
         }
+        if spec_engine is not None:
+            spec["engine"] = spec_engine
+        if csg_dimensions:
+            spec["dimensions"] = csg_dimensions
+        if csg_threads:
+            spec["threads"] = csg_threads
         if main_view is not None:
             spec["main_view"] = main_view
         if annotations:

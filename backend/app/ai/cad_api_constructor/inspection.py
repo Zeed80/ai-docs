@@ -46,10 +46,21 @@ def summarize_kernel_brep(
         for f in candidate.features
     )
     bodies = kernel_report.get("bodies") or []
+    raw_solid_count = kernel_report.get("solid_count")
+    if raw_solid_count is None and isinstance(kernel_report.get("brep"), dict):
+        raw_solid_count = kernel_report["brep"].get("solid_count")
+    solid_count = (
+        int(raw_solid_count)
+        if isinstance(raw_solid_count, (int, float))
+        and not isinstance(raw_solid_count, bool)
+        and int(raw_solid_count) > 0
+        else max(1, len(bodies))
+    )
     return {
         "bounds_mm": [bx, by, bz],
         "volume_mm3": round(float(kernel_report.get("volume_mm3") or 0.0), 1),
-        "body_count": max(1, len(bodies)),
+        "body_count": max(1, len(bodies), solid_count),
+        "solid_count": solid_count,
         "has_bore": has_bore,
         "diameters_mm": sorted(cyl_diameters),
         "threads": threads,
@@ -352,12 +363,39 @@ def evaluate_unified_kernel_coverage(
                     linear_vals.append(span)
 
     axis_coords: dict[str, set[float]] = {"x": set(), "y": set(), "z": set()}
+    cyl_pcd_groups: dict[tuple[str, float, float], int] = {}
     for face in kernel_report.get("faces") or []:
         if not isinstance(face, dict):
             continue
         cd = face.get("cylinder_diameter_mm")
         if isinstance(cd, (int, float)) and not isinstance(cd, bool) and cd > 0:
             diam_vals.append(float(cd))
+            # Detect coaxial bolt-circle PCD from >= 2 identical-diameter cylindrical faces
+            # sharing the same radial offset from a principal coordinate axis.
+            ax_dict = face.get("axis") or face.get("normal")
+            com = face.get("center_of_mass_mm")
+            if isinstance(ax_dict, dict) and isinstance(com, dict):
+                for ax_name, perp_a, perp_b in (
+                    ("z", "x", "y"),
+                    ("x", "y", "z"),
+                    ("y", "x", "z"),
+                ):
+                    av = ax_dict.get(ax_name)
+                    ca, cb = com.get(perp_a), com.get(perp_b)
+                    if (
+                        isinstance(av, (int, float))
+                        and not isinstance(av, bool)
+                        and abs(float(av)) > 0.99
+                        and isinstance(ca, (int, float))
+                        and not isinstance(ca, bool)
+                        and isinstance(cb, (int, float))
+                        and not isinstance(cb, bool)
+                    ):
+                        rad = math.hypot(float(ca), float(cb))
+                        if rad > 0.5:
+                            key = (ax_name, round(float(cd), 1), round(rad, 1))
+                            cyl_pcd_groups[key] = cyl_pcd_groups.get(key, 0) + 1
+                        break
         if face.get("surface") == "Plane":
             normal = face.get("normal")
             com = face.get("center_of_mass_mm")
@@ -373,6 +411,10 @@ def evaluate_unified_kernel_coverage(
                         and not isinstance(c_val, bool)
                     ):
                         axis_coords[axis].add(round(round(float(c_val) / 0.05) * 0.05, 4))
+
+    for (_ax_name, _cd_r, rad_r), cnt in cyl_pcd_groups.items():
+        if cnt >= 2:
+            diam_vals.append(round(2.0 * rad_r, 2))
 
     for axis in ("x", "y", "z"):
         levels = sorted(axis_coords[axis])

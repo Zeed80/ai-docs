@@ -1987,3 +1987,104 @@ def test_hatching_stops_under_a_label_and_split_parts_keep_unique_ids():
         xs = [point.x for point in part.boundary]
         assert max(xs) <= 190 or min(xs) >= 202
     CadIR(source=SourceInfo(image_width=400, image_height=40, kind="spec"), entities=out)
+
+
+def test_turned_detail_dimensions_skips_negative_groove_depth():
+    """Grooves with root_diameter_mm >= local step diameter must never emit negative labels."""
+    from app.ai.cad_ir.sheet_from_solid import SheetPlan, _turned_detail_dimensions
+
+    spec = {
+        "main_view": {
+            "outer": [
+                {"diameter_mm": 80.0, "length_mm": 400.0},
+                {"diameter_mm": 24.0, "length_mm": 70.0},
+            ],
+            "grooves": [{"axial_position_mm": 430.0, "width_mm": 3.0, "root_diameter_mm": 55.0}],
+        }
+    }
+    drawing = {
+        "views": [
+            {
+                "kind": "front",
+                "bounds_mm": {"u_min": 0.0, "u_max": 470.0, "v_min": -40.0, "v_max": 40.0},
+            }
+        ],
+        "dimensions": [],
+    }
+    plan = SheetPlan(
+        part_class="solid_rotation",
+        views=drawing["views"],
+        sheet_format="A3",
+        landscape=True,
+        ratio=1.0,
+        scale_label="1:1",
+        layout_w_mm=470.0,
+        layout_h_mm=80.0,
+    )
+    _turned_detail_dimensions(drawing, spec, plan)
+    assert drawing["dimensions"] == []
+
+
+def test_candidate_feature_dimensions_does_not_add_linear_box_to_rotation_side_view():
+    """Circular end views of turned parts must not receive redundant linear DistanceX spans."""
+    from types import SimpleNamespace
+
+    from app.ai.cad_ir.sheet_from_solid import SheetPlan, _candidate_feature_dimensions
+
+    drawing = {
+        "views": [
+            {
+                "kind": "bottom",
+                "bounds_mm": {"u_min": 0.0, "u_max": 185.0, "v_min": -17.5, "v_max": 17.5},
+            },
+            {
+                "kind": "side",
+                "bounds_mm": {"u_min": -17.5, "u_max": 17.5, "v_min": -17.5, "v_max": 17.5},
+            },
+        ],
+        "dimensions": [
+            {
+                "view_index": 0,
+                "kind": "DistanceX",
+                "value_mm": 185.0,
+                "label": "185",
+                "ir_kind": "linear",
+            }
+        ],
+    }
+    plan = SheetPlan(
+        part_class="solid_rotation",
+        views=drawing["views"],
+        sheet_format="A4",
+        landscape=True,
+        ratio=1.0,
+        scale_label="1:1",
+        layout_w_mm=240.0,
+        layout_h_mm=80.0,
+    )
+    cand = SimpleNamespace(features=[])
+    _candidate_feature_dimensions(drawing, cand, {}, {}, plan)
+    assert len(drawing["dimensions"]) == 1
+
+
+def test_plan_sheet_honours_enlargement_stamp_scale_on_miniature_part():
+    """Miniature turned part (29x12.8 mm) with stamp scale 2:1 should render at 2:1 when it fits."""
+    spec = {
+        "title_block": {"scale": "2:1"},
+        "main_view": {
+            "outer": [{"diameter_mm": 12.8, "length_mm": 29.0}],
+            "bore": [{"diameter_mm": 5.0, "length_mm": 29.0}],
+        },
+    }
+    report = {"bounds_mm": {"x": 12.8, "y": 12.8, "z": 29.0}}
+    plan = plan_sheet(spec, report, geometry_only=False)
+    assert plan.scale_label == "2:1"
+    assert plan.ratio == 2.0
+
+
+def test_classify_part_routes_cad_api_csg_to_other():
+    """Multi-body CSG parts from CadBuilder must classify as 'other' (3 orthographic views)."""
+    assert (
+        classify_part({"engine": "cad_api_csg"}, {"bounds_mm": {"x": 90.0, "y": 80.0, "z": 215.0}})
+        == "other"
+    )

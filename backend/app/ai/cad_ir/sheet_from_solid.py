@@ -154,7 +154,7 @@ def classify_part(spec: dict, report: dict) -> str:
     if profiles:
         shape = str((profiles[0] or {}).get("shape") or "")
         return "flange" if shape == "circle" else "plate"
-    if spec.get("engine") == "cad_native":
+    if spec.get("engine") in ("cad_native", "cad_api_csg"):
         return "other"
     bounds = report.get("bounds_mm") or {}
     length = float(bounds.get("z") or 0.0)
@@ -704,6 +704,19 @@ def plan_sheet(
         read_ratio, read_label = read_scale
         if read_ratio <= ratio * 1.0001:
             ratio, label = read_ratio, read_label
+        elif read_ratio > ratio * 1.0001:
+            from app.ai.cad_recognize.spec_vectorize import _drawing_area_mm
+
+            _pw, _ph, _x0, _y0, area_w, area_h = _drawing_area_mm(
+                chosen_format,
+                landscape,
+                reserve_title_block=not geometry_only,
+                reserve_notes_mm=notes_mm,
+            )
+            est_w = max(0.0, layout_w - 40.0) * read_ratio + 40.0
+            est_h = max(0.0, layout_h - 40.0) * read_ratio + 40.0
+            if est_w <= area_w * 0.85 and est_h <= area_h * 0.85:
+                ratio, label = read_ratio, read_label
     # A longitudinal section IS the main view of a hollow turned part (ГОСТ
     # 2.305): showing the plain outline beside it draws the same body twice.
     scaffold: set[int] = set()
@@ -2374,10 +2387,13 @@ def _turned_detail_dimensions(drawing: dict, spec: dict, plan: SheetPlan) -> Non
         centre = float(groove.get("axial_position_mm") or 0.0)
         if width <= 0:
             continue
+        step_d = step_at(centre)
         root = groove.get("root_diameter_mm")
+        if root is not None and float(root) >= step_d - 0.05:
+            continue
         if not root and groove.get("depth_mm"):
-            root = step_at(centre) - 2.0 * float(groove["depth_mm"])
-        radius = (float(root) if root else step_at(centre)) / 2.0 * ratio
+            root = step_d - 2.0 * float(groove["depth_mm"])
+        radius = (float(root) if root else step_d) / 2.0 * ratio
         left = u_min + (centre - width / 2.0) * ratio
         right = u_min + (centre + width / 2.0) * ratio
         edge_v = axis_v - radius
@@ -2387,8 +2403,9 @@ def _turned_detail_dimensions(drawing: dict, spec: dict, plan: SheetPlan) -> Non
         # сместился на её ширину).
         depth = groove.get("depth_mm")
         if not depth and root:
-            depth = (step_at(centre) - float(root)) / 2.0
-        label = f"{width:g}×{float(depth):g}" if depth else f"{width:g}"
+            depth = (step_d - float(root)) / 2.0
+        depth_val = round(float(depth), 2) if isinstance(depth, (int, float)) else 0.0
+        label = f"{width:g}×{depth_val:g}" if depth_val > 0.05 else f"{width:g}"
         dimensions.append(below((left, edge_v), (right, edge_v), round(width, 3), label, "groove"))
 
     total = sum(lengths)
@@ -3386,6 +3403,41 @@ def _candidate_feature_dimensions(
     views = drawing.get("views") or []
     ratio = float(plan.ratio or 1.0)
     if not views or ratio <= 0:
+        return
+
+    # Dedicated GOST 2.307 turned-part dimensioners already handle solid/hollow
+    # rotation views; avoid slapping non-GOST linear bounding-box spans onto
+    # circular end views, while still appending chamfer/fillet TR notes.
+    if plan.part_class in ("solid_rotation", "hollow_rotation") and spec.get("engine") not in (
+        "cad_native",
+        "cad_api_csg",
+    ):
+        feats_rot = getattr(candidate, "features", None) or []
+        chamfer_sizes_rot: set[float] = set()
+        fillet_sizes_rot: set[float] = set()
+        for feat in feats_rot:
+            fkind = getattr(feat, "kind", None)
+            fparams = getattr(feat, "params", None) or {}
+            if fkind == "chamfer" and isinstance(fparams.get("size_mm"), (int, float)):
+                chamfer_sizes_rot.add(round(float(fparams["size_mm"]), 2))
+            elif fkind == "fillet" and isinstance(fparams.get("size_mm"), (int, float)):
+                fillet_sizes_rot.add(round(float(fparams["size_mm"]), 2))
+        if chamfer_sizes_rot or fillet_sizes_rot:
+            notes = list(spec.get("annotations") or [])
+            existing_texts = " ".join(
+                str(a.get("text") or "") for a in notes if isinstance(a, dict)
+            )
+            for c in sorted(chamfer_sizes_rot):
+                txt = f"Фаски {c:g}×45°"
+                if f"{c:g}" not in existing_texts:
+                    notes.append({"text": txt})
+                    existing_texts += f" {txt}"
+            for r in sorted(fillet_sizes_rot):
+                txt = f"Неуказанные радиусы скруглений R{r:g}"
+                if f"R{r:g}" not in existing_texts:
+                    notes.append({"text": txt})
+                    existing_texts += f" {txt}"
+            spec["annotations"] = notes
         return
 
     sheet_seen: set[tuple[str, float]] = set()

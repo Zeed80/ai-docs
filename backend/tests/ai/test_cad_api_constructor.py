@@ -1200,3 +1200,231 @@ async def test_cad_api_pipeline_reuses_precomputed_reading(monkeypatch):
     )
     assert res.ok is True
     assert any("повторно использованы прочитанные зоны Stage 1" in n for n in res.notes)
+
+
+def test_stage1_zone_cropping_always_covers_full_sheet_without_blind_spots(monkeypatch):
+    """Fragmented OpenCV regions must never leave shaft ends/top dims outside zone crops."""
+    import numpy as np
+    from PIL import Image
+
+    from app.ai.cad_api_constructor import pipeline
+    from app.ai.cad_views import sheet_reading
+
+    monkeypatch.setattr(
+        sheet_reading,
+        "propose_regions",
+        lambda _arr: [(250, 147, 589, 336), (801, 86, 1064, 306), (585, 327, 1064, 397)],
+    )
+    arr = np.full((826, 1158), 255, dtype=np.uint8)
+    pil = Image.fromarray(arr).convert("RGB")
+    out = pipeline._analyze_sheet_regions_and_geometry(arr, pil)
+    assert len(out["zones"]) == 3
+    titles = [t for t, _img in out["zones"]]
+    assert any("ЛЕВАЯ" in t for t in titles)
+    assert any("ПРАВАЯ" in t for t in titles)
+    assert any("НИЖНИЙ" in t for t in titles)
+
+
+@pytest.mark.asyncio
+async def test_audit_accepts_verified_when_only_informational_warning_present(monkeypatch):
+    """Non-critical ВНИМАНИЕ (missing PCD/relief) must not forbid VERIFIED."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import numpy as np
+
+    from app.ai.cad_api_constructor import pipeline
+    from app.services import cad_kernel
+
+    arr = np.full((200, 300), 255, dtype=np.uint8)
+    reading = pipeline.SheetReading(
+        arr=arr,
+        pil_full=None,
+        overview_b64="ZmFrZQ==",
+        merged_notes="Ø35, 185, Ø24,5",
+        extracted_labels=["Ø35", "185", "Ø24,5"],
+        detected_regions=[],
+        notes=[],
+        is_scheme=False,
+        vlm_model_name="test-vlm",
+    )
+    prompts_seen: list[str] = []
+
+    async def _fake_ask(prompt, *_a, **_k):
+        prompts_seen.append(prompt)
+        if len(prompts_seen) == 1:
+            return (
+                "```python\n"
+                "cad.set_part(name='Вал', archetype='rotation')\n"
+                "cad.revolve_steps(outer=[{'d': 35, 'l': 185}])\n"
+                "```\n"
+            )
+        return "VERIFIED"
+
+    async def _fake_compile(_cand, **_k):
+        return SimpleNamespace(
+            step=b"STEP",
+            fcstd=b"FCSTD",
+            stl=b"\x00" * 84,
+            iges=None,
+            topology={},
+            report={
+                "bounds_mm": {"x": 35.0, "y": 35.0, "z": 185.0},
+                "volume_mm3": 177990.0,
+                "solid_count": 1,
+                "bodies": [{"index": 0}],
+                "faces": [{"cylinder_diameter_mm": 35.0}],
+                "warnings": [],
+            },
+        )
+
+    monkeypatch.setattr(pipeline, "_ask_vlm_free", _fake_ask)
+    monkeypatch.setattr(pipeline, "_cad_thinking_enabled", lambda: False)
+    monkeypatch.setattr(pipeline, "_resolve_cad_vlm_model", lambda: "test-vlm")
+    monkeypatch.setattr(cad_kernel, "compile_candidate", _fake_compile)
+    monkeypatch.setattr(cad_kernel, "project_candidate", AsyncMock(return_value={}))
+    monkeypatch.setattr(pipeline, "render_orthographic_audit_panel", lambda *_a, **_k: b"PNG")
+
+    res = await pipeline.run_cad_api_pipeline(
+        arr,
+        router=object(),
+        enable_visual_audit=True,
+        precomputed_reading=reading,
+    )
+    assert res.ok is True
+    assert len(prompts_seen) == 2
+    assert "ЗАПРЕЩЕНО отвечать VERIFIED" not in prompts_seen[1]
+    assert any("VERIFIED" in n for n in res.notes)
+
+
+def test_compute_hard_discrepancies_flags_disconnected_solids():
+    """Floating disconnected CSG solids (solid_count > 1) must raise a КРИТИЧНО discrepancy."""
+    from app.ai.cad_api_constructor.pipeline import compute_hard_discrepancies
+
+    disc = compute_hard_discrepancies(
+        {
+            "bounds_mm": [90.0, 80.0, 215.0],
+            "volume_mm3": 246000.0,
+            "body_count": 3,
+            "solid_count": 3,
+            "diameters_mm": [80.0],
+            "threads": [],
+        },
+        {"explained": ["215"], "missing": [], "share": 1.0},
+        extracted_labels=["90", "80", "215"],
+        part_info={"archetype": "prismatic"},
+        merged_notes="90 80 215",
+    )
+    assert any("НЕСВЯЗНЫЕ ПЛАВАЮЩИЕ ТЕЛА" in d and "КРИТИЧНО" in d for d in disc)
+
+
+def test_bolt_circle_through_clamped_to_flange_on_long_stepped_spindle():
+    """Default through=True bolt_circle must not drill 420mm gun-barrels down a stepped spindle."""
+    code = """
+cad.set_part(name='Шпиндель', archetype='rotation')
+cad.revolve_steps(
+    outer=[{'d': 102, 'l': 14}, {'d': 98, 'l': 13}, {'d': 80, 'l': 393}, {'d': 55, 'l': 50}],
+    bore=[{'d': 50, 'l': 470}],
+)
+cad.bolt_circle(count=12, pcd_mm=70, hole_diameter_mm=4, from_face='zmin')
+"""
+    res = execute_cad_api_script(code)
+    assert res.ok is True
+    holes = [f for f in res.candidate.features if f.kind == "hole"]
+    assert len(holes) == 12
+    assert all(h.params.get("through") is False for h in holes)
+    assert all(float(h.params.get("depth_mm") or 0) <= 30.0 for h in holes)
+    assert any("нереалистичную сквозную глубину" in w for w in res.soft_warnings)
+
+
+def test_groove_rejects_root_diameter_ge_local_outer_diameter():
+    """CadBuilder.groove must reject root_diameter_mm >= local outer step diameter."""
+    code = """
+cad.set_part(name='Шпиндель', archetype='rotation')
+cad.revolve_steps(outer=[{'d': 80, 'l': 400}, {'d': 24, 'l': 70}])
+cad.groove(axial_z_mm=430, width_mm=3, root_diameter_mm=55)
+"""
+    with pytest.raises(CadApiScriptError, match="root_diameter_mm"):
+        execute_cad_api_script(code)
+    soft_res = execute_cad_api_script(code, soft_asserts=True)
+    assert soft_res.ok is True
+    assert not any(f.kind == "groove" for f in soft_res.candidate.features)
+
+
+def test_multi_body_csg_compat_spec_uses_cad_api_csg_engine():
+    """Multi-primitive CSG housings must emit engine='cad_api_csg' (not flat plate)."""
+    code = """
+cad.set_part(name='Корпус', archetype='prismatic')
+cad.box(72, 56, 16, base=(-36, -28, -8), centered=False, op='add')
+cad.cylinder(80, 50, base=(0, 0, 8), direction=(0, 0, 1), op='add')
+"""
+    res = execute_cad_api_script(code)
+    assert res.ok is True
+    spec = res.compatibility_spec or {}
+    assert spec.get("engine") == "cad_api_csg"
+    assert "main_view" not in spec
+    assert len(spec.get("views") or []) == 3
+    assert any(
+        d.get("kind") == "diameter" and d.get("value_mm") == 80.0
+        for d in spec.get("dimensions") or []
+    )
+
+
+def test_extract_labels_masks_eskd_designation_codes():
+    """ESKD designation codes (including truncated 'ПТС 170.10...') must not leak as linear dims."""
+    from app.ai.cad_api_constructor.pipeline import _extract_labels_from_notes
+
+    notes = (
+        "1. Основная надпись (штамп):\n"
+        "- Название детали: Опора пружин\n"
+        "- Обозначение: ПТС 170.10... (остальная часть обрезана)\n"
+        "- Доп. код: ПЗ3-137.04.10.02.008.09 и 170.10.10.03.008\n"
+        "Размеры: 29, Ø12,8, 185, 6,4\n"
+    )
+    labels = _extract_labels_from_notes(notes)
+    assert "170.10" not in labels
+    assert "170.1" not in labels
+    assert "137.04" not in labels
+    assert "29" in labels
+    assert "Ø12,8" in labels
+    assert "185" in labels
+
+
+@pytest.mark.asyncio
+async def test_read_drawing_sheet_orientation_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Landscape drawings must never be rotated sideways; portrait sideways scans must rotate."""
+    import numpy as np
+
+    from app.ai.cad_api_constructor import pipeline
+
+    async def _fake_ask_cw(prompt: str, _img: str, **_kwargs) -> str:
+        if "повёрнутый на 90°" in prompt:
+            return "SHEET_ROTATION_NEEDED: 90_CW\nØ35\n185"
+        return "Вал Ø35 длина 185"
+
+    monkeypatch.setattr(pipeline, "_ask_vlm_free", _fake_ask_cw)
+    monkeypatch.setattr(pipeline, "_resolve_cad_vlm_model", lambda: "test-vlm")
+
+    # 1. Upright landscape image (1200x800): must stay landscape (1200x800) and keep rot_txt dims
+    landscape = np.full((800, 1200), 255, dtype=np.uint8)
+    reading_land = await pipeline.read_drawing_sheet(landscape, router=object())
+    assert reading_land.pil_full.size == (1200, 800)
+    assert not any("автоматически выровнен" in n for n in reading_land.notes)
+    assert "Ø35" in reading_land.extracted_labels
+
+    # 2. Sideways portrait scan (800x1200): h > w * 1.15 -> must rotate 90_CW to (1200x800)
+    portrait = np.full((1200, 800), 255, dtype=np.uint8)
+    reading_cw = await pipeline.read_drawing_sheet(portrait, router=object())
+    assert reading_cw.pil_full.size == (1200, 800)
+    assert any("автоматически выровнен" in n for n in reading_cw.notes)
+
+    # 3. Sideways portrait scan rotated the other way (90_CCW) -> must also become (1200x800)
+    async def _fake_ask_ccw(prompt: str, _img: str, **_kwargs) -> str:
+        if "повёрнутый на 90°" in prompt:
+            return "SHEET_ROTATION_NEEDED: 90_CCW\nØ16\n29"
+        return "Опора Ø16 длина 29"
+
+    monkeypatch.setattr(pipeline, "_ask_vlm_free", _fake_ask_ccw)
+    reading_ccw = await pipeline.read_drawing_sheet(portrait, router=object())
+    assert reading_ccw.pil_full.size == (1200, 800)
+    assert any("автоматически выровнен" in n for n in reading_ccw.notes)

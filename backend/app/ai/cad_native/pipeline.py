@@ -768,10 +768,11 @@ async def run_cad_native_pipeline(
         return hard, score
 
     best_hard, best_score = _score_state(brep_summary, coverage, kernel_report, part_info)
+    best_critical = [d for d in best_hard if "КРИТИЧНО" in d]
     kernel_only_share = float((coverage.get("kernel_only") or {}).get("share") or 0.0)
 
     # Stage 4: Closed-loop visual orthographic self-audit (up to 3 rounds), keeping best score
-    if enable_visual_audit and not best_hard and kernel_only_share >= 0.75:
+    if enable_visual_audit and not best_critical and kernel_only_share >= 0.75:
         notes.append("визуальная сверка пропущена: критичных расхождений нет, покрытие ядра >= 75%")
         await _log(
             "cad_native.audit",
@@ -802,10 +803,11 @@ async def run_cad_native_pipeline(
                 audit_b64 = base64.b64encode(overlay_png).decode("ascii")
                 cov_found = len(coverage.get("explained") or [])
                 cov_miss = coverage.get("missing") or []
+                critical_best = [d for d in best_hard if "КРИТИЧНО" in d]
                 envelope_warning = "\n".join(best_hard)
-                if best_hard:
+                if critical_best:
                     envelope_warning += (
-                        "\n- ЗАПРЕЩЕНО отвечать VERIFIED: обнаружены расхождения выше! "
+                        "\n- ЗАПРЕЩЕНО отвечать VERIFIED: обнаружены критические расхождения выше! "
                         "ОБЯЗАТЕЛЬНО выдай ПОЛНЫЙ исправленный Python-скрипт в блоке ```python ... ```."
                     )
                 audit_prompt = NATIVE_AUDIT_PROMPT.format(
@@ -849,7 +851,7 @@ async def run_cad_native_pipeline(
                         },
                     },
                 )
-                if audit_reply.strip().upper().startswith("VERIFIED") and not best_hard:
+                if audit_reply.strip().upper().startswith("VERIFIED") and not critical_best:
                     notes.append("визуальная сверка проекций FreeCAD (нативный): VERIFIED")
                     break
 

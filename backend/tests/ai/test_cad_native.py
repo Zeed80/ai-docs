@@ -973,3 +973,91 @@ async def test_cad_native_reuses_precomputed_reading_and_skips_audit_on_high_kco
     assert ask_calls["n"] == 1
     assert any("повторно использованы прочитанные зоны Stage 1" in n for n in res.notes)
     assert any("визуальная сверка пропущена" in n for n in res.notes)
+
+
+@pytest.mark.asyncio
+async def test_cad_native_audit_accepts_verified_when_only_noncritical_warning(monkeypatch):
+    """Non-critical ВНИМАНИЕ in best_hard must not forbid VERIFIED in cad_native audit."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import numpy as np
+
+    from app.ai.cad_api_constructor import pipeline as api_pipeline
+    from app.ai.cad_native import pipeline as native_pipeline
+    from app.ai.cad_native.runner_client import NativeRunResult
+    from app.services import cad_kernel
+
+    arr = np.full((120, 160), 255, dtype=np.uint8)
+    reading = api_pipeline.SheetReading(
+        arr=arr,
+        pil_full=None,
+        overview_b64="ZmFrZQ==",
+        merged_notes="100, 50, 20, Ø100, Ø65",
+        extracted_labels=["100", "50", "20", "Ø100", "Ø65"],
+        detected_regions=[],
+        notes=[],
+        is_scheme=False,
+        vlm_model_name="test-vlm",
+    )
+    prompts_seen: list[str] = []
+
+    async def _fake_ask(prompt, *_a, **_k):
+        prompts_seen.append(prompt)
+        if len(prompts_seen) == 1:
+            return "```python\nimport Part\nresult = Part.makeCylinder(50, 20)\n```"
+        return "VERIFIED"
+
+    async def _fake_exec(*_a, **_k):
+        return NativeRunResult(
+            ok=True,
+            brep_bytes=b"BREP",
+            brep_zlib_b64="eJw=",
+            brep_sha256="a" * 64,
+            measurements={
+                "bbox": {"x": 100.0, "y": 100.0, "z": 20.0},
+                "volume_mm3": 157079.6,
+                "faces": 3,
+                "cylinder_diameters_mm": [100.0],
+                "inner_cylinder_diameters_mm": [],
+                "planar_levels_mm": {"x": [], "y": [], "z": [0.0, 20.0]},
+            },
+            part_meta={"name": "Фланец"},
+            pmi_meta={},
+        )
+
+    async def _fake_compile(*_a, **_k):
+        return SimpleNamespace(
+            step=b"STEP",
+            fcstd=b"FCSTD",
+            stl=b"\x00" * 84,
+            iges=None,
+            topology={},
+            report={
+                "bounds_mm": {"x": 100.0, "y": 100.0, "z": 20.0},
+                "volume_mm3": 157079.6,
+                "faces": [{"cylinder_diameter_mm": 100.0}],
+                "warnings": [],
+            },
+        )
+
+    monkeypatch.setattr(api_pipeline, "_ask_vlm_free", _fake_ask)
+    monkeypatch.setattr(api_pipeline, "_cad_thinking_enabled", lambda: False)
+    monkeypatch.setattr(api_pipeline, "_resolve_cad_vlm_model", lambda: "test-vlm")
+    monkeypatch.setattr(native_pipeline, "execute_freecad_script", _fake_exec)
+    monkeypatch.setattr(cad_kernel, "compile_candidate", _fake_compile)
+    monkeypatch.setattr(cad_kernel, "project_candidate", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        native_pipeline, "render_orthographic_audit_panel", lambda *_a, **_k: b"PNG"
+    )
+
+    res = await native_pipeline.run_cad_native_pipeline(
+        arr,
+        router=object(),
+        enable_visual_audit=True,
+        precomputed_reading=reading,
+    )
+    assert res.ok is True
+    assert len(prompts_seen) == 2
+    assert "ЗАПРЕЩЕНО отвечать VERIFIED" not in prompts_seen[1]
+    assert any("VERIFIED" in n for n in res.notes)

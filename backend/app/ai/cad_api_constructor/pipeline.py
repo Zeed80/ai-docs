@@ -32,7 +32,10 @@ logger = structlog.get_logger(__name__)
 
 _ROTATED_READ_PROMPT = """Ты — инженер-конструктор. Перед тобой чертёж, повёрнутый на 90° по часовой стрелке, чтобы ВСЕ вертикальные размеры ГОСТ (диаметры Ø на торцах валов/втулок и вертикальные высоты) читались ГОРИЗОНТАЛЬНО слева направо!
 Выпиши кратко и ТОЧНО:
-1. Ориентация исходного листа: если основная надпись (штамп с названием детали) на ЭТОЙ повёрнутой картинке встала ГОРИЗОНТАЛЬНО в правом нижнем углу (то есть исходный скан был повёрнут боком на 90° против часовой стрелки), напиши строго `SHEET_ROTATION_NEEDED: 90_CW`. Иначе напиши `SHEET_ROTATION_NEEDED: NONE`.
+1. Ориентация исходного листа (проверяй ТОЛЬКО таблицу основной надписи ГОСТ — штамп 185×55 мм с графами «Разраб.», «Пров.», «Масштаб», «Масса»):
+   - Если таблица основной надписи (штамп) на ЭТОЙ повёрнутой картинке стоит ПРЯМО и ГОРИЗОНТАЛЬНО в ПРАВОМ НИЖНЕМ углу (то есть исходный скан был повёрнут боком на 90° против часовой стрелки), напиши строго `SHEET_ROTATION_NEEDED: 90_CW`.
+   - Если таблица основной надписи (штамп) на ЭТОЙ повёрнутой картинке стоит ГОРИЗОНТАЛЬНО ВВЕРХ НОГАМИ в ЛЕВОМ ВЕРХНЕМ углу (то есть исходный скан был повёрнут на 90° по часовой стрелке), напиши строго `SHEET_ROTATION_NEEDED: 90_CCW`.
+   - Во всех остальных случаях (если штамп на ЭТОЙ повёрнутой картинке стоит ВЕРТИКАЛЬНО вдоль левого или правого края — значит исходный лист уже стоял правильно!) напиши строго `SHEET_ROTATION_NEEDED: NONE`.
 2. Если это 2D-схема (электрическая, гидравлическая, P&ID) — напиши `SHEET_KIND: scheme`.
 3. Если на листе показан РОВНО ОДИН плоский вид не-тела-вращения (нет второго вида, нет разреза, нет толщины `s...` и нет глубины по 3-й оси — например сварной кронштейн только спереди) — напиши `UNDERDETERMINED_SINGLE_VIEW: yes`. Иначе `UNDERDETERMINED_SINGLE_VIEW: no`.
 4. Выпиши ВСЕ размеры, которые на этой повёрнутой картинке стоят ГОРИЗОНТАЛЬНО слева направо (особенно диаметры `Ø...` на левом и правом краю детали, допуски `h6/H7/js7`, внутренние диаметры, вертикальные высоты и т.п.) цифра в цифру, без повторов."""
@@ -76,10 +79,10 @@ _CAD_API_CHEATSHEET = """ДОСТУПНЫЙ API `cad` (Python + `math`, уже �
 - `cad.gear_teeth(module_mm, teeth, width_mm=None, axial_start_mm=0.0, pitch_diameter_mm=None, tip_diameter_mm=None)` — зубья цилиндрического зубчатого колеса.
 - `cad.splines(count, inner_diameter_mm, outer_diameter_mm, width_mm, axial_start_mm, length_mm, internal=False)` — прямобочные шлицы (`D-z×d×D×b`).
 - `cad.flats(axial_start_mm, length_mm, across_flats_mm=None, flat_distance_mm=None, count=2, start_angle_deg=0.0)` — лыски/шестигранник на теле вращения.
-- `cad.groove(axial_z_mm, width_mm, depth_mm=None, root_diameter_mm=None, internal=False, tolerance=None, roughness=None)` — кольцевая проточка/канавка (наружная или внутренняя).
+- `cad.groove(axial_z_mm, width_mm, depth_mm=None, root_diameter_mm=None, internal=False, tolerance=None, roughness=None)` — кольцевая проточка/канавка (наружная или внутренняя). Выносные канавки выхода шлифовального круга/резьбы ГОСТ 10549/8820 (`Г(5:1)`, `Д(5:1)`, `Е(4:1)`) ставь СТРОГО у уступа ступени или конца резьбы (`z = z_shoulder`) с малой глубиной (`0.2..1.5 мм`, `root_diameter_mm` чуть меньше диаметра ступени) — НИКОГДА не режь глубокие канавки в середине шейки!
 - `cad.face_groove(outer_diameter_mm, inner_diameter_mm, depth_mm, from_face="zmin"|"zmax")` — кольцевая торцевая выточка.
-- `cad.cross_hole(diameter_mm, axial_z_mm, count=1, angle_deg=0.0, spacing_deg=None, through=True, depth_mm=None, single_wall=False, counterbore_diameter_mm=None, counterbore_depth_mm=None, inner_counterbore_diameter_mm=None, inner_counterbore_depth_mm=None, tolerance=None)` — радиальные отверстия.
-- `cad.bolt_circle(count, pcd_mm, hole_diameter_mm, through=True, depth_mm=None, start_angle_deg=0.0, spacing_deg=None, from_face="zmax"|"zmin", entry_offset_mm=0.0, thread=None, pitch_mm=None, inclination_deg=None, radial_direction="outward"|"inward", tolerance=None)` — осевые отверстия по окружности центров `pcd_mm` и наклонные каналы.
+- `cad.cross_hole(diameter_mm, axial_z_mm, count=1, angle_deg=0.0, spacing_deg=None, through=True, depth_mm=None, single_wall=False, counterbore_diameter_mm=None, counterbore_depth_mm=None, inner_counterbore_diameter_mm=None, inner_counterbore_depth_mm=None, tolerance=None)` — радиальные отверстия (в т.ч. `N отв. Ø...` на поперечном сечении по цилиндрической стенке — НИКОГДА не используй `bolt_circle` вместо `cross_hole` для радиальных отверстий!).
+- `cad.bolt_circle(count, pcd_mm, hole_diameter_mm, through=True, depth_mm=None, start_angle_deg=0.0, spacing_deg=None, from_face="zmax"|"zmin", entry_offset_mm=0.0, thread=None, pitch_mm=None, inclination_deg=None, radial_direction="outward"|"inward", tolerance=None)` — ТОЛЬКО осевые отверстия параллельно Z по окружности центров `pcd_mm` и наклонные каналы. Если фланец/торец переходит в более толстый или длинный вал/корпус, для глухих осевых отверстий ОБЯЗАТЕЛЬНО задавай `through=False, depth_mm=...` (не оставляй `through=True`, чтобы не просверлить весь вал насквозь!).
 - `cad.thread(spec, diameter_mm, length_mm, axial_start_mm=0.0, pitch_mm=None, internal=False, tolerance=None)`
 
 3) ПЛИТЫ, ЛИСТОВЫЕ ДЕТАЛИ, ЛОКАЛЬНЫЕ ОПЕРАЦИИ И ПРАВИЛО ПОРЯДКА:
@@ -87,7 +90,7 @@ _CAD_API_CHEATSHEET = """ДОСТУПНЫЙ API `cad` (Python + `math`, уже �
 - `cad.extrude_cylinder(diameter_mm, depth_mm, bore_diameter_mm=None, body_index=0, placement=None)`
 - `cad.extrude_polygon(sides, depth_mm, across_flats_mm=None, circumdiameter_mm=None, bore_diameter_mm=None, body_index=0, placement=None)`
 - `cad.extrude_sketch(contour=[(x0,y0), ...], depth_mm=..., body_index=0, placement=None)`
-- `cad.sheet_metal_bend(flanges_mm=[...], turns=[1, -1, ...], radius_mm=..., thickness_mm=..., width_mm=...)`
+- `cad.sheet_metal_bend(flanges_mm=[...], turns=[1, -1, ...], radius_mm=..., thickness_mm=..., width_mm=..., bend_angles_deg=None)` — гнутая листовая деталь (`len(turns) == len(flanges_mm) - 1`, `1` / `-1` — направление гиба).
 - Формат `placement` для `revolve_steps`/`extrude_*`: `{"position_mm": [x, y, z], "axis": [ax, ay, az], "angle_deg": deg}`. Для элементов не вдоль Z удобнее и надёжнее использовать CSG-методы из раздела 1 (`cad.cylinder`, `cad.cone`, `cad.box`, `cad.prism`, `cad.revolve`).
 - `cad.hole(diameter_mm, center_x_mm=0, center_y_mm=0, through=True, depth_mm=None, from_face="zmax", thread=None, on_plane=None, placement=None, body_index=0)`
 - `cad.chamfer(size_mm, at_z_mm=..., diameter_mm=...)` / `cad.fillet(radius_mm, at_z_mm=..., diameter_mm=...)`
@@ -116,7 +119,8 @@ _SYNTHESIS_PROMPT = """Ты — главный инженер-конструкт
    - Самый большой наружный диаметр/фланец (`Ø_фланца`) из вертикальных размеров у торца ОБЯЗАТЕЛЬНО должен быть в `outer`!
 4. ОБЪЕДИНЯЙ ВСЕ МЕСТНЫЕ РАЗРЕЗЫ, СЕЧЕНИЯ, ЗУБЬЯ, ШЛИЦЫ И ВЫНОСНЫЕ ЭЛЕМЕНТЫ НА ОДНО ТЕЛО:
    - Дополнительные разрезы/сечения (`Б-Б`, `В-В`, `Г-Г`), вид с торца и выносные элементы (`А`, `Б`) показывают элементы ТОЙ ЖЕ детали — переноси ВСЕ их ступени, канавки (наружные и внутренние), наружные (`cad.keyway`) и внутренние (`cad.internal_keyway`) шпоночные пазы, сегментные шпонки (`cad.woodruff_keyway`), шлицы (`cad.splines`), зубья (`cad.gear_teeth`), поперечные отверстия с цековками, осевые отверстия (`from_face="zmin"` для левого торца, `"zmax"` для правого) и наклонные каналы.
-   - ПРАВИЛО ОКРУЖНОСТИ ЦЕНТРОВ (`PCD`): если группа отверстий (`N отв. Ø...` или `N отв. M...`) привязана к делительному диаметру `Ø_pcd` — в том числе наклонные каналы под углом от окружности `Ø_pcd` — ВСЕГДА строй их через `cad.bolt_circle(count=N, pcd_mm=Ø_pcd, hole_diameter_mm=..., inclination_deg=..., from_face=...)`.
+   - ПРАВИЛО ОКРУЖНОСТИ ЦЕНТРОВ (`PCD`) И ГЛУБИНЫ ОСЕВЫХ ОТВЕРСТИЙ: если группа осевых отверстий (`N отв. Ø...` или `N отв. M...`) привязана к делительному диаметру `Ø_pcd` и параллельна оси Z — строй через `cad.bolt_circle(count=N, pcd_mm=Ø_pcd, hole_diameter_mm=..., from_face=...)`. Если отверстия глухие (или входят в торец фланца, за которым идёт длинный вал/корпус), ОБЯЗАТЕЛЬНО указывай `through=False, depth_mm=...` по глубине на разрезе! Если группа отверстий на сечении радиальная (сверлится сбоку в цилиндрическую стенку) — используй ТОЛЬКО `cad.cross_hole(..., count=N)`, а не `bolt_circle`.
+   - ПРАВИЛО ВЫНОСНЫХ ПРОТОЧЕК ГОСТ 10549 / 8820 И ЗАПРЕТ ЛИШНИХ ЭЛЕМЕНТОВ: выносные элементы канавок выхода круга или сбега резьбы (`Г(5:1)`, `Д(5:1)`, `Е(4:1)`, `В(...)`) — это мелкие канавки (глубина `0.2..1.5 мм`) строго у уступа ступени или конца резьбы (`z = z_shoulder`), а НЕ глубокие вырезы посреди шейки; `root_diameter_mm` обязан быть строго меньше диаметра этой ступени и соответствовать указанному на выносном элементе. НИКОГДА не выдумывай лишние канавки, отверстия, шпонки или ступени ради числа из текстовой выписки (PCD, сбег, опечатка OCR), если на самом контуре чертежа такого элемента нет!
 5. ПРАВИЛО НЕЗАМКНУТОЙ ЦЕПИ И ПАРАЛЛЕЛЬНЫХ БАЗОВЫХ РАЗМЕРОВ (ГОСТ 2.307):
    - ПАРАЛЛЕЛЬНЫЕ размеры, отложенные от одного торца друг внутри друга (например `24,5` внутри `40,5` внутри общей длины `L_total`) — это КООРДИНАТЫ от одной базы, а НЕ последовательные длины ступеней! НИКОГДА не складывай параллельные размеры от одной базы! Вычитай вложенные базы (`40.5 - 24.5`, `L_total - 40.5`).
    - Размерная цепь всегда незамкнута: незаразмеренный замыкающий участок выражай алгебраически `l_closing = L_total - (sum_left + sum_right)`, чтобы сумма длин `outer` и сквозной `bore` ТОЧНО равнялась единственной общей длине `L_total`, и НЕ пиши `assert`, который роняет скрипт! Диаметр расточки `bore` на каждом участке ОБЯЗАТЕЛЬНО строго меньше `outer` на том же участке!
@@ -173,9 +177,9 @@ _AUDIT_PROMPT = """Ты — инженер-контролёр CAD.
 {code}
 ```
 
-Сверь форму и ВСЕ ТРИ ортогональных габарита (`X`, `Y`, `Z`) со вторым видом или разрезом (`А-А`, вид слева, вид сверху) — убедись, что глубина/ширина по третьей оси взята именно из бокового вида или разреза, а НЕ скопирована с наружного диаметра! Также проверь максимальный наружный диаметр/фланец, длину, внутреннюю полость/расточку (и внутренний конус, если он есть!), патрубки/уши/рёбра, отверстия, шпоночные пазы и резьбы слева и справа.
-- Отвечай `VERIFIED` ТОЛЬКО если главная форма, максимальные габариты по всем трём осям (`X`, `Y`, `Z`), внутренняя полость и ключевые элементы действительно совпадают с чертежом слева.
-- Если пропущен фланец/бурт (например на чертеже есть `Ø_фланца`, а тело построено меньше), корпус сжат в одну трубку без поперечных патрубков/фланцев, перепутан внутренний и наружный конус, неверна длина или пропущены ключевые элементы — ОБЯЗАТЕЛЬНО выдай ПОЛНЫЙ исправленный скрипт в блоке ```python ... ```."""
+Сверь форму и ВСЕ ТРИ ортогональных габарита (`X`, `Y`, `Z`) со вторым видом или разрезом (`А-А`, вид слева, вид сверху) — убедись, что глубина/ширина по третьей оси взята именно из бокового вида или разреза, а НЕ скопирована с наружного диаметра! Также проверь максимальный наружный диаметр/фланец, длину, внутреннюю полость/расточку (и внутренний конус, если он есть!), патрубки/уши/рёбра, отсутствие лишних канавок/отверстий (включая сквозные осевые отверстия через весь вал вместо глухих во фланце!), шпоночные пазы и резьбы слева и справа.
+- Отвечай `VERIFIED` если главная форма, максимальные габариты по всем трём осям (`X`, `Y`, `Z`), внутренняя полость и ключевые элементы совпадают с чертежом слева (НЕ добавляй лишние ступени, канавки или отверстия ради шумных надписей, PCD или выносных сбегов, которых нет на контуре!).
+- Если есть реальные геометрические расхождения (неверный габарит, пропущен фланец/бурт, несвязные плавающие куски, лишние глубокие канавки посреди шейки, сквозные отверстия на всю длину вала, перепутан внутренний и наружный профиль или пропущены реальные элементы) — выдай ПОЛНЫЙ исправленный скрипт в блоке ```python ... ```."""
 
 
 @dataclass
@@ -379,6 +383,15 @@ def compute_hard_discrepancies(
             f"а построенное тело имеет объём {built_vol:.0f} мм³ (оценка массы ~{est_mass:.3f} кг) — "
             f"пропущен корпус/фланец/бобышка или деталь ошибочно сведена к тонкой трубке!"
         )
+    n_solids = int(b_sum.get("solid_count") or b_sum.get("body_count") or 1)
+    archetype = str((part_info or {}).get("archetype") or "").strip().lower()
+    if n_solids > 1 and archetype != "assembly":
+        disc.append(
+            f"- КРИТИЧНО (НЕСВЯЗНЫЕ ПЛАВАЮЩИЕ ТЕЛА В ПРОСТРАНСТВЕ): построенная модель распалась на "
+            f"{n_solids} отдельных несвязных тел (Solids={n_solids}) — патрубки/бобышки/фланцы висят "
+            f"в воздухе и не пересекают основное тело! Проверь координаты base и направления direction, "
+            f"чтобы все элементы с op='add' перекрывались с основным телом в 1 монолитный solid."
+        )
     if soft_warnings:
         disc.append(
             "- КРИТИЧНО (ПРЕДУПРЕЖДЕНИЕ САМОПРОВЕРКИ СКРИПТА): " + "; ".join(soft_warnings[:3])
@@ -401,10 +414,10 @@ def compute_hard_discrepancies(
         disc.append(
             "- ВНИМАНИЕ (ПРОПУЩЕННЫЕ ДИАМЕТРЫ/РЕЗЬБЫ/ОТВЕРСТИЯ С ЧЕРТЕЖА): на 3D-теле не найдены "
             + ", ".join(missing_callouts[:10])
-            + " — проверь по чертежу слева, к какому РЕАЛЬНОМУ элементу они относятся "
-            "(наружный диаметр фланца/корпуса/ступени, внутренняя расточка/проточка, "
-            "бобышка/прилив, шлицы, зубья, внутренний паз или реальное отверстие) — "
-            "НЕ выдумывай фиктивные отверстия, если на чертеже их нет!"
+            + " — проверь по чертежу слева, к какому РЕАЛЬНОМУ элементу они относятся. "
+            "Если на самом чертеже слева это делительный диаметр окружности центров (PCD), "
+            "размер сбега/проточки выносного элемента или опечатка чтения зоны, НЕ выдумывай под него "
+            "лишние ступени, канавки или отверстия — отвечай VERIFIED!"
         )
     return disc
 
@@ -530,31 +543,12 @@ def _analyze_sheet_regions_and_geometry(arr: Any, pil_full: Any) -> dict[str, An
             f"осевая симметрия={sym:.2f})"
         )
 
-    if len(top_views) >= 2 and w >= 1100 and h >= 700:
-        # Build view-aligned crops padded by 14% so dimension callouts around views stay intact.
-        for idx, (x0, y0, x1, y1) in enumerate(top_views[:3]):
-            bw, bh = x1 - x0, y1 - y0
-            pad_x = max(int(w * 0.05), int(bw * 0.16))
-            pad_y = max(int(h * 0.05), int(bh * 0.16))
-            cx0, cy0 = max(0, x0 - pad_x), max(0, y0 - pad_y)
-            cx1, cy1 = min(w, x1 + pad_x), min(h, y1 + pad_y)
-            zones.append(
-                (
-                    f"ВИД #{idx + 1} (ВЫРОВНЕННЫЙ КОНТУР + РАЗМЕРЫ)",
-                    pil_full.crop((cx0, cy0, cx1, cy1)),
-                )
-            )
-        # Always add bottom-right title block & technical requirements band.
-        zones.append(
-            (
-                "НИЖНИЙ ПОЯС — ШТАМП, ТЕХНИЧЕСКИЕ ТРЕБОВАНИЯ И ДОПОЛНИТЕЛЬНЫЕ ЭЛЕМЕНТЫ",
-                pil_full.crop((0, int(h * 0.52), w, h)),
-            )
-        )
-    elif w >= 1100 and h >= 700:
+    if w >= 1100 and h >= 700:
+        # Always guarantee 100% spatial coverage with overlapping bands so fragmented
+        # OpenCV contours never leave shaft ends or outer overall dimensions in a blind spot.
         main_left = pil_full.crop((0, 0, int(w * 0.58), int(h * 0.68)))
         main_right = pil_full.crop((int(w * 0.42), 0, w, int(h * 0.68)))
-        bottom_band = pil_full.crop((0, int(h * 0.48), w, h))
+        bottom_band = pil_full.crop((0, int(h * 0.46), w, h))
         zones = [
             ("ГЛАВНАЯ ПРОЕКЦИЯ — ЛЕВАЯ ПОЛОВИНА И ТОРЕЦ", main_left),
             ("ГЛАВНАЯ ПРОЕКЦИЯ — ПРАВАЯ ПОЛОВИНА, ВИД С ТОРЦА И ВЕРХНИЕ СЕЧЕНИЯ", main_right),
@@ -693,6 +687,14 @@ def _extract_labels_from_notes(notes_text: str) -> list[str]:
     # roughness values (Ra 6,3 / Rz 20), numbered list prefixes, and signed tolerance deviations
     # before pulling linear dimensions so overall dimensions are never crowded out.
     cleaned = re.sub(r"ГОСТ\s*[\d.\-]+", " ", notes_text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?im)^\s*(?:[-*•]\s*)?Обозначение\s*:.*$", " ", cleaned)
+    cleaned = re.sub(
+        r"\b[А-ЯA-Z]{1,6}\d*[.\-\s]+\d{2,4}\.\d{2,3}(?:\.\d{2,3})*(?:\.{2,3}|…)?",
+        " ",
+        cleaned,
+    )
+    cleaned = re.sub(r"\b\d{2,4}(?:\.\d{2,3}){2,}(?:\.{2,3}|…)?\b", " ", cleaned)
+    cleaned = re.sub(r"\b\d+[.,]\d+\s*(?:\.{2,3}|…)", " ", cleaned)
     cleaned = re.sub(
         r"\d+(?:[.,]\d+)?\s*(?:\.{2,3}|…|-)\s*\d+(?:[.,]\d+)?\s*(?:HRCэ?|HB|HV)",
         " ",
@@ -917,12 +919,41 @@ async def read_drawing_sheet(
     except Exception as exc:  # noqa: BLE001
         logger.warning("cad_api_rotated_read_failed", error=str(exc)[:200])
 
-    if pil_full.height > pil_full.width * 1.15 and re.search(
-        r"(?im)^\s*(?:[-*]\s*)?SHEET_ROTATION_NEEDED\s*:\s*90_CW\b", rot_txt
-    ):
-        pil_full = rotated_90_cw
-        arr = np.rot90(arr, k=-1).copy()
-        notes.append("исходный скан был повёрнут на 90° — автоматически выровнен по штампу")
+    rot_match = re.search(
+        r"(?im)^\s*(?:[-*]\s*)?SHEET_ROTATION_NEEDED\s*:\s*(90_CW|90_CCW)\b", rot_txt
+    )
+    if pil_full.height > pil_full.width * 1.15 and rot_match:
+        rot_dir = rot_match.group(1).upper()
+        if rot_dir == "90_CW":
+            pil_full = rotated_90_cw
+            arr = np.rot90(arr, k=-1).copy()
+            notes.append(
+                "исходный скан был повёрнут на 90° против часовой — автоматически выровнен по штампу"
+            )
+        else:
+            pil_full = pil_full.transpose(Image.Transpose.ROTATE_90)
+            arr = np.rot90(arr, k=1).copy()
+            notes.append(
+                "исходный скан был повёрнут на 90° по часовой — автоматически выровнен по штампу"
+            )
+        try:
+            vert_after_rot = await _ask_vlm_free(
+                _ROTATED_READ_PROMPT,
+                _encode_pil_png(pil_full.transpose(Image.Transpose.ROTATE_270), 1800),
+                router=router,
+                confidential=confidential,
+                max_tokens=2048,
+                temperature=0.1,
+                timeout_s=120.0,
+                thinking=False,
+            )
+            if vert_after_rot:
+                zone_texts.append(
+                    f"=== ВЕРТИКАЛЬНЫЕ РАЗМЕРЫ ЛИСТА (после выравнивания, поворот 90°) ===\n{vert_after_rot}"
+                )
+                vlm_texts.append(vert_after_rot)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("cad_api_post_rotate_read_failed", error=str(exc)[:200])
     elif rot_txt:
         zone_texts.append(
             f"=== ВЕРТИКАЛЬНЫЕ РАЗМЕРЫ ЛИСТА (прочитано с поворотом 90°) ===\n{rot_txt}"
@@ -1337,10 +1368,11 @@ async def run_cad_api_pipeline(
                 hard_discrepancies = _compute_hard_discrepancies(
                     brep_summary, coverage, build_res, dropped_reasons
                 )
+                critical_discrepancies = [d for d in hard_discrepancies if "КРИТИЧНО" in d]
                 envelope_warning = "\n".join(hard_discrepancies)
-                if hard_discrepancies:
+                if critical_discrepancies:
                     envelope_warning += (
-                        "\n- ЗАПРЕЩЕНО отвечать VERIFIED: обнаружены расхождения выше! "
+                        "\n- ЗАПРЕЩЕНО отвечать VERIFIED: обнаружены критические расхождения выше! "
                         "ОБЯЗАТЕЛЬНО выдай ПОЛНЫЙ исправленный Python-скрипт в блоке ```python ... ```."
                     )
                 audit_prompt = _AUDIT_PROMPT.format(
@@ -1382,7 +1414,10 @@ async def run_cad_api_pipeline(
                         },
                     },
                 )
-                if audit_reply.strip().upper().startswith("VERIFIED") and not hard_discrepancies:
+                if (
+                    audit_reply.strip().upper().startswith("VERIFIED")
+                    and not critical_discrepancies
+                ):
                     notes.append("визуальная сверка проекций FreeCAD: VERIFIED")
                     break
                 rev_code = extract_python_code(audit_reply)
@@ -1423,21 +1458,41 @@ async def run_cad_api_pipeline(
                         rev_hard = _compute_hard_discrepancies(
                             rev_sum, rev_cov, rev_build, rev_dropped
                         )
+                        old_kcov = float(
+                            (
+                                evaluate_unified_kernel_coverage(extracted_labels, kernel_report)
+                                or {}
+                            ).get("share")
+                            or 0.0
+                        )
+                        rev_kcov = float(
+                            (evaluate_unified_kernel_coverage(extracted_labels, rev_rep) or {}).get(
+                                "share"
+                            )
+                            or 0.0
+                        )
                         old_score = (
                             -_envelope_penalty(hard_discrepancies),
-                            -len(hard_discrepancies),
+                            -len(critical_discrepancies),
                             -len(build_res.soft_warnings),
-                            round(float(coverage.get("share") or 0.0), 3),
+                            round(old_kcov, 3),
                             -len(kernel_report.get("warnings") or []) - len(dropped_reasons),
                         )
+                        rev_critical = [d for d in rev_hard if "КРИТИЧНО" in d]
                         new_score = (
                             -_envelope_penalty(rev_hard),
-                            -len(rev_hard),
+                            -len(rev_critical),
                             -len(rev_build.soft_warnings),
-                            round(float(rev_cov.get("share") or 0.0), 3),
+                            round(rev_kcov, 3),
                             -len(rev_rep.get("warnings") or []) - len(rev_dropped),
                         )
-                        if new_score >= old_score:
+                        excessive_bloat = (
+                            not critical_discrepancies
+                            and not rev_critical
+                            and len(rev_cand.features) > len(candidate.features) + 8
+                            and (rev_kcov - old_kcov) < 0.05
+                        )
+                        if new_score >= old_score and not excessive_bloat:
                             build_res = rev_build
                             candidate = rev_cand
                             artifacts = rev_art
@@ -1458,9 +1513,9 @@ async def run_cad_api_pipeline(
                                 pass
                             notes.append(
                                 f"уточнено после сверки проекций FreeCAD (раунд {audit_round}, "
-                                f"покрытие {old_score[3]:.0%}→{new_score[3]:.0%})"
+                                f"покрытие ядра {old_kcov:.0%}→{rev_kcov:.0%})"
                             )
-                            if not rev_hard:
+                            if not rev_critical:
                                 break
                 except Exception as rev_exc:  # noqa: BLE001
                     logger.info("cad_api_audit_revision_rejected", error=str(rev_exc)[:180])
