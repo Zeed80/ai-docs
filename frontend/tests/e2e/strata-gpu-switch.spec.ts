@@ -94,6 +94,7 @@ function status(over: Record<string, unknown> = {}) {
             : "strata_qwen3_8_flash_next",
         min_version: family === "qwen36" ? "0.1.45" : null,
         installed_settings: installed ? { context: 65536, vision: true } : null,
+        recommended_settings: { context: 65536, vision: true, loop: false },
         origin: "official",
         upstream_present: true,
         supported: true,
@@ -393,9 +394,6 @@ test("idle unload is saved and the LAN key is shown on request", async ({
     ram_reserve_gb: 0,
     prompt_cache_spread: true,
     agent_cache_optimize: true,
-    qwen4_effort: "high",
-    qwen4_mtp_mode: "auto",
-    qwen4_loop: false,
   });
 
   await expect(page.getByText("http://192.168.1.246:8090/v1")).toBeVisible();
@@ -481,7 +479,7 @@ test("a model that is not downloaded is fetched beside the server", async ({
   await expect
     .poll(() => calls)
     .toEqual([
-      'POST /api/local-models/strata/install {"id":"IQ3_XXS","context":65536,"vision":true}',
+      'POST /api/local-models/strata/install {"id":"IQ3_XXS","context":65536,"vision":true,"loop":false,"storage":"primary"}',
     ]);
 });
 
@@ -675,7 +673,7 @@ test("catalog refresh shows a dynamic variant and keeps retired entries", async 
   });
   await page.goto("/settings/models?tab=overview");
   await page.getByRole("tab", { name: "Каталог" }).click();
-  await page.getByRole("button", { name: "Перечитать каталог" }).click();
+  await page.getByRole("button", { name: "Обновить модели" }).click();
   await expect(
     page.getByText("IQ4_NL — новый официальный вариант"),
   ).toBeVisible();

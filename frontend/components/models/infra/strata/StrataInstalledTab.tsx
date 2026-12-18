@@ -169,8 +169,9 @@ export function StrataInstalledTab({
             const selected = q.id === st.desired.id;
             const expanded = expandedId === q.id;
             const tooOld =
-              q.engine !== "maya" &&
-              olderThan(st.server?.current?.version, q.min_version);
+              q.engine === "maya"
+                ? olderThan(st.maya_server?.current?.version, q.min_version)
+                : olderThan(st.server?.current?.version, q.min_version);
             const stateLabel = selected
               ? st.phase === "unloaded"
                 ? "выгружена по простою"
@@ -227,7 +228,8 @@ export function StrataInstalledTab({
                     </div>
                     {tooOld && (
                       <div className="text-amber-300 mt-0.5">
-                        Нужна Strata {q.min_version}+ — обновите на вкладке «Движки»
+                        Нужна {q.engine === "maya" ? "Project Maya" : "Strata"}{" "}
+                        {q.min_version}+ — обновите на вкладке «Движки»
                       </div>
                     )}
                   </div>
@@ -535,10 +537,74 @@ function InstalledModelSettingsPanel({
     }
   };
 
+  const rec = q.recommended_settings;
+  const resetToRecommended = () => {
+    if (!rec) return;
+    if (rec.context) setContext(rec.context);
+    setVision(supportsVision ? Boolean(rec.vision) : false);
+    if (supportsLoop) setLoop(Boolean(rec.loop));
+    const rt = rec.runtime ?? {};
+    if (isQwen4) {
+      if (
+        rt.qwen4_effort === "off" ||
+        rt.qwen4_effort === "low" ||
+        rt.qwen4_effort === "high" ||
+        rt.qwen4_effort === "xhigh"
+      ) {
+        setQwen4Effort(rt.qwen4_effort);
+      }
+      if (
+        rt.qwen4_mtp_mode === "auto" ||
+        rt.qwen4_mtp_mode === "on" ||
+        rt.qwen4_mtp_mode === "off"
+      ) {
+        setQwen4MtpMode(rt.qwen4_mtp_mode);
+      }
+    }
+    if (isLing32) {
+      if (
+        rt.ling32_mtp_mode === "auto" ||
+        rt.ling32_mtp_mode === "on" ||
+        rt.ling32_mtp_mode === "off"
+      ) {
+        setLing32MtpMode(rt.ling32_mtp_mode);
+      }
+      if (
+        rt.ling32_vision_device === "auto" ||
+        rt.ling32_vision_device === "gpu" ||
+        rt.ling32_vision_device === "cpu"
+      ) {
+        setLing32VisionDevice(rt.ling32_vision_device);
+      }
+      if (typeof rt.ling32_vision_max_pixels === "number") {
+        setLing32VisionMaxPixels(rt.ling32_vision_max_pixels);
+      }
+      if (rt.ling32_thinking === "on" || rt.ling32_thinking === "off") {
+        setLing32Thinking(rt.ling32_thinking);
+      }
+      if (typeof rt.ling32_turbo_ssd === "boolean") {
+        setLing32TurboSsd(rt.ling32_turbo_ssd);
+      }
+    }
+  };
+
   return (
     <div className="border-t border-slate-800/80 pt-2.5 space-y-2.5">
-      <div className="font-medium text-slate-200">
-        Настройки модели {familyTitle(st, q.family)} · {q.model}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="font-medium text-slate-200">
+          Настройки модели {familyTitle(st, q.family)} · {q.model}
+        </div>
+        {rec && (
+          <div className="text-[11px] text-slate-400">
+            Рекомендуется: {ctxLabel(rec.context)}
+            {rec.vision ? " · картинки" : " · текст"}
+            {rec.loop ? " · Loop" : ""}
+            {typeof rec.sampling?.temperature === "number"
+              ? ` · T=${rec.sampling.temperature}`
+              : ""}
+            {rec.thinking_level ? ` · effort=${rec.thinking_level}` : ""}
+          </div>
+        )}
       </div>
 
       <div className="flex flex-wrap items-center gap-3">
@@ -751,7 +817,7 @@ function InstalledModelSettingsPanel({
         </div>
       )}
 
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
           className={btnPrimary}
@@ -760,6 +826,16 @@ function InstalledModelSettingsPanel({
         >
           Сохранить настройки
         </button>
+        {rec && (
+          <button
+            type="button"
+            className={btnSecondary}
+            disabled={busy}
+            onClick={resetToRecommended}
+          >
+            Сбросить к рекомендуемым
+          </button>
+        )}
       </div>
     </div>
   );

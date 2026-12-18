@@ -245,3 +245,83 @@ def apply_ling32_sampling_guards(
             temp = 0.1
         if temp <= 0.25:
             payload["temperature"] = 0.6
+
+
+def _resolve_strata_variant_for_sampling(model: str | None) -> str | None:
+    """Resolve the active or matching Strata/Project Maya variant id for ``model``."""
+    try:
+        from app.ai.providers import strata_manager
+    except Exception:  # noqa: BLE001
+        return None
+    desired = strata_manager.read_desired()
+    desired_id = desired.get("id")
+    low = (model or "").strip().lower()
+    if desired_id and desired_id in strata_manager.QUANTS:
+        if not low:
+            return desired_id
+        if desired_id.lower() == low:
+            return desired_id
+        fam = strata_manager.FAMILIES.get(strata_manager.QUANTS[desired_id]["family"]) or {}
+        if low in {
+            str(fam.get("served_model") or "").lower(),
+            str(fam.get("catalog_key") or "").lower(),
+        }:
+            return desired_id
+    if not low:
+        return desired_id if desired_id in strata_manager.QUANTS else None
+    for vid, spec in strata_manager.QUANTS.items():
+        if vid.lower() == low:
+            return vid
+        fam = strata_manager.FAMILIES.get(spec["family"]) or {}
+        if low in {
+            str(fam.get("served_model") or "").lower(),
+            str(fam.get("catalog_key") or "").lower(),
+        }:
+            return vid
+    return None
+
+
+def apply_strata_recommended_sampling(
+    payload: dict[str, Any],
+    *,
+    provider: str,
+    model: str | None,
+    explicit_temp: bool = False,
+    prefer_greedy: bool = False,
+) -> None:
+    """Apply Strata/Project Maya recommended sampling defaults to ``payload`` in-place."""
+    apply_ling32_sampling_guards(
+        payload,
+        provider=provider,
+        model=model,
+        explicit_temp=explicit_temp,
+    )
+    if provider != "strata" or prefer_greedy or explicit_temp:
+        return
+    vid = _resolve_strata_variant_for_sampling(model)
+    if not vid:
+        return
+    try:
+        from app.ai.providers import strata_manager
+
+        rec = strata_manager.recommended_variant_settings(vid)
+    except Exception:  # noqa: BLE001
+        return
+    sampling = rec.get("sampling") or {}
+    if not isinstance(sampling, dict) or not sampling:
+        return
+    is_ling32 = bool(model and "ling-3.2-air" in model.lower())
+    is_maya = rec.get("engine") == "maya"
+    for key in ("temperature", "top_p", "top_k", "min_p"):
+        if key not in sampling or sampling[key] is None:
+            continue
+        if key == "min_p" and (not is_maya or is_ling32):
+            continue
+        if key == "temperature":
+            raw_temp = payload.get("temperature")
+            # Override only unset or low generic default (<= 0.25) so explicit user
+            # temperature choices remain respected.
+            if raw_temp is None or (isinstance(raw_temp, (int, float)) and float(raw_temp) <= 0.25):
+                payload["temperature"] = float(sampling[key])
+        else:
+            payload.setdefault(key, sampling[key])

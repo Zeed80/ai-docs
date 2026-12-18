@@ -378,10 +378,15 @@ export const strataInstall = (body: {
   loop?: boolean;
   storage?: "primary" | "extra";
 }) =>
-  request<{ ok: boolean; id: string; status: StrataStatus }>(
-    "/api/local-models/strata/install",
-    { method: "POST", body: JSON.stringify(body) },
-  );
+  request<{
+    ok: boolean;
+    id: string;
+    recommended_applied?: import("./types").StrataRecommendedSettings;
+    status: StrataStatus;
+  }>("/api/local-models/strata/install", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
 
 export const strataStopInstall = () =>
   request<{ ok: boolean; status: StrataStatus }>(
@@ -407,6 +412,7 @@ export const strataLoad = (id: string) =>
     moved: string[];
     restarted: boolean;
     setup_pass: boolean;
+    recommended_applied?: import("./types").StrataRecommendedSettings;
     status: StrataStatus;
   }>("/api/local-models/strata/load", {
     method: "POST",
@@ -531,11 +537,25 @@ export const mayaInstallServer = (archs?: string) =>
     { method: "POST", body: JSON.stringify(archs ? { archs } : {}) },
   );
 
-export const mayaUpdate = (archs?: string) =>
-  request<{ ok: boolean; status: StrataStatus }>(
+export const mayaUpdate = (
+  opts?: string | { archs?: string; force?: boolean },
+) => {
+  const payload =
+    typeof opts === "string"
+      ? opts
+        ? { archs: opts }
+        : {}
+      : opts
+        ? {
+            ...(opts.archs ? { archs: opts.archs } : {}),
+            ...(opts.force ? { force: true } : {}),
+          }
+        : {};
+  return request<{ ok: boolean; status: StrataStatus }>(
     "/api/local-models/strata/maya/update",
-    { method: "POST", body: JSON.stringify(archs ? { archs } : {}) },
+    { method: "POST", body: JSON.stringify(payload) },
   );
+};
 
 export const mayaRetryApply = () =>
   request<{ ok: boolean; status: StrataStatus }>(

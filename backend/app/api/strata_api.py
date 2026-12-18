@@ -384,7 +384,12 @@ async def strata_status() -> dict:
 
 @router.post("/catalog/refresh", dependencies=_admin)
 async def strata_refresh_catalog(db: AsyncSession = Depends(get_db)) -> dict:
-    """Re-read the installed image; this never checks for or installs a release."""
+    """Re-read the installed image and upstream catalog; never installs a release."""
+    for probe in (strata_lifecycle.latest_release, maya_lifecycle.latest_release):
+        try:
+            await probe(force=True)
+        except Exception:  # noqa: BLE001 — offline or rate-limited; local catalog still refreshes
+            pass
     try:
         _catalog, counts = await strata_catalog_store.refresh_strata_catalog(
             db, strata_catalog_source.load_official_catalog
@@ -416,12 +421,15 @@ async def strata_switch(
     unloaded: list[str] = []
     try:
         if body.target == "strata":
-            vision = strata_manager.read_desired()["vision"]
+            desired = strata_manager.read_desired()
+            vision = desired["vision"]
             plan = _slot_plan(vision) + _task_plan(vision)
             movable = {p.slot for p in plan if p.move}
             wanted = movable if body.move_slots is None else set(body.move_slots) & movable
             slots = sorted(w for w in wanted if not w.startswith(TASK_PREFIX))
             tasks = sorted(w.removeprefix(TASK_PREFIX) for w in wanted if w.startswith(TASK_PREFIX))
+            rec = strata_manager.apply_recommended_runtime_for_variant(desired["id"])
+            strata_manager.apply_runtime_keys()
             unloaded = await strata_manager.start_strata()
             key = _served_key()
             revision = await _apply_slots(db, user, {slot: key for slot in slots})
@@ -433,6 +441,7 @@ async def strata_switch(
                     {**strata_manager.get_switch_tasks(), **await _move_tasks(db, tasks, key)}
                 )
                 moved += [TASK_PREFIX + t for t in tasks]
+            await _sync_recommended_agent_and_routing(db, desired["id"], rec)
         else:
             await strata_manager.stop_strata()
             if body.restore_slots:
@@ -623,23 +632,100 @@ def _follow_blockers(new_key: str, vision: bool) -> list[str]:
 
 
 def _load_settings(vid: str) -> tuple[int, bool, bool]:
-    """Context, images, and Loop for loading an installed variant: the ones it was set up with."""
-    desired = strata_manager.read_desired()
+    """Context, images, and Loop for loading an installed variant.
+
+    Uses the variant's own installed settings when present, otherwise falls back
+    to the variant's recommended settings (never another model's desired state).
+    """
+    rec = strata_manager.recommended_variant_settings(vid)
     installed = strata_manager.installed_settings(vid)
-    context = (
-        installed["context"]
-        if installed["context"] in strata_manager.context_choices(vid)
-        else desired["context"]
-    )
-    vision = desired["vision"] if installed["vision"] is None else installed["vision"]
+    choices = strata_manager.context_choices(vid)
+    context = installed["context"] if installed["context"] in choices else int(rec["context"])
+    vision = bool(rec["vision"]) if installed["vision"] is None else bool(installed["vision"])
     fam_id = strata_manager.QUANTS[vid]["family"]
     if strata_manager.family_supports_loop(fam_id):
-        loop = (
-            bool(desired.get("loop")) if installed.get("loop") is None else bool(installed["loop"])
-        )
+        loop = bool(rec["loop"]) if installed.get("loop") is None else bool(installed["loop"])
     else:
         loop = False
     return context, vision, loop
+
+
+async def _sync_recommended_agent_and_routing(db: AsyncSession, vid: str, rec: dict) -> None:
+    """Align agent config and Strata task-routing thinking levels with the loaded variant."""
+    from app.ai.agent_config import (
+        get_builtin_agent_config,
+        save_builtin_agent_config,
+        with_thinking_enabled_for,
+    )
+    from app.ai.task_routing import get_task_routing, save_task_routing
+
+    valid_levels = set(rec.get("thinking_levels") or ())
+    rec_level = rec.get("thinking_level")
+    if rec_level and valid_levels and rec_level not in valid_levels:
+        rec_level = None
+    rec_thinking_enabled = bool(rec.get("thinking_enabled", True))
+    sampling = rec.get("sampling") or {}
+    rec_temp_raw = sampling.get("temperature")
+
+    changed = False
+    try:
+        cfg = get_builtin_agent_config()
+        agent_uses_strata = any(
+            (getattr(cfg, attr, None) or "").strip().lower() == "strata"
+            for attr in ("provider", "orchestrator_provider", "worker_provider", "auditor_provider")
+        )
+        if agent_uses_strata:
+            updated = cfg
+            for role in ("orchestrator", "worker", "auditor"):
+                updated = with_thinking_enabled_for(updated, role, None)
+            patch: dict = {
+                "orchestrator_thinking_level": None,
+                "worker_thinking_level": None,
+                "auditor_thinking_level": None,
+                "disable_thinking": not rec_thinking_enabled,
+                "thinking_level": rec_level if rec_thinking_enabled else None,
+            }
+            if isinstance(rec_temp_raw, (int, float)) and not isinstance(rec_temp_raw, bool):
+                patch["temperature"] = max(0.0, min(2.0, float(rec_temp_raw)))
+            updated = save_builtin_agent_config(updated.model_copy(update=patch))
+            await model_runtime_store.persist_agent_config(
+                db, config=updated.model_dump(mode="json")
+            )
+            changed = True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("strata_recommended_agent_sync_failed", model=vid, error=str(exc)[:200])
+
+    try:
+        for task, routing in get_task_routing().items():
+            if not _is_strata_key(routing.primary):
+                continue
+            if routing.thinking_level and (
+                not valid_levels or routing.thinking_level not in valid_levels
+            ):
+                new_routing = routing.model_copy(update={"thinking_level": None})
+                save_task_routing(task, new_routing)
+                await model_runtime_store.persist_task_routing(
+                    db, task=task.value, routing=new_routing.model_dump(mode="json")
+                )
+                changed = True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("strata_recommended_routing_sync_failed", model=vid, error=str(exc)[:200])
+
+    if changed:
+        try:
+            await db.commit()
+            await model_runtime_store.hydrate_runtime_cache(db)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("strata_recommended_commit_failed", model=vid, error=str(exc)[:200])
+
+
+async def _apply_recommended_model_params(
+    db: AsyncSession, vid: str, *, loop: bool | None = None
+) -> dict:
+    """Apply recommended runtime flags, agent config defaults, and routing levels for ``vid``."""
+    rec = strata_manager.apply_recommended_runtime_for_variant(vid, loop_override=loop)
+    await _sync_recommended_agent_and_routing(db, vid, rec)
+    return rec
 
 
 @router.get("/load-plan", dependencies=_admin)
@@ -714,6 +800,7 @@ async def strata_load(
         strata_manager.write_desired(
             model=vid, context=context, vision=vision, loop=loop, reinstall=setup_pass, ram=plan
         )
+        rec = await _apply_recommended_model_params(db, vid, loop=loop)
         strata_manager.apply_runtime_keys()
         moved = await _follow(db, user, strata_manager.catalog_key(vid))
         restarted = await strata_manager.restart_if_running()
@@ -725,6 +812,7 @@ async def strata_load(
         "moved": moved,
         "restarted": restarted,
         "setup_pass": setup_pass,
+        "recommended_applied": rec,
         "status": await strata_manager.status(),
     }
 
@@ -751,7 +839,19 @@ async def strata_install(body: InstallIn | None = None) -> dict:
             error=str(exc),
         )
         raise HTTPException(409, str(exc)) from exc
-    return {"ok": True, "id": vid, "status": await strata_manager.status()}
+    rec = strata_manager.recommended_variant_settings(vid)
+    if body.context is not None:
+        rec["context"] = body.context
+    if body.vision is not None:
+        rec["vision"] = body.vision
+    if body.loop is not None:
+        rec["loop"] = body.loop
+    return {
+        "ok": True,
+        "id": vid,
+        "recommended_applied": rec,
+        "status": await strata_manager.status(),
+    }
 
 
 @router.post("/update-model", dependencies=_admin)
@@ -855,6 +955,8 @@ async def strata_config(
             or (desired["reinstall_pending"] and vid == desired["id"]),
             ram=plan,
         )
+        if vid != desired["id"]:
+            await _apply_recommended_model_params(db, vid, loop=want_loop)
         strata_manager.apply_runtime_keys()
         old_key = strata_manager.catalog_key(desired["id"]) if desired["known"] else None
         if new_key != old_key:
@@ -1053,6 +1155,7 @@ async def strata_logs(lines: int = 200) -> dict:
 
 class MayaInstallIn(BaseModel):
     archs: str | None = None
+    force: bool = False
 
 
 @router.get("/maya/update", dependencies=_admin)
@@ -1065,7 +1168,10 @@ async def maya_update_info(refresh: bool = False) -> dict:
 @router.post("/maya/update", dependencies=_admin)
 async def maya_update(body: MayaInstallIn | None = None) -> dict:
     try:
-        result = await maya_lifecycle.start_update(archs=body.archs if body else None)
+        result = await maya_lifecycle.start_update(
+            archs=body.archs if body else None,
+            force=bool(body.force) if body else False,
+        )
     except strata_manager.StrataError as exc:
         raise HTTPException(409, str(exc)) from exc
     strata_manager.invalidate_status_cache()

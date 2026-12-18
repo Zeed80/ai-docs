@@ -13,10 +13,12 @@ import type {
   StorageDiskId,
   StrataEngine,
   StrataQuant,
+  StrataRecommendedSettings,
   StrataStatus,
 } from "@/lib/models/types";
 import {
   btnSecondary,
+  ctxLabel,
   DiskBadge,
   EngineBadge,
   errText,
@@ -26,13 +28,30 @@ import {
   StorageDiskPicker,
 } from "./shared";
 
+function formatRecommendedHint(
+  rec?: StrataRecommendedSettings | null,
+): string | null {
+  if (!rec) return null;
+  const parts: string[] = [];
+  if (rec.context) parts.push(ctxLabel(rec.context));
+  if (rec.vision) parts.push("картинки");
+  if (rec.loop) parts.push("Loop");
+  const temp = rec.sampling?.temperature;
+  if (typeof temp === "number") parts.push(`T=${temp}`);
+  if (rec.thinking_enabled === false) {
+    parts.push("без рассуждений");
+  } else if (rec.thinking_level) {
+    parts.push(`effort=${rec.thinking_level}`);
+  }
+  return parts.length ? parts.join(" · ") : null;
+}
+
 export function StrataCatalogTab({
   st,
-  params,
   onStatus,
 }: {
   st: StrataStatus;
-  params: { context: number; vision: boolean; loop?: boolean } | null;
+  params?: { context: number; vision: boolean; loop?: boolean } | null;
   onStatus: (s: StrataStatus) => void;
 }) {
   const toast = useToast();
@@ -70,11 +89,23 @@ export function StrataCatalogTab({
 
   const refreshCatalog = async () => {
     setBusy(true);
+    const prevFamilies = new Set(st.families.map((f) => f.family));
     try {
       const result = await strataRefreshCatalog();
-      onStatus(await (await import("@/lib/models/api")).strataStatus());
+      const nextStatus = await (await import("@/lib/models/api")).strataStatus();
+      onStatus(nextStatus);
+      const addedFamilies = nextStatus.families
+        .map((f) => f.family)
+        .filter((fid) => !prevFamilies.has(fid));
+      if (addedFamilies.length > 0) {
+        setExpanded((prev) => {
+          const next = new Set(prev);
+          for (const fid of addedFamilies) next.add(fid);
+          return next;
+        });
+      }
       toast.ok(
-        "Каталог Strata перечитан",
+        "Каталог моделей обновлён",
         `Новых: ${result.added}; обновлено: ${result.updated}; снято с публикации: ${result.retired}`,
       );
     } catch (e) {
@@ -89,11 +120,15 @@ export function StrataCatalogTab({
     try {
       const r = await strataLoad(q.id);
       onStatus(r.status);
+      const recHint = formatRecommendedHint(
+        r.recommended_applied ?? q.recommended_settings,
+      );
       toast.ok(
         `Выбрана ${q.id}`,
-        r.restarted
+        (r.restarted
           ? "Модель загружается (1–3 мин)"
-          : "Загрузится при следующем включении",
+          : "Загрузится при следующем включении") +
+          (recHint ? ` · Рек. параметры: ${recHint}` : ""),
       );
     } catch (e) {
       toast.error("Модель не загружена", errText(e));
@@ -104,18 +139,21 @@ export function StrataCatalogTab({
 
   const download = async (q: StrataQuant) => {
     setBusy(true);
+    const rec = q.recommended_settings;
     try {
       const r = await strataInstall({
         id: q.id,
-        context: params?.context,
-        vision: params?.vision,
-        loop: params?.loop,
+        context: rec?.context,
+        vision: rec?.vision,
+        loop: rec?.loop,
         storage: effectiveDisk,
       });
       onStatus(r.status);
+      const recHint = formatRecommendedHint(r.recommended_applied ?? rec);
       toast.ok(
         `Скачивание ${q.id} началось`,
-        "Работа сервера не прерывается; при остановке скачивание продолжится с места разрыва",
+        (recHint ? `Параметры: ${recHint}. ` : "") +
+          "Работа сервера не прерывается; при остановке скачивание продолжится с места разрыва",
       );
     } catch (e) {
       toast.error("Скачивание не запущено", errText(e));
@@ -300,12 +338,14 @@ export function StrataCatalogTab({
                     const selected = q.id === st.desired.id;
                     const isDownloading = downloading === q.id;
                     const tooOld =
-                      q.engine !== "maya" &&
-                      olderThan(st.server?.current?.version, q.min_version);
+                      q.engine === "maya"
+                        ? olderThan(st.maya_server?.current?.version, q.min_version)
+                        : olderThan(st.server?.current?.version, q.min_version);
                     const engineMissing =
                       q.engine === "maya"
                         ? !st.maya_server?.installed
                         : notCreated;
+                    const recHint = formatRecommendedHint(q.recommended_settings);
                     return (
                       <div
                         key={q.id}
@@ -318,6 +358,11 @@ export function StrataCatalogTab({
                         <div className="flex-1 min-w-0">
                           <div className="text-slate-100 font-medium">
                             {q.label}
+                            {q.recommended_settings?.recommended && (
+                              <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-indigo-950 text-indigo-300 border border-indigo-800/60 font-normal">
+                                рекомендуется
+                              </span>
+                            )}
                             {selected && (
                               <span className="ml-1.5 text-blue-300 font-normal">
                                 выбрана
@@ -350,9 +395,15 @@ export function StrataCatalogTab({
                               RAM_MODE[q.ram_mode] &&
                               ` · ${RAM_MODE[q.ram_mode]}`}
                           </div>
+                          {recHint && (
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              Рек.: {recHint}
+                            </div>
+                          )}
                           {tooOld && (
                             <div className="text-amber-300">
-                              нужна Strata {q.min_version}+
+                              нужна {q.engine === "maya" ? "Project Maya" : "Strata"}{" "}
+                              {q.min_version}+
                             </div>
                           )}
                           {q.fits_ram === false && (

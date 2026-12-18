@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 import structlog
 
 from app.ai.providers import strata_lifecycle, strata_manager
@@ -155,10 +158,123 @@ async def _run_python_json(code: str, *, write_data: bool = False) -> tuple[dict
 _DEFAULT_CONTEXT_BY_RUNTIME = {
     "hy4_shape": 131072,
     "inkling_shape": 32768,
-    "ling32_shape": 32768,
+    "ling32_shape": 131072,
     "qwen4_shape": 131072,
     "generic_shape": 65536,
 }
+
+_VALID_THINKING_LEVELS = frozenset({"low", "medium", "high", "max", "xhigh"})
+
+_STRATA_PROFILE_DEFAULTS: dict[str, dict[str, Any]] = {
+    "flash_next_pack": {
+        "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+        "thinking_level": "high",
+        "context": 131072,
+        "parallel": 2,
+    },
+    "unsloth_budget": {
+        "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+        "thinking_level": "high",
+        "context": 131072,
+        "parallel": 2,
+    },
+    "gyro_gguf": {
+        "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+        "thinking_level": "high",
+        "context": 131072,
+        "parallel": 2,
+    },
+    "nvfp4_pack": {
+        "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+        "thinking_level": "high",
+        "context": 131072,
+        "parallel": 2,
+    },
+    "qwen36_own": {
+        "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+        "thinking_level": "high",
+        "context": 65536,
+        "parallel": 1,
+    },
+    "hy4_shape": {
+        "sampling": {"temperature": 0.9, "top_p": 1.0},
+        "thinking_level": "high",
+        "context": 131072,
+        "parallel": 1,
+    },
+    "inkling_shape": {
+        "sampling": {"temperature": 1.0},
+        "thinking_level": "high",
+        "context": 32768,
+        "parallel": 2,
+    },
+    "ling32_shape": {
+        "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+        "thinking_level": "high",
+        "context": 131072,
+        "parallel": 1,
+        "mtp_mode": "auto",
+        "turbo_ssd": True,
+        "vision_device": "auto",
+        "vision_max_pixels": 4194304,
+    },
+    "qwen4_shape": {
+        "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+        "thinking_level": "high",
+        "context": 131072,
+        "parallel": 1,
+        "mtp_mode": "auto",
+    },
+    "generic_shape": {
+        "sampling": {"temperature": 0.7, "top_p": 0.95},
+        "thinking_level": "high",
+        "context": 65536,
+        "parallel": 1,
+    },
+}
+
+_MAYA_FALLBACK_MODEL_DEFAULTS: dict[str, dict[str, Any]] = {
+    "glm": {"sampling": {"temperature": 1.0, "top_p": 0.95}, "effort": "max"},
+    "glm53": {"sampling": {"temperature": 1.0, "top_p": 0.95}, "effort": "max"},
+    "deepseek": {"sampling": {"temperature": 1.0, "top_p": 1.0}, "effort": "high"},
+    "minimax": {"sampling": {"temperature": 1.0, "top_p": 0.95}, "effort": "auto"},
+    "qwen": {"sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "effort": "xhigh"},
+    "hy4": {"sampling": {"temperature": 0.9, "top_p": 1.0}, "effort": "high"},
+    "ik2": {"sampling": {"temperature": 1.0, "top_p": 1.0}, "effort": "high"},
+    "ik2-mini": {"sampling": {"temperature": 1.0, "top_p": 1.0}, "effort": "high"},
+    "ling": {"sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "effort": "high"},
+    "qwen4moe": {"sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "effort": "high"},
+    "nemochonk": {"sampling": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}, "effort": "high"},
+}
+
+_MAYA_FALLBACK_QUANT_SAMPLING: dict[str, dict[str, float | int]] = {
+    "glm::Maya-XS": {"temperature": 0.7, "top_p": 0.95, "min_p": 0.05},
+    "qwen::Qwen3.8-Flash-Next-UD-IQ2_XS": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+    },
+    "deepseek::1214-maya-xs": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+}
+
+_MAYA_FALLBACK_QUANT_THINK_BUDGET: dict[str, int] = {
+    "glm::Maya-XS": 8192,
+}
+
+_MAYA_DEFAULT_CONTEXTS: dict[str, int] = {
+    "glm": 131072,
+    "deepseek": 65536,
+    "minimax": 65536,
+    "hy4": 65536,
+    "ik2": 131072,
+    "ling": 131072,
+    "qwen4moe": 131072,
+    "qwen": 131072,
+    "nemochonk": 32768,
+}
+
+_MAYA_SINGLE_SLOT_FAMILIES = frozenset({"ling", "qwen4moe", "nemochonk"})
 
 _MAYA_CATALOG_CODE = (
     "import json, sys\n"
@@ -166,10 +282,38 @@ _MAYA_CATALOG_CODE = (
     "sys.path.insert(0, '/opt/maya/tools')\n"
     "sys.path.insert(0, '/opt/maya')\n"
     "import maya_quants as mq\n"
-    "out = {'families': {}, 'quants': [], 'catalog': []}\n"
+    "out = {'families': {}, 'quants': [], 'catalog': [], 'model_defaults': {}, 'quant_sampling': {}, 'quant_think_budget': {}, 'family_default_contexts': {}, 'built_engines': []}\n"
     "out['families'] = {f: {'model': mq.MODEL.get(f, f), 'shown': mq.SHOWN.get(f, f)} for f in mq.FAMILIES}\n"
-    "out['quants'] = [{'family': f, 'key': k, 'tier': t, 'setup_id': sid} for f, k, t, sid in mq.QUANTS]\n"
-    "out['quants'] += [{'family': f, 'key': k, 'tier': t, 'setup_id': sid} for f, k, t, sid in getattr(mq, 'QWEN4_QUANTS', ())]\n"
+    "retired_keys = set()\n"
+    "for rname in ('DS4_1017_RETIRED', 'DS4_1214_RETIRED', 'DS4_RETIRED'):\n"
+    "    rv = getattr(mq, rname, ())\n"
+    "    if isinstance(rv, (tuple, list, set, frozenset)):\n"
+    "        retired_keys.update(str(x) for x in rv)\n"
+    "seen_q = set()\n"
+    "def _add_q(seq):\n"
+    "    for item in seq or ():\n"
+    "        if isinstance(item, (tuple, list)) and len(item) == 4 and all(isinstance(x, str) for x in item):\n"
+    "            f, k, t, sid = item\n"
+    "            if k in retired_keys or sid.lower() in seen_q:\n"
+    "                continue\n"
+    "            seen_q.add(sid.lower())\n"
+    "            out['quants'].append({'family': f, 'key': k, 'tier': t, 'setup_id': sid})\n"
+    "_add_q(getattr(mq, 'QUANTS', ()))\n"
+    "_add_q(getattr(mq, 'QWEN4_QUANTS', ()))\n"
+    "_add_q(getattr(mq, 'DS4_1214_UD_QUANTS', ()))\n"
+    "for attr in sorted(dir(mq)):\n"
+    "    if attr.endswith('_QUANTS') and attr not in ('QUANTS', 'QWEN4_QUANTS', 'DS4_1214_UD_QUANTS'):\n"
+    "        _add_q(getattr(mq, attr, ()))\n"
+    "for k, v in (getattr(mq, 'MODEL_DEFAULTS', None) or {}).items():\n"
+    "    if isinstance(v, (tuple, list)) and len(v) >= 2 and isinstance(v[0], dict):\n"
+    "        out['model_defaults'][str(k)] = {'sampling': dict(v[0]), 'effort': str(v[1])}\n"
+    "for k, v in (getattr(mq, 'QUANT_SAMPLING', None) or {}).items():\n"
+    "    if isinstance(k, tuple) and len(k) == 2 and isinstance(v, dict):\n"
+    "        out['quant_sampling'][f'{k[0]}::{k[1]}'] = dict(v)\n"
+    "for k, v in (getattr(mq, 'QUANT_THINK_BUDGET', None) or {}).items():\n"
+    "    if isinstance(k, tuple) and len(k) == 2 and isinstance(v, (int, float)):\n"
+    "        out['quant_think_budget'][f'{k[0]}::{k[1]}'] = int(v)\n"
+    "out['default_think_budget'] = int(getattr(mq, 'OLD_THINK_BUDGET', 32768))\n"
     "try:\n"
     "    from serve import model_pull\n"
     "    out['catalog'] = model_pull.catalog(Path('/opt/maya'))\n"
@@ -182,11 +326,21 @@ _MAYA_CATALOG_CODE = (
     "        out['vision_families'].append('ling')\n"
     "    if getattr(maya, 'qwen_vision_model', lambda: None)():\n"
     "        out['vision_families'].append('qwen')\n"
+    "    if getattr(maya, 'nemochonk_vision_model', lambda: None)():\n"
+    "        out['vision_families'].append('nemochonk')\n"
+    "    if getattr(maya, 'hy4_vision_model', lambda: None)():\n"
+    "        out['vision_families'].append('hy4')\n"
+    "    nc_ctx = getattr(maya, 'NEMOCHONK_DEFAULT_CONTEXT', None)\n"
+    "    if isinstance(nc_ctx, int) and nc_ctx > 0:\n"
+    "        out['family_default_contexts']['nemochonk'] = nc_ctx\n"
     "    import qwen4moe_setup as _q4s\n"
     "    if _q4s.serves_pictures(maya.qwen4_engine_flags()):\n"
     "        out['vision_families'].append('qwen4moe')\n"
     "except Exception:\n"
     "    pass\n"
+    "build_dir = Path('/opt/maya/build')\n"
+    "if build_dir.is_dir():\n"
+    "    out['built_engines'] = sorted(p.name for p in build_dir.glob('maya*') if p.is_file())\n"
     "print(json.dumps(out, ensure_ascii=False, default=str))\n"
 )
 
@@ -223,6 +377,13 @@ _MAYA_FAMILY_MAP = {
         "cyber-frost-3.8-ps",
         "strata_maya_cyber_frost",
     ),
+    "nemochonk": (
+        "maya_nemochonk",
+        "nemochonk-",
+        "maya_nemochonk",
+        "nemochonk-nano-95b",
+        "strata_maya_nemochonk",
+    ),
 }
 
 _MAYA_DEFAULT_SIZES: dict[str, tuple[float, float]] = {
@@ -234,9 +395,47 @@ _MAYA_DEFAULT_SIZES: dict[str, tuple[float, float]] = {
     "ling": (46.0, 48.0),
     "qwen4moe": (30.0, 32.0),
     "qwen": (80.0, 64.0),
+    "nemochonk": (46.0, 48.0),
 }
 
-_MAYA_DEFAULT_VISION_FAMILIES = frozenset({"glm", "deepseek", "qwen", "ling", "qwen4moe"})
+_MAYA_DEFAULT_VISION_FAMILIES = frozenset(
+    {"glm", "deepseek", "qwen", "ling", "qwen4moe", "nemochonk"}
+)
+
+
+def _normalize_thinking_level(raw: str | None) -> str:
+    lvl = str(raw or "").strip().lower()
+    if lvl in _VALID_THINKING_LEVELS:
+        return lvl
+    return "high"
+
+
+def _thinking_levels_for(default_level: str, *, base: list[str] | None = None) -> list[str]:
+    order = ["low", "medium", "high", "max", "xhigh"]
+    levels = set(base or ["low", "medium", "high"])
+    if default_level in _VALID_THINKING_LEVELS:
+        levels.add(default_level)
+    return [lvl for lvl in order if lvl in levels]
+
+
+def _resolve_maya_family_spec(
+    mfam: str, fmeta: dict[str, Any] | None = None
+) -> tuple[str, str, str, str, str]:
+    """Return (fam_id, tag, runtime_profile, served_name, catalog_key) for any Maya family."""
+    key = str(mfam or "").strip().lower()
+    if key in _MAYA_FAMILY_MAP:
+        return _MAYA_FAMILY_MAP[key]
+    safe_key = re.sub(r"[^a-z0-9]+", "_", key).strip("_") or "model"
+    safe_slug = re.sub(r"[^a-z0-9._-]+", "-", key).strip("-") or "model"
+    raw_model = str((fmeta or {}).get("model") or safe_slug).strip().lower()
+    safe_served = re.sub(r"[^a-z0-9._:-]+", "-", raw_model).strip("-.:") or safe_slug
+    return (
+        f"maya_{safe_key}",
+        f"{safe_slug}-",
+        "maya_pack",
+        safe_served,
+        f"strata_maya_{safe_key}",
+    )
 
 
 def _infer_dynamic_strata_family(family_id: str, raw_family: dict) -> StrataFamily | None:
@@ -398,6 +597,12 @@ def parse_model_table(
                             pass
                     if sub.get("loop_available") is True:
                         loop_supported = True
+            prof_defaults = _STRATA_PROFILE_DEFAULTS.get(
+                family.runtime_profile, _STRATA_PROFILE_DEFAULTS["generic_shape"]
+            )
+            default_effort = _normalize_thinking_level(
+                updated_cap.get("thinking_level_default") or prof_defaults.get("thinking_level")
+            )
             updated_cap.setdefault("status", "production")
             if updated_cap.get("status") == "candidate":
                 updated_cap["status"] = "production"
@@ -407,7 +612,11 @@ def parse_model_table(
             updated_cap["supports_tool_calling"] = True
             updated_cap["thinking_supported"] = True
             updated_cap.setdefault("thinking_enabled", True)
-            updated_cap.setdefault("thinking_levels", ["low", "medium", "high"])
+            updated_cap["thinking_level_default"] = default_effort
+            updated_cap["thinking_levels"] = _thinking_levels_for(
+                default_effort,
+                base=list(updated_cap.get("thinking_levels") or ["low", "medium", "high"]),
+            )
             updated_cap["local_only"] = True
             updated_cap["capabilities_unknown"] = False
             updated_cap["loop_supported"] = loop_supported
@@ -470,6 +679,76 @@ def parse_model_table(
                 default_context = old.default_context
                 recommended_context = old.recommended_context
                 min_version = old.min_version
+
+            # Derive per-variant recommended parameters from live MCP metadata + model-card defaults.
+            prof_defaults = _STRATA_PROFILE_DEFAULTS.get(
+                family.runtime_profile, _STRATA_PROFILE_DEFAULTS["generic_shape"]
+            )
+            mcp_sub = next(
+                (
+                    v
+                    for v in size.values()
+                    if isinstance(v, dict)
+                    and (
+                        "context" in v
+                        or "contexts" in v
+                        or "recommended" in v
+                        or "mtp_default" in v
+                    )
+                ),
+                {},
+            )
+            mcp_ctx = mcp_sub.get("context") if isinstance(mcp_sub, dict) else None
+            if isinstance(mcp_ctx, int) and mcp_ctx > 0:
+                recommended_context = mcp_ctx
+            elif recommended_context is None:
+                ram_need = size.get("ram_needed_gb")
+                prof_ctx = int(prof_defaults.get("context") or default_context)
+                if (
+                    family.runtime_profile in ("flash_next_pack", "unsloth_budget", "nvfp4_pack")
+                    and isinstance(ram_need, (int, float))
+                    and float(ram_need) > 56
+                ):
+                    prof_ctx = 65536
+                recommended_context = prof_ctx
+            var_vision = bool(
+                size.get("images")
+                if size.get("images") is not None
+                else ("vision" in (updated_cap.get("modalities") or []))
+            )
+            var_parallel = int(prof_defaults.get("parallel") or 1)
+            if isinstance(mcp_sub, dict) and isinstance(mcp_sub.get("parallel_default"), int):
+                var_parallel = max(1, int(mcp_sub["parallel_default"]))
+            elif family.runtime_profile == "qwen4_shape" and (
+                size.get("format") == "gguf" or model.startswith("UD-")
+            ):
+                var_parallel = 2
+            var_rec_params: dict[str, Any] = {
+                "context": int(recommended_context or default_context),
+                "vision": var_vision,
+                "loop": False,
+                "parallel": var_parallel,
+                "sampling": dict(prof_defaults["sampling"]),
+                "thinking_enabled": bool(updated_cap.get("thinking_enabled", True)),
+                "thinking_level": _normalize_thinking_level(
+                    updated_cap.get("thinking_level_default") or prof_defaults.get("thinking_level")
+                ),
+            }
+            if prof_defaults.get("mtp_mode") or (
+                isinstance(mcp_sub, dict) and mcp_sub.get("mtp_default") is True
+            ):
+                var_rec_params["mtp_mode"] = str(prof_defaults.get("mtp_mode") or "auto")
+            if "turbo_ssd" in prof_defaults:
+                var_rec_params["turbo_ssd"] = bool(prof_defaults["turbo_ssd"])
+            if "vision_device" in prof_defaults:
+                var_rec_params["vision_device"] = str(prof_defaults["vision_device"])
+            if "vision_max_pixels" in prof_defaults:
+                var_rec_params["vision_max_pixels"] = int(prof_defaults["vision_max_pixels"])
+            if isinstance(mcp_sub, dict) and isinstance(mcp_sub.get("recommended"), bool):
+                var_rec_params["recommended"] = bool(mcp_sub["recommended"])
+            elif model == "IQ2_XS" and family_id == "qwen":
+                var_rec_params["recommended"] = True
+
             variant_available = available and size.get("available", True) is not False
             variants.append(
                 StrataVariant(
@@ -490,6 +769,9 @@ def parse_model_table(
                     recommended_context=recommended_context,
                     min_version=min_version,
                     engine_min=size.get("engine_min"),
+                    recommended_params=var_rec_params
+                    if family.runtime_profile != "unknown"
+                    else None,
                     upstream_present=True,
                     origin="official",
                 )
@@ -593,6 +875,7 @@ def merge_maya_discovery(
     maya_payload: dict | None,
     *,
     previous: StrataCatalogV1 | None = None,
+    min_version: str | None = None,
 ) -> StrataCatalogV1:
     """Merge dynamically discovered Project Maya families & quants from model_pull + maya_quants."""
     if not isinstance(maya_payload, dict):
@@ -611,6 +894,39 @@ def merge_maya_discovery(
     if previous is not None:
         variant_pairs.update((v.family, v.model.lower()) for v in previous.variants)
 
+    model_defaults_map: dict[str, dict[str, Any]] = {
+        **_MAYA_FALLBACK_MODEL_DEFAULTS,
+        **{
+            str(k).lower(): v
+            for k, v in (maya_payload.get("model_defaults") or {}).items()
+            if isinstance(v, dict)
+        },
+    }
+    quant_sampling_map: dict[str, dict[str, Any]] = {
+        **_MAYA_FALLBACK_QUANT_SAMPLING,
+        **{
+            str(k): v
+            for k, v in (maya_payload.get("quant_sampling") or {}).items()
+            if isinstance(v, dict)
+        },
+    }
+    quant_budget_map: dict[str, int] = {
+        **_MAYA_FALLBACK_QUANT_THINK_BUDGET,
+        **{
+            str(k): int(v)
+            for k, v in (maya_payload.get("quant_think_budget") or {}).items()
+            if isinstance(v, (int, float))
+        },
+    }
+    family_ctx_map: dict[str, int] = {
+        **_MAYA_DEFAULT_CONTEXTS,
+        **{
+            str(k).lower(): int(v)
+            for k, v in (maya_payload.get("family_default_contexts") or {}).items()
+            if isinstance(v, int) and v > 0
+        },
+    }
+
     # Index official catalog entries (real download sizes + notes) by setup_id.
     cat_by_id: dict[str, dict[str, Any]] = {}
     for item in raw_catalog:
@@ -618,33 +934,44 @@ def merge_maya_discovery(
         if cid:
             cat_by_id[cid.lower()] = item
 
+    # Index maya_quants key/tier by setup_id for exact QUANT_SAMPLING lookup.
+    quant_key_by_setup: dict[str, tuple[str, str]] = {}
+    for row in raw_quants:
+        sid = str(row.get("setup_id") or "").strip().lower()
+        if sid:
+            quant_key_by_setup[sid] = (str(row.get("key") or ""), str(row.get("tier") or ""))
+
     # Combine model_pull.catalog entries with maya_quants entries (deduplicated by setup_id).
     entries: list[dict[str, Any]] = []
     seen_entry_ids: set[str] = set()
     for item in raw_catalog:
         cid = str(item.get("id") or "").strip()
         mfam = str(item.get("family") or "").strip().lower()
-        if not cid or mfam not in _MAYA_FAMILY_MAP or cid.lower() in seen_entry_ids:
+        if not cid or not mfam or cid.lower() in seen_entry_ids:
             continue
         seen_entry_ids.add(cid.lower())
         name = str(item.get("name") or cid)
         tier = name.split("·", 1)[1].strip() if "·" in name else cid
+        qkey, qtier = quant_key_by_setup.get(cid.lower(), ("", tier))
         entries.append(
             {
                 "family": mfam,
                 "setup_id": cid,
-                "tier": tier,
+                "key": qkey,
+                "tier": qtier or tier,
                 "name": name,
                 "size_gb": item.get("size_gb"),
                 "note": str(item.get("note") or ""),
                 "by": str(item.get("by") or "Maya"),
+                "recommended": bool(item.get("recommended")) if "recommended" in item else False,
             }
         )
     for row in raw_quants:
         mfam = str(row.get("family") or "").strip().lower()
         setup_id = str(row.get("setup_id") or "").strip()
         tier = str(row.get("tier") or "").strip()
-        if not setup_id or mfam not in _MAYA_FAMILY_MAP or setup_id.lower() in seen_entry_ids:
+        qkey = str(row.get("key") or "").strip()
+        if not setup_id or not mfam or setup_id.lower() in seen_entry_ids:
             continue
         seen_entry_ids.add(setup_id.lower())
         cmeta = cat_by_id.get(setup_id.lower()) or {}
@@ -652,11 +979,13 @@ def merge_maya_discovery(
             {
                 "family": mfam,
                 "setup_id": setup_id,
+                "key": qkey,
                 "tier": tier or setup_id,
                 "name": str(cmeta.get("name") or tier or setup_id),
                 "size_gb": cmeta.get("size_gb"),
                 "note": str(cmeta.get("note") or ""),
                 "by": str(cmeta.get("by") or "Maya"),
+                "recommended": bool(cmeta.get("recommended")) if "recommended" in cmeta else False,
             }
         )
 
@@ -675,42 +1004,95 @@ def merge_maya_discovery(
     for entry in entries:
         mfam = entry["family"]
         setup_id = entry["setup_id"]
+        qkey = entry["key"]
         tier = entry["tier"]
         note = entry["note"]
-        fam_id, tag, profile, served, cat_key = _MAYA_FAMILY_MAP[mfam]
+        note_l = note.lower()
+        fmeta = (maya_payload.get("families") or {}).get(mfam) or {}
+        fam_id, tag, profile, served, cat_key = _resolve_maya_family_spec(mfam, fmeta)
         supports_vision = mfam in _MAYA_DEFAULT_VISION_FAMILIES or family_has_vision.get(
             mfam, False
         )
         modalities = (
             ["text", "vision", "tool_calling"] if supports_vision else ["text", "tool_calling"]
         )
-        fmeta = (maya_payload.get("families") or {}).get(mfam) or {}
+
+        # Resolve family & variant recommended sampling, reasoning effort, and thinking budget.
+        mdef_key = "glm53" if (mfam == "glm" and setup_id.lower().startswith("glm-5.3-")) else mfam
+        fdef = (
+            model_defaults_map.get(mdef_key)
+            or model_defaults_map.get(mfam)
+            or {
+                "sampling": {"temperature": 1.0, "top_p": 0.95},
+                "effort": "high",
+            }
+        )
+        fam_effort_raw = str(fdef.get("effort") or "high").strip().lower()
+        fam_thinking_level = _normalize_thinking_level(fam_effort_raw)
+        fam_thinking_levels = _thinking_levels_for(
+            fam_thinking_level,
+            base=["low", "medium", "high", "max"]
+            if fam_id in ("maya_ling", "maya_nemochonk", "glm53_flash")
+            else ["low", "medium", "high"],
+        )
+        var_sampling = dict(
+            quant_sampling_map.get(f"{mdef_key}::{qkey}")
+            or quant_sampling_map.get(f"{mdef_key}::{tier}")
+            or fdef.get("sampling")
+            or {"temperature": 1.0, "top_p": 0.95}
+        )
+        var_think_budget = quant_budget_map.get(f"{mdef_key}::{qkey}") or quant_budget_map.get(
+            f"{mdef_key}::{tier}"
+        )
+        rec_ctx = int(family_ctx_map.get(mfam, 131072))
+        var_vision = supports_vision and ("text only" not in note_l)
+        var_parallel = (
+            1 if (mfam in _MAYA_SINGLE_SLOT_FAMILIES or "one answer at a time" in note_l) else 2
+        )
+        var_rec_params: dict[str, Any] = {
+            "context": rec_ctx,
+            "vision": var_vision,
+            "loop": False,
+            "parallel": var_parallel,
+            "sampling": var_sampling,
+            "thinking_enabled": True,
+            "thinking_level": fam_thinking_level,
+            "reasoning_effort": fam_effort_raw,
+        }
+        if var_think_budget is not None:
+            var_rec_params["thinking_budget"] = int(var_think_budget)
+        if mfam in ("nemochonk", "ling", "qwen4moe"):
+            var_rec_params["mtp_mode"] = "auto"
+        if entry.get("recommended"):
+            var_rec_params["recommended"] = True
+
         if fam_id not in family_idx:
             title = str(fmeta.get("shown") or fmeta.get("model") or fam_id)
             if "Project Maya" not in title:
                 title = f"{title} (Project Maya)"
-            thinking_levels = (
-                ["low", "medium", "high", "max"]
-                if fam_id == "maya_ling"
-                else ["low", "medium", "high"]
+            max_ctx = (
+                1_048_576
+                if fam_id == "maya_nemochonk"
+                else 262144
+                if fam_id in ("maya_ling", "maya_qwen4", "glm53_flash", "deepseek41")
+                else 131072
             )
             cap = {
                 "status": "production",
                 "modalities": modalities,
-                "max_context_tokens": 131072,
+                "max_context_tokens": max_ctx,
                 "supports_structured_output": True,
                 "supports_tool_calling": True,
                 "thinking_supported": True,
                 "thinking_enabled": True,
-                "thinking_levels": thinking_levels,
+                "thinking_levels": fam_thinking_levels,
+                "thinking_level_default": fam_thinking_level,
                 "local_only": True,
                 "capabilities_unknown": False,
                 "vram_gb_estimate": 22.0,
                 "quality_score": 0.92,
                 "speed_score": 0.55,
             }
-            if fam_id == "maya_ling":
-                cap["thinking_level_default"] = "medium"
             new_fam = StrataFamily(
                 id=fam_id,
                 title=title,
@@ -723,6 +1105,7 @@ def merge_maya_discovery(
                 runtime_profile=profile,  # type: ignore[arg-type]
                 setup_policy="default",
                 disk_layout="maya_shared",
+                min_version=min_version,
                 upstream_present=True,
                 origin="official",
                 available=True,
@@ -743,13 +1126,12 @@ def merge_maya_discovery(
             cap["supports_structured_output"] = True
             cap["supports_tool_calling"] = True
             cap["thinking_supported"] = True
-            if fam_id == "maya_ling":
-                cap["thinking_enabled"] = True
-                cap["thinking_levels"] = ["low", "medium", "high", "max"]
-                cap.setdefault("thinking_level_default", "medium")
-            else:
-                cap.setdefault("thinking_enabled", True)
-                cap.setdefault("thinking_levels", ["low", "medium", "high"])
+            cap["thinking_enabled"] = True
+            cap["thinking_level_default"] = fam_thinking_level
+            cap["thinking_levels"] = _thinking_levels_for(
+                fam_thinking_level,
+                base=list(cap.get("thinking_levels") or fam_thinking_levels),
+            )
             cap["local_only"] = True
             cap["capabilities_unknown"] = False
             families[idx] = existing_fam.model_copy(
@@ -769,15 +1151,20 @@ def merge_maya_discovery(
         if existing_v_idx is None:
             existing_v_idx = variant_by_id.get(setup_id.lower())
         if existing_v_idx is not None:
-            # Update real download_gb and availability on existing Maya variant.
+            # Update real download_gb, availability, and recommended parameters on existing Maya variant.
             old_v = variants[existing_v_idx]
-            updates: dict[str, Any] = {"upstream_present": True, "available": True}
+            updates: dict[str, Any] = {
+                "upstream_present": True,
+                "available": True,
+                "recommended_context": rec_ctx,
+                "recommended_params": var_rec_params,
+            }
             if isinstance(raw_size, (int, float)) and float(raw_size) > 0:
                 updates["download_gb"] = float(raw_size)
+            if min_version is None and old_v.min_version is not None:
+                updates["min_version"] = None
             variants[existing_v_idx] = old_v.model_copy(update=updates)
             continue
-
-        import re
 
         slug_src = setup_id.removeprefix(tag) if tag and setup_id.startswith(tag) else tier
         model_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", slug_src).strip("-") or setup_id
@@ -798,9 +1185,12 @@ def merge_maya_discovery(
             download_gb=dl_gb,
             experts_gb=None,
             ram_gb=ram_gb,
-            default_context=131072,
+            default_context=rec_ctx,
+            recommended_context=rec_ctx,
+            min_version=min_version,
             engine="maya",
             format="gguf",
+            recommended_params=var_rec_params,
             upstream_present=True,
             origin="official",
             available=True,
@@ -810,6 +1200,157 @@ def merge_maya_discovery(
         variant_pairs.add((fam_id, model_slug.lower()))
         variants.append(new_v)
     return catalog.model_copy(update={"families": families, "variants": variants})
+
+
+def _ast_eval_simple(node: ast.AST, env: dict[str, Any]) -> Any:
+    """Safely evaluate pure Python literals, tuples/lists/dicts, and simple variable refs."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id in env:
+            return env[node.id]
+        raise ValueError(f"unknown name {node.id}")
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        val = _ast_eval_simple(node.operand, env)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return -val if isinstance(node.op, ast.USub) else val
+        raise ValueError("unsupported unary op")
+    if isinstance(node, (ast.Tuple, ast.List)):
+        out = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Starred):
+                starred_val = _ast_eval_simple(elt.value, env)
+                if isinstance(starred_val, (tuple, list)):
+                    out.extend(starred_val)
+            else:
+                out.append(_ast_eval_simple(elt, env))
+        return tuple(out) if isinstance(node, ast.Tuple) else out
+    if isinstance(node, ast.Dict):
+        res: dict[Any, Any] = {}
+        for k_node, v_node in zip(node.keys, node.values, strict=False):
+            if k_node is None:
+                continue
+            res[_ast_eval_simple(k_node, env)] = _ast_eval_simple(v_node, env)
+        return res
+    raise ValueError(f"unsupported AST node {type(node).__name__}")
+
+
+def parse_maya_quants_source(source_text: str) -> dict[str, Any] | None:
+    """Safely parse tools/maya_quants.py via AST (zero code execution) into a maya_payload dict."""
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return None
+    env: dict[str, Any] = {}
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            name = stmt.targets[0].id
+            try:
+                env[name] = _ast_eval_simple(stmt.value, env)
+            except Exception:  # noqa: BLE001
+                continue
+    raw_fams = env.get("FAMILIES")
+    if not isinstance(raw_fams, (tuple, list)) or not raw_fams:
+        return None
+    model_map = env.get("MODEL") if isinstance(env.get("MODEL"), dict) else {}
+    shown_map = env.get("SHOWN") if isinstance(env.get("SHOWN"), dict) else {}
+    retired_keys: set[str] = set()
+    for rname in ("DS4_1017_RETIRED", "DS4_1214_RETIRED", "DS4_RETIRED"):
+        rv = env.get(rname)
+        if isinstance(rv, (tuple, list, set)):
+            retired_keys.update(str(x) for x in rv)
+
+    quants: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for attr in (
+        "QUANTS",
+        "QWEN4_QUANTS",
+        "DS4_1214_UD_QUANTS",
+        *[k for k in sorted(env) if k.endswith("_QUANTS")],
+    ):
+        seq = env.get(attr)
+        if not isinstance(seq, (tuple, list)):
+            continue
+        for item in seq:
+            if (
+                isinstance(item, (tuple, list))
+                and len(item) == 4
+                and all(isinstance(x, str) for x in item)
+            ):
+                f, k, t, sid = item
+                if k in retired_keys or sid.lower() in seen:
+                    continue
+                seen.add(sid.lower())
+                quants.append({"family": f, "key": k, "tier": t, "setup_id": sid})
+
+    model_defaults: dict[str, Any] = {}
+    for k, v in (
+        (env.get("MODEL_DEFAULTS") or {}).items()
+        if isinstance(env.get("MODEL_DEFAULTS"), dict)
+        else []
+    ):
+        if isinstance(v, (tuple, list)) and len(v) >= 2 and isinstance(v[0], dict):
+            model_defaults[str(k)] = {"sampling": dict(v[0]), "effort": str(v[1])}
+    quant_sampling: dict[str, Any] = {}
+    for k, v in (
+        (env.get("QUANT_SAMPLING") or {}).items()
+        if isinstance(env.get("QUANT_SAMPLING"), dict)
+        else []
+    ):
+        if isinstance(k, tuple) and len(k) == 2 and isinstance(v, dict):
+            quant_sampling[f"{k[0]}::{k[1]}"] = dict(v)
+    quant_think_budget: dict[str, int] = {}
+    for k, v in (
+        (env.get("QUANT_THINK_BUDGET") or {}).items()
+        if isinstance(env.get("QUANT_THINK_BUDGET"), dict)
+        else []
+    ):
+        if isinstance(k, tuple) and len(k) == 2 and isinstance(v, (int, float)):
+            quant_think_budget[f"{k[0]}::{k[1]}"] = int(v)
+
+    return {
+        "families": {
+            str(f): {"model": str(model_map.get(f, f)), "shown": str(shown_map.get(f, f))}
+            for f in raw_fams
+            if isinstance(f, str)
+        },
+        "quants": quants,
+        "catalog": [],
+        "model_defaults": model_defaults,
+        "quant_sampling": quant_sampling,
+        "quant_think_budget": quant_think_budget,
+    }
+
+
+async def _fetch_upstream_maya_quants_best_effort(
+    installed_maya_version: str | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Best-effort fetch of latest upstream Project Maya tools/maya_quants.py when newer or uninstalled."""
+    from app.ai.providers import maya_lifecycle
+
+    try:
+        latest = await maya_lifecycle.latest_release(force=False)
+        tag = latest.get("tag")
+        version = latest.get("version")
+        if not tag or not version:
+            return None, None
+        if installed_maya_version and strata_lifecycle.version_tuple(
+            installed_maya_version
+        ) >= strata_lifecycle.version_tuple(version):
+            return None, None
+        url = f"https://raw.githubusercontent.com/{maya_lifecycle.REPO}/{tag}/tools/maya_quants.py"
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            r = await client.get(url)
+            if r.status_code != 200 or len(r.text) > 512_000:
+                return None, None
+        parsed = parse_maya_quants_source(r.text)
+        return parsed, version
+    except Exception:  # noqa: BLE001
+        return None, None
 
 
 async def load_official_catalog() -> StrataSourceResult:
@@ -831,6 +1372,15 @@ async def load_official_catalog() -> StrataSourceResult:
     except Exception:  # noqa: BLE001
         maya_server = None
     maya_payload = await _run_maya_python_json(_MAYA_CATALOG_CODE)
+
+    upstream_maya_payload: dict | None = None
+    upstream_maya_version: str | None = None
+    if strata_payload is not None or maya_payload is not None:
+        installed_maya_ver = (maya_server or {}).get("version") if maya_payload else None
+        (
+            upstream_maya_payload,
+            upstream_maya_version,
+        ) = await _fetch_upstream_maya_quants_best_effort(installed_maya_ver)
 
     if strata_payload is None and maya_payload is None:
         if isinstance(strata_err, StrataCatalogSourceError):
@@ -861,6 +1411,13 @@ async def load_official_catalog() -> StrataSourceResult:
 
     if maya_payload:
         catalog = merge_maya_discovery(catalog, maya_payload, previous=current_catalog())
+    if upstream_maya_payload and upstream_maya_version:
+        catalog = merge_maya_discovery(
+            catalog,
+            upstream_maya_payload,
+            previous=current_catalog(),
+            min_version=upstream_maya_version,
+        )
     return StrataSourceResult(catalog=catalog, warnings=warnings)
 
 

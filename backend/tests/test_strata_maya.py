@@ -665,3 +665,365 @@ async def test_maya_shares_host_port_8090_and_stops_peer_before_start(monkeypatc
 
     await maya_lifecycle.start_server()
     assert events == ["strata:stop", "docker:post:/containers/maya-1/start"]
+
+
+def test_maya_discovery_supports_nemochonk_and_unknown_future_family():
+    from app.ai.providers.strata_catalog import load_bundled_catalog
+    from app.ai.providers.strata_catalog_source import merge_maya_discovery
+
+    base = load_bundled_catalog().model_copy(deep=True)
+    payload = {
+        "families": {
+            "nemochonk": {"model": "NemoChonk-Nano-95B-A7B-Preview", "shown": "NemoChonk-Nano-95B"},
+            "futuremoe": {"model": "FutureMoE-200B", "shown": "FutureMoE 200B"},
+        },
+        "catalog": [
+            {
+                "id": "nemochonk-maya-s",
+                "family": "nemochonk",
+                "name": "NemoChonk-Nano-95B · Maya-S",
+                "size_gb": 43.2,
+                "note": "reads pictures; one answer at a time",
+                "by": "Maya",
+                "recommended": True,
+            },
+            {
+                "id": "nemochonk-maya-m",
+                "family": "nemochonk",
+                "name": "NemoChonk-Nano-95B · Maya-M",
+                "size_gb": 48.0,
+                "note": "reads pictures; one answer at a time",
+                "by": "Maya",
+            },
+            {
+                "id": "futuremoe-maya-s",
+                "family": "futuremoe",
+                "name": "FutureMoE 200B · Maya-S",
+                "size_gb": 55.0,
+                "note": "future family",
+                "by": "Maya",
+            },
+        ],
+        "quants": [],
+        "model_defaults": {
+            "nemochonk": {
+                "sampling": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+                "effort": "high",
+            }
+        },
+        "family_default_contexts": {"nemochonk": 32768},
+        "vision_families": ["nemochonk"],
+    }
+
+    merged = merge_maya_discovery(base, payload, previous=base)
+    fam_by_id = {f.id: f for f in merged.families}
+    var_by_id = {v.id: v for v in merged.variants}
+
+    assert "maya_nemochonk" in fam_by_id
+    assert fam_by_id["maya_nemochonk"].runtime_profile == "maya_nemochonk"
+    assert "vision" in fam_by_id["maya_nemochonk"].capability["modalities"]
+    assert "nemochonk-maya-s" in var_by_id
+    assert "nemochonk-maya-m" in var_by_id
+    s_var = var_by_id["nemochonk-maya-s"]
+    assert s_var.recommended_context == 32768
+    assert s_var.recommended_params is not None
+    assert s_var.recommended_params["sampling"]["temperature"] == 1.0
+    assert s_var.recommended_params["sampling"]["top_p"] == 1.0
+    assert s_var.recommended_params["sampling"]["min_p"] == 0.005
+    assert s_var.recommended_params["thinking_level"] == "high"
+    assert s_var.recommended_params["parallel"] == 1
+    assert s_var.recommended_params["vision"] is True
+    assert s_var.recommended_params["recommended"] is True
+
+    # Unknown future Maya family must not be dropped.
+    assert "maya_futuremoe" in fam_by_id
+    assert fam_by_id["maya_futuremoe"].runtime_profile == "maya_pack"
+    assert "futuremoe-maya-s" in var_by_id
+
+
+def test_parse_maya_quants_source_extracts_quants_and_defaults_via_ast():
+    from app.ai.providers.strata_catalog_source import parse_maya_quants_source
+
+    src = """
+FAMILIES = ("nemochonk",)
+MODEL = {"nemochonk": "NemoChonk-Nano-95B"}
+SHOWN = {"nemochonk": "NemoChonk-Nano-95B-A7B-Preview"}
+NEMOCHONK_QUANTS = (
+    ("nemochonk", "maya-s", "Maya-S", "nemochonk-maya-s"),
+    ("nemochonk", "maya-m", "Maya-M", "nemochonk-maya-m"),
+)
+MODEL_DEFAULTS = {
+    "nemochonk": ({"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}, "high"),
+}
+QUANT_SAMPLING = {
+    ("nemochonk", "maya-s"): {"temperature": 0.8, "top_p": 0.95},
+}
+QUANT_THINK_BUDGET = {
+    ("nemochonk", "maya-s"): 4096,
+}
+"""
+    parsed = parse_maya_quants_source(src)
+    assert parsed is not None
+    assert "nemochonk" in parsed["families"]
+    assert parsed["model_defaults"]["nemochonk"]["effort"] == "high"
+    assert parsed["model_defaults"]["nemochonk"]["sampling"]["min_p"] == 0.005
+    assert parsed["quant_sampling"]["nemochonk::maya-s"]["temperature"] == 0.8
+    assert parsed["quant_think_budget"]["nemochonk::maya-s"] == 4096
+    ids = {q["setup_id"] for q in parsed["quants"]}
+    assert ids == {"nemochonk-maya-s", "nemochonk-maya-m"}
+
+
+def test_maya_build_script_and_entrypoint_support_nemochonk_and_valid_sh():
+    import subprocess
+
+    assert "pathlib.Path('/src/cmake')" in maya_lifecycle.BUILD_FROM_RELEASE
+    assert "-DNC_CUDA_ARCHITECTURES" in maya_lifecycle.BUILD_FROM_RELEASE
+    assert "maya_nemochonk)" in maya_lifecycle.MAYA_ENTRYPOINT_SCRIPT
+    assert 'MAYA_ENGINE="maya-nemochonk"' in maya_lifecycle.MAYA_ENTRYPOINT_SCRIPT
+
+    res = subprocess.run(
+        ["sh", "-n"],
+        input=maya_lifecycle.MAYA_ENTRYPOINT_SCRIPT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.asyncio
+async def test_install_strata_uses_variant_recommended_settings_not_desired(monkeypatch):
+    from app.ai.providers import strata_lifecycle
+
+    captured: dict = {}
+
+    monkeypatch.setattr(
+        strata_manager,
+        "QUANTS",
+        {
+            "test-var": {
+                "family": "maya_nemochonk",
+                "engine": "maya",
+                "upstream_present": True,
+                "available": True,
+            }
+        },
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "FAMILIES",
+        {
+            "maya_nemochonk": {
+                "available": True,
+                "engine": "maya",
+                "runtime_profile": "maya_nemochonk",
+            }
+        },
+    )
+    monkeypatch.setattr(strata_manager, "variant_supported", lambda vid: True)
+    monkeypatch.setattr(strata_manager, "installed_quants", lambda: [])
+    monkeypatch.setattr(
+        strata_manager, "check_quant_fits_disk", lambda vid, storage="primary": None
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "read_desired",
+        lambda: {"id": "other-var", "context": 131072, "vision": False, "loop": True},
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "recommended_variant_settings",
+        lambda vid: {"context": 32768, "vision": True, "loop": False, "parallel": 1},
+    )
+    monkeypatch.setattr(strata_manager, "context_choices", lambda vid: (8192, 32768, 131072))
+    monkeypatch.setattr(strata_manager, "variant_engine", lambda vid: "maya")
+    monkeypatch.setattr(strata_manager, "family_supports_loop", lambda fam: False)
+    monkeypatch.setattr(strata_manager, "family_supports_vision", lambda fam: True)
+    monkeypatch.setattr(strata_manager, "invalidate_status_cache", lambda: None)
+
+    async def _none():
+        return None
+
+    async def _fake_maya_container():
+        return {"Id": "maya-1", "State": "running"}
+
+    def _fake_write_install_env(vid, context, vision, *, storage="primary", loop=None):
+        captured.update(
+            {"vid": vid, "context": context, "vision": vision, "loop": loop, "storage": storage}
+        )
+        return "/tmp/fake.env"
+
+    async def _fake_run_installer(vid, env_file):
+        captured["env_file"] = env_file
+
+    monkeypatch.setattr(strata_lifecycle, "installer_variant", _none)
+    monkeypatch.setattr(maya_lifecycle, "installer_variant", _none)
+    monkeypatch.setattr(maya_lifecycle, "find_container", _fake_maya_container)
+    monkeypatch.setattr(strata_manager, "write_install_env", _fake_write_install_env)
+    monkeypatch.setattr(maya_lifecycle, "run_installer", _fake_run_installer)
+
+    vid = await strata_manager.install_strata("test-var")
+    assert vid == "test-var"
+    assert captured["context"] == 32768
+    assert captured["vision"] is True
+
+
+@pytest.mark.asyncio
+async def test_apply_recommended_model_params_syncs_agent_config_and_routing(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.ai import agent_config, model_runtime_store, task_routing
+    from app.ai.schemas import AITask
+    from app.api import strata_api
+
+    saved_cfg: dict = {}
+    persisted_cfg: dict = {}
+    saved_routing: dict = {}
+
+    cfg = agent_config.BuiltinAgentConfig(
+        provider="strata",
+        orchestrator_provider="strata",
+        worker_provider="strata",
+        orchestrator_disable_thinking=True,
+        worker_disable_thinking=True,
+        orchestrator_thinking_level="low",
+        disable_thinking=True,
+        temperature=0.1,
+    )
+
+    monkeypatch.setattr(
+        strata_manager,
+        "apply_recommended_runtime_for_variant",
+        lambda vid, loop_override=None: {
+            "context": 32768,
+            "vision": True,
+            "loop": False,
+            "parallel": 1,
+            "sampling": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+            "thinking_enabled": True,
+            "thinking_level": "high",
+            "thinking_levels": ["low", "medium", "high", "max"],
+        },
+    )
+    monkeypatch.setattr(agent_config, "get_builtin_agent_config", lambda: cfg)
+
+    def _fake_save_cfg(new_cfg):
+        saved_cfg["val"] = new_cfg
+        return new_cfg
+
+    monkeypatch.setattr(agent_config, "save_builtin_agent_config", _fake_save_cfg)
+    monkeypatch.setattr(
+        model_runtime_store,
+        "persist_agent_config",
+        AsyncMock(side_effect=lambda db, config: persisted_cfg.update(config)),
+    )
+    monkeypatch.setattr(model_runtime_store, "persist_task_routing", AsyncMock())
+    monkeypatch.setattr(model_runtime_store, "hydrate_runtime_cache", AsyncMock())
+    monkeypatch.setattr(strata_api, "_is_strata_key", lambda k: bool(k and k.startswith("strata_")))
+    monkeypatch.setattr(
+        task_routing,
+        "get_task_routing",
+        lambda: {
+            AITask.ENGINEERING_REASONING: task_routing.TaskRouting(
+                task=AITask.ENGINEERING_REASONING,
+                models=["strata_maya_nemochonk"],
+                thinking_level="xhigh",
+            )
+        },
+    )
+    monkeypatch.setattr(
+        task_routing,
+        "save_task_routing",
+        lambda task, routing: saved_routing.update({task: routing}),
+    )
+
+    db = AsyncMock()
+    rec = await strata_api._apply_recommended_model_params(db, "nemochonk-maya-s")
+    assert rec["thinking_level"] == "high"
+    updated = saved_cfg["val"]
+    assert updated.orchestrator_disable_thinking is None
+    assert updated.worker_disable_thinking is None
+    assert updated.orchestrator_thinking_level is None
+    assert updated.disable_thinking is False
+    assert updated.thinking_level == "high"
+    assert updated.temperature == 1.0
+    assert saved_routing[AITask.ENGINEERING_REASONING].thinking_level is None
+    db.commit.assert_awaited_once()
+
+
+def test_apply_strata_recommended_sampling_for_maya_and_ling32(monkeypatch):
+    from app.ai.thinking_params import apply_strata_recommended_sampling
+
+    monkeypatch.setattr(
+        strata_manager,
+        "read_desired",
+        lambda: {"id": "nemochonk-maya-s"},
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "QUANTS",
+        {"nemochonk-maya-s": {"family": "maya_nemochonk"}},
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "FAMILIES",
+        {
+            "maya_nemochonk": {
+                "served_model": "nemochonk-nano-95b",
+                "catalog_key": "strata_maya_nemochonk",
+            }
+        },
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "recommended_variant_settings",
+        lambda vid: {
+            "engine": "maya",
+            "sampling": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+        },
+    )
+
+    payload = {"model": "nemochonk-nano-95b", "temperature": 0.1}
+    apply_strata_recommended_sampling(payload, provider="strata", model="nemochonk-nano-95b")
+    assert payload["temperature"] == 1.0
+    assert payload["top_p"] == 1.0
+    assert payload["min_p"] == 0.005
+
+    # Respects explicit_temp and prefer_greedy
+    greedy_payload = {"model": "nemochonk-nano-95b", "temperature": 0.0}
+    apply_strata_recommended_sampling(
+        greedy_payload, provider="strata", model="nemochonk-nano-95b", prefer_greedy=True
+    )
+    assert greedy_payload["temperature"] == 0.0
+    assert "min_p" not in greedy_payload
+
+
+def test_maya_dirs_size_gb_reads_installed_config_gguf_paths(tmp_path, monkeypatch):
+    gguf = tmp_path / "models" / "Ling-3.2-air" / "model.gguf"
+    mmproj = tmp_path / "models" / "Ling-3.2-air" / "mmproj.gguf"
+    gguf.parent.mkdir(parents=True)
+    gguf.write_bytes(b"\0" * (1024 * 1024 * 100))  # 100 MiB -> 0.1 GB
+    mmproj.write_bytes(b"\0" * (1024 * 1024 * 50))  # 50 MiB -> 0.15 GB -> rounds to 0.2 GB
+
+    monkeypatch.setattr(
+        strata_manager,
+        "_installed_config",
+        lambda model: {
+            "args": [
+                "--serve",
+                "--gguf",
+                str(gguf),
+                "--mmproj",
+                str(mmproj),
+            ]
+        },
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "_container_to_backend_path",
+        lambda p: __import__("pathlib").Path(p),
+    )
+
+    size_gb = strata_manager._maya_dirs_size_gb("ling-3.2-air-maya-l")
+    assert size_gb is not None
+    assert size_gb >= 0.1

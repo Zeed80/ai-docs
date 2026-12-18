@@ -182,12 +182,13 @@ export function StrataPanel() {
 
   const resumeDownload = async (variant: string) => {
     setBusy(true);
+    const rec = st?.quants.find((item) => item.id === variant)?.recommended_settings;
     try {
       const r = await strataInstall({
         id: variant,
-        context: params?.context,
-        vision: params?.vision,
-        loop: params?.loop,
+        context: rec?.context,
+        vision: rec?.vision,
+        loop: rec?.loop,
       });
       setSt(r.status);
       toast.ok(`Скачивание ${variant} продолжено`);
@@ -236,6 +237,7 @@ export function StrataPanel() {
   const hasEngineBadge =
     st.server?.update_available ||
     st.maya_server?.update_available ||
+    st.maya_server?.rebuild_needed ||
     !!st.server?.job ||
     !!st.maya_server?.job;
   const activeTab: PanelTab = tab ?? "installed";

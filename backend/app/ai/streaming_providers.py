@@ -20,7 +20,7 @@ import structlog
 
 from app.ai.agent_config import BuiltinAgentConfig
 from app.ai.streaming_scrubber import StreamingContextScrubber
-from app.ai.thinking_params import apply_ling32_sampling_guards
+from app.ai.thinking_params import apply_strata_recommended_sampling
 from app.ai.thinking_params import thinking_request_params as _thinking_request_params
 from app.config import settings as _settings
 from app.domain.work_budget_usage import (
@@ -439,12 +439,12 @@ async def _call_openai_streaming(
         except Exception:
             pass
 
+    apply_strata_recommended_sampling(payload, provider=provider, model=model)
     # Per-provider extra headers / body params configured in the UI
-    # (provider_instances.extra = {headers:{...}, body:{...}}).
+    # (provider_instances.extra = {headers:{...}, body:{...}}) always win.
     inst_extra = _provider_instance_extra(provider, model_name=model)
     headers.update(inst_extra.get("headers") or {})
     payload.update(inst_extra.get("body") or {})
-    apply_ling32_sampling_guards(payload, provider=provider, model=model)
 
     full_content = ""
     scrubber = StreamingContextScrubber()

@@ -52,6 +52,7 @@ RuntimeProfile = Literal[
     "maya_ling",
     "maya_qwen4",
     "maya_qwen",
+    "maya_nemochonk",
     "unknown",
 ]
 SetupPolicy = Literal["default", "disable_experimental_speed_projection", "unknown"]
@@ -157,6 +158,7 @@ class StrataVariant(_CatalogModel):
     min_version: str | None = Field(default=None, max_length=80)
     engine_min: str | None = Field(default=None, max_length=80)
     engine: EngineKind | None = None
+    recommended_params: dict[str, Any] | None = None
     upstream_present: bool
     origin: CatalogOrigin
 
@@ -174,6 +176,60 @@ class StrataVariant(_CatalogModel):
     @classmethod
     def _safe_format(cls, value: str | None) -> str | None:
         return _validate_safe_id(value) if value is not None else None
+
+    @field_validator("recommended_params")
+    @classmethod
+    def _valid_recommended_params(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        allowed_keys = {
+            "context",
+            "vision",
+            "loop",
+            "parallel",
+            "sampling",
+            "reasoning_effort",
+            "thinking_level",
+            "thinking_enabled",
+            "thinking_budget",
+            "mtp_mode",
+            "kv",
+            "turbo_ssd",
+            "vision_device",
+            "vision_max_pixels",
+            "recommended",
+        }
+        unknown = set(value) - allowed_keys
+        if unknown:
+            names = ", ".join(sorted(unknown))
+            raise ValueError(f"unknown recommended_params fields: {names}")
+        for key, item in value.items():
+            if item is None:
+                continue
+            if key == "sampling":
+                if not isinstance(item, dict):
+                    raise ValueError("recommended_params.sampling must be a dict")
+                for sk, sv in item.items():
+                    if sk not in {
+                        "temperature",
+                        "top_p",
+                        "top_k",
+                        "min_p",
+                        "presence_penalty",
+                        "frequency_penalty",
+                        "repetition_penalty",
+                    }:
+                        raise ValueError(f"unknown sampling field: {sk!r}")
+                    if isinstance(sv, bool) or not isinstance(sv, (int, float)):
+                        raise ValueError(f"invalid sampling value for {sk!r}")
+            elif isinstance(item, str):
+                if len(item) > 80 or any(
+                    ch in item for ch in ("/", "\\", ";", "|", "&", "`", "$", "\n", "\r")
+                ):
+                    raise ValueError(f"unsafe recommended_params string for {key!r}")
+            elif not isinstance(item, (bool, int, float)):
+                raise ValueError(f"invalid recommended_params value type for {key!r}")
+        return value
 
 
 class StrataCatalogV1(_CatalogModel):
@@ -442,7 +498,7 @@ def merge_catalogs(
 
 
 _CURATED_MAYA_VISION_FAMILY_IDS = frozenset(
-    {"glm53_flash", "deepseek41", "maya_qwen", "maya_ling", "maya_qwen4"}
+    {"glm53_flash", "deepseek41", "maya_qwen", "maya_ling", "maya_qwen4", "maya_nemochonk"}
 )
 
 

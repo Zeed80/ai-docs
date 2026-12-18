@@ -262,8 +262,10 @@ MAYA_RUNTIME_PROFILES = {
     "maya_ling",
     "maya_qwen4",
     "maya_qwen",
+    "maya_nemochonk",
     "maya_pack",
 }
+_MAYA_SINGLE_SLOT_PROFILES = frozenset({"maya_ling", "maya_qwen4", "maya_nemochonk"})
 _RUNTIME_CONTEXTS = {
     "hy4_shape": (8192, 32768, 65536, 131072),
     "inkling_shape": (8192, 32768, 65536, 131072, 262144),
@@ -276,6 +278,7 @@ _RUNTIME_CONTEXTS = {
     "maya_ling": (32768, 65536, 131072, 262144),
     "maya_qwen4": (32768, 65536, 131072, 262144),
     "maya_qwen": (32768, 65536, 131072, 262144),
+    "maya_nemochonk": (8192, 32768, 65536, 131072, 262144, 524288, 1048576),
     "maya_pack": (32768, 65536, 131072),
 }
 LOOP_ADAPTER_FILENAME = "Qwen4-35B-A3B-Loop.safetensors"
@@ -324,6 +327,8 @@ def parallel_choices(vid: str) -> tuple[int, ...]:
         return PARALLEL_CHOICES if _is_qwen4_gguf(vid) else (1,)
     if profile == "inkling_shape":
         return INKLING_PARALLEL_CHOICES
+    if profile in _MAYA_SINGLE_SLOT_PROFILES:
+        return (1,)
     if profile in MAYA_RUNTIME_PROFILES:
         return MAYA_PARALLEL_CHOICES
     return PARALLEL_CHOICES
@@ -871,6 +876,200 @@ def recommended_context(vid: str, vram_gb: float | None = None) -> int | None:
         return None
     vram = _vram_gb() if vram_gb is None else vram_gb
     return 32768 if vram <= 16.5 else 65536 if vram <= 24.5 else 131072
+
+
+_FALLBACK_PROFILE_SAMPLING: dict[str, dict[str, float | int]] = {
+    "flash_next_pack": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+    "unsloth_budget": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+    "gyro_gguf": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+    "nvfp4_pack": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+    "qwen36_own": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+    "hy4_shape": {"temperature": 0.9, "top_p": 1.0},
+    "inkling_shape": {"temperature": 1.0},
+    "ling32_shape": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "qwen4_shape": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+    "generic_shape": {"temperature": 0.7, "top_p": 0.95},
+    "maya_glm": {"temperature": 1.0, "top_p": 0.95},
+    "maya_ds4": {"temperature": 1.0, "top_p": 1.0},
+    "maya_mm3": {"temperature": 1.0, "top_p": 0.95},
+    "maya_ling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+    "maya_qwen4": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+    "maya_qwen": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+    "maya_nemochonk": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+    "maya_pack": {"temperature": 1.0, "top_p": 0.95},
+}
+
+
+def _family_capability(family_id: str) -> dict:
+    from app.ai.providers.strata_catalog_store import current_catalog
+
+    for fam in current_catalog().families:
+        if fam.id == family_id:
+            return dict(fam.capability or {})
+    return {}
+
+
+def recommended_variant_settings(vid: str) -> dict:
+    """Return author-recommended setup, runtime, and sampling settings for ``vid``."""
+    meta = QUANTS[vid]
+    fam_id = meta["family"]
+    profile = _runtime_profile(vid)
+    rec_raw = dict(meta.get("recommended_params") or {})
+    cap = _family_capability(fam_id)
+    choices = context_choices(vid)
+
+    raw_ctx = (
+        rec_raw.get("context")
+        or meta.get("recommended_context")
+        or recommended_context(vid)
+        or meta.get("default_context")
+        or DEFAULT_CONTEXT
+    )
+    try:
+        ctx = int(raw_ctx)
+    except (TypeError, ValueError):
+        ctx = DEFAULT_CONTEXT
+    own_rec = recommended_context(vid)
+    if own_rec and ctx > own_rec:
+        ctx = own_rec
+    if ctx not in choices:
+        ctx = max((c for c in choices if c <= ctx), default=choices[0])
+
+    fam_vision = family_supports_vision(fam_id)
+    if "vision" in rec_raw and rec_raw["vision"] is not None:
+        vision = bool(rec_raw["vision"]) and fam_vision
+    else:
+        vision = fam_vision
+
+    loop = bool(rec_raw.get("loop", False)) if family_supports_loop(fam_id) else False
+
+    p_choices = parallel_choices(vid)
+    raw_par = rec_raw.get("parallel")
+    if isinstance(raw_par, int) and raw_par in p_choices:
+        parallel = raw_par
+    elif loop or len(p_choices) == 1:
+        parallel = 1
+    elif FAMILIES[fam_id]["kind"] == "own":
+        parallel = 1
+    else:
+        parallel = 2 if 2 in p_choices else p_choices[0]
+
+    # Clamp own-path context if VRAM cannot fit even at chosen parallel.
+    if FAMILIES[fam_id]["kind"] == "own":
+        vram = _vram_gb()
+        free = vram - OWN_TAKEN_GIB[bool(vision)]
+        fitting = [
+            c
+            for c in choices
+            if parallel * (c * OWN_KV_BYTES_PER_TOKEN / 2**30 + OWN_STATE_GB) <= free
+        ]
+        if fitting and ctx not in fitting:
+            ctx = max((c for c in fitting if c <= ctx), default=fitting[0])
+
+    sampling = dict(
+        rec_raw.get("sampling")
+        or _FALLBACK_PROFILE_SAMPLING.get(profile)
+        or {"temperature": 1.0, "top_p": 0.95}
+    )
+    thinking_enabled = bool(
+        rec_raw.get(
+            "thinking_enabled",
+            cap.get("thinking_enabled", True),
+        )
+    )
+    raw_level = rec_raw.get("thinking_level") or cap.get("thinking_level_default") or "high"
+    thinking_level = (
+        str(raw_level).strip().lower()
+        if str(raw_level).strip().lower() in ("low", "medium", "high", "max", "xhigh")
+        else "high"
+    )
+    reasoning_effort = str(rec_raw.get("reasoning_effort") or thinking_level).strip().lower()
+    out: dict = {
+        "context": ctx,
+        "vision": vision,
+        "loop": loop,
+        "parallel": parallel,
+        "sampling": sampling,
+        "thinking_enabled": thinking_enabled,
+        "thinking_level": thinking_level,
+        "reasoning_effort": reasoning_effort,
+        "recommended": bool(rec_raw.get("recommended", False)),
+    }
+    if rec_raw.get("thinking_budget") is not None:
+        out["thinking_budget"] = int(rec_raw["thinking_budget"])
+    if rec_raw.get("mtp_mode") is not None:
+        out["mtp_mode"] = str(rec_raw["mtp_mode"])
+    elif profile in ("qwen4_shape", "ling32_shape", "maya_nemochonk", "maya_ling", "maya_qwen4"):
+        out["mtp_mode"] = "auto"
+    if profile == "ling32_shape":
+        out["turbo_ssd"] = bool(rec_raw.get("turbo_ssd", True))
+        out["vision_device"] = str(rec_raw.get("vision_device") or "auto")
+        out["vision_max_pixels"] = int(rec_raw.get("vision_max_pixels") or 4194304)
+    return out
+
+
+def apply_recommended_runtime_for_variant(vid: str, *, loop_override: bool | None = None) -> dict:
+    """Apply recommended runtime flags and Maya run-config sampling/effort for ``vid``."""
+    rec = recommended_variant_settings(vid)
+    runtime = read_runtime()
+    fam_id = QUANTS[vid]["family"]
+    eff_loop = rec["loop"] if loop_override is None else bool(loop_override)
+    p_choices = parallel_choices(vid)
+    want_parallel = 1 if (eff_loop and family_supports_loop(fam_id)) else rec["parallel"]
+    if want_parallel not in p_choices:
+        want_parallel = p_choices[0]
+    runtime["parallel"] = want_parallel
+    if fam_id == "qwen4-35b-a3b":
+        eff = rec["thinking_level"]
+        runtime["qwen4_effort"] = eff if eff in QWEN4_EFFORT_CHOICES else "high"
+        mtp = str(rec.get("mtp_mode") or "auto").lower()
+        runtime["qwen4_mtp_mode"] = mtp if mtp in QWEN4_MTP_CHOICES else "auto"
+        runtime["qwen4_loop"] = eff_loop
+    elif fam_id == "ling-3.2-air":
+        mtp = str(rec.get("mtp_mode") or "auto").lower()
+        runtime["ling32_mtp_mode"] = mtp if mtp in LING32_MTP_CHOICES else "auto"
+        runtime["ling32_turbo_ssd"] = bool(rec.get("turbo_ssd", True))
+        vdev = str(rec.get("vision_device") or "auto").lower()
+        runtime["ling32_vision_device"] = vdev if vdev in LING32_VISION_DEVICE_CHOICES else "auto"
+        vpx = int(rec.get("vision_max_pixels") or 4194304)
+        runtime["ling32_vision_max_pixels"] = (
+            vpx if vpx in LING32_VISION_MAX_PIXELS_CHOICES else 4194304
+        )
+        runtime["ling32_thinking"] = "on" if rec["thinking_enabled"] else "off"
+    try:
+        _save_runtime(runtime)
+    except StrataError as exc:
+        logger.warning("strata_apply_recommended_runtime_failed", model=vid, error=str(exc)[:200])
+    _set_env_value("PARALLEL", str(want_parallel))
+    if fam_id == "qwen4-35b-a3b":
+        _set_env_value("QWEN4_LOOP", "on" if runtime["qwen4_loop"] else "off")
+        _set_env_value("QWEN4_MTP_MODE", str(runtime["qwen4_mtp_mode"]))
+
+    # For installed Project Maya configs, ensure sampling / reasoning_effort / thinking_budget exist.
+    if variant_engine(vid) == "maya":
+        cfg_path = _config_path(vid)
+        if cfg_path.is_file():
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                changed = False
+                if isinstance(cfg, dict):
+                    if not isinstance(cfg.get("sampling"), dict) and rec.get("sampling"):
+                        cfg["sampling"] = dict(rec["sampling"])
+                        changed = True
+                    if not cfg.get("reasoning_effort") and rec.get("reasoning_effort"):
+                        cfg["reasoning_effort"] = rec["reasoning_effort"]
+                        changed = True
+                    if cfg.get("thinking_budget") is None and rec.get("thinking_budget"):
+                        cfg["thinking_budget"] = int(rec["thinking_budget"])
+                        changed = True
+                    if changed:
+                        _atomic_write(cfg_path, json.dumps(cfg, indent=1))
+            except (OSError, ValueError, StrataError) as exc:
+                logger.warning(
+                    "maya_recommended_config_write_failed", model=vid, error=str(exc)[:200]
+                )
+    invalidate_status_cache()
+    return rec
 
 
 def check_vram_fit(
@@ -1789,6 +1988,32 @@ def _sum_rel_dirs_gb(rel_dirs: tuple[str, ...]) -> float | None:
 
 
 def _maya_dirs_size_gb(model: str, *, include_shared: bool = True) -> float | None:
+    cfg = _installed_config(model)
+    if isinstance(cfg, dict) and cfg:
+        raw_paths: list[Path] = []
+        args = cfg.get("args") or []
+        for idx, item in enumerate(args):
+            if not isinstance(item, str):
+                continue
+            if item in ("--gguf", "--model", "--pack", "--mmproj", "--cal-file") and idx + 1 < len(
+                args
+            ):
+                if not include_shared and item in ("--mmproj", "--cal-file"):
+                    continue
+                bp = _container_to_backend_path(str(args[idx + 1]))
+                if bp is not None and bp.exists():
+                    raw_paths.append(bp)
+        if include_shared:
+            tok = cfg.get("tokenizer")
+            if isinstance(tok, str):
+                bp = _container_to_backend_path(tok)
+                if bp is not None and bp.exists():
+                    raw_paths.append(bp)
+        if raw_paths:
+            expanded = _expand_move_sources(raw_paths)
+            total_bytes = sum(_tree_bytes(p) for p in expanded)
+            if total_bytes > 0:
+                return round(total_bytes / 1e9, 1)
     own_rel = _MAYA_OWN_DIRS.get(model)
     if not own_rel:
         return _dir_size_gb(_model_dir(model))
@@ -2151,8 +2376,15 @@ def _collect_disk_and_quants_sync(
     for vid, meta in quants_dict.items():
         supported = variant_supported(vid)
         eng = variant_engine(vid)
+        is_installed = vid in installed_set
+        rec_settings = recommended_variant_settings(vid) if supported else None
+        plan_ctx = (
+            desired["context"]
+            if (is_installed and vid == desired["id"])
+            else (rec_settings["context"] if rec_settings else desired["context"])
+        )
         plan = (
-            ram_plan(vid, desired["context"], reserve_gb=runtime["ram_reserve_gb"], total_gb=ram)
+            ram_plan(vid, plan_ctx, reserve_gb=runtime["ram_reserve_gb"], total_gb=ram)
             if supported
             else None
         )
@@ -2162,7 +2394,6 @@ def _collect_disk_and_quants_sync(
         downloadable = (
             bool(meta.get("upstream_present", True)) and supported and available and engine_ready
         )
-        is_installed = vid in installed_set
         size_on_disk = (
             _size_on_disk_gb(
                 vid,
@@ -2215,6 +2446,7 @@ def _collect_disk_and_quants_sync(
                 "min_version": meta.get("min_version") or family.get("min_version"),
                 "context_choices": list(context_choices(vid)),
                 "installed_settings": installed_settings(vid) if is_installed else None,
+                "recommended_settings": rec_settings,
                 "origin": meta.get("origin", "official"),
                 "upstream_present": meta.get("upstream_present", True),
                 "supported": supported,
@@ -2972,8 +3204,11 @@ async def install_strata(
         raise StrataError(f"Уже скачивается {running}. Дождитесь окончания или остановите его.")
     check_quant_fits_disk(vid, storage=storage)
     eng = variant_engine(vid)
-    context = context or desired["context"]
-    vision = desired["vision"] if vision is None else vision
+    rec_settings = recommended_variant_settings(vid)
+    context = rec_settings["context"] if context is None else context
+    vision = rec_settings["vision"] if vision is None else vision
+    if loop is None and family_supports_loop(QUANTS[vid]["family"]):
+        loop = rec_settings["loop"]
     choices = context_choices(vid)
     if context not in choices:
         context = max((choice for choice in choices if choice <= context), default=choices[0])
@@ -2986,7 +3221,9 @@ async def install_strata(
         env_file = write_install_env(vid, context, vision, storage=storage, loop=loop)
         await maya_lifecycle.run_installer(vid, env_file)
         invalidate_status_cache()
-        logger.info("maya_install_started", model=vid, storage=storage)
+        logger.info(
+            "maya_install_started", model=vid, storage=storage, context=context, vision=vision
+        )
         return vid
     container = await _find_container()
     current = await strata_lifecycle.server_version(container) if container else None

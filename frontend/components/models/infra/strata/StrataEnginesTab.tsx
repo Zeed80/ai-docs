@@ -472,8 +472,8 @@ function MayaEngineCard({
             </span>
           </div>
           <div className="text-slate-500">
-            Форк mw00/project-maya: DeepSeek-V4.1-Flash, GLM-5.3-Flash,
-            MiniMax-M3.1 (общий том моделей со Strata)
+            Форк mw00/project-maya: DeepSeek-V4.1, GLM-5.3, MiniMax-M3.1,
+            Ling-3.2, Qwen4, Hy4, Inkling, NemoChonk (общий том моделей со Strata)
           </div>
         </div>
         {maya.update_available && !job && (
@@ -521,6 +521,18 @@ function MayaEngineCard({
         </div>
       )}
 
+      {maya.installed && !job && maya.rebuild_needed && (
+        <div className="rounded border border-amber-800/70 bg-amber-950/30 p-2 text-amber-200 space-y-1">
+          <div>
+            В текущем образе Project Maya отсутствуют бинарники новых движков:{" "}
+            <span className="font-mono">
+              {(maya.missing_engines ?? []).join(", ")}
+            </span>
+            . Пересоберите образ, чтобы запускать новые модели.
+          </div>
+        </div>
+      )}
+
       {maya.installed && !job && (
         <div className="flex flex-wrap items-center gap-2">
           {maya.update_available && (
@@ -530,7 +542,7 @@ function MayaEngineCard({
               disabled={busy}
               onClick={() =>
                 void run(
-                  () => mayaUpdate(archs),
+                  () => mayaUpdate({ archs }),
                   [
                     `Обновление Project Maya до ${target} началось`,
                     "Пересборка с ccache в фоне",
@@ -540,6 +552,25 @@ function MayaEngineCard({
               }
             >
               Обновить до {target}
+            </button>
+          )}
+          {!maya.update_available && maya.rebuild_needed && (
+            <button
+              type="button"
+              className={btnPrimary}
+              disabled={busy}
+              onClick={() =>
+                void run(
+                  () => mayaUpdate({ archs, force: true }),
+                  [
+                    `Пересборка Project Maya ${maya.current?.version ?? ""} начата`,
+                    "Компиляция недостающих движков с ccache в фоне",
+                  ],
+                  "Пересборка не запущена",
+                )
+              }
+            >
+              Пересобрать образ
             </button>
           )}
           <button

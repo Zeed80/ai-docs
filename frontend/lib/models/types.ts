@@ -321,6 +321,26 @@ export type StrataRamMode =
   | "shape"
   | "maya";
 
+export interface StrataRecommendedSettings {
+  context: number;
+  vision: boolean;
+  loop: boolean;
+  parallel?: number;
+  engine?: StrataEngine;
+  recommended?: boolean;
+  sampling?: {
+    temperature?: number;
+    top_p?: number;
+    top_k?: number;
+    min_p?: number;
+  };
+  thinking_enabled?: boolean;
+  thinking_level?: string | null;
+  thinking_levels?: string[];
+  thinking_budget?: number | null;
+  runtime?: Record<string, unknown>;
+}
+
 export interface StrataQuant {
   /** Имя варианта у setup Strata: «IQ3_S», «qwen36-UD-Q4_K_XL». */
   id: string;
@@ -360,6 +380,7 @@ export interface StrataQuant {
     vision: boolean | null;
     loop?: boolean | null;
   } | null;
+  recommended_settings?: StrataRecommendedSettings | null;
 }
 
 export interface StrataFamily {
@@ -452,6 +473,8 @@ export interface MayaServerInfo extends StrataServerInfo {
   installed?: boolean;
   container_state?: string | null;
   cuda_archs?: string;
+  missing_engines?: string[];
+  rebuild_needed?: boolean;
 }
 
 export interface StrataStatus {

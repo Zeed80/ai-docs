@@ -67,20 +67,30 @@ BUILD_FROM_RELEASE = (
     "apk add --no-cache bash git python3 tar coreutils >/dev/null; "
     'git clone -q --depth 1 --branch "$0" https://github.com/' + REPO + " /src; "
     "python3 - <<'PY'\n"
-    "import pathlib\n"
+    "# Auto-discovers optional engines (maya-hy4, maya-ik2, maya-ling, maya-qwen4moe, maya-nemochonk, ...)\n"
+    "import pathlib, re\n"
     "df = pathlib.Path('/src/docker/Dockerfile')\n"
     "cm = pathlib.Path('/src/CMakeLists.txt')\n"
     "if df.is_file() and cm.is_file():\n"
     "    txt = df.read_text(encoding='utf-8')\n"
-    "    cm_txt = cm.read_text(encoding='utf-8')\n"
-    "    extras = [t for t in ('maya-hy4', 'maya-ik2', 'maya-ling') if f'add_executable({t}' in cm_txt]\n"
-    "    q4_cmake = pathlib.Path('/src/cmake/qwen4moe.cmake')\n"
-    "    if q4_cmake.is_file() or 'add_executable(maya-qwen4moe' in cm_txt:\n"
-    "        extras.append('maya-qwen4moe')\n"
+    "    cmake_texts = [cm.read_text(encoding='utf-8', errors='ignore')]\n"
+    "    cmake_dir = pathlib.Path('/src/cmake')\n"
+    "    if cmake_dir.is_dir():\n"
+    "        for p in sorted(cmake_dir.glob('*.cmake')):\n"
+    "            if p.name == 'metal_backend.cmake':\n"
+    "                continue\n"
+    "            cmake_texts.append(p.read_text(encoding='utf-8', errors='ignore'))\n"
+    "    core = {'maya', 'maya-ds4', 'maya-mm3'}\n"
+    "    extras = []\n"
+    "    for src_txt in cmake_texts:\n"
+    "        for name in re.findall(r'add_executable\\(\\s*(maya-[A-Za-z0-9_-]+)', src_txt):\n"
+    "            if name in core or name.startswith('maya-metal') or name in extras:\n"
+    "                continue\n"
+    "            extras.append(name)\n"
     "    if '-DQ4_CUDA_ARCHITECTURES' not in txt and 'CMAKE_CUDA_ARCHITECTURES=' in txt:\n"
     "        txt = txt.replace(\n"
     "            '-DCMAKE_CUDA_ARCHITECTURES=\"${CUDA_ARCHITECTURES}\"',\n"
-    '            \'-DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}" -DQ4_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}"\',\n'
+    '            \'-DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}" -DQ4_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}" -DNC_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}"\',\n'
     "        )\n"
     "    if extras and 'for opt in' not in txt:\n"
     "        ex = ' '.join(extras)\n"
@@ -146,6 +156,7 @@ case "$FAMILY" in
   maya_ik2) MAYA_ENGINE="maya-ik2" ;;
   maya_ling) MAYA_ENGINE="maya-ling" ;;
   maya_qwen4) MAYA_ENGINE="maya-qwen4moe" ;;
+  maya_nemochonk) MAYA_ENGINE="maya-nemochonk" ;;
   maya_qwen) MAYA_ENGINE="maya" ;;
   *) MAYA_ENGINE="maya" ;;
 esac
@@ -217,10 +228,11 @@ if hasattr(maya, "tool_version"):
 if hasattr(maya.S, "tool_version"):
     maya.S.tool_version = _fake_tool_ver
 maya.tools_step = lambda a, packages=None: pathlib.Path("/opt/maya/third_party/llama.cpp")
-built_targets = [
-    t for t in ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-ik2", "maya-ling", "maya-qwen4moe")
-    if pathlib.Path("/opt/maya/build", t).is_file()
-] or ["maya", "maya-ds4", "maya-mm3"]
+built_targets = sorted(
+    p.name
+    for p in pathlib.Path("/opt/maya/build").glob("maya*")
+    if p.is_file() and os.access(p, os.X_OK)
+) or ["maya", "maya-ds4", "maya-mm3"]
 maya.build_step = lambda a, pc, llama, target="maya": {
     "backend": "cuda",
     "archs": pc.get("archs", ["86"]),
@@ -252,6 +264,24 @@ if candidate.is_file():
     cfg_file.write_text(candidate.read_text(encoding="utf-8"), encoding="utf-8")
 elif created:
     cfg_file.write_text(pathlib.Path(created[0]).read_text(encoding="utf-8"), encoding="utf-8")
+if cfg_file.is_file():
+    try:
+        sys.path.insert(0, "/opt/maya/tools")
+        import maya_quants as _mq  # type: ignore[import-not-found]
+
+        _c = json.loads(cfg_file.read_text(encoding="utf-8"))
+        _rec_s, _rec_e = _mq.model_defaults(_c)
+        if not isinstance(_c.get("sampling"), dict) and isinstance(_rec_s, dict):
+            _c["sampling"] = dict(_rec_s)
+        if not _c.get("reasoning_effort") and _rec_e:
+            _c["reasoning_effort"] = _rec_e
+        if _c.get("thinking_budget") is None and hasattr(_mq, "default_thinking_budget"):
+            _tb = _mq.default_thinking_budget(_c)
+            if isinstance(_tb, int) and _tb > 0 and _tb != getattr(_mq, "OLD_THINK_BUDGET", 32768):
+                _c["thinking_budget"] = _tb
+        cfg_file.write_text(json.dumps(_c, indent=1), encoding="utf-8")
+    except Exception:
+        pass
 PY
     rc=$?
     [ "$rc" -eq 0 ] && break
@@ -458,6 +488,65 @@ async def job_status() -> dict | None:
     }
 
 
+_MISSING_ENGINES_KEY_PREFIX = "maya:missing_engines:"
+_MISSING_ENGINES_PROBE_CODE = (
+    "import json, pathlib, re\n"
+    "cmake_texts = []\n"
+    "cm = pathlib.Path('/opt/maya/CMakeLists.txt')\n"
+    "if cm.is_file():\n"
+    "    cmake_texts.append(cm.read_text(encoding='utf-8', errors='ignore'))\n"
+    "cdir = pathlib.Path('/opt/maya/cmake')\n"
+    "if cdir.is_dir():\n"
+    "    for p in sorted(cdir.glob('*.cmake')):\n"
+    "        if p.name == 'metal_backend.cmake':\n"
+    "            continue\n"
+    "        cmake_texts.append(p.read_text(encoding='utf-8', errors='ignore'))\n"
+    "expected = []\n"
+    "for txt in cmake_texts:\n"
+    "    for name in re.findall(r'add_executable\\(\\s*(maya-[A-Za-z0-9_-]+)', txt):\n"
+    "        if name.startswith('maya-metal') or name == 'maya-glm-helper' or name in expected:\n"
+    "            continue\n"
+    "        expected.append(name)\n"
+    "bdir = pathlib.Path('/opt/maya/build')\n"
+    "built = {p.name for p in bdir.glob('maya*') if p.is_file()} if bdir.is_dir() else set()\n"
+    "missing = [t for t in expected if t not in built]\n"
+    "print(json.dumps({'missing': missing}))\n"
+)
+
+
+async def probe_missing_engines(container: dict | None = None) -> list[str]:
+    """Return engine binaries defined in the Maya image's CMake files but absent from /opt/maya/build."""
+    container = container or await find_container()
+    if not container:
+        return []
+    image_id = container.get("ImageID") or ""
+    cache_key = f"{_MISSING_ENGINES_KEY_PREFIX}{image_id}" if image_id else ""
+    if cache_key:
+        try:
+            raw = _redis().get(cache_key)
+            if raw is not None:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    return [str(x) for x in parsed]
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        from app.ai.providers.strata_catalog_source import _run_maya_python_json
+
+        res = await _run_maya_python_json(_MISSING_ENGINES_PROBE_CODE)
+        missing = (
+            [str(x) for x in (res or {}).get("missing") or []] if isinstance(res, dict) else []
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    if cache_key:
+        try:
+            _redis().set(cache_key, json.dumps(missing), ex=86400)
+        except Exception:  # noqa: BLE001
+            pass
+    return missing
+
+
 async def update_info() -> dict:
     container = await find_container()
     current = await server_version(container) if container else None
@@ -473,6 +562,7 @@ async def update_info() -> dict:
         and strata_lifecycle.version_tuple(target)
         > strata_lifecycle.version_tuple(current["version"])
     )
+    missing = await probe_missing_engines(container) if container else []
     return {
         "installed": container is not None,
         "container_state": container.get("State") if container else None,
@@ -480,12 +570,16 @@ async def update_info() -> dict:
         "latest": latest,
         "update_available": available,
         "update_blocked": None,
+        "missing_engines": missing,
+        "rebuild_needed": bool(missing),
         "job": job,
         "cuda_archs": settings.maya_cuda_archs,
     }
 
 
-async def start_build(*, version: str, commit: str, then: str, archs: str | None = None) -> dict:
+async def start_build(
+    *, version: str, commit: str, then: str, archs: str | None = None, force: bool = False
+) -> dict:
     current = await _by_role("builder")
     if current and current.get("State") == "running":
         raise StrataError("Образ Project Maya уже собирается")
@@ -496,7 +590,7 @@ async def start_build(*, version: str, commit: str, then: str, archs: str | None
     if not re.fullmatch(r"[0-9]+(?:;[0-9]+)*", cuda_archs):
         raise StrataError(f"Некорректный список CUDA-архитектур: {cuda_archs}")
     image = target_image(version)
-    if await strata_lifecycle._image(image):
+    if not force and await strata_lifecycle._image(image):
         if then != "prepare":
             await _finish(image, then, version=version, commit=commit)
         return {"image": image, "built": True}
@@ -699,7 +793,7 @@ async def install_server(*, archs: str | None = None) -> dict:
     )
 
 
-async def start_update(*, archs: str | None = None) -> dict:
+async def start_update(*, archs: str | None = None, force: bool = False) -> dict:
     latest = await latest_release(force=True)
     if latest.get("error"):
         raise StrataError(latest["error"])
@@ -710,8 +804,11 @@ async def start_update(*, archs: str | None = None) -> dict:
     if not target:
         raise StrataError("Не удалось определить последний релиз Project Maya")
     current = await server_version(container)
+    missing = await probe_missing_engines(container)
     if (
-        current
+        not force
+        and not missing
+        and current
         and current.get("version")
         and strata_lifecycle.version_tuple(current["version"])
         >= strata_lifecycle.version_tuple(target)
@@ -722,6 +819,7 @@ async def start_update(*, archs: str | None = None) -> dict:
         commit=latest.get("image_commit") or "",
         then="apply",
         archs=archs,
+        force=force or bool(missing),
     )
 
 

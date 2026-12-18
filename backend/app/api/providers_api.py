@@ -3805,6 +3805,8 @@ async def _autostart_assigned_provider(model_key: str, registry) -> None:
                         reinstall=setup_pass,
                         ram=plan,
                     )
+                    strata_manager.apply_recommended_runtime_for_variant(vid, loop_override=loop)
+                    strata_manager.apply_runtime_keys()
                     if gpu_runtime.current_owner() == gpu_runtime.STRATA:
                         restarted = await strata_manager.restart_if_running()
                         if not restarted:

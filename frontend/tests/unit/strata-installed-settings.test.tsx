@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { StrataCatalogTab } from "@/components/models/infra/strata/StrataCatalogTab";
 import { StrataInstalledTab } from "@/components/models/infra/strata/StrataInstalledTab";
 import { StrataSettingsTab } from "@/components/models/infra/strata/StrataSettingsTab";
 import * as modelsApi from "@/lib/models/api";
@@ -344,5 +345,156 @@ describe("StrataSettingsTab & StrataInstalledTab per-model settings", () => {
     await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
     expect(updateSpy).toHaveBeenCalledWith("qwen4-35b-a3b-UD-IQ4_XS");
     expect(onStatus).toHaveBeenCalledWith(st);
+  });
+
+  it("StrataCatalogTab download sends quant recommended_settings instead of desired params", async () => {
+    const nemoQuant = makeQuant({
+      id: "nemochonk-maya-s",
+      family: "maya_nemochonk",
+      engine: "maya",
+      model: "NemoChonk-Nano-95B-Maya-S",
+      label: "NemoChonk-Nano-95B · Maya-S",
+      installed: false,
+      loadable: false,
+      deletable: false,
+      downloadable: true,
+      recommended_settings: {
+        context: 32768,
+        vision: true,
+        loop: false,
+        recommended: true,
+        sampling: { temperature: 1.0, top_p: 1.0, min_p: 0.005 },
+        thinking_enabled: true,
+        thinking_level: "high",
+      },
+    });
+    const st = makeStatus({
+      desired: {
+        ...makeStatus().desired,
+        family: "maya_nemochonk",
+        context: 131072,
+        vision: false,
+        loop: true,
+      },
+      maya_server: {
+        installed: true,
+        current: {
+          version: "1.2.28",
+          commit: "abc123",
+          image: "ai-workspace/project-maya:current",
+          image_id: "sha256:1",
+        },
+        latest: { version: "1.2.28" },
+        update_available: false,
+        job: null,
+      },
+      families: [
+        {
+          family: "maya_nemochonk",
+          title: "NemoChonk-Nano-95B (Project Maya)",
+          about: "Официальное семейство Project Maya (nemochonk)",
+          catalog_key: "strata_maya_nemochonk",
+          engine: "maya",
+          supports_vision: true,
+        },
+      ],
+      quants: [nemoQuant],
+    });
+    const installSpy = vi
+      .spyOn(modelsApi, "strataInstall")
+      .mockResolvedValue({
+        ok: true,
+        id: "nemochonk-maya-s",
+        recommended_applied: nemoQuant.recommended_settings ?? undefined,
+        status: st,
+      });
+
+    render(
+      <StrataCatalogTab
+        st={st}
+        params={{ context: 131072, vision: false, loop: true }}
+        onStatus={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("рекомендуется")).toBeInTheDocument();
+    expect(screen.getByText(/Рек\.: 32K · картинки · T=1 · effort=high/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Скачать nemochonk-maya-s" }));
+
+    await waitFor(() => expect(installSpy).toHaveBeenCalledTimes(1));
+    expect(installSpy).toHaveBeenCalledWith({
+      id: "nemochonk-maya-s",
+      context: 32768,
+      vision: true,
+      loop: false,
+      storage: "primary",
+    });
+  });
+
+  it("StrataInstalledTab «Сбросить к рекомендуемым» resets context, vision, loop, and effort", async () => {
+    const qwenQuant = makeQuant({
+      id: "qwen4-35b-a3b-IQ4_XS",
+      family: "qwen4-35b-a3b",
+      model: "Qwen4-35B-A3B-IQ4_XS",
+      label: "IQ4_XS",
+      supports_vision: true,
+      supports_loop: true,
+      context_choices: [32768, 131072],
+      installed_settings: { context: 131072, vision: false, loop: true },
+      recommended_settings: {
+        context: 32768,
+        vision: true,
+        loop: false,
+        sampling: { temperature: 1.0 },
+        thinking_level: "high",
+        runtime: { qwen4_effort: "high", qwen4_mtp_mode: "auto" },
+      },
+    });
+    const st = makeStatus({
+      desired: {
+        ...makeStatus().desired,
+        id: "qwen4-35b-a3b-IQ4_XS",
+        family: "qwen4-35b-a3b",
+        context: 131072,
+        vision: false,
+        loop: true,
+      },
+      runtime: {
+        ...makeStatus().runtime,
+        qwen4_effort: "low",
+        qwen4_loop: true,
+      },
+      installed: ["qwen4-35b-a3b-IQ4_XS"],
+      quants: [qwenQuant],
+    });
+    const configSpy = vi
+      .spyOn(modelsApi, "strataConfig")
+      .mockResolvedValue({ ok: true, restarted: false, moved: [], status: st });
+    const runtimeSpy = vi
+      .spyOn(modelsApi, "strataRuntime")
+      .mockResolvedValue({ ok: true, restarted: false, status: st });
+
+    render(
+      <StrataInstalledTab
+        st={st}
+        params={{ context: 131072, vision: false, loop: true }}
+        setParams={vi.fn()}
+        onStatus={vi.fn()}
+        onOpenCatalog={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Сбросить к рекомендуемым" }));
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить настройки" }));
+
+    await waitFor(() => expect(configSpy).toHaveBeenCalledTimes(1));
+    expect(configSpy).toHaveBeenCalledWith({
+      model: "qwen4-35b-a3b-IQ4_XS",
+      context: 32768,
+      vision: true,
+      loop: false,
+    });
+    expect(runtimeSpy).toHaveBeenCalledWith({ qwen4_effort: "high" });
   });
 });
