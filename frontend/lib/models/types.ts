@@ -483,6 +483,7 @@ export interface StrataInstaller {
   variant: string | null;
   engine?: StrataEngine;
   stage: "downloading" | "failed";
+  substage?: "downloading" | "verifying" | "configuring" | null;
   exit_code?: number | null;
   size_on_disk_gb?: number | null;
   disk_need_gb?: number | null;
@@ -509,6 +510,11 @@ export interface StrataStatus {
   container: string | null;
   docker_error: string | null;
   phase: StrataPhase;
+  loading_info?: {
+    stage_label: string;
+    progress_pct?: number | null;
+    engine?: StrataEngine;
+  } | null;
   health: {
     model?: string;
     images?: boolean;

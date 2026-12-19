@@ -1733,7 +1733,9 @@ async def installer_status() -> dict | None:
     size_gb = strata_manager._size_on_disk_gb(vid) if vid in strata_manager.QUANTS else None
     need_gb = strata_manager.disk_need_gb(vid) if vid in strata_manager.QUANTS else None
     metrics = (
-        strata_manager.installer_progress_metrics(size_gb, need_gb, state.get("StartedAt"))
+        strata_manager.installer_progress_metrics(
+            size_gb, need_gb, state.get("StartedAt"), sample_key=f"strata:{c['Id']}"
+        )
         if stage == "downloading"
         else {"progress_pct": None, "speed_mb_s": None, "eta_s": None}
     )
@@ -1741,6 +1743,7 @@ async def installer_status() -> dict | None:
         "variant": vid,
         "engine": "strata",
         "stage": stage,
+        "substage": "downloading" if stage == "downloading" else None,
         "exit_code": state.get("ExitCode"),
         "size_on_disk_gb": size_gb,
         "disk_need_gb": need_gb,

@@ -59,6 +59,52 @@ NOT_INSTALLED = (
     "в «Модели → Провайдеры»."
 )
 
+
+def _ensure_curl_in_dockerfile(txt: str) -> str:
+    """Ensure curl is installed in the final runtime stage of a Maya Dockerfile."""
+    matches = list(re.finditer(r"(?im)^FROM\s+", txt))
+    start = matches[-1].start() if matches else 0
+    final_stage = txt[start:]
+    if "curl" in final_stage:
+        return txt
+    install_line = (
+        "RUN apt-get update && apt-get install -y --no-install-recommends curl "
+        "&& rm -rf /var/lib/apt/lists/*\n"
+    )
+    m = re.search(r"(?im)^(?:ENTRYPOINT|CMD|USER)\b", final_stage)
+    if m:
+        pos = start + m.start()
+        return txt[:pos] + install_line + txt[pos:]
+    if txt and not txt.endswith("\n"):
+        txt += "\n"
+    return txt + install_line
+
+
+def _patch_maya_dockerfile_text(txt: str, extras: list[str] | None = None) -> str:
+    """Patch Maya upstream Dockerfile text for CUDA archs, extra engines, cleanup, and curl."""
+    if "-DQ4_CUDA_ARCHITECTURES" not in txt and "CMAKE_CUDA_ARCHITECTURES=" in txt:
+        txt = txt.replace(
+            '-DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}"',
+            '-DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}" -DQ4_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}" -DNC_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}"',
+        )
+    if extras and "for opt in" not in txt:
+        ex = " ".join(extras)
+        txt = txt.replace(
+            'for t in maya maya-ds4 maya-mm3; do cmake --build /build --target "$t" -j "$jobs" || exit 1; done;',
+            'for t in maya maya-ds4 maya-mm3; do cmake --build /build --target "$t" -j "$jobs" || exit 1; done; '
+            f'for opt in {ex}; do cmake --build /build --target "$opt" -j "$jobs" || true; done;',
+        )
+        txt = txt.replace(
+            'for t in maya maya-ds4 maya-mm3; do cp "/build/$t" "/out/bin/$t" || exit 1; done',
+            'for t in maya maya-ds4 maya-mm3; do cp "/build/$t" "/out/bin/$t" || exit 1; done && '
+            f'for opt in {ex}; do [ -f "/build/$opt" ] && cp "/build/$opt" "/out/bin/$opt" || true; done',
+        )
+    arch_line = "sed -n 's/^CMAKE_CUDA_ARCHITECTURES:[A-Z]*=//p' /build/CMakeCache.txt > /out/cuda-architectures.txt"
+    if arch_line in txt and "rm -rf /build" not in txt:
+        txt = txt.replace(arch_line, arch_line + " && rm -rf /build /llama.cpp/build")
+    return _ensure_curl_in_dockerfile(txt)
+
+
 # Build Project Maya from a release tag using its official docker/build.sh.
 # DOCKER_BUILDKIT=1 enables the Dockerfile's ccache cache mount so rebuilds on
 # new releases recompile only changed kernels. Optional CUDA engines (maya-hy4,
@@ -109,6 +155,16 @@ BUILD_FROM_RELEASE = (
     "    arch_line = 'sed -n \\'s/^CMAKE_CUDA_ARCHITECTURES:[A-Z]*=//p\\' /build/CMakeCache.txt > /out/cuda-architectures.txt'\n"
     "    if arch_line in txt and 'rm -rf /build' not in txt:\n"
     "        txt = txt.replace(arch_line, arch_line + ' && rm -rf /build /llama.cpp/build')\n"
+    "    from_matches = list(re.finditer(r'(?im)^FROM\\s+', txt))\n"
+    "    stage_start = from_matches[-1].start() if from_matches else 0\n"
+    "    if 'curl' not in txt[stage_start:]:\n"
+    "        curl_cmd = 'RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*\\n'\n"
+    "        m_ent = re.search(r'(?im)^(?:ENTRYPOINT|CMD|USER)\\b', txt[stage_start:])\n"
+    "        if m_ent:\n"
+    "            pos = stage_start + m_ent.start()\n"
+    "            txt = txt[:pos] + curl_cmd + txt[pos:]\n"
+    "        else:\n"
+    "            txt = (txt if not txt or txt.endswith('\\n') else txt + '\\n') + curl_cmd\n"
     "    df.write_text(txt, encoding='utf-8')\n"
     "PY\n"
     'v="${0#v}"; built="' + IMAGE_REPO + ':$v-cuda$1"; '
@@ -1063,13 +1119,14 @@ _FILE_PROGRESS_RE = re.compile(
 
 
 def _parse_maya_installer_log(lines: list[str]) -> dict[str, Any]:
-    """Extract target files, destination directory, and progress numbers from Maya logs."""
+    """Extract target files, destination directory, substage, and progress from Maya logs."""
     target_files: list[str] = []
     seen_targets: set[str] = set()
     download_dir: str | None = None
     total_gb: float | None = None
     files_progress: dict[str, tuple[float, float, int]] = {}
     last_file_pct: float | None = None
+    substage = "downloading"
 
     for line in lines:
         for m in _TARGET_FILE_RE.finditer(line):
@@ -1088,6 +1145,15 @@ def _parse_maya_installer_log(lines: list[str]) -> dict[str, Any]:
             pct = int(m_prog.group(4))
             files_progress[fname] = (done, tot, pct)
             last_file_pct = float(pct)
+            substage = "downloading"
+        elif re.search(r"checking\s+.*sha256|verifying", line, re.IGNORECASE):
+            substage = "verifying"
+        elif re.search(
+            r"===\s*Step\s+[6789]\b|writing\s+.*config|building\s+.*pack|saving\s+.*config",
+            line,
+            re.IGNORECASE,
+        ):
+            substage = "configuring"
 
     parsed_downloaded_gb = (
         round(sum(v[0] for v in files_progress.values()), 1) if files_progress else None
@@ -1102,6 +1168,7 @@ def _parse_maya_installer_log(lines: list[str]) -> dict[str, Any]:
         "parsed_downloaded_gb": parsed_downloaded_gb,
         "parsed_total_gb": parsed_total_gb,
         "last_file_pct": last_file_pct,
+        "substage": substage,
     }
 
 
@@ -1175,7 +1242,9 @@ async def installer_status() -> dict | None:
         or parsed["parsed_total_gb"]
     )
     metrics = (
-        strata_manager.installer_progress_metrics(size_gb, need_gb, state.get("StartedAt"))
+        strata_manager.installer_progress_metrics(
+            size_gb, need_gb, state.get("StartedAt"), sample_key=f"maya:{c['Id']}"
+        )
         if stage == "downloading"
         else {"progress_pct": None, "speed_mb_s": None, "eta_s": None}
     )
@@ -1185,10 +1254,15 @@ async def installer_status() -> dict | None:
         and parsed["last_file_pct"] is not None
     ):
         metrics["progress_pct"] = float(parsed["last_file_pct"])
+    substage = parsed["substage"] if stage == "downloading" else None
+    if stage == "downloading" and substage in ("verifying", "configuring"):
+        metrics["speed_mb_s"] = None
+        metrics["eta_s"] = None
     return {
         "variant": vid,
         "engine": "maya",
         "stage": stage,
+        "substage": substage,
         "exit_code": state.get("ExitCode"),
         "size_on_disk_gb": size_gb,
         "disk_need_gb": need_gb,

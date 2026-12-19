@@ -386,7 +386,11 @@ export function StrataCatalogTab({
                           </div>
                           <div className="text-slate-400 mt-0.5">
                             {isDownloading
-                              ? `скачивается: ${installer?.size_on_disk_gb != null ? `${installer.size_on_disk_gb} из ~${Math.round(installer.disk_need_gb ?? q.disk_need_gb ?? 0)} ГБ` : "подготовка…"}${installer?.progress_pct != null ? ` (${installer.progress_pct}%)` : ""}`
+                              ? installer?.substage === "verifying"
+                                ? "проверка SHA-256…"
+                                : installer?.substage === "configuring"
+                                  ? "настройка конфигурации…"
+                                  : `скачивается: ${installer?.size_on_disk_gb != null ? `${installer.size_on_disk_gb} из ~${Math.round(installer.disk_need_gb ?? q.disk_need_gb ?? 0)} ГБ` : "подготовка…"}${installer?.progress_pct != null ? ` (${installer.progress_pct}%)` : ""}`
                               : q.installed
                                 ? `на диске ${q.size_on_disk_gb ?? "?"} ГБ`
                                 : `~${q.download_gb} ГБ (диск ~${Math.round(q.disk_need_gb ?? 0)} ГБ)`}

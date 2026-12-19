@@ -25,6 +25,35 @@ import {
   RAM_MODE,
 } from "./shared";
 
+const TELEMETRY_LABELS: Record<string, string> = {
+  service: "Движок",
+  engine_kind: "Ядро",
+  backend: "Ускорение",
+  kv: "KV-кэш",
+  gpu_experts: "Эксперты в VRAM",
+  ram_experts: "Эксперты в ОЗУ",
+  total_experts: "Всего экспертов",
+  experts_gpu: "Эксперты в VRAM",
+  turbo_ssd: "Turbo SSD",
+  vision: "Vision",
+  state: "Состояние",
+  uptime_s: "Аптайм",
+  kv_cap: "Лимит KV (K)",
+};
+
+function formatTelemetryValue(key: string, v: unknown): string {
+  if (v === null || v === undefined) return "—";
+  if (key === "uptime_s" && typeof v === "number" && Number.isFinite(v)) {
+    const sec = Math.max(0, Math.round(v));
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return m > 0 ? `${m} мин ${s} с` : `${s} с`;
+  }
+  if (typeof v === "boolean") return v ? "да" : "нет";
+  if (typeof v === "object") return JSON.stringify(v);
+  return String(v);
+}
+
 export function StrataInstalledTab({
   st,
   setParams,
@@ -1226,18 +1255,16 @@ function InstalledModelSettingsPanel({
       {selected && st.engine_telemetry && (
         <div className="rounded border border-slate-800/80 bg-slate-950/50 px-2.5 py-2 text-[11px] text-slate-300 space-y-1">
           <div className="font-medium text-emerald-300">
-            Телеметрия движка (<code>/v1/status</code>)
+            Телеметрия движка
           </div>
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-slate-400">
             {Object.entries(st.engine_telemetry).map(([k, v]) => (
               <span key={k}>
-                <span className="text-slate-500">{k}:</span>{" "}
+                <span className="text-slate-500">
+                  {TELEMETRY_LABELS[k] ?? k}:
+                </span>{" "}
                 <code className="text-slate-200">
-                  {v === null || v === undefined
-                    ? "—"
-                    : typeof v === "object"
-                      ? JSON.stringify(v)
-                      : String(v)}
+                  {formatTelemetryValue(k, v)}
                 </code>
               </span>
             ))}

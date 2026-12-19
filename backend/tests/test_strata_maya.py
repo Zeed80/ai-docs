@@ -1326,21 +1326,36 @@ async def test_maya_installer_status_reports_progress_metrics_and_clean_logs(tmp
     monkeypatch.setattr(maya_lifecycle, "_by_role", fake_by_role)
     monkeypatch.setattr(strata_lifecycle, "_inspect", fake_inspect)
     monkeypatch.setattr(strata_manager, "log_tail", fake_log_tail)
+    strata_manager._INSTALLER_SPEED_STATE.pop("maya:maya-inst-1", None)
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(strata_manager.time, "monotonic", lambda: clock["t"])
 
     st = await maya_lifecycle.installer_status()
     assert st is not None
     assert st["variant"] == "nemochonk-maya-m"
     assert st["engine"] == "maya"
     assert st["stage"] == "downloading"
+    assert st["substage"] == "downloading"
     assert st["size_on_disk_gb"] == 37.0
     assert st["disk_need_gb"] == 45.9
     assert st["progress_pct"] == 80.6
-    assert st["speed_mb_s"] is not None and st["speed_mb_s"] > 30.0
-    assert st["eta_s"] is not None and st["eta_s"] > 0
+    # First poll of a resumed >0.5 GB file withholds unmeasured speed until bytes advance.
+    assert st["speed_mb_s"] is None
+    assert st["eta_s"] is None
     assert len(st["log_tail"]) == 14
     assert (
         st["log_tail"][-1] == "  NemoChonk-Nano-95B-A7B-Preview-Maya-M.gguf: 37.00 / 44.44 GB (80%)"
     )
+
+    # Advance file size & monotonic clock to observe real delta speed and ETA.
+    with target.open("wb") as fh:
+        fh.truncate(37_100_000_000)
+    clock["t"] = 1002.0
+    st2 = await maya_lifecycle.installer_status()
+    assert st2 is not None
+    assert st2["speed_mb_s"] is not None and st2["speed_mb_s"] > 30.0
+    assert st2["eta_s"] is not None and st2["eta_s"] > 0
 
 
 @pytest.mark.asyncio
@@ -1370,13 +1385,174 @@ async def test_maya_installer_status_falls_back_to_log_progress_when_files_absen
     monkeypatch.setattr(maya_lifecycle, "_by_role", fake_by_role)
     monkeypatch.setattr(strata_lifecycle, "_inspect", fake_inspect)
     monkeypatch.setattr(strata_manager, "log_tail", fake_log_tail)
+    strata_manager._INSTALLER_SPEED_STATE.pop("maya:maya-inst-2", None)
+
+    clock = {"t": 2000.0}
+    monkeypatch.setattr(strata_manager.time, "monotonic", lambda: clock["t"])
 
     st = await maya_lifecycle.installer_status()
     assert st is not None
     assert st["engine"] == "maya"
     assert st["stage"] == "downloading"
+    assert st["substage"] == "downloading"
     assert st["size_on_disk_gb"] == 18.0
     assert st["disk_need_gb"] == 45.9
     assert st["progress_pct"] == 39.2
-    assert st["speed_mb_s"] is not None and st["speed_mb_s"] > 0
-    assert st["eta_s"] is not None and st["eta_s"] > 0
+    assert st["speed_mb_s"] is None
+
+    log_lines[-1] = "  Unknown-Model-Maya-M.gguf: 18.20 / 44.44 GB (41%)"
+    clock["t"] = 2005.0
+    st2 = await maya_lifecycle.installer_status()
+    assert st2 is not None
+    assert st2["speed_mb_s"] is not None and st2["speed_mb_s"] > 0
+    assert st2["eta_s"] is not None and st2["eta_s"] > 0
+
+
+@pytest.mark.asyncio
+async def test_maya_log_parser_detects_verifying_and_configuring_substages(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    parsed_verify = maya_lifecycle._parse_maya_installer_log(
+        [
+            "  Model-Maya-M.gguf: 44.44 / 44.44 GB (100%)",
+            "Checking SHA256 checksum for Model-Maya-M.gguf...",
+        ]
+    )
+    assert parsed_verify["substage"] == "verifying"
+
+    parsed_cfg = maya_lifecycle._parse_maya_installer_log(
+        [
+            "Checking SHA256 checksum for Model-Maya-M.gguf...",
+            "=== Step 7: Writing Maya config ===",
+        ]
+    )
+    assert parsed_cfg["substage"] == "configuring"
+
+    # installer_status() clears speed_mb_s and eta_s during verifying/configuring.
+    started_at = (datetime.now(UTC) - timedelta(seconds=200)).isoformat().replace("+00:00", "Z")
+    current_logs = [
+        "The model is 45.9 GB",
+        "  Model-Maya-M.gguf: 44.44 / 44.44 GB (100%)",
+        "Verifying sha256...",
+    ]
+
+    async def fake_by_role(_role):
+        return {"Id": "maya-inst-sub", "Labels": {maya_lifecycle.LABEL_VARIANT: "unknown-maya-m"}}
+
+    async def fake_inspect(_cid):
+        return {"State": {"Running": True, "StartedAt": started_at, "ExitCode": 0}}
+
+    async def fake_log_tail(lines=60, container_id=None):
+        return current_logs
+
+    monkeypatch.setattr(maya_lifecycle, "_by_role", fake_by_role)
+    monkeypatch.setattr(strata_lifecycle, "_inspect", fake_inspect)
+    monkeypatch.setattr(strata_manager, "log_tail", fake_log_tail)
+    strata_manager._INSTALLER_SPEED_STATE.pop("maya:maya-inst-sub", None)
+
+    st = await maya_lifecycle.installer_status()
+    assert st is not None
+    assert st["substage"] == "verifying"
+    assert st["speed_mb_s"] is None
+    assert st["eta_s"] is None
+
+
+def test_installer_progress_metrics_resumed_download_uses_delta_speed(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    sample_key = "test:resume-delta"
+    strata_manager._INSTALLER_SPEED_STATE.pop(sample_key, None)
+
+    clock = {"t": 100.0}
+    monkeypatch.setattr(strata_manager.time, "monotonic", lambda: clock["t"])
+
+    started_at = (datetime.now(UTC) - timedelta(seconds=2)).isoformat().replace("+00:00", "Z")
+    # Resuming a 35 GB file 2s after container start must NOT report ~17,500 MB/s spike.
+    m1 = strata_manager.installer_progress_metrics(35.0, 45.0, started_at, sample_key=sample_key)
+    assert m1["progress_pct"] == 77.8
+    assert m1["speed_mb_s"] is None
+    assert m1["eta_s"] is None
+
+    # After 10s and +0.5 GB, real delta speed = 50 MB/s and ETA = (45 - 35.5)*1000 / 50 = 190s.
+    clock["t"] = 110.0
+    m2 = strata_manager.installer_progress_metrics(35.5, 45.0, started_at, sample_key=sample_key)
+    assert m2["speed_mb_s"] == 50.0
+    assert m2["eta_s"] == 190
+
+
+def test_maya_dockerfile_curl_injection_is_idempotent():
+    df = (
+        "FROM nvidia/cuda:13.0.0-devel-ubuntu24.04 AS builder\n"
+        "RUN apt-get update && apt-get install -y cmake\n"
+        "FROM nvidia/cuda:13.0.0-runtime-ubuntu24.04\n"
+        "COPY --from=builder /out/bin /usr/local/bin\n"
+        'ENTRYPOINT ["/entrypoint.sh"]\n'
+    )
+    patched = maya_lifecycle._ensure_curl_in_dockerfile(df)
+    assert "apt-get install -y --no-install-recommends curl" in patched
+    assert patched.index("apt-get install -y --no-install-recommends curl") < patched.index(
+        "ENTRYPOINT"
+    )
+    assert maya_lifecycle._ensure_curl_in_dockerfile(patched) == patched
+
+    df_with_curl = (
+        "FROM nvidia/cuda:13.0.0-runtime-ubuntu24.04\n"
+        "RUN apt-get update && apt-get install -y curl\n"
+        'CMD ["maya"]\n'
+    )
+    assert maya_lifecycle._ensure_curl_in_dockerfile(df_with_curl) == df_with_curl
+
+
+def test_summarize_maya_telemetry_and_parse_loading_info():
+    summary = strata_manager._summarize_engine_telemetry(
+        {"service": "maya", "uptime_s": 125},
+        {
+            "engine": {
+                "maya_version": "0.3.0",
+                "engine_kind": "maya-nc",
+                "backend": "cuda",
+                "kv": "q8",
+                "expert_slots": 48,
+                "ram_slots": 80,
+                "experts": 128,
+                "vision": True,
+                "kv_cap": 32,
+            },
+            "live": {"state": "idle"},
+        },
+    )
+    assert summary == {
+        "service": "maya",
+        "engine_kind": "maya-nc",
+        "backend": "cuda",
+        "kv": "q8",
+        "gpu_experts": 48,
+        "ram_experts": 80,
+        "total_experts": 128,
+        "vision": True,
+        "state": "idle",
+        "uptime_s": 125,
+        "kv_cap": 32,
+    }
+
+    info_layers = strata_manager._parse_loading_info(
+        ["Loading model weights...", "Loaded 24 / 48 layers into VRAM"], "maya"
+    )
+    assert info_layers == {
+        "stage_label": "Загрузка весов в VRAM/ОЗУ…",
+        "progress_pct": 50.0,
+        "engine": "maya",
+    }
+
+    info_kv = strata_manager._parse_loading_info(["Allocating KV cache buffers (32K)..."], "strata")
+    assert info_kv["stage_label"] == "Подготовка KV-кэша и буферов…"
+    assert info_kv["engine"] == "strata"
+
+    info_vision = strata_manager._parse_loading_info(["Loading vision mmproj projector..."], "maya")
+    assert info_vision["stage_label"] == "Инициализация vision-модуля…"
+
+    info_api = strata_manager._parse_loading_info(
+        ["Uvicorn running on http://0.0.0.0:8080"], "maya"
+    )
+    assert info_api["stage_label"] == "Запуск HTTP API…"

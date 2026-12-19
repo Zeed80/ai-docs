@@ -10,7 +10,7 @@
  * - «Настройки и сеть» — простой, параллельность, запас ОЗУ и LAN-доступ.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useVisibleInterval } from "@/lib/use-visible-interval";
 import { useToast } from "@/components/ui/primitives/Toast";
 import {
@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/primitives/tokens";
 import {
   strataInstall,
+  strataLoad,
   strataSlotPlan,
   strataStatus,
   strataStopInstall,
@@ -66,6 +67,14 @@ export function StrataPanel() {
     context: number;
     vision: boolean;
     loop: boolean;
+  } | null>(null);
+  const [loadingElapsedS, setLoadingElapsedS] = useState(0);
+  const prevDownloadingRef = useRef<{ id: string; engine: "strata" | "maya" } | null>(
+    null,
+  );
+  const [justDownloaded, setJustDownloaded] = useState<{
+    id: string;
+    engine: "strata" | "maya";
   } | null>(null);
 
   const load = useCallback(async () => {
@@ -137,6 +146,54 @@ export function StrataPanel() {
   useVisibleInterval(() => void load(), active ? 5000 : 20000, {
     immediate: false,
   });
+
+  useEffect(() => {
+    if (st?.phase !== "loading") {
+      setLoadingElapsedS(0);
+      return;
+    }
+    setLoadingElapsedS(0);
+    const timer = window.setInterval(() => {
+      setLoadingElapsedS((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [st?.phase]);
+
+  useEffect(() => {
+    if (st?.installer?.stage === "downloading" && st.installer.variant) {
+      prevDownloadingRef.current = {
+        id: st.installer.variant,
+        engine: st.installer.engine ?? "strata",
+      };
+    } else if (st && prevDownloadingRef.current) {
+      const finished = prevDownloadingRef.current;
+      prevDownloadingRef.current = null;
+      if (st.installed.includes(finished.id)) {
+        setJustDownloaded(finished);
+        toast.ok(
+          `Модель ${finished.id} скачана`,
+          "Можно сразу загрузить её на GPU",
+        );
+      }
+    }
+  }, [st, toast]);
+
+  const activateDownloaded = async () => {
+    if (!justDownloaded) return;
+    const id = justDownloaded.id;
+    setBusy(true);
+    try {
+      const r = await strataLoad(id);
+      setSt(r.status);
+      setJustDownloaded(null);
+      setTab("installed");
+      toast.ok(`Модель ${id} активирована`);
+    } catch (e) {
+      toast.error("Не удалось активировать модель", errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const openConfirm = async (target: "strata" | "ollama") => {
     setConfirm(target);
@@ -336,23 +393,35 @@ export function StrataPanel() {
                 <span className="font-medium">
                   Скачивается {st.installer.variant}
                 </span>
-                <span>
-                  {st.installer.size_on_disk_gb != null
-                    ? `${st.installer.size_on_disk_gb} / ~${Math.round(st.installer.disk_need_gb ?? 0)} ГБ`
-                    : "подготовка…"}
-                  {st.installer.progress_pct != null &&
-                    ` (${st.installer.progress_pct}%)`}
-                </span>
-                {st.installer.speed_mb_s != null &&
-                  st.installer.speed_mb_s > 0 && (
-                    <span className="text-amber-300/80">
-                      ~{st.installer.speed_mb_s} МБ/с
-                    </span>
-                  )}
-                {st.installer.eta_s != null && st.installer.eta_s > 0 && (
-                  <span className="text-amber-300/80">
-                    · осталось ~{formatEta(st.installer.eta_s)}
+                {st.installer.substage === "verifying" ? (
+                  <span>
+                    {st.installer.size_on_disk_gb != null
+                      ? `${st.installer.size_on_disk_gb} / ~${Math.round(st.installer.disk_need_gb ?? 0)} ГБ · Проверка SHA-256…`
+                      : "Проверка SHA-256…"}
                   </span>
+                ) : st.installer.substage === "configuring" ? (
+                  <span>Настройка конфигурации…</span>
+                ) : (
+                  <>
+                    <span>
+                      {st.installer.size_on_disk_gb != null
+                        ? `${st.installer.size_on_disk_gb} / ~${Math.round(st.installer.disk_need_gb ?? 0)} ГБ`
+                        : "подготовка…"}
+                      {st.installer.progress_pct != null &&
+                        ` (${st.installer.progress_pct}%)`}
+                    </span>
+                    {st.installer.speed_mb_s != null &&
+                      st.installer.speed_mb_s > 0 && (
+                        <span className="text-amber-300/80">
+                          ~{st.installer.speed_mb_s} МБ/с
+                        </span>
+                      )}
+                    {st.installer.eta_s != null && st.installer.eta_s > 0 && (
+                      <span className="text-amber-300/80">
+                        · осталось ~{formatEta(st.installer.eta_s)}
+                      </span>
+                    )}
+                  </>
                 )}
               </div>
               <button
@@ -371,7 +440,10 @@ export function StrataPanel() {
               aria-valuemax={100}
               className="h-2 w-full rounded bg-slate-800 overflow-hidden"
             >
-              {st.installer.progress_pct != null ? (
+              {st.installer.substage === "verifying" ||
+              st.installer.substage === "configuring" ? (
+                <div className="h-full w-full bg-amber-400/75 animate-pulse" />
+              ) : st.installer.progress_pct != null ? (
                 <div
                   className="h-full bg-amber-500 transition-all duration-500"
                   style={{
@@ -431,6 +503,35 @@ export function StrataPanel() {
           </div>
         )}
 
+        {justDownloaded && (
+          <div className="rounded border border-emerald-900/70 bg-emerald-950/20 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-100">
+            <div className="flex flex-wrap items-center gap-2">
+              <EngineBadge engine={justDownloaded.engine} />
+              <span>
+                Модель {justDownloaded.id} скачана и готова к запуску.
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className={btnPrimary}
+                disabled={busy}
+                onClick={() => void activateDownloaded()}
+              >
+                Активировать
+              </button>
+              <button
+                type="button"
+                className={btnSecondary}
+                disabled={busy}
+                onClick={() => setJustDownloaded(null)}
+              >
+                Закрыть
+              </button>
+            </div>
+          </div>
+        )}
+
         {confirm && (
           <StrataSwitchDialog
             st={st}
@@ -446,6 +547,48 @@ export function StrataPanel() {
             onConfirm={() => void doSwitch()}
             onCancel={() => setConfirm(null)}
           />
+        )}
+
+        {!installOnly && st.phase === "loading" && (
+          <div className="rounded border border-blue-900/70 bg-blue-950/20 p-2.5 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-blue-200">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <EngineBadge
+                  engine={st.loading_info?.engine ?? st.active_engine}
+                />
+                <span className="font-medium">Загружается {st.desired.id}</span>
+                <span className="text-blue-300/90">
+                  {st.loading_info?.stage_label ?? "Загрузка весов в VRAM/ОЗУ…"}
+                </span>
+                {st.loading_info?.progress_pct != null && (
+                  <span>({st.loading_info.progress_pct}%)</span>
+                )}
+                {loadingElapsedS > 0 && (
+                  <span className="text-blue-300/75">
+                    ({formatEta(loadingElapsedS)})
+                  </span>
+                )}
+              </div>
+            </div>
+            <div
+              role="progressbar"
+              aria-valuenow={st.loading_info?.progress_pct ?? undefined}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              className="h-2 w-full rounded bg-slate-800 overflow-hidden"
+            >
+              {st.loading_info?.progress_pct != null ? (
+                <div
+                  className="h-full bg-blue-500 transition-all duration-500"
+                  style={{
+                    width: `${Math.max(1, Math.min(100, st.loading_info.progress_pct))}%`,
+                  }}
+                />
+              ) : (
+                <div className="h-full w-1/3 bg-blue-500/75 animate-pulse" />
+              )}
+            </div>
+          </div>
         )}
 
         {st.log_tail.length > 0 && (

@@ -1,7 +1,8 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StrataPanel } from "@/components/models/infra/StrataPanel";
 import { StrataCatalogTab } from "@/components/models/infra/strata/StrataCatalogTab";
+import { StrataInstalledTab } from "@/components/models/infra/strata/StrataInstalledTab";
 import { ToastProvider } from "@/components/ui/primitives/Toast";
 import * as modelsApi from "@/lib/models/api";
 import type { StrataQuant, StrataStatus } from "@/lib/models/types";
@@ -178,6 +179,7 @@ describe("Project Maya download progress parity in StrataPanel & StrataCatalogTa
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -253,5 +255,172 @@ describe("Project Maya download progress parity in StrataPanel & StrataCatalogTa
     ).toBeInTheDocument();
     const bar = screen.getByRole("progressbar");
     expect(bar).toHaveAttribute("aria-valuenow", "80.6");
+  });
+
+  it("renders verifying substage banner and catalog text without speed/ETA", async () => {
+    const st = makeDownloadingStatus({
+      installer: {
+        variant: "nemochonk-maya-m",
+        engine: "maya",
+        stage: "downloading",
+        substage: "verifying",
+        size_on_disk_gb: 44.4,
+        disk_need_gb: 45.9,
+        progress_pct: 96.7,
+        speed_mb_s: null,
+        eta_s: null,
+        log_tail: ["Checking sha256 checksum..."],
+      },
+    });
+    vi.spyOn(modelsApi, "strataStatus").mockResolvedValue(st);
+
+    render(
+      <ToastProvider>
+        <StrataPanel />
+      </ToastProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText(/Проверка SHA-256…/)).toBeInTheDocument(),
+    );
+    expect(screen.queryByText(/МБ\/с/)).not.toBeInTheDocument();
+
+    expect(screen.getAllByText(/проверка SHA-256…/).length).toBeGreaterThanOrEqual(
+      1,
+    );
+  });
+
+  it("renders loading banner with loading_info.stage_label when phase is loading", async () => {
+    const st = makeDownloadingStatus({
+      installer: null,
+      phase: "loading",
+      loading_info: {
+        stage_label: "Подготовка KV-кэша и буферов…",
+        progress_pct: 64.5,
+        engine: "maya",
+      },
+    });
+    vi.spyOn(modelsApi, "strataStatus").mockResolvedValue(st);
+
+    render(
+      <ToastProvider>
+        <StrataPanel />
+      </ToastProvider>,
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.getByText("Подготовка KV-кэша и буферов…"),
+      ).toBeInTheDocument(),
+    );
+    expect(screen.getByText("Загружается nemochonk-maya-m")).toBeInTheDocument();
+    expect(screen.getByText("(64.5%)")).toBeInTheDocument();
+    const bars = screen.getAllByRole("progressbar");
+    expect(bars[0]).toHaveAttribute("aria-valuenow", "64.5");
+  });
+
+  it("shows Активировать banner on download completion and calls strataLoad", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const downloadingSt = makeDownloadingStatus();
+    const installedNemo = makeNemoQuant({
+      installed: true,
+      size_on_disk_gb: 44.4,
+      loadable: true,
+      deletable: true,
+    });
+    const completedSt = makeDownloadingStatus({
+      installer: null,
+      installed: ["nemochonk-maya-m"],
+      quants: [installedNemo],
+    });
+    const loadedSt = makeDownloadingStatus({
+      owner: "strata",
+      phase: "loading",
+      installer: null,
+      installed: ["nemochonk-maya-m"],
+      quants: [installedNemo],
+    });
+
+    const statusSpy = vi
+      .spyOn(modelsApi, "strataStatus")
+      .mockResolvedValueOnce(downloadingSt)
+      .mockResolvedValue(completedSt);
+    const loadSpy = vi.spyOn(modelsApi, "strataLoad").mockResolvedValue({
+      ok: true,
+      moved: [],
+      restarted: true,
+      setup_pass: false,
+      status: loadedSt,
+    });
+
+    render(
+      <ToastProvider>
+        <StrataPanel />
+      </ToastProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText("Скачивается nemochonk-maya-m")).toBeInTheDocument(),
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+
+    await waitFor(() => expect(statusSpy).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(
+        screen.getByText("Модель nemochonk-maya-m скачана и готова к запуску."),
+      ).toBeInTheDocument(),
+    );
+
+    const activateBtn = screen.getByRole("button", { name: "Активировать" });
+    fireEvent.click(activateBtn);
+
+    await waitFor(() =>
+      expect(loadSpy).toHaveBeenCalledWith("nemochonk-maya-m"),
+    );
+  });
+
+  it("StrataInstalledTab renders human-readable Maya telemetry labels", () => {
+    const installedNemo = makeNemoQuant({
+      installed: true,
+      size_on_disk_gb: 44.4,
+      loadable: true,
+      deletable: true,
+    });
+    const st = makeDownloadingStatus({
+      owner: "strata",
+      phase: "ready",
+      installer: null,
+      installed: ["nemochonk-maya-m"],
+      quants: [installedNemo],
+      engine_telemetry: {
+        service: "maya",
+        gpu_experts: 48,
+        ram_experts: 80,
+        kv: "q8",
+        uptime_s: 125,
+      },
+    });
+
+    render(
+      <ToastProvider>
+        <StrataInstalledTab
+          st={st}
+          onStatus={vi.fn()}
+          onOpenCatalog={vi.fn()}
+        />
+      </ToastProvider>,
+    );
+
+    expect(screen.getByText("Телеметрия движка")).toBeInTheDocument();
+    expect(screen.getByText("Эксперты в VRAM:")).toBeInTheDocument();
+    expect(screen.getByText("48")).toBeInTheDocument();
+    expect(screen.getByText("Эксперты в ОЗУ:")).toBeInTheDocument();
+    expect(screen.getByText("80")).toBeInTheDocument();
+    expect(screen.getByText("KV-кэш:")).toBeInTheDocument();
+    expect(screen.getByText("q8")).toBeInTheDocument();
+    expect(screen.getByText("2 мин 5 с")).toBeInTheDocument();
   });
 });

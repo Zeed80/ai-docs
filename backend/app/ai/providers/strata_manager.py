@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import struct
+import time
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -2684,10 +2685,17 @@ def _size_on_disk_gb(
     return round(sum(found), 1) if found else None
 
 
+_INSTALLER_SPEED_STATE: dict[str, dict[str, float | str | None]] = {}
+
+
 def installer_progress_metrics(
-    size_gb: float | None, need_gb: float | None, started_at: str | None
+    size_gb: float | None,
+    need_gb: float | None,
+    started_at: str | None,
+    *,
+    sample_key: str | None = None,
 ) -> dict:
-    """Compute progress %, average speed (MB/s), and ETA (s) for an active download."""
+    """Compute progress %, rolling resume-safe speed (MB/s), and ETA (s) for an active download."""
     from datetime import UTC, datetime
 
     pct: float | None = None
@@ -2695,7 +2703,9 @@ def installer_progress_metrics(
     eta_s: int | None = None
     if size_gb is not None and need_gb and need_gb > 0:
         pct = min(99.0, round((size_gb / need_gb) * 100.0, 1))
-    if size_gb and size_gb > 0 and started_at:
+
+    elapsed: float | None = None
+    if started_at:
         try:
             iso = started_at.replace("Z", "+00:00")
             # Docker timestamps can have 9 fractional digits; trim to 6 for fromisoformat.
@@ -2704,11 +2714,60 @@ def installer_progress_metrics(
                 sec, frac = head.split(".", 1)
                 iso = f"{sec}.{frac[:6]}+{tz}"
             elapsed = max(1.0, (datetime.now(UTC) - datetime.fromisoformat(iso)).total_seconds())
-            speed_mb_s = round((size_gb * 1000.0) / elapsed, 1)
-            if need_gb and need_gb > size_gb and speed_mb_s > 0.1:
-                eta_s = int(((need_gb - size_gb) * 1000.0) / speed_mb_s)
         except Exception:  # noqa: BLE001
-            pass
+            elapsed = None
+
+    if sample_key is None:
+        if size_gb and size_gb > 0 and elapsed is not None:
+            speed_mb_s = round((size_gb * 1000.0) / elapsed, 1)
+    elif size_gb is not None and size_gb > 0:
+        now = time.monotonic()
+        prev = _INSTALLER_SPEED_STATE.get(sample_key)
+        if (
+            prev is None
+            or prev.get("started_at") != started_at
+            or size_gb < float(prev.get("last_gb") or 0.0)
+        ):
+            prev = {
+                "started_at": started_at,
+                "first_gb": size_gb,
+                "first_ts": now,
+                "last_gb": size_gb,
+                "last_ts": now,
+                "ema_mb_s": None,
+                "ema_ts": None,
+            }
+            if sample_key not in _INSTALLER_SPEED_STATE and len(_INSTALLER_SPEED_STATE) >= 16:
+                _INSTALLER_SPEED_STATE.pop(next(iter(_INSTALLER_SPEED_STATE)))
+            _INSTALLER_SPEED_STATE[sample_key] = prev
+        else:
+            prev_last_gb = float(prev["last_gb"])
+            prev_last_ts = float(prev["last_ts"])
+            dt = now - prev_last_ts
+            if size_gb > prev_last_gb and dt >= 0.5:
+                inst = ((size_gb - prev_last_gb) * 1000.0) / dt
+                old_ema = prev.get("ema_mb_s")
+                ema = inst if old_ema is None else (0.4 * inst + 0.6 * float(old_ema))
+                prev["last_gb"] = size_gb
+                prev["last_ts"] = now
+                prev["ema_mb_s"] = ema
+                prev["ema_ts"] = now
+
+        ema = prev.get("ema_mb_s")
+        ema_ts = prev.get("ema_ts")
+        first_gb = float(prev["first_gb"])
+        first_ts = float(prev["first_ts"])
+        if ema is not None and ema_ts is not None and (now - float(ema_ts)) <= 60.0:
+            speed_mb_s = round(float(ema), 1)
+        elif size_gb > first_gb and (now - first_ts) >= 1.0:
+            speed_mb_s = round(((size_gb - first_gb) * 1000.0) / (now - first_ts), 1)
+        elif first_gb <= 0.5 and elapsed is not None:
+            speed_mb_s = round((size_gb * 1000.0) / elapsed, 1)
+        else:
+            speed_mb_s = None
+
+    if need_gb and need_gb > (size_gb or 0) and speed_mb_s and speed_mb_s > 0.1:
+        eta_s = int(((need_gb - (size_gb or 0)) * 1000.0) / speed_mb_s)
     return {"progress_pct": pct, "speed_mb_s": speed_mb_s, "eta_s": eta_s}
 
 
@@ -2836,8 +2895,33 @@ async def health() -> dict | None:
     return None
 
 
+def _summarize_engine_telemetry(status_data: dict | None, metrics_data: dict | None) -> dict | None:
+    """Normalize live engine telemetry from /v1/status and /metrics into a compact dict."""
+    if (status_data or {}).get("service") == "maya" or "maya_version" in (
+        (metrics_data or {}).get("engine") or {}
+    ):
+        eng = (metrics_data or {}).get("engine") or {}
+        live = (metrics_data or {}).get("live") or {}
+        summary = {
+            "service": "maya",
+            "engine_kind": eng.get("engine_kind"),
+            "backend": eng.get("backend"),
+            "kv": eng.get("kv"),
+            "gpu_experts": eng.get("expert_slots"),
+            "ram_experts": eng.get("ram_slots"),
+            "total_experts": eng.get("experts"),
+            "vision": eng.get("vision"),
+            "state": live.get("state"),
+            "uptime_s": (status_data or {}).get("uptime_s"),
+            "kv_cap": eng.get("kv_cap"),
+        }
+        clean = {k: v for k, v in summary.items() if v is not None}
+        return clean or None
+    return status_data if isinstance(status_data, dict) and status_data else None
+
+
 async def _probe_engine_telemetry() -> dict | None:
-    """Best-effort live telemetry probe from local Strata /v1/status (0.6s timeout)."""
+    """Best-effort live telemetry probe from local /v1/status and /metrics (0.6s timeout)."""
     from app.ai.provider_registry import select_instance
     from app.ai.schemas import ProviderKind
 
@@ -2848,15 +2932,26 @@ async def _probe_engine_telemetry() -> dict | None:
             headers["Authorization"] = f"Bearer {node.api_key}"
     except Exception:  # noqa: BLE001
         pass
-    try:
-        async with httpx.AsyncClient(timeout=0.6) as client:
-            r = await client.get(f"{_base_url()}/v1/status", headers=headers)
+
+    async def _get_json(client: httpx.AsyncClient, path: str) -> dict | None:
+        try:
+            r = await client.get(f"{_base_url()}{path}", headers=headers)
             if r.status_code == 200:
                 data = r.json()
                 return data if isinstance(data, dict) else None
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    try:
+        async with httpx.AsyncClient(timeout=0.6) as client:
+            status_data, metrics_data = await asyncio.gather(
+                _get_json(client, "/v1/status"),
+                _get_json(client, "/metrics"),
+            )
     except Exception:  # noqa: BLE001
         return None
-    return None
+    return _summarize_engine_telemetry(status_data, metrics_data)
 
 
 async def busy(*, quiet_s: float = 5.0) -> bool:
@@ -3178,6 +3273,36 @@ async def status() -> dict:
             _INFLIGHT_STATUS_TASK = None
 
 
+def _parse_loading_info(logs: list[str], active_engine: str) -> dict:
+    """Extract stage label and optional loading percentage from recent container logs."""
+    tail = "\n".join(logs[-15:]).lower()
+    stage_label = "Загрузка весов в VRAM/ОЗУ…"
+    progress_pct: float | None = None
+
+    layer_matches = list(re.finditer(r"(\d+)\s*/\s*(\d+)\s*layers?", tail))
+    if layer_matches:
+        m = layer_matches[-1]
+        done, total = int(m.group(1)), int(m.group(2))
+        if total > 0:
+            progress_pct = round(min(100.0, (done / total) * 100.0), 1)
+    else:
+        pct_matches = list(re.finditer(r"loading[^\n%]{0,40}(\d+(?:\.\d+)?)%", tail))
+        if pct_matches:
+            progress_pct = round(min(100.0, float(pct_matches[-1].group(1))), 1)
+
+    if any(
+        tok in tail
+        for tok in ("listening", "uvicorn running", "server ready", "http server", "ready to serve")
+    ):
+        stage_label = "Запуск HTTP API…"
+    elif any(tok in tail for tok in ("kv cache", "warming up", "warmup", "allocat")):
+        stage_label = "Подготовка KV-кэша и буферов…"
+    elif any(tok in tail for tok in ("vision", "mmproj", "projector", "clip")):
+        stage_label = "Инициализация vision-модуля…"
+
+    return {"stage_label": stage_label, "progress_pct": progress_pct, "engine": active_engine}
+
+
 async def _compute_status() -> dict:
     from app.ai.providers import maya_lifecycle, strata_lifecycle
     from app.ai.providers.strata_catalog_store import catalog_status
@@ -3308,6 +3433,7 @@ async def _compute_status() -> dict:
         if desired["known"] and not _supports_generic_strata_cache(desired["id"])
         else list(CONVERSATION_CACHE_CHOICES)
     )
+    loading_info = _parse_loading_info(logs, active_engine) if phase == "loading" else None
     return {
         "owner": owner,
         "active_engine": active_engine,
@@ -3317,6 +3443,7 @@ async def _compute_status() -> dict:
         "container": state,
         "docker_error": docker_error,
         "phase": phase,
+        "loading_info": loading_info,
         # The GPU is Strata's but its container is down (crash, host reboot):
         # nothing serves the moved slots until the operator switches back.
         "down_while_owner": owner == gpu_runtime.STRATA and state != "running",

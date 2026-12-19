@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.ai import gpu_runtime
-from app.ai.providers import strata_lifecycle, strata_manager
+from app.ai.providers import maya_lifecycle, strata_lifecycle, strata_manager
 from app.ai.schemas import ProviderKind
 from app.ai.thinking_params import thinking_request_params
 
@@ -110,11 +110,10 @@ def test_other_families_are_named_like_setup_names_them(tmp_path, monkeypatch):
         json.dumps({"args": ["--native", "x.gguf", "--max-context", "131072", "--vision"]})
     )
     assert strata_manager.installed_quants() == ["qwen36-UD-Q4_K_XL"]
-    assert strata_manager.installed_settings("qwen36-UD-Q4_K_XL") == {
-        "context": 131072,
-        "vision": True,
-        "loop": None,
-    }
+    s = strata_manager.installed_settings("qwen36-UD-Q4_K_XL")
+    assert s["context"] == 131072
+    assert s["vision"] is True
+    assert s["loop"] is None
     assert strata_manager.catalog_key("qwen36-UD-Q4_K_XL") == "strata_qwen3_6_35b"
     # Unsloth's files are the original model: same catalog entry.
     assert strata_manager.catalog_key("unsloth-UD-IQ4_XS") == "strata_qwen3_8_flash_next"
@@ -594,6 +593,9 @@ def test_runtime_file_carries_ready_config_keys_for_the_container(tmp_path, monk
         "env_to_user": True,
         "anthropic_thinking": "on_request",
         "effort_position": "end",
+        "qwen4_mtp_mode": None,
+        "loop_direct_t1": None,
+        "ling32_mtp_mode": None,
     }
     assert strata_manager.read_runtime()["idle_unload_s"] == 0
 
@@ -642,6 +644,10 @@ def test_parallel_and_conversation_cache_become_config_keys_and_flags(tmp_path, 
         "--conversation-cache-slots": "8",
         "--conversation-cache-min-tokens": "2048",
         "--prompt-cache-spread": True,
+        "--turbo-ssd": None,
+        "--vision-device": None,
+        "--vision-max-pixels": None,
+        "--vram-budget-gib": None,
     }
     strata_manager.write_runtime(parallel=1, conversation_cache_mib=0)
     body = json.loads((tmp_path / "aiw-runtime.json").read_text())
@@ -651,6 +657,10 @@ def test_parallel_and_conversation_cache_become_config_keys_and_flags(tmp_path, 
         "--conversation-cache-slots": None,
         "--conversation-cache-min-tokens": None,
         "--prompt-cache-spread": True,
+        "--turbo-ssd": None,
+        "--vision-device": None,
+        "--vision-max-pixels": None,
+        "--vram-budget-gib": None,
     }
     # Unchanged settings stay as they were.
     assert strata_manager.read_runtime()["idle_unload_s"] == 300
@@ -676,6 +686,10 @@ def test_inkling_parallel_and_shape_engine_cache_policy(tmp_path, monkeypatch):
         "--conversation-cache-slots": None,
         "--conversation-cache-min-tokens": None,
         "--prompt-cache-spread": None,
+        "--turbo-ssd": None,
+        "--vision-device": None,
+        "--vision-max-pixels": None,
+        "--vram-budget-gib": None,
     }
     with pytest.raises(strata_manager.StrataError):
         strata_manager.write_runtime(parallel=3)
@@ -733,6 +747,7 @@ async def test_even_bundled_variant_gets_official_install_preflight(
         calls.append(f"run:{vid}")
 
     monkeypatch.setattr(strata_lifecycle, "installer_variant", no_installer)
+    monkeypatch.setattr(maya_lifecycle, "installer_variant", no_installer)
     monkeypatch.setattr(strata_manager, "_find_container", container)
     monkeypatch.setattr(strata_lifecycle, "server_version", version)
     monkeypatch.setattr(strata_manager, "check_quant_fits_disk", lambda _vid, **_kw: None)
