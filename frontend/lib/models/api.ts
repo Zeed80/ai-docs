@@ -356,6 +356,18 @@ export const strataConfig = async (body: {
   context: number;
   vision: boolean;
   loop?: boolean;
+  reset_recommended?: boolean;
+  temperature?: number;
+  top_p?: number;
+  top_k?: number;
+  min_p?: number;
+  thinking_enabled?: boolean;
+  thinking_level?: string;
+  thinking_budget?: number;
+  vision_device?: "gpu" | "cpu" | "auto";
+  vram_reserve_gb?: number;
+  kv_type?: "f16" | "q8";
+  drafting?: string;
 }) => {
   const res = await request<{
     ok: boolean;

@@ -88,6 +88,19 @@ class ConfigIn(BaseModel):
     context: int = strata_manager.DEFAULT_CONTEXT
     vision: bool = True
     loop: bool | None = None
+    # Per-model generation, thinking, GPU vision, and engine parameters (no setup pass needed).
+    reset_recommended: bool = False
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    thinking_enabled: bool | None = None
+    thinking_level: str | None = None
+    thinking_budget: int | None = None
+    vision_device: str | None = None
+    vram_reserve_gb: float | None = None
+    kv_type: str | None = None
+    drafting: str | None = None
 
 
 class LoadIn(BaseModel):
@@ -724,7 +737,10 @@ async def _apply_recommended_model_params(
 ) -> dict:
     """Apply recommended runtime flags, agent config defaults, and routing levels for ``vid``."""
     rec = strata_manager.apply_recommended_runtime_for_variant(vid, loop_override=loop)
-    await _sync_recommended_agent_and_routing(db, vid, rec)
+    sync_cfg = (
+        strata_manager.effective_variant_settings(vid) if vid in strata_manager.QUANTS else rec
+    )
+    await _sync_recommended_agent_and_routing(db, vid, sync_cfg)
     return rec
 
 
@@ -945,6 +961,38 @@ async def strata_config(
                 await model_runtime_store.hydrate_runtime_cache(db)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("strata_config_loop_sync_failed", error=str(exc)[:200])
+        has_override_fields = body.reset_recommended or any(
+            v is not None
+            for v in (
+                body.temperature,
+                body.top_p,
+                body.top_k,
+                body.min_p,
+                body.thinking_enabled,
+                body.thinking_level,
+                body.thinking_budget,
+                body.vision_device,
+                body.vram_reserve_gb,
+                body.kv_type,
+                body.drafting,
+            )
+        )
+        if has_override_fields:
+            strata_manager.write_variant_override(
+                vid,
+                reset=body.reset_recommended,
+                temperature=body.temperature,
+                top_p=body.top_p,
+                top_k=body.top_k,
+                min_p=body.min_p,
+                thinking_enabled=body.thinking_enabled,
+                thinking_level=body.thinking_level,
+                thinking_budget=body.thinking_budget,
+                vision_device=body.vision_device,
+                vram_reserve_gb=body.vram_reserve_gb,
+                kv_type=body.kv_type,
+                drafting=body.drafting,
+            )
         strata_manager.write_desired(
             model=vid,
             context=body.context,
@@ -957,6 +1005,10 @@ async def strata_config(
         )
         if vid != desired["id"]:
             await _apply_recommended_model_params(db, vid, loop=want_loop)
+        elif has_override_fields:
+            await _sync_recommended_agent_and_routing(
+                db, vid, strata_manager.effective_variant_settings(vid)
+            )
         strata_manager.apply_runtime_keys()
         old_key = strata_manager.catalog_key(desired["id"]) if desired["known"] else None
         if new_key != old_key:

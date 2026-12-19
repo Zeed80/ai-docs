@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useToast } from "@/components/ui/primitives/Toast";
-import { select } from "@/components/ui/primitives/tokens";
+import { input, select } from "@/components/ui/primitives/tokens";
 import {
   strataCleanupPartial,
   strataConfig,
@@ -221,6 +221,17 @@ export function StrataInstalledTab({
                         ` · ${ctxLabel(q.installed_settings.context)}`}
                       {q.installed_settings?.vision != null &&
                         (q.installed_settings.vision ? " · картинки" : " · текст")}
+                      {q.installed_settings?.vision &&
+                        q.installed_settings?.vision_device &&
+                        ` (Vision: ${q.installed_settings.vision_device.toUpperCase()})`}
+                      {typeof q.installed_settings?.sampling?.temperature ===
+                        "number" &&
+                        ` · T=${q.installed_settings.sampling.temperature}`}
+                      {q.installed_settings?.thinking_enabled === false
+                        ? " · без рассуждений"
+                        : q.installed_settings?.thinking_level
+                          ? ` · effort=${q.installed_settings.thinking_level}`
+                          : ""}
                       {q.installed_settings?.loop && " · Loop"}
                       {q.ram_mode && RAM_MODE[q.ram_mode]
                         ? ` · ${RAM_MODE[q.ram_mode]}`
@@ -379,30 +390,86 @@ function InstalledModelSettingsPanel({
   const supportsVision = q.supports_vision !== false;
   const isQwen4 = q.family === "qwen4-35b-a3b";
   const isLing32 = q.family === "ling-3.2-air";
+  const isMayaNemo = q.family === "maya_nemochonk";
+  const isMayaQwen4 = q.family === "maya_qwen4";
   const supportsLoop = Boolean(q.supports_loop || isQwen4);
+  const inst = q.installed_settings;
+  const rec = q.recommended_settings;
   const contextChoices =
     q.context_choices && q.context_choices.length > 0
       ? q.context_choices
       : st.contexts;
 
   const baseContext =
-    q.installed_settings?.context ??
+    inst?.context ??
     (selected
       ? st.desired.context
       : (q.context_choices?.[0] ?? st.contexts[0] ?? 32768));
   const baseVision =
-    q.installed_settings?.vision ??
-    (selected ? st.desired.vision : supportsVision);
+    inst?.vision ?? (selected ? st.desired.vision : supportsVision);
   const baseLoop = Boolean(
-    q.installed_settings?.loop ??
+    inst?.loop ??
       (selected ? st.desired.loop : false) ??
       st.runtime.qwen4_loop ??
       false,
   );
+  const baseSampling = inst?.sampling ?? rec?.sampling ?? {};
+  const baseTemp =
+    typeof baseSampling.temperature === "number" ? baseSampling.temperature : 1.0;
+  const baseTopP =
+    typeof baseSampling.top_p === "number" ? baseSampling.top_p : 0.95;
+  const baseTopK =
+    typeof baseSampling.top_k === "number" ? baseSampling.top_k : 0;
+  const baseMinP =
+    typeof baseSampling.min_p === "number" ? baseSampling.min_p : 0;
+  const supportsMinP =
+    inst?.supports_min_p !== undefined
+      ? inst.supports_min_p
+      : q.family !== "ling-3.2-air" && q.family !== "maya_ling";
+  const thinkingLevels =
+    inst?.thinking_levels && inst.thinking_levels.length > 0
+      ? inst.thinking_levels
+      : rec?.thinking_levels && rec.thinking_levels.length > 0
+        ? rec.thinking_levels
+        : ["low", "medium", "high"];
+  const baseThinkingEnabled =
+    inst?.thinking_enabled ?? rec?.thinking_enabled ?? true;
+  const baseThinkingLevel =
+    inst?.thinking_level ?? rec?.thinking_level ?? thinkingLevels[0] ?? "high";
+  const baseThinkingMode = baseThinkingEnabled ? baseThinkingLevel : "off";
+  const baseThinkingBudget =
+    typeof inst?.thinking_budget === "number"
+      ? inst.thinking_budget
+      : typeof rec?.thinking_budget === "number"
+        ? rec.thinking_budget
+        : 0;
+  const visionDeviceChoices = inst?.vision_device_choices ?? (isMayaNemo ? ["gpu", "cpu"] : []);
+  const baseVisionDevice: "gpu" | "cpu" | "auto" =
+    (inst?.vision_device as "gpu" | "cpu" | "auto" | undefined) ??
+    (rec?.vision_device as "gpu" | "cpu" | "auto" | undefined) ??
+    (isMayaQwen4 ? "cpu" : "gpu");
+  const supportsVramReserve = Boolean(inst?.supports_vram_reserve || isMayaNemo);
+  const baseVramReserveGb =
+    typeof inst?.vram_reserve_gb === "number"
+      ? inst.vram_reserve_gb
+      : typeof rec?.vram_reserve_gb === "number"
+        ? rec.vram_reserve_gb
+        : isMayaNemo
+          ? 2.5
+          : 0;
+  const supportsKvType = Boolean(inst?.supports_kv_type || isMayaNemo);
+  const baseKvType: "f16" | "q8" =
+    (inst?.kv_type as "f16" | "q8" | undefined) ??
+    (rec?.kv_type as "f16" | "q8" | undefined) ??
+    "f16";
+  const draftingChoices = inst?.drafting_choices ?? [];
+  const baseDrafting =
+    inst?.drafting ?? rec?.drafting ?? (isMayaNemo ? "off" : "auto");
+
   const baseQwen4Effort = st.runtime.qwen4_effort ?? "high";
   const baseQwen4MtpMode = st.runtime.qwen4_mtp_mode ?? "auto";
   const baseLing32MtpMode = st.runtime.ling32_mtp_mode ?? "auto";
-  const baseLing32VisionDevice = st.runtime.ling32_vision_device ?? "auto";
+  const baseLing32VisionDevice = st.runtime.ling32_vision_device ?? "gpu";
   const baseLing32VisionMaxPixels = st.runtime.ling32_vision_max_pixels ?? 4194304;
   const baseLing32Thinking = st.runtime.ling32_thinking ?? "on";
   const baseLing32TurboSsd = st.runtime.ling32_turbo_ssd ?? true;
@@ -410,6 +477,20 @@ function InstalledModelSettingsPanel({
   const [context, setContext] = useState<number>(baseContext);
   const [vision, setVision] = useState<boolean>(baseVision);
   const [loop, setLoop] = useState<boolean>(baseLoop);
+  const [temperature, setTemperature] = useState<number>(baseTemp);
+  const [topP, setTopP] = useState<number>(baseTopP);
+  const [topK, setTopK] = useState<number>(baseTopK);
+  const [minP, setMinP] = useState<number>(baseMinP);
+  const [thinkingMode, setThinkingMode] = useState<string>(baseThinkingMode);
+  const [thinkingBudget, setThinkingBudget] = useState<number>(baseThinkingBudget);
+  const [visionDevice, setVisionDevice] = useState<"gpu" | "cpu" | "auto">(
+    baseVisionDevice,
+  );
+  const [vramReserveGb, setVramReserveGb] = useState<number>(baseVramReserveGb);
+  const [kvType, setKvType] = useState<"f16" | "q8">(baseKvType);
+  const [drafting, setDrafting] = useState<string>(baseDrafting);
+  const [resetPending, setResetPending] = useState<boolean>(false);
+
   const [qwen4Effort, setQwen4Effort] = useState<
     "off" | "low" | "high" | "xhigh"
   >(baseQwen4Effort);
@@ -435,6 +516,17 @@ function InstalledModelSettingsPanel({
     setContext(baseContext);
     setVision(baseVision);
     setLoop(baseLoop);
+    setTemperature(baseTemp);
+    setTopP(baseTopP);
+    setTopK(baseTopK);
+    setMinP(baseMinP);
+    setThinkingMode(baseThinkingMode);
+    setThinkingBudget(baseThinkingBudget);
+    setVisionDevice(baseVisionDevice);
+    setVramReserveGb(baseVramReserveGb);
+    setKvType(baseKvType);
+    setDrafting(baseDrafting);
+    setResetPending(false);
     setQwen4Effort(baseQwen4Effort);
     setQwen4MtpMode(baseQwen4MtpMode);
     setLing32MtpMode(baseLing32MtpMode);
@@ -447,6 +539,16 @@ function InstalledModelSettingsPanel({
     baseContext,
     baseVision,
     baseLoop,
+    baseTemp,
+    baseTopP,
+    baseTopK,
+    baseMinP,
+    baseThinkingMode,
+    baseThinkingBudget,
+    baseVisionDevice,
+    baseVramReserveGb,
+    baseKvType,
+    baseDrafting,
     baseQwen4Effort,
     baseQwen4MtpMode,
     baseLing32MtpMode,
@@ -458,10 +560,37 @@ function InstalledModelSettingsPanel({
 
   const effectiveVision = supportsVision ? vision : false;
   const effectiveBaseVision = supportsVision ? baseVision : false;
+  const tempChanged = Math.abs(temperature - baseTemp) > 1e-6;
+  const topPChanged = Math.abs(topP - baseTopP) > 1e-6;
+  const topKChanged = topK !== baseTopK;
+  const minPChanged = supportsMinP && Math.abs(minP - baseMinP) > 1e-6;
+  const thinkingChanged = thinkingMode !== baseThinkingMode;
+  const budgetChanged = thinkingBudget !== baseThinkingBudget;
+  const visionDevChanged =
+    !isLing32 && visionDeviceChoices.length > 0 && visionDevice !== baseVisionDevice;
+  const vramReserveChanged =
+    supportsVramReserve && Math.abs(vramReserveGb - baseVramReserveGb) > 1e-6;
+  const kvChanged = supportsKvType && kvType !== baseKvType;
+  const draftingChanged = draftingChoices.length > 0 && drafting !== baseDrafting;
+
+  const modelParamsChanged =
+    resetPending ||
+    tempChanged ||
+    topPChanged ||
+    topKChanged ||
+    minPChanged ||
+    thinkingChanged ||
+    budgetChanged ||
+    visionDevChanged ||
+    vramReserveChanged ||
+    kvChanged ||
+    draftingChanged;
+
   const configChanged =
     context !== baseContext ||
     effectiveVision !== effectiveBaseVision ||
-    (supportsLoop && loop !== baseLoop);
+    (supportsLoop && loop !== baseLoop) ||
+    modelParamsChanged;
 
   const runtimePatch: Parameters<typeof strataRuntime>[0] = {};
   if (isQwen4) {
@@ -496,18 +625,45 @@ function InstalledModelSettingsPanel({
     ? contextChoices
     : [context, ...contextChoices];
 
+  const budgetPresets = [0, 4096, 8192, 16384, 32768, 65536, 131072];
+  const budgetOptions = budgetPresets.includes(thinkingBudget)
+    ? budgetPresets
+    : [...budgetPresets, thinkingBudget].sort((a, b) => a - b);
+
   const saveSettings = async () => {
     setBusy(true);
     try {
       let latestStatus = st;
       let restarted = false;
       if (configChanged) {
-        const r = await strataConfig({
+        const cfgPayload: Parameters<typeof strataConfig>[0] = {
           model: q.id,
           context,
           vision: effectiveVision,
           loop: supportsLoop ? loop : false,
-        });
+        };
+        if (resetPending) {
+          cfgPayload.reset_recommended = true;
+        } else {
+          if (tempChanged) cfgPayload.temperature = temperature;
+          if (topPChanged) cfgPayload.top_p = topP;
+          if (topKChanged) cfgPayload.top_k = topK;
+          if (minPChanged) cfgPayload.min_p = minP;
+          if (thinkingChanged) {
+            if (thinkingMode === "off") {
+              cfgPayload.thinking_enabled = false;
+            } else {
+              cfgPayload.thinking_enabled = true;
+              cfgPayload.thinking_level = thinkingMode;
+            }
+          }
+          if (budgetChanged) cfgPayload.thinking_budget = thinkingBudget;
+          if (visionDevChanged) cfgPayload.vision_device = visionDevice;
+          if (vramReserveChanged) cfgPayload.vram_reserve_gb = vramReserveGb;
+          if (kvChanged) cfgPayload.kv_type = kvType;
+          if (draftingChanged) cfgPayload.drafting = drafting;
+        }
+        const r = await strataConfig(cfgPayload);
         latestStatus = r.status;
         restarted = restarted || r.restarted;
       }
@@ -517,6 +673,7 @@ function InstalledModelSettingsPanel({
         restarted = restarted || r.restarted;
       }
       onStatus(latestStatus);
+      setResetPending(false);
       if (q.id === latestStatus.desired.id && setParams) {
         setParams({
           context: latestStatus.desired.context,
@@ -537,12 +694,30 @@ function InstalledModelSettingsPanel({
     }
   };
 
-  const rec = q.recommended_settings;
   const resetToRecommended = () => {
     if (!rec) return;
     if (rec.context) setContext(rec.context);
     setVision(supportsVision ? Boolean(rec.vision) : false);
     if (supportsLoop) setLoop(Boolean(rec.loop));
+    const rs = rec.sampling ?? {};
+    if (typeof rs.temperature === "number") setTemperature(rs.temperature);
+    if (typeof rs.top_p === "number") setTopP(rs.top_p);
+    setTopK(typeof rs.top_k === "number" ? rs.top_k : 0);
+    setMinP(typeof rs.min_p === "number" ? rs.min_p : 0);
+    setThinkingMode(
+      rec.thinking_enabled === false
+        ? "off"
+        : (rec.thinking_level ?? thinkingLevels[0] ?? "high"),
+    );
+    setThinkingBudget(
+      typeof rec.thinking_budget === "number" ? rec.thinking_budget : 0,
+    );
+    if (rec.vision_device) setVisionDevice(rec.vision_device);
+    if (typeof rec.vram_reserve_gb === "number")
+      setVramReserveGb(rec.vram_reserve_gb);
+    if (rec.kv_type) setKvType(rec.kv_type);
+    if (rec.drafting) setDrafting(rec.drafting);
+    setResetPending(true);
     const rt = rec.runtime ?? {};
     if (isQwen4) {
       if (
@@ -660,6 +835,259 @@ function InstalledModelSettingsPanel({
           </label>
         )}
       </div>
+
+      {/* Основные параметры генерации и рассуждений (для всех моделей Strata и Project Maya) */}
+      <div className="rounded border border-slate-800/80 bg-slate-950/30 p-2.5 space-y-2">
+        <div className="font-medium text-slate-200">
+          Параметры генерации и рассуждений
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-1.5 text-slate-300">
+            Температура
+            <input
+              type="number"
+              aria-label="Температура"
+              min={0}
+              max={2}
+              step={0.05}
+              className={`${input} !w-20 !py-1 text-xs font-mono`}
+              value={temperature}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (!Number.isNaN(v)) {
+                  setResetPending(false);
+                  setTemperature(v);
+                }
+              }}
+            />
+          </label>
+          <label className="flex items-center gap-1.5 text-slate-300">
+            Top-P
+            <input
+              type="number"
+              aria-label="Top-P"
+              min={0.05}
+              max={1}
+              step={0.01}
+              className={`${input} !w-20 !py-1 text-xs font-mono`}
+              value={topP}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (!Number.isNaN(v)) {
+                  setResetPending(false);
+                  setTopP(v);
+                }
+              }}
+            />
+          </label>
+          <label
+            className="flex items-center gap-1.5 text-slate-300"
+            title="0 = выключен"
+          >
+            Top-K
+            <input
+              type="number"
+              aria-label="Top-K"
+              min={0}
+              max={q.engine === "maya" ? 256 : 64}
+              step={1}
+              className={`${input} !w-20 !py-1 text-xs font-mono`}
+              value={topK}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (!Number.isNaN(v)) {
+                  setResetPending(false);
+                  setTopK(Math.max(0, Math.round(v)));
+                }
+              }}
+            />
+          </label>
+          {supportsMinP && (
+            <label
+              className="flex items-center gap-1.5 text-slate-300"
+              title="0 = выключен"
+            >
+              Min-P
+              <input
+                type="number"
+                aria-label="Min-P"
+                min={0}
+                max={1}
+                step={0.005}
+                className={`${input} !w-20 !py-1 text-xs font-mono`}
+                value={minP}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (!Number.isNaN(v)) {
+                    setResetPending(false);
+                    setMinP(v);
+                  }
+                }}
+              />
+            </label>
+          )}
+          <label className="flex items-center gap-1.5 text-slate-300">
+            Уровень рассуждений
+            <select
+              aria-label="Уровень рассуждений"
+              className={`${select} !w-auto`}
+              value={thinkingMode}
+              onChange={(e) => {
+                setResetPending(false);
+                setThinkingMode(e.target.value);
+              }}
+            >
+              <option value="off">off (выключены)</option>
+              {thinkingLevels.map((lvl) => (
+                <option key={lvl} value={lvl}>
+                  {lvl}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="flex items-center gap-1.5 text-slate-300">
+            Лимит рассуждений
+            <select
+              aria-label="Лимит рассуждений"
+              className={`${select} !w-auto`}
+              value={thinkingBudget}
+              onChange={(e) => {
+                setResetPending(false);
+                setThinkingBudget(Number(e.target.value));
+              }}
+            >
+              {budgetOptions.map((b) => (
+                <option key={b} value={b}>
+                  {b === 0 ? "По умолчанию / без лимита" : `${ctxLabel(b)} ток.`}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+      </div>
+
+      {/* Vision на GPU и память движка */}
+      {(supportsVramReserve ||
+        supportsKvType ||
+        draftingChoices.length > 0 ||
+        (supportsVision && effectiveVision && !isLing32)) && (
+        <div className="rounded border border-slate-800/80 bg-slate-950/30 p-2.5 space-y-2">
+          <div className="font-medium text-slate-200">
+            Vision и память GPU
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            {supportsVision && effectiveVision && !isLing32 && (
+              visionDeviceChoices.length > 0 ? (
+                <label className="flex items-center gap-1.5 text-slate-300">
+                  Устройство Vision
+                  <select
+                    aria-label="Устройство Vision"
+                    className={`${select} !w-auto`}
+                    value={visionDevice}
+                    onChange={(e) => {
+                      const v = e.target.value as "gpu" | "cpu" | "auto";
+                      setResetPending(false);
+                      setVisionDevice(v);
+                      if (isMayaNemo && v === "gpu" && vramReserveGb < 2.0) {
+                        setVramReserveGb(2.5);
+                      }
+                    }}
+                  >
+                    {visionDeviceChoices.includes("gpu") && (
+                      <option value="gpu">GPU (CUDA — быстро, рекомендуется)</option>
+                    )}
+                    {visionDeviceChoices.includes("cpu") && (
+                      <option value="cpu">CPU (медленно, экономит VRAM)</option>
+                    )}
+                    {visionDeviceChoices.includes("auto") && (
+                      <option value="auto">auto</option>
+                    )}
+                  </select>
+                </label>
+              ) : (
+                <span
+                  className={`text-[11px] px-2 py-1 rounded border ${
+                    isMayaQwen4
+                      ? "bg-amber-950/40 text-amber-200 border-amber-800/60"
+                      : "bg-emerald-950/40 text-emerald-300 border-emerald-800/60"
+                  }`}
+                >
+                  {isMayaQwen4
+                    ? "Vision: CPU (в maya-qwen4moe нет GPU-ядра; для GPU Vision используйте Qwen4 на Strata)"
+                    : "Vision: GPU (CUDA, встроен в движок)"}
+                </span>
+              )
+            )}
+            {supportsVramReserve && (
+              <label
+                className="flex items-center gap-1.5 text-slate-300"
+                title="Свободная видеопамять, оставляемая на GPU под Vision и CUDA-графы (--reserve-gb)"
+              >
+                Резерв VRAM (ГБ)
+                <input
+                  type="number"
+                  aria-label="Резерв VRAM (ГБ)"
+                  min={0}
+                  max={16}
+                  step={0.1}
+                  className={`${input} !w-20 !py-1 text-xs font-mono`}
+                  value={vramReserveGb}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (!Number.isNaN(v)) {
+                      setResetPending(false);
+                      setVramReserveGb(Math.max(0, v));
+                    }
+                  }}
+                />
+              </label>
+            )}
+            {supportsKvType && (
+              <label className="flex items-center gap-1.5 text-slate-300">
+                KV-кэш
+                <select
+                  aria-label="KV-кэш"
+                  className={`${select} !w-auto`}
+                  value={kvType}
+                  onChange={(e) => {
+                    setResetPending(false);
+                    setKvType(e.target.value as "f16" | "q8");
+                  }}
+                >
+                  <option value="f16">FP16 (полная точность)</option>
+                  <option value="q8">Q8 / INT8 (вдвое меньше VRAM на 128K–256K)</option>
+                </select>
+              </label>
+            )}
+            {draftingChoices.length > 0 && (
+              <label className="flex items-center gap-1.5 text-slate-300">
+                Драфтинг (MTP)
+                <select
+                  aria-label="Драфтинг (MTP)"
+                  className={`${select} !w-auto`}
+                  value={drafting}
+                  onChange={(e) => {
+                    setResetPending(false);
+                    setDrafting(e.target.value);
+                  }}
+                >
+                  {draftingChoices.map((d) => (
+                    <option key={d} value={d}>
+                      {d}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </div>
+          {isMayaNemo && effectiveVision && (
+            <div className="text-[11px] text-slate-400">
+              NemoChonk выделяет ~0.8 ГБ временной VRAM при обработке картинки. Резерв{" "}
+              <code className="text-slate-200">≥ 2.5 ГБ</code> гарантирует работу Vision на GPU без сброса на CPU; при контексте 256K также можно включить <code className="text-slate-200">KV-кэш = Q8</code>.
+            </div>
+          )}
+        </div>
+      )}
 
       {isQwen4 && (
         <div className="rounded border border-indigo-800/70 bg-indigo-950/20 p-2.5 space-y-2">

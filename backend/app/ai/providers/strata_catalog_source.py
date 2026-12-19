@@ -215,7 +215,7 @@ _STRATA_PROFILE_DEFAULTS: dict[str, dict[str, Any]] = {
         "parallel": 1,
         "mtp_mode": "auto",
         "turbo_ssd": True,
-        "vision_device": "auto",
+        "vision_device": "gpu",
         "vision_max_pixels": 4194304,
     },
     "qwen4_shape": {
@@ -1063,6 +1063,10 @@ def merge_maya_discovery(
             var_rec_params["thinking_budget"] = int(var_think_budget)
         if mfam in ("nemochonk", "ling", "qwen4moe"):
             var_rec_params["mtp_mode"] = "auto"
+        if mfam == "nemochonk":
+            var_rec_params["vision_device"] = "gpu"
+            var_rec_params["kv_type"] = "f16"
+            var_rec_params["drafting"] = "off"
         if entry.get("recommended"):
             var_rec_params["recommended"] = True
 

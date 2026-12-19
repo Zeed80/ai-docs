@@ -304,24 +304,29 @@ def apply_strata_recommended_sampling(
     try:
         from app.ai.providers import strata_manager
 
-        rec = strata_manager.recommended_variant_settings(vid)
+        eff = strata_manager.effective_variant_settings(vid)
     except Exception:  # noqa: BLE001
         return
-    sampling = rec.get("sampling") or {}
+    sampling = eff.get("sampling") or {}
     if not isinstance(sampling, dict) or not sampling:
         return
     is_ling32 = bool(model and "ling-3.2-air" in model.lower())
-    is_maya = rec.get("engine") == "maya"
+    is_maya = eff.get("engine") == "maya"
+    user_temp_set = bool(eff.get("user_temperature_set"))
     for key in ("temperature", "top_p", "top_k", "min_p"):
         if key not in sampling or sampling[key] is None:
             continue
-        if key == "min_p" and (not is_maya or is_ling32):
+        if key == "min_p" and (not is_maya or is_ling32 or float(sampling[key]) <= 0):
+            continue
+        if key == "top_k" and int(sampling[key]) <= 0:
             continue
         if key == "temperature":
             raw_temp = payload.get("temperature")
-            # Override only unset or low generic default (<= 0.25) so explicit user
-            # temperature choices remain respected.
-            if raw_temp is None or (isinstance(raw_temp, (int, float)) and float(raw_temp) <= 0.25):
+            if user_temp_set:
+                payload["temperature"] = float(sampling[key])
+            elif raw_temp is None or (
+                isinstance(raw_temp, (int, float)) and float(raw_temp) <= 0.25
+            ):
                 payload["temperature"] = float(sampling[key])
         else:
             payload.setdefault(key, sampling[key])

@@ -293,30 +293,56 @@ PY
   [ "$rc" -ne 0 ] && exit "$rc"
   [ "${INSTALL_ONLY:-0}" = "1" ] && exit 0
 fi
-"$PY" - "$cfg" "$FAMILY" <<'PY'
+"$PY" - "$cfg" "$FAMILY" "$SETUP_ID" <<'PY'
 import json, pathlib, sys
 cfg = pathlib.Path(sys.argv[1])
 family = sys.argv[2] if len(sys.argv) > 2 else ""
+setup_id = (sys.argv[3] if len(sys.argv) > 3 else "").lower()
 rt = pathlib.Path("/data/aiw-runtime.json")
-if cfg.exists() and rt.exists():
-    body = json.loads(rt.read_text(encoding="utf-8"))
-    keys = body.get("maya_config_keys") or body.get("config_keys") or {}
+if cfg.exists():
     c = json.loads(cfg.read_text(encoding="utf-8"))
-    for k, v in keys.items():
-        if k in ("parallel", "env_to_user", "effort_position", "anthropic_thinking", "slot_cache_mib", "conversation_cache_gb", "effort", "qwen4_mtp_mode", "loop_direct_t1"):
-            continue
-        if v is None:
-            c.pop(k, None)
-        else:
-            c[k] = v
+    if rt.exists():
+        body = json.loads(rt.read_text(encoding="utf-8"))
+        tag_entry = (body.get("maya_by_tag") or {}).get(setup_id) or {}
+        keys = tag_entry.get("config_keys") or body.get("maya_config_keys") or body.get("config_keys") or {}
+        flag_args = tag_entry.get("config_args") or {}
+        for k, v in keys.items():
+            if k in ("parallel", "env_to_user", "effort_position", "anthropic_thinking", "slot_cache_mib", "conversation_cache_gb", "effort", "qwen4_mtp_mode", "loop_direct_t1"):
+                continue
+            if v is None:
+                c.pop(k, None)
+            else:
+                c[k] = v
+        if "thinking_budget" in keys and keys["thinking_budget"] is not None and isinstance(c.get("installer"), dict):
+            c["installer"]["thinking_budget_set"] = True
+        if isinstance(flag_args, dict) and flag_args:
+            argv = [str(a) for a in (c.get("args") or [])]
+            for flag, value in flag_args.items():
+                while flag in argv:
+                    i = argv.index(flag)
+                    has_val = i + 1 < len(argv) and not str(argv[i + 1]).startswith("--")
+                    del argv[i : i + (2 if has_val else 1)]
+                if value is True:
+                    argv.append(flag)
+                elif value not in (None, False):
+                    argv += [flag, str(value)]
+            c["args"] = argv
+    args = [str(a) for a in (c.get("args") or [])]
     # GLM-5.3-Flash: ensure --kv-streaming on for fast long-context prefill on <=24 GB GPUs
-    if family == "glm53_flash":
-        args = [str(a) for a in (c.get("args") or [])]
-        if "--kv-streaming" not in args:
-            args += ["--kv-streaming", "on"]
+    if family == "glm53_flash" and "--kv-streaming" not in args:
+        args += ["--kv-streaming", "on"]
+        c["args"] = args
+    # NemoChonk: guarantee GPU vision VRAM headroom (~800 MiB VisGpuArena + CUDA graphs)
+    # so on-demand GPU vision never OOMs and falls back to 10-minute CPU encoding.
+    if family == "maya_nemochonk" and "--mmproj" in args and "--vision-cpu" not in args:
+        if "--reserve-gb" not in args:
+            args += ["--reserve-gb", "2.5"]
             c["args"] = args
+        if isinstance(c.get("env"), dict):
+            c["env"].pop("MAYA_NC_VISION_CPU", None)
     cfg.write_text(json.dumps(c, indent=1), encoding="utf-8")
 PY
+unset MAYA_NC_VISION_CPU
 unset REINSTALL REFRESH_MODEL_FILES INSTALL_ONLY AIW_ENV_FILE DATA_DIR
 set -- "$PY" /opt/maya/serve/server.py --engine maya --config "$cfg" --host 0.0.0.0 --port "${PORT:-8080}"
 [ -n "${API_KEY:-}" ] && set -- "$@" --api-key "$API_KEY"

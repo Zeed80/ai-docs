@@ -209,7 +209,9 @@ def test_model_level_loop_settings_in_env_and_installed_config(tmp_path, monkeyp
         encoding="utf-8",
     )
     inst_cfg = strata_manager.installed_settings("qwen4-35b-a3b-UD-IQ4_XS")
-    assert inst_cfg == {"context": 131072, "vision": True, "loop": True}
+    assert inst_cfg["context"] == 131072
+    assert inst_cfg["vision"] is True
+    assert inst_cfg["loop"] is True
 
 
 def test_maya_entrypoint_sets_agent_caching_defaults_and_keeps_engine_maya():
@@ -1027,3 +1029,176 @@ def test_maya_dirs_size_gb_reads_installed_config_gguf_paths(tmp_path, monkeypat
     size_gb = strata_manager._maya_dirs_size_gb("ling-3.2-air-maya-l")
     assert size_gb is not None
     assert size_gb >= 0.1
+
+
+def test_nemochonk_gpu_vision_sets_reserve_gb_and_omits_vision_cpu(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(strata_manager, "_vram_gb", lambda: 24.0)
+    monkeypatch.setattr(
+        strata_manager,
+        "QUANTS",
+        {
+            "nemochonk-maya-l": {
+                "family": "maya_nemochonk",
+                "engine": "maya",
+                "setup_id": "nemochonk-maya-l",
+                "recommended_params": {
+                    "context": 32768,
+                    "vision": True,
+                    "sampling": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+                    "thinking_level": "high",
+                    "vision_device": "gpu",
+                },
+            }
+        },
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "FAMILIES",
+        {
+            "maya_nemochonk": {
+                "engine": "maya",
+                "kind": "maya",
+                "runtime_profile": "maya_nemochonk",
+                "served_model": "nemochonk-nano-95b",
+                "catalog_key": "strata_maya_nemochonk",
+                "capability": {
+                    "modalities": ["text", "vision", "tool_calling"],
+                    "thinking_enabled": True,
+                    "thinking_levels": ["low", "medium", "high", "max"],
+                    "thinking_level_default": "high",
+                },
+            }
+        },
+    )
+    monkeypatch.setattr(strata_manager, "variant_supported", lambda vid: True)
+    monkeypatch.setattr(strata_manager, "installed_quants", lambda: ["nemochonk-maya-l"])
+    monkeypatch.setattr(
+        strata_manager,
+        "read_desired",
+        lambda: {
+            "id": "nemochonk-maya-l",
+            "known": True,
+            "context": 262144,
+            "vision": True,
+            "loop": False,
+        },
+    )
+    cfg_path = tmp_path / "maya" / "configs" / "maya-nemochonk-maya-l.json"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "exe": "/opt/maya/build/maya-nemochonk",
+                "args": [
+                    "--serve",
+                    "--backend",
+                    "cuda",
+                    "--model",
+                    "/data/model.gguf",
+                    "--max-context",
+                    "262144",
+                    "--kv",
+                    "f16",
+                    "--drafting",
+                    "off",
+                    "--mmproj",
+                    "/data/mmproj.gguf",
+                ],
+                "installer": {"family": "nemochonk"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(strata_manager, "_config_path", lambda vid: cfg_path)
+    monkeypatch.setattr(strata_manager, "invalidate_status_cache", lambda: None)
+
+    rt = strata_manager.read_runtime()
+    args = strata_manager._config_args(rt, "nemochonk-maya-l")
+    assert args["--vision-cpu"] is None
+    assert args["--reserve-gb"] == "2.5"
+
+    # Persist custom per-model overrides (temperature, top_p, min_p, thinking_budget, kv_type, reserve)
+    eff = strata_manager.write_variant_override(
+        "nemochonk-maya-l",
+        temperature=0.65,
+        top_p=0.92,
+        min_p=0.01,
+        thinking_level="max",
+        thinking_budget=16384,
+        vram_reserve_gb=3.0,
+        kv_type="q8",
+        drafting="lookup",
+    )
+    assert eff["sampling"]["temperature"] == 0.65
+    assert eff["sampling"]["top_p"] == 0.92
+    assert eff["sampling"]["min_p"] == 0.01
+    assert eff["thinking_level"] == "max"
+    assert eff["thinking_budget"] == 16384
+    assert eff["vram_reserve_gb"] == 3.0
+    assert eff["kv_type"] == "q8"
+    assert eff["drafting"] == "lookup"
+
+    changed = strata_manager.apply_runtime_keys()
+    assert changed == ["nemochonk-maya-l"]
+    disk_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert disk_cfg["sampling"] == {"temperature": 0.65, "top_p": 0.92, "min_p": 0.01}
+    assert disk_cfg["reasoning_effort"] == "max"
+    assert disk_cfg["thinking_budget"] == 16384
+    assert disk_cfg["installer"]["thinking_budget_set"] is True
+    assert "--vision-cpu" not in disk_cfg["args"]
+    assert disk_cfg["args"][disk_cfg["args"].index("--reserve-gb") + 1] == "3"
+    assert disk_cfg["args"][disk_cfg["args"].index("--kv") + 1] == "q8"
+    assert disk_cfg["args"][disk_cfg["args"].index("--drafting") + 1] == "lookup"
+
+    # Switching vision_device to cpu adds --vision-cpu
+    strata_manager.write_variant_override(
+        "nemochonk-maya-l", vision_device="cpu", vram_reserve_gb=0.0
+    )
+    strata_manager.apply_runtime_keys()
+    disk_cfg_cpu = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert "--vision-cpu" in disk_cfg_cpu["args"]
+
+    # Reset restores GPU vision with 2.5 GiB reserve and default sampling
+    strata_manager.write_variant_override("nemochonk-maya-l", reset=True)
+    strata_manager.apply_runtime_keys()
+    disk_cfg_reset = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert "--vision-cpu" not in disk_cfg_reset["args"]
+    assert disk_cfg_reset["args"][disk_cfg_reset["args"].index("--reserve-gb") + 1] == "2.5"
+    assert disk_cfg_reset["sampling"]["temperature"] == 1.0
+
+
+def test_apply_strata_recommended_sampling_honors_user_low_temperature_override(monkeypatch):
+    from app.ai.thinking_params import apply_strata_recommended_sampling
+
+    monkeypatch.setattr(strata_manager, "read_desired", lambda: {"id": "nemochonk-maya-l"})
+    monkeypatch.setattr(
+        strata_manager, "QUANTS", {"nemochonk-maya-l": {"family": "maya_nemochonk"}}
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "FAMILIES",
+        {
+            "maya_nemochonk": {
+                "served_model": "nemochonk-nano-95b",
+                "catalog_key": "strata_maya_nemochonk",
+            }
+        },
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "effective_variant_settings",
+        lambda vid: {
+            "engine": "maya",
+            "sampling": {"temperature": 0.2, "top_p": 0.9, "min_p": 0.01},
+            "user_temperature_set": True,
+        },
+    )
+
+    payload = {"model": "nemochonk-nano-95b", "temperature": 1.0}
+    apply_strata_recommended_sampling(payload, provider="strata", model="nemochonk-nano-95b")
+    assert payload["temperature"] == 0.2
+    assert payload["top_p"] == 0.9
+    assert payload["min_p"] == 0.01

@@ -372,10 +372,17 @@ DEFAULT_RUNTIME = {
     # Ling-3.2-Air specific defaults (MTP draft sidecar, Turbo SSD, Vision device/pixels, thinking).
     "ling32_mtp_mode": "auto",
     "ling32_turbo_ssd": True,
-    "ling32_vision_device": "auto",
+    "ling32_vision_device": "gpu",
     "ling32_vision_max_pixels": 4194304,
     "ling32_thinking": "on",
+    # Per-variant user overrides (sampling, thinking, vision_device, vram_reserve_gb, kv_type, drafting).
+    "variant_overrides": {},
 }
+MAYA_DRAFTING_CHOICES = ("auto", "on", "off", "mtp", "lookup", "mtp+lookup")
+KV_TYPE_CHOICES = ("f16", "q8")
+VISION_DEVICE_CHOICES = ("gpu", "cpu", "auto")
+THINKING_BUDGET_MIN = 256
+THINKING_BUDGET_MAX = 262144
 RESERVE_CHOICES = (0, 4, 8, 12, 16, 24, 32)
 
 
@@ -1003,9 +1010,384 @@ def recommended_variant_settings(vid: str) -> dict:
         out["mtp_mode"] = "auto"
     if profile == "ling32_shape":
         out["turbo_ssd"] = bool(rec_raw.get("turbo_ssd", True))
-        out["vision_device"] = str(rec_raw.get("vision_device") or "auto")
+        out["vision_device"] = str(rec_raw.get("vision_device") or "gpu")
         out["vision_max_pixels"] = int(rec_raw.get("vision_max_pixels") or 4194304)
+    elif profile == "maya_nemochonk":
+        vdev = str(rec_raw.get("vision_device") or "gpu")
+        out["vision_device"] = vdev
+        out["vram_reserve_gb"] = default_nemochonk_vram_reserve_gb(vision, vdev)
+        out["kv_type"] = str(rec_raw.get("kv_type") or "f16")
+        out["drafting"] = str(
+            rec_raw.get("drafting") or ("off" if 0 < _vram_gb() <= 32.5 else "auto")
+        )
+    elif profile in ("maya_ling", "maya_qwen4"):
+        out["kv_type"] = str(rec_raw.get("kv_type") or "f16")
+        out["drafting"] = str(rec_raw.get("drafting") or "auto")
     return out
+
+
+def default_nemochonk_vram_reserve_gb(vision: bool, vision_device: str = "gpu") -> float:
+    """Free VRAM headroom (GiB) reserved for NemoChonk's on-demand GPU vision tower + CUDA graphs."""
+    if vision and str(vision_device or "gpu").strip().lower() != "cpu":
+        vram = _vram_gb()
+        return 2.5 if (0 < vram <= 32.5) else 1.8
+    return 0.4
+
+
+def _parse_arg_value(args: list[str], *flags: str) -> str | None:
+    for flag in flags:
+        if flag in args:
+            idx = args.index(flag)
+            if idx + 1 < len(args):
+                val = str(args[idx + 1]).strip()
+                if val and not val.startswith("--"):
+                    return val
+    return None
+
+
+def _maya_reasoning_effort_for(vid: str, eff: dict) -> str:
+    fam_id = (QUANTS.get(vid) or {}).get("family", "")
+    if not eff.get("thinking_enabled", True):
+        return "none"
+    lvl = str(eff.get("thinking_level") or eff.get("reasoning_effort") or "high").strip().lower()
+    if fam_id == "minimax_m31":
+        return lvl if lvl in ("auto", "high", "none") else "auto"
+    if fam_id == "maya_hy4":
+        return "high" if lvl != "none" else "none"
+    if fam_id in ("maya_qwen", "maya_qwen4"):
+        return lvl if lvl in ("low", "medium", "high", "xhigh", "none") else "high"
+    if fam_id in ("glm53_flash", "maya_ling", "maya_nemochonk"):
+        return lvl if lvl in ("low", "medium", "high", "max", "none") else "high"
+    return lvl if lvl in ("low", "medium", "high", "max", "xhigh", "none") else "high"
+
+
+def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
+    """Effective generation, thinking, vision-device, and engine settings for ``vid``.
+
+    Combines catalog recommended defaults, installed run-config values, and explicit
+    per-variant user overrides from ``runtime['variant_overrides'][vid]``.
+    """
+    rec = recommended_variant_settings(vid)
+    rt = runtime if runtime is not None else read_runtime()
+    overrides_map = (
+        rt.get("variant_overrides") if isinstance(rt.get("variant_overrides"), dict) else {}
+    )
+    user_ovr = (
+        dict(overrides_map.get(vid) or {}) if isinstance(overrides_map.get(vid), dict) else {}
+    )
+    q = QUANTS.get(vid) or {}
+    fam_id = q.get("family", "")
+    fam = FAMILIES.get(fam_id) or {}
+    cap = fam.get("capability") if isinstance(fam.get("capability"), dict) else {}
+    profile = fam.get("runtime_profile", "unknown") if vid in QUANTS else "unknown"
+    engine = str(
+        rec.get("engine")
+        or (variant_engine(vid) if vid in QUANTS and "engine" in fam else "strata")
+    )
+    cfg = _installed_config(vid) if vid in QUANTS else {}
+    str_args = [str(a) for a in (cfg.get("args") or [])] if cfg else []
+
+    supports_min_p = fam_id not in ("ling-3.2-air", "maya_ling")
+
+    # Sampling: recommended -> disk config -> user override
+    sampling: dict[str, float | int] = dict(
+        rec.get("sampling") or {"temperature": 1.0, "top_p": 0.95}
+    )
+    if isinstance(cfg.get("sampling"), dict):
+        for sk in ("temperature", "top_p", "top_k", "min_p"):
+            sv = cfg["sampling"].get(sk)
+            if isinstance(sv, (int, float)) and not isinstance(sv, bool):
+                sampling[sk] = int(sv) if sk == "top_k" else float(sv)
+    for sk in ("temperature", "top_p", "top_k", "min_p"):
+        if sk in user_ovr:
+            sv = user_ovr[sk]
+            if sv is None or (sk in ("top_k", "min_p") and float(sv) <= 0):
+                sampling.pop(sk, None)
+            elif sk == "top_k":
+                sampling[sk] = int(sv)
+            else:
+                sampling[sk] = float(sv)
+    if not supports_min_p:
+        sampling.pop("min_p", None)
+
+    # Thinking enabled / level / budget
+    thinking_levels = list(cap.get("thinking_levels") or ["low", "medium", "high"])
+    thinking_enabled = bool(rec.get("thinking_enabled", True))
+    thinking_level: str | None = rec.get("thinking_level") or "high"
+    if engine == "maya" and cfg.get("reasoning_effort"):
+        re_val = str(cfg["reasoning_effort"]).strip().lower()
+        if re_val in ("none", "off"):
+            thinking_enabled = False
+        elif re_val in ("low", "medium", "high", "max", "xhigh"):
+            thinking_enabled = True
+            thinking_level = re_val
+    elif profile == "qwen4_shape":
+        q4_eff = str(rt.get("qwen4_effort") or "high").strip().lower()
+        if q4_eff == "off":
+            thinking_enabled = False
+        elif q4_eff in ("low", "medium", "high", "xhigh"):
+            thinking_enabled = True
+            thinking_level = q4_eff
+    elif profile == "ling32_shape":
+        thinking_enabled = str(rt.get("ling32_thinking") or "on").strip().lower() != "off"
+
+    if "thinking_enabled" in user_ovr and user_ovr["thinking_enabled"] is not None:
+        thinking_enabled = bool(user_ovr["thinking_enabled"])
+    if "thinking_level" in user_ovr and user_ovr["thinking_level"]:
+        tl = str(user_ovr["thinking_level"]).strip().lower()
+        if tl in ("low", "medium", "high", "max", "xhigh"):
+            thinking_level = tl
+    if thinking_level and thinking_level not in thinking_levels:
+        thinking_levels = [*thinking_levels, thinking_level]
+
+    thinking_budget: int | None = rec.get("thinking_budget")
+    if engine == "maya" and isinstance(cfg.get("thinking_budget"), int):
+        thinking_budget = int(cfg["thinking_budget"])
+    elif engine == "strata" and isinstance(cfg.get("reasoning_budget_tokens"), int):
+        thinking_budget = int(cfg["reasoning_budget_tokens"])
+    if "thinking_budget" in user_ovr and user_ovr["thinking_budget"] is not None:
+        thinking_budget = int(user_ovr["thinking_budget"])
+
+    # Vision enabled & device
+    vision = _config_has_vision(cfg, str_args) if cfg else bool(rec.get("vision", True))
+    if profile == "maya_nemochonk":
+        if "vision_device" in user_ovr and user_ovr["vision_device"] in ("gpu", "cpu"):
+            vision_device = str(user_ovr["vision_device"])
+        elif "--vision-cpu" in str_args:
+            vision_device = "cpu"
+        else:
+            vision_device = "gpu"
+        vision_device_choices = ["gpu", "cpu"]
+    elif profile == "ling32_shape":
+        vision_device = (
+            str(user_ovr.get("vision_device") or rt.get("ling32_vision_device") or "gpu")
+            .strip()
+            .lower()
+        )
+        if vision_device not in VISION_DEVICE_CHOICES:
+            vision_device = "gpu"
+        vision_device_choices = ["gpu", "cpu", "auto"]
+    elif profile == "maya_qwen4":
+        vision_device = "cpu"
+        vision_device_choices = []
+    else:
+        vision_device = "gpu"
+        vision_device_choices = []
+
+    # VRAM reserve (GiB)
+    supports_vram_reserve = profile in ("maya_nemochonk", "maya_qwen4") or (
+        engine == "strata" and profile != "ling32_shape"
+    )
+    vram_reserve_gb: float | None = None
+    if "vram_reserve_gb" in user_ovr and user_ovr["vram_reserve_gb"] is not None:
+        val = float(user_ovr["vram_reserve_gb"])
+        vram_reserve_gb = round(val, 2) if val > 0 else None
+    elif profile == "maya_nemochonk":
+        raw_res = _parse_arg_value(str_args, "--reserve-gb")
+        if raw_res is not None:
+            try:
+                vram_reserve_gb = round(float(raw_res), 2)
+            except ValueError:
+                vram_reserve_gb = default_nemochonk_vram_reserve_gb(vision, vision_device)
+        else:
+            vram_reserve_gb = default_nemochonk_vram_reserve_gb(vision, vision_device)
+    elif profile == "maya_qwen4":
+        raw_res = _parse_arg_value(str_args, "--reserve-gb")
+        if raw_res is not None:
+            try:
+                vram_reserve_gb = round(float(raw_res), 2)
+            except ValueError:
+                vram_reserve_gb = None
+    elif engine == "strata" and profile != "ling32_shape":
+        raw_mib = _parse_arg_value(str_args, "--vram-reserve-mib")
+        if raw_mib is not None:
+            try:
+                vram_reserve_gb = round(float(raw_mib) / 1024.0, 2)
+            except ValueError:
+                vram_reserve_gb = None
+
+    # KV cache format
+    supports_kv_type = profile in ("maya_nemochonk", "maya_qwen4", "maya_ling")
+    kv_type: str | None = None
+    if supports_kv_type:
+        if "kv_type" in user_ovr and user_ovr["kv_type"] in KV_TYPE_CHOICES:
+            kv_type = str(user_ovr["kv_type"])
+        else:
+            raw_kv = (_parse_arg_value(str_args, "--kv") or "").lower()
+            kv_type = "q8" if raw_kv in ("q8", "q8_0", "int8") else "f16"
+
+    # Speculative drafting (MTP / lookup)
+    if profile in ("maya_nemochonk", "maya_ling"):
+        drafting_choices = ["off", "auto", "mtp", "lookup", "mtp+lookup"]
+    elif profile == "maya_qwen4":
+        drafting_choices = ["off", "auto", "mtp"]
+    else:
+        drafting_choices = []
+    drafting: str | None = None
+    if drafting_choices:
+        if "drafting" in user_ovr and user_ovr["drafting"] in drafting_choices:
+            drafting = str(user_ovr["drafting"])
+        else:
+            raw_dr = (_parse_arg_value(str_args, "--drafting") or "").lower()
+            if raw_dr in drafting_choices:
+                drafting = raw_dr
+            else:
+                drafting = str(
+                    rec.get("drafting") or ("off" if profile == "maya_nemochonk" else "auto")
+                )
+
+    return {
+        **rec,
+        "engine": engine,
+        "vision": vision,
+        "sampling": sampling,
+        "thinking_enabled": thinking_enabled,
+        "thinking_level": thinking_level,
+        "thinking_levels": thinking_levels,
+        "reasoning_effort": (thinking_level or "high") if thinking_enabled else "none",
+        "thinking_budget": thinking_budget,
+        "vision_device": vision_device,
+        "vision_device_choices": vision_device_choices,
+        "vram_reserve_gb": vram_reserve_gb,
+        "supports_vram_reserve": supports_vram_reserve,
+        "kv_type": kv_type,
+        "supports_kv_type": supports_kv_type,
+        "drafting": drafting,
+        "drafting_choices": drafting_choices,
+        "supports_min_p": supports_min_p,
+        "user_temperature_set": "temperature" in user_ovr and user_ovr["temperature"] is not None,
+    }
+
+
+def write_variant_override(
+    vid: str,
+    *,
+    reset: bool = False,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    top_k: int | None = None,
+    min_p: float | None = None,
+    thinking_enabled: bool | None = None,
+    thinking_level: str | None = None,
+    thinking_budget: int | None = None,
+    vision_device: str | None = None,
+    vram_reserve_gb: float | None = None,
+    kv_type: str | None = None,
+    drafting: str | None = None,
+) -> dict:
+    """Persist per-variant generation/engine overrides in runtime.json and return effective settings."""
+    if vid not in QUANTS:
+        raise StrataError(f"Неизвестная модель: {vid}")
+    runtime = read_runtime()
+    overrides = dict(runtime.get("variant_overrides") or {})
+    if reset:
+        overrides.pop(vid, None)
+        cfg_path = _config_path(vid)
+        if cfg_path.is_file():
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(cfg, dict):
+                    rec = recommended_variant_settings(vid)
+                    rec_keys: dict = {}
+                    rec_args: dict = {}
+                    if rec.get("sampling"):
+                        rec_keys["sampling"] = dict(rec["sampling"])
+                    if variant_engine(vid) == "maya":
+                        rec_keys["reasoning_effort"] = _maya_reasoning_effort_for(vid, rec)
+                        rec_keys["thinking_budget"] = rec.get("thinking_budget")
+                        if isinstance(cfg.get("installer"), dict):
+                            cfg["installer"].pop("thinking_budget_set", None)
+                        if _runtime_profile(vid) == "maya_nemochonk":
+                            rec_args["--vision-cpu"] = None
+                            rv = default_nemochonk_vram_reserve_gb(
+                                bool(rec.get("vision", True)),
+                                str(rec.get("vision_device") or "gpu"),
+                            )
+                            rec_args["--reserve-gb"] = f"{round(rv, 2):g}"
+                            rec_args["--kv"] = str(rec.get("kv_type") or "f16")
+                            rec_args["--drafting"] = str(rec.get("drafting") or "off")
+                    else:
+                        rec_keys["reasoning_budget_tokens"] = rec.get("thinking_budget")
+                    cfg = merge_run_config(cfg, rec_keys, rec_args)
+                    _atomic_write(cfg_path, json.dumps(cfg, indent=1))
+            except (OSError, ValueError, StrataError):
+                pass
+    else:
+        entry = dict(overrides.get(vid) or {})
+        fam_id = QUANTS[vid]["family"]
+        if temperature is not None:
+            t = float(temperature)
+            if not (0.0 <= t <= 2.0):
+                raise StrataError("Температура должна быть в диапазоне 0.0–2.0")
+            entry["temperature"] = round(t, 4)
+        if top_p is not None:
+            p = float(top_p)
+            if not (0.01 <= p <= 1.0):
+                raise StrataError("Top-P должен быть в диапазоне 0.01–1.0")
+            entry["top_p"] = round(p, 4)
+        if top_k is not None:
+            k = int(top_k)
+            if not (0 <= k <= 256):
+                raise StrataError("Top-K должен быть в диапазоне 0–256 (0 = выкл)")
+            entry["top_k"] = k
+        if min_p is not None:
+            mp = float(min_p)
+            if not (0.0 <= mp <= 1.0):
+                raise StrataError("Min-P должен быть в диапазоне 0.0–1.0")
+            if fam_id not in ("ling-3.2-air", "maya_ling"):
+                entry["min_p"] = round(mp, 4)
+        if thinking_enabled is not None:
+            entry["thinking_enabled"] = bool(thinking_enabled)
+        if thinking_level is not None:
+            lvl = str(thinking_level).strip().lower()
+            if lvl in ("off", "none"):
+                entry["thinking_enabled"] = False
+            elif lvl in ("low", "medium", "high", "max", "xhigh"):
+                entry["thinking_level"] = lvl
+                if thinking_enabled is None:
+                    entry["thinking_enabled"] = True
+            else:
+                raise StrataError(f"Недопустимый уровень рассуждений: {thinking_level}")
+        if thinking_budget is not None:
+            tb = int(thinking_budget)
+            if tb != 0 and not (THINKING_BUDGET_MIN <= tb <= THINKING_BUDGET_MAX):
+                raise StrataError(
+                    f"Бюджет рассуждений должен быть 0 (без лимита) или {THINKING_BUDGET_MIN}–{THINKING_BUDGET_MAX}"
+                )
+            entry["thinking_budget"] = tb
+        if vision_device is not None:
+            vd = str(vision_device).strip().lower()
+            if vd not in VISION_DEVICE_CHOICES:
+                raise StrataError(
+                    f"Устройство Vision должно быть одним из: {', '.join(VISION_DEVICE_CHOICES)}"
+                )
+            entry["vision_device"] = vd
+            if fam_id == "ling-3.2-air":
+                runtime["ling32_vision_device"] = vd
+        if vram_reserve_gb is not None:
+            vr = float(vram_reserve_gb)
+            if not (0.0 <= vr <= 16.0):
+                raise StrataError("Резерв VRAM должен быть в диапазоне 0.0–16.0 ГБ")
+            entry["vram_reserve_gb"] = round(vr, 2)
+        if kv_type is not None:
+            kv = str(kv_type).strip().lower()
+            if kv not in KV_TYPE_CHOICES:
+                raise StrataError(
+                    f"Формат KV-кэша должен быть одним из: {', '.join(KV_TYPE_CHOICES)}"
+                )
+            entry["kv_type"] = kv
+        if drafting is not None:
+            dr = str(drafting).strip().lower()
+            if dr not in MAYA_DRAFTING_CHOICES:
+                raise StrataError(
+                    f"Режим драфтинга должен быть одним из: {', '.join(MAYA_DRAFTING_CHOICES)}"
+                )
+            entry["drafting"] = dr
+        overrides[vid] = entry
+    runtime["variant_overrides"] = overrides
+    _save_runtime(runtime)
+    invalidate_status_cache()
+    return effective_variant_settings(vid, runtime)
 
 
 def apply_recommended_runtime_for_variant(vid: str, *, loop_override: bool | None = None) -> dict:
@@ -1029,8 +1411,8 @@ def apply_recommended_runtime_for_variant(vid: str, *, loop_override: bool | Non
         mtp = str(rec.get("mtp_mode") or "auto").lower()
         runtime["ling32_mtp_mode"] = mtp if mtp in LING32_MTP_CHOICES else "auto"
         runtime["ling32_turbo_ssd"] = bool(rec.get("turbo_ssd", True))
-        vdev = str(rec.get("vision_device") or "auto").lower()
-        runtime["ling32_vision_device"] = vdev if vdev in LING32_VISION_DEVICE_CHOICES else "auto"
+        vdev = str(rec.get("vision_device") or "gpu").lower()
+        runtime["ling32_vision_device"] = vdev if vdev in LING32_VISION_DEVICE_CHOICES else "gpu"
         vpx = int(rec.get("vision_max_pixels") or 4194304)
         runtime["ling32_vision_max_pixels"] = (
             vpx if vpx in LING32_VISION_MAX_PIXELS_CHOICES else 4194304
@@ -1201,7 +1583,7 @@ def _config_has_vision(cfg: dict, args: list[str]) -> bool:
 
 
 def installed_settings(vid: str) -> dict:
-    """Context and images an installed variant was set up with (None: unknown)."""
+    """Context, images, Loop, and effective generation/engine settings for an installed variant."""
     cfg = _installed_config(vid)
     args = list(cfg.get("args") or [])
     str_args = [str(a) for a in args]
@@ -1220,7 +1602,28 @@ def installed_settings(vid: str) -> dict:
         fam_id = (QUANTS.get(vid) or {}).get("family", "")
         if family_supports_loop(fam_id):
             loop = "--loop-adapter" in args or bool(cfg.get("qwen4_loop"))
-    return {"context": context, "vision": vision, "loop": loop}
+    out: dict = {"context": context, "vision": vision, "loop": loop}
+    if vid in QUANTS:
+        eff = effective_variant_settings(vid)
+        out.update(
+            {
+                "sampling": eff["sampling"],
+                "thinking_enabled": eff["thinking_enabled"],
+                "thinking_level": eff["thinking_level"],
+                "thinking_levels": eff["thinking_levels"],
+                "thinking_budget": eff["thinking_budget"],
+                "vision_device": eff["vision_device"],
+                "vision_device_choices": eff["vision_device_choices"],
+                "vram_reserve_gb": eff["vram_reserve_gb"],
+                "supports_vram_reserve": eff["supports_vram_reserve"],
+                "kv_type": eff["kv_type"],
+                "supports_kv_type": eff["supports_kv_type"],
+                "drafting": eff["drafting"],
+                "drafting_choices": eff["drafting_choices"],
+                "supports_min_p": eff["supports_min_p"],
+            }
+        )
+    return out
 
 
 def loop_file_present() -> bool:
@@ -1259,8 +1662,11 @@ def read_runtime() -> dict:
     except (OSError, ValueError):
         stored = {}
     out = dict(DEFAULT_RUNTIME)
+    out["variant_overrides"] = {}
     if isinstance(stored, dict):
         out.update({k: stored[k] for k in DEFAULT_RUNTIME if k in stored})
+        if not isinstance(out.get("variant_overrides"), dict):
+            out["variant_overrides"] = {}
     return out
 
 
@@ -1415,29 +1821,56 @@ def _save_runtime(runtime: dict) -> None:
     body["config_keys"] = _config_keys(body, vid)
     body["config_args"] = _config_args(body, vid)
     by_tag: dict[str, dict] = {}
+    maya_by_tag: dict[str, dict] = {}
     for candidate_vid in QUANTS:
-        if not variant_supported(candidate_vid) or variant_engine(candidate_vid) == "maya":
+        if not variant_supported(candidate_vid):
             continue
         tag = _tag(_setup_id(candidate_vid))
-        by_tag[tag] = {
+        entry = {
             "config_keys": _config_keys(body, candidate_vid),
             "config_args": _config_args(body, candidate_vid),
         }
+        if variant_engine(candidate_vid) == "maya":
+            maya_by_tag[tag] = entry
+        else:
+            by_tag[tag] = entry
     body["by_tag"] = by_tag
+    body["maya_by_tag"] = maya_by_tag
     body["maya_config_keys"] = _maya_config_keys(body)
     _atomic_write(path, json.dumps(body, indent=1))
 
 
-def _maya_config_keys(runtime: dict) -> dict:
+def _maya_config_keys(runtime: dict, vid: str | None = None) -> dict:
     """Run-config keys tailored for Project Maya (uses /opt/maya/.venv/bin/python)."""
     idle = int(runtime["idle_unload_s"])
-    return {
+    out: dict = {
         "idle_unload_s": idle or None,
         "min_free_vram_mib": int(runtime["min_free_vram_mib"]) if idle else None,
         "before_load": (
             _comfyui_free_command("maya") if idle and runtime["free_comfyui"] else None
         ),
     }
+    if vid and vid in QUANTS:
+        eff = effective_variant_settings(vid, runtime)
+        overrides_map = (
+            runtime.get("variant_overrides")
+            if isinstance(runtime.get("variant_overrides"), dict)
+            else {}
+        )
+        user_ovr = overrides_map.get(vid) if isinstance(overrides_map.get(vid), dict) else {}
+        clean_sampling = {
+            k: v
+            for k, v in (eff.get("sampling") or {}).items()
+            if v is not None and not (k in ("top_k", "min_p") and float(v) <= 0)
+        }
+        if clean_sampling:
+            out["sampling"] = clean_sampling
+        out["reasoning_effort"] = _maya_reasoning_effort_for(vid, eff)
+        if "thinking_budget" in user_ovr and user_ovr["thinking_budget"] is not None:
+            out["thinking_budget"] = int(user_ovr["thinking_budget"])
+        elif eff.get("thinking_budget") is not None and int(eff["thinking_budget"]) > 0:
+            out["thinking_budget"] = int(eff["thinking_budget"])
+    return out
 
 
 def _config_keys(runtime: dict, vid: str | None = None) -> dict:
@@ -1445,7 +1878,7 @@ def _config_keys(runtime: dict, vid: str | None = None) -> dict:
     target = vid or DEFAULT_QUANT
     engine = variant_engine(target)
     if engine == "maya":
-        return _maya_config_keys(runtime)
+        return _maya_config_keys(runtime, target)
     idle = int(runtime["idle_unload_s"])
     parallel = _parallel_for(target, runtime)
     profile = _runtime_profile(target)
@@ -1487,6 +1920,32 @@ def _config_keys(runtime: dict, vid: str | None = None) -> dict:
         out["inkling_image_max_mp"] = 0
     if parallel <= 1 and profile != "hy4_shape":
         out["slot_save_path"] = "/data/slot-cache"
+    overrides_map = (
+        runtime.get("variant_overrides")
+        if isinstance(runtime.get("variant_overrides"), dict)
+        else {}
+    )
+    user_ovr = overrides_map.get(target) if isinstance(overrides_map.get(target), dict) else {}
+    if user_ovr:
+        eff = effective_variant_settings(target, runtime)
+        strata_sampling: dict = {}
+        for sk, sv in (eff.get("sampling") or {}).items():
+            if sv is None:
+                continue
+            if sk == "top_k":
+                iv = int(sv)
+                if iv > 0:
+                    strata_sampling["top_k"] = max(1, min(64, iv))
+            elif sk == "min_p":
+                if profile != "ling32_shape" and float(sv) > 0:
+                    strata_sampling["min_p"] = float(sv)
+            else:
+                strata_sampling[sk] = float(sv)
+        if strata_sampling:
+            out["sampling"] = strata_sampling
+        if "thinking_budget" in user_ovr and user_ovr["thinking_budget"] is not None:
+            tb = int(user_ovr["thinking_budget"])
+            out["reasoning_budget_tokens"] = tb if tb > 0 else None
     return out
 
 
@@ -1494,6 +1953,50 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
     """Engine flags in the run config's "args"; None removes, True adds bare flag."""
     target = vid or DEFAULT_QUANT
     profile = _runtime_profile(target)
+    overrides_map = (
+        runtime.get("variant_overrides")
+        if isinstance(runtime.get("variant_overrides"), dict)
+        else {}
+    )
+    user_ovr = overrides_map.get(target) if isinstance(overrides_map.get(target), dict) else {}
+    if variant_engine(target) == "maya":
+        eff = effective_variant_settings(target, runtime)
+        if profile == "maya_nemochonk":
+            vdev = eff.get("vision_device") or "gpu"
+            v_on = bool(eff.get("vision", True))
+            res_gb = eff.get("vram_reserve_gb")
+            want_reserve = (v_on and vdev != "cpu") or bool(user_ovr.get("vram_reserve_gb"))
+            m_args: dict = {
+                "--vision-cpu": True if vdev == "cpu" else None,
+                "--reserve-gb": (
+                    f"{round(float(res_gb), 2):g}"
+                    if (want_reserve and res_gb is not None and float(res_gb) > 0)
+                    else None
+                ),
+            }
+            if "kv_type" in user_ovr and eff.get("kv_type") in KV_TYPE_CHOICES:
+                m_args["--kv"] = eff["kv_type"]
+            if "drafting" in user_ovr and eff.get("drafting") in MAYA_DRAFTING_CHOICES:
+                m_args["--drafting"] = eff["drafting"]
+            return m_args
+        if profile == "maya_qwen4":
+            m_args = {}
+            if "vram_reserve_gb" in user_ovr:
+                rv = float(user_ovr["vram_reserve_gb"] or 0)
+                m_args["--reserve-gb"] = f"{round(rv, 2):g}" if rv > 0 else None
+            if "kv_type" in user_ovr and eff.get("kv_type") in KV_TYPE_CHOICES:
+                m_args["--kv"] = eff["kv_type"]
+            if "drafting" in user_ovr and eff.get("drafting") in ("off", "auto", "mtp"):
+                m_args["--drafting"] = eff["drafting"]
+            return m_args
+        if profile == "maya_ling":
+            m_args = {}
+            if "kv_type" in user_ovr and eff.get("kv_type") in KV_TYPE_CHOICES:
+                m_args["--kv"] = "int8" if eff["kv_type"] == "q8" else "fp16"
+            if "drafting" in user_ovr and eff.get("drafting") in MAYA_DRAFTING_CHOICES:
+                m_args["--drafting"] = eff["drafting"]
+            return m_args
+        return {}
     if not _supports_generic_strata_cache(target):
         args: dict = {
             "--conversation-cache-mib": None,
@@ -1502,7 +2005,7 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
             "--prompt-cache-spread": None,
         }
         if profile == "ling32_shape":
-            dev = runtime.get("ling32_vision_device", "auto")
+            dev = str(user_ovr.get("vision_device") or runtime.get("ling32_vision_device") or "gpu")
             max_px = int(runtime.get("ling32_vision_max_pixels") or 4194304)
             vram = _vram_gb()
             args["--turbo-ssd"] = True if runtime.get("ling32_turbo_ssd", True) else None
@@ -1522,11 +2025,14 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
             args["--vision-device"] = None
             args["--vision-max-pixels"] = None
             args["--vram-budget-gib"] = None
+            if "vram_reserve_gb" in user_ovr:
+                rv = float(user_ovr["vram_reserve_gb"] or 0)
+                args["--vram-reserve-mib"] = str(int(round(rv * 1024))) if rv > 0 else None
         return args
     mib = int(runtime["conversation_cache_mib"])
     agent_opt = bool(runtime.get("agent_cache_optimize", True))
     spread = bool(runtime.get("prompt_cache_spread", True))
-    return {
+    out_args = {
         "--conversation-cache-mib": str(mib) if mib else None,
         "--conversation-cache-slots": str(CONVERSATION_CACHE_SLOTS) if mib else None,
         "--conversation-cache-min-tokens": (
@@ -1538,6 +2044,10 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
         "--vision-max-pixels": None,
         "--vram-budget-gib": None,
     }
+    if "vram_reserve_gb" in user_ovr:
+        rv = float(user_ovr["vram_reserve_gb"] or 0)
+        out_args["--vram-reserve-mib"] = str(int(round(rv * 1024))) if rv > 0 else None
+    return out_args
 
 
 def merge_run_config(cfg: dict, keys: dict, args: dict) -> dict:
@@ -1552,6 +2062,12 @@ def merge_run_config(cfg: dict, keys: dict, args: dict) -> dict:
             new.pop(key, None)
         else:
             new[key] = value
+    if (
+        "thinking_budget" in keys
+        and keys["thinking_budget"] is not None
+        and isinstance(new.get("installer"), dict)
+    ):
+        new["installer"] = {**new["installer"], "thinking_budget_set": True}
     if isinstance(new.get("vision"), dict) and "exe" in new["vision"]:
         vt = max(4096, int(new["vision"].get("max_tokens") or 0))
         new["vision"] = {**new["vision"], "max_tokens": vt}

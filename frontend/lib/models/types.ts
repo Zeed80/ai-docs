@@ -331,13 +331,17 @@ export interface StrataRecommendedSettings {
   sampling?: {
     temperature?: number;
     top_p?: number;
-    top_k?: number;
-    min_p?: number;
+    top_k?: number | null;
+    min_p?: number | null;
   };
   thinking_enabled?: boolean;
   thinking_level?: string | null;
   thinking_levels?: string[];
   thinking_budget?: number | null;
+  vision_device?: "gpu" | "cpu" | "auto" | null;
+  vram_reserve_gb?: number | null;
+  kv_type?: "f16" | "q8" | null;
+  drafting?: string | null;
   runtime?: Record<string, unknown>;
 }
 
@@ -379,6 +383,25 @@ export interface StrataQuant {
     context: number | null;
     vision: boolean | null;
     loop?: boolean | null;
+    sampling?: {
+      temperature?: number;
+      top_p?: number;
+      top_k?: number | null;
+      min_p?: number | null;
+    };
+    thinking_enabled?: boolean;
+    thinking_level?: string | null;
+    thinking_levels?: string[];
+    thinking_budget?: number | null;
+    vision_device?: "gpu" | "cpu" | "auto" | null;
+    vision_device_choices?: string[];
+    vram_reserve_gb?: number | null;
+    supports_vram_reserve?: boolean;
+    kv_type?: "f16" | "q8" | null;
+    supports_kv_type?: boolean;
+    drafting?: string | null;
+    drafting_choices?: string[];
+    supports_min_p?: boolean;
   } | null;
   recommended_settings?: StrataRecommendedSettings | null;
 }

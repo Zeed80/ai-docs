@@ -494,7 +494,116 @@ describe("StrataSettingsTab & StrataInstalledTab per-model settings", () => {
       context: 32768,
       vision: true,
       loop: false,
+      reset_recommended: true,
     });
     expect(runtimeSpy).toHaveBeenCalledWith({ qwen4_effort: "high" });
+  });
+
+  it("StrataInstalledTab renders generation, thinking, GPU vision, VRAM reserve, and KV settings for NemoChonk", async () => {
+    const nemoQuant = makeQuant({
+      id: "nemochonk-maya-l",
+      family: "maya_nemochonk",
+      engine: "maya",
+      model: "maya-l",
+      label: "NemoChonk Nano 95B-A7B · Maya-L",
+      supports_vision: true,
+      supports_loop: false,
+      context_choices: [32768, 65536, 131072, 262144],
+      installed_settings: {
+        context: 262144,
+        vision: true,
+        loop: null,
+        sampling: { temperature: 1.0, top_p: 1.0, min_p: 0.005 },
+        thinking_enabled: true,
+        thinking_level: "high",
+        thinking_levels: ["low", "medium", "high", "max"],
+        thinking_budget: 0,
+        vision_device: "gpu",
+        vision_device_choices: ["gpu", "cpu"],
+        vram_reserve_gb: 2.5,
+        supports_vram_reserve: true,
+        kv_type: "f16",
+        supports_kv_type: true,
+        drafting: "off",
+        drafting_choices: ["off", "auto", "mtp", "lookup", "mtp+lookup"],
+        supports_min_p: true,
+      },
+      recommended_settings: {
+        context: 32768,
+        vision: true,
+        loop: false,
+        sampling: { temperature: 1.0, top_p: 1.0, min_p: 0.005 },
+        thinking_enabled: true,
+        thinking_level: "high",
+        vision_device: "gpu",
+        vram_reserve_gb: 2.5,
+        kv_type: "f16",
+        drafting: "off",
+      },
+    });
+    const st = makeStatus({
+      desired: {
+        ...makeStatus().desired,
+        id: "nemochonk-maya-l",
+        family: "maya_nemochonk",
+        context: 262144,
+        vision: true,
+        loop: false,
+      },
+      families: [
+        {
+          family: "maya_nemochonk",
+          title: "NemoChonk Nano 95B-A7B (Project Maya)",
+          about: "Официальное семейство Project Maya (nemochonk)",
+          catalog_key: "strata_maya_nemochonk",
+          engine: "maya",
+          supports_vision: true,
+        },
+      ],
+      installed: ["nemochonk-maya-l"],
+      quants: [nemoQuant],
+    });
+    const configSpy = vi
+      .spyOn(modelsApi, "strataConfig")
+      .mockResolvedValue({ ok: true, restarted: true, moved: [], status: st });
+
+    render(
+      <StrataInstalledTab
+        st={st}
+        params={{ context: 262144, vision: true, loop: false }}
+        setParams={vi.fn()}
+        onStatus={vi.fn()}
+        onOpenCatalog={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByLabelText("Температура")).toHaveValue(1);
+    expect(screen.getByLabelText("Top-P")).toHaveValue(1);
+    expect(screen.getByLabelText("Min-P")).toHaveValue(0.005);
+    expect(screen.getByLabelText("Устройство Vision")).toHaveValue("gpu");
+    expect(screen.getByLabelText("Резерв VRAM (ГБ)")).toHaveValue(2.5);
+    expect(screen.getByLabelText("KV-кэш")).toHaveValue("f16");
+
+    fireEvent.change(screen.getByLabelText("Температура"), {
+      target: { value: "0.7" },
+    });
+    fireEvent.change(screen.getByLabelText("KV-кэш"), {
+      target: { value: "q8" },
+    });
+    fireEvent.change(screen.getByLabelText("Резерв VRAM (ГБ)"), {
+      target: { value: "3" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить настройки" }));
+
+    await waitFor(() => expect(configSpy).toHaveBeenCalledTimes(1));
+    expect(configSpy).toHaveBeenCalledWith({
+      model: "nemochonk-maya-l",
+      context: 262144,
+      vision: true,
+      loop: false,
+      temperature: 0.7,
+      vram_reserve_gb: 3,
+      kv_type: "q8",
+    });
   });
 });
