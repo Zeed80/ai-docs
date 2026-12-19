@@ -158,6 +158,39 @@ def test_blank_part_artifacts_extrude_and_revolve():
     ]
     assert spec_shaft["main_view"]["type"] == "shaft"
 
+    from app.ai.cad_solid import solid_build_gate, verify_solid_against_spec
+
+    assert solid_build_gate(spec_box, cand_box, require_source_evidence=True)["allowed"] is True
+    assert solid_build_gate(spec_shaft, cand_shaft, require_source_evidence=True)["allowed"] is True
+    assert (
+        verify_solid_against_spec(
+            {
+                "brep_valid": True,
+                "manifold": True,
+                "solid_count": 1,
+                "volume_mm3": 60000.0,
+                "bounds_mm": {"x": 80.0, "y": 50.0, "z": 15.0},
+            },
+            spec_box,
+            cand_box,
+        ).ok
+        is True
+    )
+    assert (
+        verify_solid_against_spec(
+            {
+                "brep_valid": True,
+                "manifold": True,
+                "solid_count": 1,
+                "volume_mm3": 63617.25,
+                "bounds_mm": {"x": 30.0, "y": 30.0, "z": 90.0},
+            },
+            spec_shaft,
+            cand_shaft,
+        ).ok
+        is True
+    )
+
 
 def test_cad_editor_human_tool_labels():
     assert "3D-модель" in describe_call("cad_editor", {"action": "add_feature"})
@@ -165,3 +198,72 @@ def test_cad_editor_human_tool_labels():
     assert "массив" in describe_tool_result(
         "cad_editor", {"action": "pattern_feature"}, {"ok": True}
     )
+
+
+def test_emg_repeated_feature_removals_do_not_contradict():
+    from app.ai.cad_emg_compat import (
+        feature_tree_revision_patch,
+        spec_feature_tree_as_graph,
+    )
+    from app.ai.cad_ir.feature_tree import Feature3D, ParamProvenance
+    from app.services.engineering_model_graph import (
+        apply_graph_patch,
+        evaluate_build_admission,
+        verify_graph,
+    )
+
+    spec, cand0, _ = _build_blank_part_artifacts(
+        BlankPartRequest(
+            title="Плита", base_kind="extrude", width_mm=120, height_mm=80, depth_mm=12
+        )
+    )
+    g = spec_feature_tree_as_graph(spec, cand0, graph_id="image-generation:test:design")
+    prov = {"profile": ParamProvenance(origin="human", detail="test")}
+
+    cand1 = cand0.model_copy(deep=True)
+    cand1.features.append(
+        Feature3D(
+            kind="pocket",
+            params={
+                "profile": "rectangle",
+                "center_x_mm": 20.0,
+                "center_y_mm": 65.0,
+                "width_mm": 12.0,
+                "height_mm": 10.0,
+                "depth_mm": 4.0,
+            },
+            param_provenance=prov,
+        )
+    )
+    g = apply_graph_patch(
+        g,
+        feature_tree_revision_patch(
+            g, spec=spec, candidate=cand1, producer="human", pass_id="add-1", idempotency_key="k1"
+        ),
+    )
+    # First removal / shrink
+    g = apply_graph_patch(
+        g,
+        feature_tree_revision_patch(
+            g, spec=spec, candidate=cand0, producer="human", pass_id="del-1", idempotency_key="k2"
+        ),
+    )
+    # Add again and remove a second time
+    g = apply_graph_patch(
+        g,
+        feature_tree_revision_patch(
+            g, spec=spec, candidate=cand1, producer="human", pass_id="add-2", idempotency_key="k3"
+        ),
+    )
+    g = apply_graph_patch(
+        g,
+        feature_tree_revision_patch(
+            g, spec=spec, candidate=cand0, producer="human", pass_id="del-2", idempotency_key="k4"
+        ),
+    )
+
+    state, issues = verify_graph(g)
+    assert all(i.get("code") != "contradictory_validated_values" for i in issues), state
+    admission = evaluate_build_admission(g, "preview", "mechanical_brep")
+    assert admission.allowed is True, admission.blockers
+    assert admission.blockers == []

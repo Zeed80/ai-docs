@@ -1567,7 +1567,7 @@ def feature_tree_revision_patch(
             Assertion(
                 id=assertion_id,
                 subject_id="product:legacy-spec",
-                predicate=f"{BUILD_REMOVED_ASSERTION_PREFIX}{index}",
+                predicate=f"{BUILD_REMOVED_ASSERTION_PREFIX}{prefix}.{index}",
                 value=ExactValue(kind="exact", value=old.id),
                 origin="human" if producer == "human" else "derived",
                 assurance="human_approved" if producer == "human" else "proposed",

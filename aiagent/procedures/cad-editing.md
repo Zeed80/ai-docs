@@ -10,16 +10,19 @@ description: "Редактирование 2D-чертежей ЕСКД и 3D-м
 Если в подсказке оркестратора передан `[КОНТЕКСТ АКТИВНОГО CAD-РЕДАКТОРА]` (`generation_id`, `mode`, `selected_operation_id`, `selected_face_key`, `selected_edge_key`, `selected_entity_ids`), **сразу используй этот `generation_id` и выбранные ID** — не переспрашивай их у пользователя.
 
 ## 2. Порядок работы с 3D-моделью
-1. Сначала прочитай дерево построения: `cad_editor(action="get_model_graph", generation_id=...)` (чтобы увидеть точные `operation_id`, например `operation:0`, `operation:1`, и их текущие параметры).
-2. При необходимости посмотри историю: `cad_editor(action="get_design_history", generation_id=...)`.
-3. Выполни нужное действие:
+1. Сначала прочитай дерево построения: `cad_editor(action="get_model_graph", generation_id=...)` (чтобы увидеть точные `operation_id` **актуальной** ревизии вида `operation:r{revision}:{index:04d}` и их текущие параметры; устаревшие узлы прошлых ревизий могут оставаться в графе — использование старого ID вызывает ошибку устаревшего графа).
+2. Учитывай систему координат базовой детали:
+   - для призматической заготовки (`extrude`) координаты лежат в `[0..width_mm] × [0..height_mm]` (центр пластины — `(width_mm/2, height_mm/2)`, не `(0, 0)`);
+   - для тел вращения и лофта (`revolve`, `loft`) `(0, 0)` — центр оси вращения.
+3. При необходимости посмотри историю: `cad_editor(action="get_design_history", generation_id=...)`.
+4. Выполни нужное действие:
    - Добавить элемент: `add_feature` с `feature: {kind, ...}` (например `hole`, `boss`, `pocket`, `fillet`, `chamfer`, `shell`, `groove`, `keyway`, `thread`).
    - Изменить параметры существующей операции: `update_feature` с `operation_id` и `params`.
    - Размножить операцию массивом: `pattern_feature` с `operation_id` и `pattern`.
    - Удалить операцию: `delete_feature` с `operation_id`.
    - Откатить ошибку: `restore_revision` с `target_revision`.
    - Создать деталь с нуля: `create_blank_part` (`base_kind="extrude"|"revolve"`, габариты в мм, `title`).
-4. Ответ write-операций содержит `rebuild_task_id`. Дождись завершения пересборки через `cad_editor(action="get_task_status", task_id=...)` (до статуса `SUCCESS` или `FAILURE`), и только потом сообщай пользователю результат и ссылку `/cad/<generation_id>/editor`.
+5. Ответ write-операций содержит `rebuild_task_id`. Дождись завершения пересборки через `cad_editor(action="get_task_status", task_id=...)` (до статуса `SUCCESS` или `FAILURE`), и только потом сообщай пользователю результат и ссылку `/cad/<generation_id>/editor`.
 
 ## 3. Порядок работы с 2D-чертежом (CAD IR)
 1. Прочитай текущие примитивы и слои: `cad_editor(action="get_ir", generation_id=...)`.

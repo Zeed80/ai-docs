@@ -4542,7 +4542,11 @@ def _build_blank_part_artifacts(body: BlankPartRequest) -> tuple[dict[str, Any],
             "title_block": {"name": label},
             "main_view": {
                 "type": "shaft",
-                "outer": [{"diameter_mm": round(body.diameter_mm, 3), "length_mm": length}],
+                "profile": {
+                    "shape": "circle",
+                    "diameter_mm": round(body.diameter_mm, 3),
+                    "thickness_mm": length,
+                },
             },
             "views": [{"kind": "front", "view_id": "views-front", "relation": "primary"}],
             "unresolved": [],
@@ -4621,6 +4625,7 @@ async def create_blank_part(
     gen.params = {
         **(gen.params or {}),
         "spec": spec,
+        "spec_corrected": spec,
         "engineering_model_graph": {
             "revision_id": str(row.id),
             "graph_id": row.graph_id,
