@@ -1739,6 +1739,7 @@ async def installer_status() -> dict | None:
     )
     return {
         "variant": vid,
+        "engine": "strata",
         "stage": stage,
         "exit_code": state.get("ExitCode"),
         "size_on_disk_gb": size_gb,

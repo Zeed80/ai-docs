@@ -18,6 +18,8 @@ import os
 import re
 import shutil
 import time
+from pathlib import Path
+from typing import Any
 
 import httpx
 import structlog
@@ -1052,6 +1054,85 @@ async def run_installer(vid: str, env_file: str) -> None:
     )
 
 
+_TARGET_FILE_RE = re.compile(r"(?:^|\s)-o\s+(/data/\S+)")
+_DOWNLOAD_DIR_RE = re.compile(r"^\s*(/data/\S+)\s+\(\d+")
+_TOTAL_GB_RE = re.compile(r"The model is\s+([0-9]+(?:\.[0-9]+)?)\s+GB", re.IGNORECASE)
+_FILE_PROGRESS_RE = re.compile(
+    r"^\s*(\S+?):\s+([0-9]+(?:\.[0-9]+)?)\s*/\s*([0-9]+(?:\.[0-9]+)?)\s*GB\s*\((\d+)%\)"
+)
+
+
+def _parse_maya_installer_log(lines: list[str]) -> dict[str, Any]:
+    """Extract target files, destination directory, and progress numbers from Maya logs."""
+    target_files: list[str] = []
+    seen_targets: set[str] = set()
+    download_dir: str | None = None
+    total_gb: float | None = None
+    files_progress: dict[str, tuple[float, float, int]] = {}
+    last_file_pct: float | None = None
+
+    for line in lines:
+        for m in _TARGET_FILE_RE.finditer(line):
+            raw = m.group(1).rstrip("\"'")
+            if raw and raw not in seen_targets:
+                seen_targets.add(raw)
+                target_files.append(raw)
+        if m_dir := _DOWNLOAD_DIR_RE.match(line):
+            download_dir = m_dir.group(1)
+        if m_total := _TOTAL_GB_RE.search(line):
+            total_gb = float(m_total.group(1))
+        if m_prog := _FILE_PROGRESS_RE.match(line):
+            fname = m_prog.group(1)
+            done = float(m_prog.group(2))
+            tot = float(m_prog.group(3))
+            pct = int(m_prog.group(4))
+            files_progress[fname] = (done, tot, pct)
+            last_file_pct = float(pct)
+
+    parsed_downloaded_gb = (
+        round(sum(v[0] for v in files_progress.values()), 1) if files_progress else None
+    )
+    parsed_total_gb = (
+        round(sum(v[1] for v in files_progress.values()), 1) if files_progress else None
+    )
+    return {
+        "target_files": target_files,
+        "download_dir": download_dir,
+        "total_gb": total_gb,
+        "parsed_downloaded_gb": parsed_downloaded_gb,
+        "parsed_total_gb": parsed_total_gb,
+        "last_file_pct": last_file_pct,
+    }
+
+
+def _measure_maya_target_files_gb(target_files: list[str]) -> float | None:
+    """Measure exact bytes on disk for curl -o target files (including active .part files)."""
+    total = 0
+    seen: set[Path] = set()
+    for raw in target_files:
+        bp = strata_manager._container_to_backend_path(raw)
+        if bp is None:
+            continue
+        rp = bp.resolve(strict=False)
+        if rp in seen:
+            continue
+        seen.add(rp)
+        part = bp.with_name(bp.name + ".part")
+        if bp.is_file():
+            try:
+                total += os.path.getsize(bp)
+            except OSError:
+                pass
+        elif part.is_file():
+            try:
+                total += os.path.getsize(part)
+            except OSError:
+                pass
+    if total <= 0:
+        return None
+    return round(total / 1e9, 1)
+
+
 async def installer_status() -> dict | None:
     c = await _by_role("installer")
     if not c:
@@ -1067,16 +1148,43 @@ async def installer_status() -> dict | None:
     else:
         stage = "failed"
     try:
-        logs = await strata_manager.log_tail(14 if stage == "downloading" else 30, c["Id"])
+        raw_logs = await strata_manager.log_tail(120, c["Id"])
     except Exception:  # noqa: BLE001
-        logs = []
-    size_gb = strata_manager._size_on_disk_gb(vid) if vid in strata_manager.QUANTS else None
-    need_gb = strata_manager.disk_need_gb(vid) if vid in strata_manager.QUANTS else None
+        raw_logs = []
+    tail_limit = 14 if stage == "downloading" else 30
+    logs = raw_logs[-tail_limit:]
+    parsed = _parse_maya_installer_log(raw_logs)
+
+    size_gb = _measure_maya_target_files_gb(parsed["target_files"])
+    if size_gb is None and vid in strata_manager.QUANTS:
+        size_gb = strata_manager._size_on_disk_gb(vid, include_shared=False)
+    if size_gb is None and parsed["download_dir"]:
+        bp = strata_manager._container_to_backend_path(parsed["download_dir"])
+        if (
+            bp is not None
+            and bp.resolve(strict=False) != strata_manager.models_dir().resolve(strict=False)
+            and bp.is_dir()
+        ):
+            size_gb = strata_manager._dir_size_gb(bp)
+    if size_gb is None:
+        size_gb = parsed["parsed_downloaded_gb"]
+
+    need_gb = (
+        (strata_manager.disk_need_gb(vid) if vid in strata_manager.QUANTS else None)
+        or parsed["total_gb"]
+        or parsed["parsed_total_gb"]
+    )
     metrics = (
         strata_manager.installer_progress_metrics(size_gb, need_gb, state.get("StartedAt"))
         if stage == "downloading"
         else {"progress_pct": None, "speed_mb_s": None, "eta_s": None}
     )
+    if (
+        stage == "downloading"
+        and metrics["progress_pct"] is None
+        and parsed["last_file_pct"] is not None
+    ):
+        metrics["progress_pct"] = float(parsed["last_file_pct"])
     return {
         "variant": vid,
         "engine": "maya",

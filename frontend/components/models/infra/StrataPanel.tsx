@@ -332,6 +332,7 @@ export function StrataPanel() {
           <div className="rounded border border-amber-900/70 bg-amber-950/20 p-2.5 space-y-2 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2 text-amber-200">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <EngineBadge engine={st.installer.engine ?? "strata"} />
                 <span className="font-medium">
                   Скачивается {st.installer.variant}
                 </span>
@@ -363,16 +364,24 @@ export function StrataPanel() {
                 Остановить
               </button>
             </div>
-            {st.installer.progress_pct != null && (
-              <div className="h-2 w-full rounded bg-slate-800 overflow-hidden">
+            <div
+              role="progressbar"
+              aria-valuenow={st.installer.progress_pct ?? undefined}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              className="h-2 w-full rounded bg-slate-800 overflow-hidden"
+            >
+              {st.installer.progress_pct != null ? (
                 <div
                   className="h-full bg-amber-500 transition-all duration-500"
                   style={{
                     width: `${Math.max(1, Math.min(100, st.installer.progress_pct))}%`,
                   }}
                 />
-              </div>
-            )}
+              ) : (
+                <div className="h-full w-1/5 bg-amber-500/70 animate-pulse" />
+              )}
+            </div>
             {st.installer.log_tail.length > 0 && (
               <pre className="text-[11px] font-mono bg-slate-950 border border-slate-800 rounded p-2 max-h-28 overflow-auto whitespace-pre-wrap break-all text-slate-400">
                 {st.installer.log_tail.join("\n")}
@@ -383,10 +392,13 @@ export function StrataPanel() {
         {st.installer?.stage === "failed" && (
           <div className="rounded border border-red-900 bg-red-950/30 p-2.5 space-y-2 text-xs text-red-100">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span>
-                Скачивание {st.installer.variant} прервалось (код{" "}
-                {st.installer.exit_code}). Повторный запуск продолжит с места
-                остановки.
+              <span className="flex flex-wrap items-center gap-1.5">
+                <EngineBadge engine={st.installer.engine ?? "strata"} />
+                <span>
+                  Скачивание {st.installer.variant} прервалось (код{" "}
+                  {st.installer.exit_code}). Повторный запуск продолжит с места
+                  остановки.
+                </span>
               </span>
               <div className="flex items-center gap-2">
                 {st.installer.variant && (

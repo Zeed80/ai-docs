@@ -386,7 +386,7 @@ export function StrataCatalogTab({
                           </div>
                           <div className="text-slate-400 mt-0.5">
                             {isDownloading
-                              ? `скачивается: ${installer?.size_on_disk_gb ?? 0} из ~${Math.round(q.disk_need_gb ?? 0)} ГБ`
+                              ? `скачивается: ${installer?.size_on_disk_gb != null ? `${installer.size_on_disk_gb} из ~${Math.round(installer.disk_need_gb ?? q.disk_need_gb ?? 0)} ГБ` : "подготовка…"}${installer?.progress_pct != null ? ` (${installer.progress_pct}%)` : ""}`
                               : q.installed
                                 ? `на диске ${q.size_on_disk_gb ?? "?"} ГБ`
                                 : `~${q.download_gb} ГБ (диск ~${Math.round(q.disk_need_gb ?? 0)} ГБ)`}
@@ -395,6 +395,26 @@ export function StrataCatalogTab({
                               RAM_MODE[q.ram_mode] &&
                               ` · ${RAM_MODE[q.ram_mode]}`}
                           </div>
+                          {isDownloading && (
+                            <div
+                              role="progressbar"
+                              aria-valuenow={installer?.progress_pct ?? undefined}
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              className="h-1.5 w-full rounded bg-slate-800 overflow-hidden mt-1.5"
+                            >
+                              {installer?.progress_pct != null ? (
+                                <div
+                                  className="h-full bg-amber-500 transition-all duration-500"
+                                  style={{
+                                    width: `${Math.max(1, Math.min(100, installer.progress_pct))}%`,
+                                  }}
+                                />
+                              ) : (
+                                <div className="h-full w-1/5 bg-amber-500/70 animate-pulse" />
+                              )}
+                            </div>
+                          )}
                           {recHint && (
                             <div className="text-[11px] text-slate-500 mt-0.5">
                               Рек.: {recHint}

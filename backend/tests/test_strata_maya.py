@@ -1202,3 +1202,181 @@ def test_apply_strata_recommended_sampling_honors_user_low_temperature_override(
     assert payload["temperature"] == 0.2
     assert payload["top_p"] == 0.9
     assert payload["min_p"] == 0.01
+
+
+def test_collapse_log_text_handles_maya_cr_progress_and_truncated_tail():
+    raw = (
+        "\x1b[32mDownloading NemoChonk-Nano-95B-A7B-Preview into\x1b[0m\r\n"
+        "  /data/Strata-data/models/NemoChonk-Nano-95B-A7B-Preview/Maya-M (45.9 GB)\r\n"
+        "  NemoChonk-Nano-95B-A7B-Preview-Maya-M.gguf: 10.00 / 44.44 GB (22%)\r"
+        "  NemoChonk-Nano-95B-A7B-Preview-Maya-M.gguf: 35.36 / 44.44 GB (80%)\r"
+        "  NemoCho\r\n"
+        "  mmproj-F16.gguf: 1.50 / 1.50 GB (100%)\r\n"
+    )
+    lines = strata_manager._collapse_log_text(raw, 10)
+    assert lines == [
+        "Downloading NemoChonk-Nano-95B-A7B-Preview into",
+        "  /data/Strata-data/models/NemoChonk-Nano-95B-A7B-Preview/Maya-M (45.9 GB)",
+        "  NemoChonk-Nano-95B-A7B-Preview-Maya-M.gguf: 35.36 / 44.44 GB (80%)",
+        "  mmproj-F16.gguf: 1.50 / 1.50 GB (100%)",
+    ]
+    assert strata_manager._collapse_log_text(raw, 2) == lines[-2:]
+
+
+def test_maya_dirs_size_gb_finds_nemochonk_part_and_isolates_ling_and_qwen4(tmp_path, monkeypatch):
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        strata_manager,
+        "QUANTS",
+        {
+            **strata_manager.QUANTS,
+            "nemochonk-maya-m": {"family": "maya_nemochonk", "model": "maya-m"},
+            "ling-maya-s": {"family": "maya_ling", "model": "maya-s"},
+            "ling-maya-m": {"family": "maya_ling", "model": "maya-m"},
+            "qwen4-maya-iq4": {"family": "maya_qwen4", "model": "IQ4_XS"},
+            "qwen4-maya-q8": {"family": "maya_qwen4", "model": "Q8_0"},
+        },
+    )
+
+    def _sparse(path, size_bytes: int) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("wb") as fh:
+            fh.truncate(size_bytes)
+
+    models = tmp_path / "Strata-data" / "models"
+    _sparse(
+        models / "NemoChonk-Nano-95B-A7B-Preview" / "Maya-M" / "NemoChonk-Maya-M.gguf.part",
+        1_200_000_000,
+    )
+    _sparse(models / "Ling-3.2-air" / "Ling-3.2-air-Maya-S.gguf", 400_000_000)
+    _sparse(models / "Ling-3.2-air" / "Ling-3.2-air-Maya-M.gguf.part", 900_000_000)
+    _sparse(models / "Ling-3.2-air" / "mmproj-F16.gguf", 300_000_000)
+
+    _sparse(models / "Qwen4-35B-A3B" / "Qwen4-35B-A3B-IQ4_XS.gguf.part", 700_000_000)
+    _sparse(models / "Qwen4-35B-A3B" / "Qwen4-35B-A3B-Q8_0.gguf", 1_500_000_000)
+    _sparse(models / "Qwen4-35B-A3B" / "mmproj-BF16.gguf", 200_000_000)
+
+    assert strata_manager._maya_dirs_size_gb("nemochonk-maya-m", include_shared=False) == 1.2
+    assert strata_manager._maya_dirs_size_gb("ling-maya-s", include_shared=False) == 0.4
+    assert strata_manager._maya_dirs_size_gb("ling-maya-m", include_shared=False) == 0.9
+    assert strata_manager._maya_dirs_size_gb("qwen4-maya-iq4", include_shared=False) == 0.7
+    assert strata_manager._maya_dirs_size_gb("qwen4-maya-q8", include_shared=False) == 1.5
+
+
+@pytest.mark.asyncio
+async def test_maya_installer_status_reports_progress_metrics_and_clean_logs(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        strata_manager,
+        "QUANTS",
+        {
+            **strata_manager.QUANTS,
+            "nemochonk-maya-m": {
+                "family": "maya_nemochonk",
+                "model": "maya-m",
+                "download_gb": 45.9,
+                "disk_need_gb": 45.9,
+            },
+        },
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "FAMILIES",
+        {
+            **strata_manager.FAMILIES,
+            "maya_nemochonk": {
+                "runtime_profile": "maya_nemochonk",
+                "kind": "maya",
+                "engine": "maya",
+            },
+        },
+    )
+    target = (
+        tmp_path
+        / "Strata-data"
+        / "models"
+        / "NemoChonk-Nano-95B-A7B-Preview"
+        / "Maya-M"
+        / "NemoChonk-Nano-95B-A7B-Preview-Maya-M.gguf.part"
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("wb") as fh:
+        fh.truncate(37_000_000_000)
+
+    started_at = (datetime.now(UTC) - timedelta(seconds=1000)).isoformat().replace("+00:00", "Z")
+    log_lines = [f"line-{i}" for i in range(20)] + [
+        "The model is 45.9 GB",
+        "curl -C - -L -o /data/Strata-data/models/NemoChonk-Nano-95B-A7B-Preview/Maya-M/NemoChonk-Nano-95B-A7B-Preview-Maya-M.gguf https://example.test/m.gguf",
+        "  NemoChonk-Nano-95B-A7B-Preview-Maya-M.gguf: 37.00 / 44.44 GB (80%)",
+    ]
+
+    async def fake_by_role(_role):
+        return {"Id": "maya-inst-1", "Labels": {maya_lifecycle.LABEL_VARIANT: "nemochonk-maya-m"}}
+
+    async def fake_inspect(_cid):
+        return {"State": {"Running": True, "StartedAt": started_at, "ExitCode": 0}}
+
+    async def fake_log_tail(lines=60, container_id=None):
+        assert lines == 120
+        assert container_id == "maya-inst-1"
+        return log_lines
+
+    monkeypatch.setattr(maya_lifecycle, "_by_role", fake_by_role)
+    monkeypatch.setattr(strata_lifecycle, "_inspect", fake_inspect)
+    monkeypatch.setattr(strata_manager, "log_tail", fake_log_tail)
+
+    st = await maya_lifecycle.installer_status()
+    assert st is not None
+    assert st["variant"] == "nemochonk-maya-m"
+    assert st["engine"] == "maya"
+    assert st["stage"] == "downloading"
+    assert st["size_on_disk_gb"] == 37.0
+    assert st["disk_need_gb"] == 45.9
+    assert st["progress_pct"] == 80.6
+    assert st["speed_mb_s"] is not None and st["speed_mb_s"] > 30.0
+    assert st["eta_s"] is not None and st["eta_s"] > 0
+    assert len(st["log_tail"]) == 14
+    assert (
+        st["log_tail"][-1] == "  NemoChonk-Nano-95B-A7B-Preview-Maya-M.gguf: 37.00 / 44.44 GB (80%)"
+    )
+
+
+@pytest.mark.asyncio
+async def test_maya_installer_status_falls_back_to_log_progress_when_files_absent(
+    tmp_path, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    started_at = (datetime.now(UTC) - timedelta(seconds=500)).isoformat().replace("+00:00", "Z")
+    log_lines = [
+        "The model is 45.9 GB",
+        "Downloading into",
+        "  /data/Strata-data/models/Unknown-Model/Maya-M (45.9 GB)",
+        "  Unknown-Model-Maya-M.gguf: 18.00 / 44.44 GB (40%)",
+    ]
+
+    async def fake_by_role(_role):
+        return {"Id": "maya-inst-2", "Labels": {maya_lifecycle.LABEL_VARIANT: "unknown-maya-m"}}
+
+    async def fake_inspect(_cid):
+        return {"State": {"Running": True, "StartedAt": started_at, "ExitCode": 0}}
+
+    async def fake_log_tail(lines=60, container_id=None):
+        return log_lines
+
+    monkeypatch.setattr(maya_lifecycle, "_by_role", fake_by_role)
+    monkeypatch.setattr(strata_lifecycle, "_inspect", fake_inspect)
+    monkeypatch.setattr(strata_manager, "log_tail", fake_log_tail)
+
+    st = await maya_lifecycle.installer_status()
+    assert st is not None
+    assert st["engine"] == "maya"
+    assert st["stage"] == "downloading"
+    assert st["size_on_disk_gb"] == 18.0
+    assert st["disk_need_gb"] == 45.9
+    assert st["progress_pct"] == 39.2
+    assert st["speed_mb_s"] is not None and st["speed_mb_s"] > 0
+    assert st["eta_s"] is not None and st["eta_s"] > 0

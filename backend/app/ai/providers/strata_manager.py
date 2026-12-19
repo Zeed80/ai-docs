@@ -2466,12 +2466,33 @@ def _shape_companion_files(
 _MAYA_OWN_DIRS: dict[str, tuple[str, ...]] = {
     "deepseek-v4.1-flash-maya-xs": ("DeepSeek-V4.1-Flash-1017-GGUF/Maya-XS",),
     "deepseek-v4.1-flash-maya-s": ("DeepSeek-V4.1-Flash-1017-GGUF/Maya-S",),
+    "deepseek-v4.1-flash-maya-m": ("DeepSeek-V4.1-Flash-1017-GGUF/Maya-M",),
+    "deepseek-1214-maya-xs": ("DeepSeek-V4.1-Flash-1214-GGUF/Maya-XS",),
+    "deepseek-1214-maya-s": ("DeepSeek-V4.1-Flash-1214-GGUF/Maya-S",),
+    "deepseek-1214-maya-m": ("DeepSeek-V4.1-Flash-1214-GGUF/Maya-M",),
     "glm-maya-xs": ("Maya-XS", "GLM-5.3-Flash/Maya-XS"),
     "glm-maya-s24": ("Maya-S24", "GLM-5.3-Flash/Maya-S24"),
     "glm-maya-s": ("Maya-S-v2-IQ2_XXS", "GLM-5.3-Flash/Maya-S-v2-IQ2_XXS"),
     "glm-maya-m": ("Maya-M", "GLM-5.3-Flash/Maya-M"),
+    "glm-maya-m-derisked": ("Maya-M-derisked", "GLM-5.3-Flash/Maya-M-derisked"),
+    "glm-maya-l": ("Maya-L", "GLM-5.3-Flash/Maya-L"),
     "minimax-maya-xs": ("MiniMax-M3.1-Flash-GGUF/Maya-XS", "MiniMax-M3.1-Flash/Maya-XS"),
     "minimax-maya-s": ("MiniMax-M3.1-Flash-GGUF/Maya-S", "MiniMax-M3.1-Flash/Maya-S"),
+    "nemochonk-maya-xs": ("NemoChonk-Nano-95B-A7B-Preview/Maya-XS",),
+    "nemochonk-maya-s": ("NemoChonk-Nano-95B-A7B-Preview/Maya-S",),
+    "nemochonk-maya-m": ("NemoChonk-Nano-95B-A7B-Preview/Maya-M",),
+    "nemochonk-maya-l": ("NemoChonk-Nano-95B-A7B-Preview/Maya-L",),
+    "hy4-flash-maya-xs": ("Hy4-Flash/Maya-XS", "Hy4-Flash-GGUF/Maya-XS", "Hy4-Flash-Maya-XS"),
+    "hy4-flash-maya-s": ("Hy4-Flash/Maya-S", "Hy4-Flash-GGUF/Maya-S", "Hy4-Flash-Maya-S"),
+    "hy4-flash-maya-m": ("Hy4-Flash/Maya-M", "Hy4-Flash-GGUF/Maya-M", "Hy4-Flash-Maya-M"),
+    "hy4-flash-maya-l": ("Hy4-Flash/Maya-L", "Hy4-Flash-GGUF/Maya-L", "Hy4-Flash-Maya-L"),
+    "inkling-2-mini-maya-l": (
+        "Inkling-2-Mini/Maya-L",
+        "Inkling-2-Mini-GGUF/Maya-L",
+        "Inkling-2-Mini-Maya-L",
+    ),
+    "cyber-frost": ("CYBER-FROST-3.8-PS", "Qwen3.8-Flash-Next-UD-IQ2_XS/CYBER-FROST-3.8-PS"),
+    "qwen-ud-iq2_xs": ("Qwen3.8-Flash-Next-UD-IQ2_XS",),
 }
 _MAYA_SHARED_DIRS: dict[str, tuple[str, ...]] = {
     "deepseek-v4.1-flash-maya-xs": (
@@ -2503,6 +2524,67 @@ def _sum_rel_dirs_gb(rel_dirs: tuple[str, ...]) -> float | None:
     return round(total / 1e9, 1)
 
 
+def _maya_matching_files_gb(rel_dir: str, token: str) -> float | None:
+    if not token:
+        return None
+    pat = re.compile(rf"(?:^|[-_.]){re.escape(token.lower())}(?:[-_.]|$)")
+    total = 0
+    for base in _all_models_dirs():
+        d = base / rel_dir
+        if not d.is_dir():
+            continue
+        for root, _dirs, files in os.walk(d):
+            for fname in files:
+                low = fname.lower()
+                if "mmproj" in low:
+                    continue
+                stem = low.removesuffix(".part")
+                if not pat.search(stem):
+                    continue
+                try:
+                    total += os.path.getsize(os.path.join(root, fname))
+                except OSError:
+                    pass
+    if total <= 0:
+        return None
+    return round(total / 1e9, 1)
+
+
+def _maya_dynamic_size_gb(model: str) -> float | None:
+    meta = QUANTS.get(model) or {}
+    fam = str(meta.get("family") or "")
+    m = str(meta.get("model") or "")
+    if fam == "maya_nemochonk":
+        tier = m.removeprefix("maya-").upper()
+        return _sum_rel_dirs_gb((f"NemoChonk-Nano-95B-A7B-Preview/Maya-{tier}",))
+    if fam == "maya_ling":
+        tier = m.removeprefix("maya-").upper()
+        return _sum_rel_dirs_gb((f"Ling-3.2-air/Maya-{tier}",)) or _maya_matching_files_gb(
+            "Ling-3.2-air", f"maya-{tier.lower()}"
+        )
+    if fam == "maya_qwen4":
+        if m:
+            return _sum_rel_dirs_gb(
+                (f"Qwen4-35B-A3B/{m}", f"Qwen4-35B-A3B/{m.upper()}")
+            ) or _maya_matching_files_gb("Qwen4-35B-A3B", m)
+        return None
+    if fam == "maya_hy4":
+        tier = m.removeprefix("maya-").upper()
+        return _sum_rel_dirs_gb(
+            (
+                f"Hy4-Flash/Maya-{tier}",
+                f"Hy4-Flash-GGUF/Maya-{tier}",
+                f"Hy4-Flash-Maya-{tier}",
+            )
+        )
+    if fam == "deepseek41" and model.startswith("deepseek-1214-"):
+        if m.startswith("deepseek-1214-maya-"):
+            tier = m.removeprefix("deepseek-1214-maya-").upper()
+            return _sum_rel_dirs_gb((f"DeepSeek-V4.1-Flash-1214-GGUF/Maya-{tier}",))
+        return _maya_matching_files_gb("DeepSeek-V4.1-Flash-1214-GGUF", m.removeprefix("unsloth-"))
+    return None
+
+
 def _maya_dirs_size_gb(model: str, *, include_shared: bool = True) -> float | None:
     cfg = _installed_config(model)
     if isinstance(cfg, dict) and cfg:
@@ -2532,8 +2614,15 @@ def _maya_dirs_size_gb(model: str, *, include_shared: bool = True) -> float | No
                 return round(total_bytes / 1e9, 1)
     own_rel = _MAYA_OWN_DIRS.get(model)
     if not own_rel:
+        dyn = _maya_dynamic_size_gb(model)
+        if dyn is not None:
+            return dyn
         return _dir_size_gb(_model_dir(model))
     own_gb = _sum_rel_dirs_gb(own_rel)
+    if own_gb is None:
+        dyn = _maya_dynamic_size_gb(model)
+        if dyn is not None:
+            own_gb = dyn
     if not include_shared or own_gb is None:
         return own_gb
     shared_gb = _sum_rel_dirs_gb(_MAYA_SHARED_DIRS.get(model, ()))
@@ -2686,6 +2775,25 @@ def _demux_docker_logs(raw: bytes) -> str:
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
+def _collapse_log_text(text: str, lines: int) -> list[str]:
+    """Strip ANSI codes and collapse CR-redrawn progress lines strictly per newline."""
+    clean = _ANSI.sub("", text).replace("\r\n", "\n")
+    out: list[str] = []
+    for raw_line in clean.split("\n"):
+        if "\r" in raw_line:
+            parts = [p for p in raw_line.split("\r") if p.strip()]
+            if not parts:
+                continue
+            chosen = parts[-1]
+            # Guard against truncated mid-write CR tail right after a full progress line.
+            if len(parts) >= 2 and len(chosen.strip()) * 2 < len(parts[-2].strip()):
+                chosen = parts[-2]
+            out.append(chosen)
+        elif raw_line.strip():
+            out.append(raw_line)
+    return out[-lines:] if lines > 0 else out
+
+
 async def log_tail(lines: int = 60, container_id: str | None = None) -> list[str]:
     """The last log lines of the Strata server (or of ``container_id``)."""
     if container_id is None:
@@ -2700,9 +2808,7 @@ async def log_tail(lines: int = 60, container_id: str | None = None) -> list[str
         )
         if r.status_code != 200:
             return []
-    text = _ANSI.sub("", _demux_docker_logs(r.content))
-    # Progress bars redraw with \r: keep the last state of each line.
-    return [ln.split("\r")[-1] for ln in text.splitlines() if ln.split("\r")[-1].strip()]
+    return _collapse_log_text(_demux_docker_logs(r.content), lines)
 
 
 # ── Server ──────────────────────────────────────────────────────────────────
@@ -3104,16 +3210,22 @@ async def _compute_status() -> dict:
         installer = {"stage": "failed", "variant": None, "log_tail": [str(installer_res)[:200]]}
     else:
         installer = installer_res
-    if installer is None:
+    if installer is None or (
+        isinstance(installer, dict) and installer.get("stage") != "downloading"
+    ):
         try:
-            installer = await maya_lifecycle.installer_status()
+            maya_installer = await maya_lifecycle.installer_status()
         except Exception as exc:  # noqa: BLE001
-            installer = {
+            maya_installer = {
                 "stage": "failed",
                 "variant": None,
                 "engine": "maya",
                 "log_tail": [str(exc)[:200]],
             }
+        if installer is None or (
+            isinstance(maya_installer, dict) and maya_installer.get("stage") == "downloading"
+        ):
+            installer = maya_installer
 
     state = container.get("State") if container else None
     h = await health() if state == "running" and not desired["install_only"] else None
