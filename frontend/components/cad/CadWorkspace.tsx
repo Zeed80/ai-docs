@@ -34,6 +34,8 @@ import {
   solidPreviewUrl,
   sourceUrl,
 } from "@/lib/studio-api";
+import { setCadCommands } from "@/lib/cad-command-bus";
+import { setActiveCadContext } from "@/lib/workspace-context";
 
 import AssemblyCompositionPanel, {
   type AssemblyComposition,
@@ -205,6 +207,8 @@ export default function CadWorkspace({ gen, onChanged }: Props) {
     clientY: number;
     viewBox: { x: number; y: number; width: number; height: number };
   } | null>(null);
+  const [spacePressed, setSpacePressed] = useState(false);
+  const [agentBanner, setAgentBanner] = useState<string | null>(null);
   const [draftStart, setDraftStart] = useState<{ x: number; y: number } | null>(
     null,
   );
@@ -529,6 +533,11 @@ export default function CadWorkspace({ gen, onChanged }: Props) {
       const target = ev.target as HTMLElement | null;
       if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
         return;
+      if (ev.key === " ") {
+        ev.preventDefault();
+        setSpacePressed(true);
+        return;
+      }
       const mod = ev.ctrlKey || ev.metaKey;
       if (mod && ev.key.toLowerCase() === "z") {
         ev.preventDefault();
@@ -589,15 +598,112 @@ export default function CadWorkspace({ gen, onChanged }: Props) {
         p: "polyline",
         h: "hatch",
       };
+      if (!mod && !ev.altKey && ev.key.toLowerCase() === "f" && ir) {
+        ev.preventDefault();
+        setViewBox({
+          x: 0,
+          y: 0,
+          width: ir.source.image_width,
+          height: ir.source.image_height,
+        });
+        return;
+      }
       const next = toolKeys[ev.key.toLowerCase()];
       if (next) {
         setTool(next);
         clearDrafts();
       }
     }
+    function onKeyUp(ev: KeyboardEvent) {
+      if (ev.key === " ") setSpacePressed(false);
+    }
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
   });
+
+  // Publish live 2D CAD context for Sveta & listen for live updates from chat
+  useEffect(() => {
+    setActiveCadContext({
+      generation_id: gen.id,
+      mode: "2d_full",
+      title: gen.prompt || undefined,
+      revision,
+      selected_entity_ids: Array.from(selection).slice(0, 20),
+      entity_count: ir?.entities.length ?? 0,
+      unresolved_count: unresolved.length,
+    });
+    return () => setActiveCadContext(null);
+  }, [gen.id, gen.prompt, ir?.entities.length, revision, selection, unresolved.length]);
+
+  useEffect(() => {
+    const onDocUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ generationId?: string }>).detail;
+      if (!detail || detail.generationId !== gen.id) return;
+      void getIr(gen.id)
+        .then((env) => {
+          setIr(env.ir);
+          setRevision(env.revision);
+          historyRef.current = [
+            ...historyRef.current.slice(0, historyIndex + 1),
+            env.revision,
+          ];
+          setHistoryIndex(historyRef.current.length - 1);
+          setAgentBanner("Света обновила 2D-чертёж");
+          onChanged();
+        })
+        .catch((e) => setErr(String((e as Error).message || e)));
+    };
+    window.addEventListener("cad-document-updated", onDocUpdated);
+    return () => window.removeEventListener("cad-document-updated", onDocUpdated);
+  }, [gen.id, historyIndex, onChanged]);
+
+  useEffect(() => {
+    if (!ir) return;
+    setCadCommands([
+      {
+        id: "ws-fit",
+        label: "2D: Вписать чертёж в экран",
+        shortcut: "F",
+        run: () =>
+          setViewBox({
+            x: 0,
+            y: 0,
+            width: ir.source.image_width,
+            height: ir.source.image_height,
+          }),
+      },
+      {
+        id: "ws-undo",
+        label: "2D: Отменить",
+        shortcut: "Ctrl+Z",
+        run: () => void undo(),
+      },
+      {
+        id: "ws-redo",
+        label: "2D: Повторить",
+        shortcut: "Ctrl+Y",
+        run: () => void redo(),
+      },
+      {
+        id: "ws-ask-sveta",
+        label: "Спросить Свету по текущему чертежу",
+        run: () => {
+          const prompt = `Помоги с текущим чертежом (${gen.id}).`;
+          window.dispatchEvent(
+            new CustomEvent("cad-open-assistant", { detail: { prompt } }),
+          );
+          window.dispatchEvent(
+            new CustomEvent("aidocs:ask", { detail: { text: prompt } }),
+          );
+        },
+      },
+    ]);
+    return () => setCadCommands([]);
+  }, [gen.id, ir, historyIndex]);
 
   function finishPolyline() {
     // Same in-flight guard as canvasClick — dblclick is a distinct handler
@@ -1170,27 +1276,55 @@ export default function CadWorkspace({ gen, onChanged }: Props) {
     height: ir.source.image_height,
   };
   const vb = `${activeViewBox.x} ${activeViewBox.y} ${activeViewBox.width} ${activeViewBox.height}`;
-  const toolButtons: { key: Tool; label: string }[] = [
-    { key: "select", label: t("vector.tool_select") },
-    { key: "pan", label: t("vector.tool_pan") },
-    { key: "line", label: t("vector.tool_line") },
-    { key: "circle", label: t("vector.tool_circle") },
-    { key: "text", label: t("vector.tool_text") },
-    { key: "dim_linear", label: t("vector.tool_dim_linear") },
-    { key: "dim_diameter", label: t("vector.tool_dim_diameter") },
-    { key: "dim_radial", label: t("vector.tool_dim_radial") },
-    { key: "fillet", label: t("vector.tool_fillet") },
-    { key: "chamfer", label: t("vector.tool_chamfer") },
-    { key: "trim", label: t("vector.tool_trim") },
-    { key: "extend", label: t("vector.tool_extend") },
-    { key: "offset", label: t("vector.tool_offset") },
-    { key: "split", label: t("vector.tool_split") },
-    { key: "join", label: t("vector.tool_join") },
-    { key: "pattern_linear", label: t("vector.tool_pattern_linear") },
-    { key: "pattern_polar", label: t("vector.tool_pattern_polar") },
-    { key: "polyline", label: t("vector.tool_polyline") },
-    { key: "hatch", label: t("vector.tool_hatch") },
+  const toolGroups: { group: string; items: { key: Tool; label: string }[] }[] = [
+    {
+      group: "Навигация",
+      items: [
+        { key: "select", label: t("vector.tool_select") },
+        { key: "pan", label: t("vector.tool_pan") },
+      ],
+    },
+    {
+      group: "Примитивы",
+      items: [
+        { key: "line", label: t("vector.tool_line") },
+        { key: "polyline", label: t("vector.tool_polyline") },
+        { key: "circle", label: t("vector.tool_circle") },
+        { key: "text", label: t("vector.tool_text") },
+        { key: "hatch", label: t("vector.tool_hatch") },
+      ],
+    },
+    {
+      group: "Размеры",
+      items: [
+        { key: "dim_linear", label: t("vector.tool_dim_linear") },
+        { key: "dim_diameter", label: t("vector.tool_dim_diameter") },
+        { key: "dim_radial", label: t("vector.tool_dim_radial") },
+      ],
+    },
+    {
+      group: "Правка",
+      items: [
+        { key: "fillet", label: t("vector.tool_fillet") },
+        { key: "chamfer", label: t("vector.tool_chamfer") },
+        { key: "trim", label: t("vector.tool_trim") },
+        { key: "extend", label: t("vector.tool_extend") },
+        { key: "offset", label: t("vector.tool_offset") },
+        { key: "split", label: t("vector.tool_split") },
+        { key: "join", label: t("vector.tool_join") },
+      ],
+    },
+    {
+      group: "Массивы",
+      items: [
+        { key: "pattern_linear", label: t("vector.tool_pattern_linear") },
+        { key: "pattern_polar", label: t("vector.tool_pattern_polar") },
+      ],
+    },
   ];
+  const toolButtons: { key: Tool; label: string }[] = toolGroups.flatMap(
+    (g) => g.items,
+  );
   const layerClasses: IrLineClass[] = [
     "contour",
     "thin",
@@ -1788,23 +1922,60 @@ export default function CadWorkspace({ gen, onChanged }: Props) {
         </div>
       )}
 
+      {agentBanner && (
+        <div className="flex items-center justify-between rounded border border-sky-500/30 bg-sky-950/30 px-3 py-1.5 text-xs text-sky-200">
+          <span>{agentBanner}</span>
+          <div className="flex items-center gap-2">
+            {canUndo && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAgentBanner(null);
+                  void undo();
+                }}
+                className="rounded bg-sky-500/20 px-2 py-0.5 text-[11px] text-sky-100 hover:bg-sky-500/30"
+              >
+                ↶ Отменить правку
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setAgentBanner(null)}
+              className="text-zinc-400 hover:text-white"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Toolbar */}
       <div className="flex flex-wrap items-center gap-1">
-        {toolButtons.map((b) => (
-          <button
-            key={b.key}
-            onClick={() => {
-              setTool(b.key);
-              clearDrafts();
-            }}
-            className={`px-2 py-1 rounded text-xs ${
-              tool === b.key
-                ? "bg-sky-600 text-white"
-                : "bg-white/5 text-zinc-300 hover:bg-white/10"
+        {toolGroups.map((grp, grpIdx) => (
+          <div
+            key={grp.group}
+            title={grp.group}
+            className={`flex flex-wrap items-center gap-1 ${
+              grpIdx > 0 ? "border-l border-white/10 pl-1.5" : ""
             }`}
           >
-            {b.label}
-          </button>
+            {grp.items.map((b) => (
+              <button
+                key={b.key}
+                onClick={() => {
+                  setTool(b.key);
+                  clearDrafts();
+                }}
+                className={`px-2 py-1 rounded text-xs ${
+                  tool === b.key
+                    ? "bg-sky-600 text-white"
+                    : "bg-white/5 text-zinc-300 hover:bg-white/10"
+                }`}
+              >
+                {b.label}
+              </button>
+            ))}
+          </div>
         ))}
         {tool === "text" && (
           <input
@@ -1928,9 +2099,12 @@ export default function CadWorkspace({ gen, onChanged }: Props) {
         )}
       </div>
 
+      {/* Docked split workspace on desktop (canvas left, inspector dock right) */}
+      <div className="flex flex-col gap-3 lg:h-[calc(100vh-190px)] lg:min-h-[540px] lg:flex-row lg:overflow-hidden">
+        <div className="flex min-w-0 flex-col gap-2 lg:flex-1 lg:min-h-0">
       {/* Canvas: source photo + entity overlay */}
       <div
-        className="relative w-full rounded border border-white/10 bg-white overflow-hidden"
+        className="relative w-full rounded border border-white/10 bg-white overflow-hidden lg:aspect-auto lg:flex-1 lg:min-h-0"
         style={{
           aspectRatio: `${ir.source.image_width} / ${ir.source.image_height}`,
         }}
@@ -1938,10 +2112,10 @@ export default function CadWorkspace({ gen, onChanged }: Props) {
         <svg
           ref={svgRef}
           viewBox={vb}
-          className={`absolute inset-0 h-full w-full ${tool === "pan" ? "cursor-grab" : ""} ${panStart ? "cursor-grabbing" : ""}`}
+          className={`absolute inset-0 h-full w-full ${tool === "pan" || spacePressed ? "cursor-grab" : ""} ${panStart ? "cursor-grabbing" : ""}`}
           onClick={canvasClick}
           onMouseDown={(ev) => {
-            if (tool === "pan" && viewBox) {
+            if ((ev.button === 1 || spacePressed || tool === "pan") && viewBox) {
               ev.preventDefault();
               setPanStart({
                 clientX: ev.clientX,
@@ -1950,7 +2124,7 @@ export default function CadWorkspace({ gen, onChanged }: Props) {
               });
               return;
             }
-            if (tool === "select") {
+            if (tool === "select" && ev.button === 0) {
               const point = svgPoint(ev);
               if (point)
                 setMarquee({
@@ -2226,6 +2400,9 @@ export default function CadWorkspace({ gen, onChanged }: Props) {
       />
 
       {err && <div className="text-xs text-red-400">{err}</div>}
+        </div>
+
+        <div className="flex flex-col gap-3 lg:w-80 xl:w-96 lg:shrink-0 lg:overflow-y-auto lg:border-l lg:border-white/10 lg:pl-3">
 
       {unresolved.length > 0 && (
         <section className="rounded border border-red-500/30 bg-red-500/5 p-2 text-xs">
@@ -2751,6 +2928,8 @@ export default function CadWorkspace({ gen, onChanged }: Props) {
           )}
         </div>
       )}
+        </div>
+      </div>
     </div>
   );
 }

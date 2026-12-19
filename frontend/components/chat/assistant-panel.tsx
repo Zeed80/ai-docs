@@ -472,6 +472,9 @@ export function AssistantPanel() {
   // current page through a ref.
   const pathnameRef = useRef(pathname);
   pathnameRef.current = pathname;
+  const lastToolArgsRef = useRef<Map<string, Record<string, unknown>>>(
+    new Map(),
+  );
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [isConnected, setIsConnected] = useState(false);
@@ -966,6 +969,9 @@ export function AssistantPanel() {
       if (isTelegram) return;
       const toolName = data.tool as string;
       const toolArgs = (data.args as Record<string, unknown> | undefined) ?? undefined;
+      if (toolArgs) {
+        lastToolArgsRef.current.set(toolName, toolArgs);
+      }
       setActiveToolCall(toolName);
       setActiveToolLabel(formatToolMessageLabel(toolName, toolArgs, "calling"));
       if (!currentTurnToolsRef.current.includes(toolName)) {
@@ -989,6 +995,57 @@ export function AssistantPanel() {
     if (type === "tool_result") {
       if (isTelegram) return;
       const toolName = data.tool as string;
+      const callArgs = lastToolArgsRef.current.get(toolName);
+      if (toolName === "cad_editor" || toolName === "image_studio") {
+        const rawRes = data.result as Record<string, unknown> | undefined;
+        const unwrapped =
+          rawRes &&
+          typeof rawRes === "object" &&
+          "version" in rawRes &&
+          rawRes.data &&
+          typeof rawRes.data === "object"
+            ? (rawRes.data as Record<string, unknown>)
+            : rawRes;
+        const action = String(callArgs?.action ?? "");
+        const mutating = new Set([
+          "add_feature",
+          "update_feature",
+          "delete_feature",
+          "pattern_feature",
+          "correct_assertions",
+          "restore_revision",
+          "rebuild",
+          "patch_ir",
+          "revert_ir",
+          "solve_constraints",
+          "accept_vectorize",
+        ]);
+        const ok =
+          !rawRes ||
+          (rawRes.ok !== false && !("error" in (unwrapped ?? {})));
+        if (mutating.has(action) && ok) {
+          const generationId = String(
+            unwrapped?.generation_id ?? callArgs?.generation_id ?? "",
+          );
+          const rebuildTaskId =
+            typeof unwrapped?.rebuild_task_id === "string"
+              ? unwrapped.rebuild_task_id
+              : null;
+          if (generationId) {
+            window.dispatchEvent(
+              new CustomEvent("cad-document-updated", {
+                detail: {
+                  generationId,
+                  tool: toolName,
+                  action,
+                  rebuildTaskId,
+                  result: unwrapped,
+                },
+              }),
+            );
+          }
+        }
+      }
       setMessages((prev) => {
         const idx = [...prev]
           .reverse()
@@ -1153,7 +1210,8 @@ export function AssistantPanel() {
       if (
         !data.replayed &&
         pathnameRef.current !== "/" &&
-        pathnameRef.current !== "/assistant"
+        pathnameRef.current !== "/assistant" &&
+        !pathnameRef.current?.startsWith("/cad")
       ) {
         router.push("/");
       }

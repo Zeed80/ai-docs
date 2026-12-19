@@ -1489,6 +1489,126 @@ capabilities:
           description: "ID генерации (для get, get_ir, full_check)"
       required: [action]
 
+  - name: cad_editor
+    description: >
+      Интерактивный CAD-редактор 2D и 3D — создание и редактирование
+      параметрических 3D-деталей (дерево построения, операции, массивы, откат
+      ревизий, пересборка) и 2D-чертежей ЕСКД (примитивы, размеры, слои,
+      ограничения CAD IR). Все правки 3D сохраняются в отдельной ветке :design
+      с полной историей и откатом (draft-first, без потери исходного чтения).
+      Если в активном контексте редактора указан generation_id, используй его
+      напрямую, не переспрашивая ID.
+      3D: get_model_graph, get_design_history, create_blank_part, add_feature,
+      update_feature, delete_feature, pattern_feature, correct_assertions,
+      restore_revision, rebuild, get_task_status.
+      2D: create_blank_sheet, get_ir, patch_ir, revert_ir, evaluate_constraints,
+      solve_constraints.
+    path: /api/agent/cap/cad_editor
+    method: POST
+    gate_actions: [delete_feature]
+    non_recipeable_actions:
+      - add_feature
+      - update_feature
+      - delete_feature
+      - pattern_feature
+      - correct_assertions
+      - restore_revision
+      - rebuild
+      - create_blank_part
+      - create_blank_sheet
+      - patch_ir
+      - revert_ir
+      - solve_constraints
+    parameters:
+      type: object
+      properties:
+        action:
+          type: string
+          description: "get_model_graph | get_design_history | add_feature | update_feature | delete_feature | pattern_feature | correct_assertions | restore_revision | rebuild | create_blank_part | create_blank_sheet | get_ir | patch_ir | revert_ir | solve_constraints | evaluate_constraints | get_task_status"
+        generation_id:
+          type: string
+          description: "ID чертежа / 3D-модели (generation_id)"
+        operation_id:
+          type: string
+          description: "ID операции в дереве построения, например operation:1 (для update_feature, delete_feature, pattern_feature)"
+        task_id:
+          type: string
+          description: "ID фоновой задачи пересборки (rebuild_task_id) для get_task_status"
+        feature:
+          type: object
+          description: "Для add_feature: {kind: 'hole'|'boss'|'pocket'|'rib'|'fillet'|'chamfer'|'shell'|'groove'|'keyway'|'thread'|'extrude'|'revolve'|'boolean', ...параметры мм}"
+        params:
+          type: object
+          description: "Для update_feature: словарь изменённых параметров операции, например {diameter_mm: 12, depth_mm: 15}"
+        pattern:
+          type: object
+          description: "Для pattern_feature: {kind: 'circular', count, center_x_mm?, center_y_mm?, total_angle_deg?} или {kind: 'linear', count, dx_mm, dy_mm}"
+        corrections:
+          type: array
+          description: "Для correct_assertions: список [{assertion_id, value: {kind: 'exact', value}, unit?}]"
+          items:
+            type: object
+        rebuild:
+          type: boolean
+          description: "Для correct_assertions: пересобрать 3D-модель сразу"
+        target_revision:
+          type: integer
+          description: "Для restore_revision: номер ревизии :design для отката/возврата"
+        note:
+          type: string
+          description: "Инженерный комментарий к правке или откату"
+        ops:
+          type: array
+          description: "Для patch_ir: список операций [{op: 'add'|'update'|'delete'|'move'|'copy'|'confirm'|'set_scale'|'set_sheet_format'|'resolve_region', ...}]"
+          items:
+            type: object
+        revision:
+          type: integer
+          description: "Для revert_ir: номер 2D-ревизии для отката"
+        max_nfev:
+          type: integer
+          description: "Для solve_constraints: максимум итераций решателя (по умолчанию 200)"
+        title:
+          type: string
+          description: "Название новой 3D-детали или 2D-листа"
+        base_kind:
+          type: string
+          description: "Для create_blank_part: 'extrude' (призма) или 'revolve' (вал/цилиндр)"
+        width_mm:
+          type: number
+          description: "Ширина заготовки X в мм (create_blank_part)"
+        height_mm:
+          type: number
+          description: "Высота заготовки Y в мм (create_blank_part)"
+        depth_mm:
+          type: number
+          description: "Толщина/глубина Z в мм (create_blank_part)"
+        diameter_mm:
+          type: number
+          description: "Диаметр заготовки Ø в мм (create_blank_part с revolve)"
+        length_mm:
+          type: number
+          description: "Длина вала L в мм (create_blank_part с revolve)"
+        format:
+          type: string
+          description: "Для create_blank_sheet: формат ГОСТ 2.301 ('A4'|'A3'|'A2'|'A1')"
+        landscape:
+          type: boolean
+          description: "Для create_blank_sheet: альбомная ориентация"
+        with_frame:
+          type: boolean
+          description: "Для create_blank_sheet: добавить рамку и основную надпись"
+        designation:
+          type: string
+          description: "Для create_blank_sheet: обозначение в основной надписи"
+        company:
+          type: string
+          description: "Для create_blank_sheet: организация в основной надписи"
+        case_id:
+          type: string
+          description: "Опционально: ID дела (WorkCase)"
+      required: [action]
+
   - name: procedures
     description: >
       Процедуры — знания и порядок работы по темам: таблицы и отчёты, чертежи

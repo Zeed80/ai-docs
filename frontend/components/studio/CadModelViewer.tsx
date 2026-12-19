@@ -35,6 +35,19 @@ export interface CadViewCommand {
   nonce: number;
 }
 
+export interface CadDraftPreview {
+  kind: string;
+  centerX?: number;
+  centerY?: number;
+  z?: number;
+  diameter?: number;
+  width?: number;
+  height?: number;
+  depth?: number;
+  axis?: "z" | "radial";
+  angleDeg?: number;
+}
+
 interface Props {
   url: string;
   loadingLabel: string;
@@ -58,6 +71,7 @@ interface Props {
   hiddenBodyIndices?: Set<number>;
   explodeFactor?: number;
   showDatumPlanes?: boolean;
+  draftPreview?: CadDraftPreview | null;
   onBodiesLoaded?: (bodies: CadTopologyBody[]) => void;
   onTopologyLoaded?: (mesh: CadTopologyMesh) => void;
 }
@@ -74,6 +88,8 @@ const BODY_PALETTE = [
 ];
 const SELECTED_COLOR = 0x38bdf8;
 const SECONDARY_COLOR = 0x34d399;
+const HOVER_FACE_COLOR = 0x7dd3fc;
+const HOVER_EDGE_COLOR = 0x7dd3fc;
 const FLAGGED_COLOR = 0xf59e0b;
 const EDGE_BASE_COLOR = 0x27272a;
 const EDGE_XRAY_COLOR = 0x94a3b8;
@@ -105,16 +121,19 @@ export default function CadModelViewer({
   hiddenBodyIndices,
   explodeFactor = 0,
   showDatumPlanes = false,
+  draftPreview = null,
   onBodiesLoaded,
   onTopologyLoaded,
 }: Props) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+  const sceneRef = useRef<THREE.Scene | null>(null);
   const facesRef = useRef<Map<string, THREE.Mesh> | null>(null);
   const edgesRef = useRef<Map<string, THREE.Line> | null>(null);
   const cosmeticEdgesRef = useRef<THREE.LineSegments | null>(null);
   const mergedMeshRef = useRef<THREE.Mesh | null>(null);
   const datumGroupRef = useRef<THREE.Group | null>(null);
+  const draftGroupRef = useRef<THREE.Group | null>(null);
   const bodiesMetaRef = useRef<CadTopologyBody[]>([]);
   const centerRef = useRef(new THREE.Vector3());
   const boundsGroupRef = useRef<THREE.Group | null>(null);
@@ -126,6 +145,19 @@ export default function CadModelViewer({
   const modelRadiusRef = useRef<number>(1);
   const clipPlaneRef = useRef<THREE.Plane>(new THREE.Plane(new THREE.Vector3(0, 0, -1), 0));
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+
+  const hoveredFaceKeyRef = useRef<string | null>(null);
+  const hoveredEdgeKeyRef = useRef<string | null>(null);
+  const selectedFaceKeyRef = useRef(selectedFaceKey);
+  selectedFaceKeyRef.current = selectedFaceKey;
+  const secondaryFaceKeyRef = useRef(secondaryFaceKey);
+  secondaryFaceKeyRef.current = secondaryFaceKey;
+  const selectedEdgeKeyRef = useRef(selectedEdgeKey);
+  selectedEdgeKeyRef.current = selectedEdgeKey;
+  const secondaryEdgeKeyRef = useRef(secondaryEdgeKey);
+  secondaryEdgeKeyRef.current = secondaryEdgeKey;
+  const syncFaceColorsRef = useRef<() => void>(() => {});
+  const syncEdgeColorsRef = useRef<() => void>(() => {});
 
   const viewCommandRef = useRef(viewCommand);
   viewCommandRef.current = viewCommand;
@@ -348,7 +380,11 @@ export default function CadModelViewer({
         line.visible = !isHidden && showEdges;
         const mat = line.material as THREE.LineBasicMaterial;
         mat.clippingPlanes = clipPlanes;
-        if (key !== selectedEdgeKey && key !== secondaryEdgeKey) {
+        if (
+          key !== selectedEdgeKeyRef.current &&
+          key !== secondaryEdgeKeyRef.current &&
+          key !== hoveredEdgeKeyRef.current
+        ) {
           mat.color.set(style === "xray" ? EDGE_XRAY_COLOR : EDGE_BASE_COLOR);
           mat.opacity = style === "xray" ? 0.85 : 0.72;
         }
@@ -362,6 +398,138 @@ export default function CadModelViewer({
       const mat = cosmeticEdgesRef.current.material as THREE.LineBasicMaterial;
       mat.clippingPlanes = clipPlanes;
     }
+  };
+
+  const syncFaceColors = () => {
+    const faces = facesRef.current;
+    if (!faces) return;
+    const selected = selectedFaceKeyRef.current;
+    const secondary = secondaryFaceKeyRef.current;
+    const hovered = hoveredFaceKeyRef.current;
+    faces.forEach((mesh, key) => {
+      const material = mesh.material as THREE.MeshStandardMaterial;
+      const bIdx = Number(mesh.userData.bodyIndex ?? 0);
+      if (key === selected) {
+        material.color.set(SELECTED_COLOR);
+      } else if (key === secondary) {
+        material.color.set(SECONDARY_COLOR);
+      } else if (key === hovered) {
+        material.color.set(HOVER_FACE_COLOR);
+      } else {
+        material.color.set(bodyBaseColor(bIdx));
+      }
+    });
+  };
+  syncFaceColorsRef.current = syncFaceColors;
+
+  const syncEdgeColors = () => {
+    const edgeLines = edgesRef.current;
+    if (!edgeLines) return;
+    const selected = selectedEdgeKeyRef.current;
+    const secondary = secondaryEdgeKeyRef.current;
+    const hovered = hoveredEdgeKeyRef.current;
+    const style = displayStyleRef.current;
+    const baseColor = style === "xray" ? EDGE_XRAY_COLOR : EDGE_BASE_COLOR;
+    edgeLines.forEach((line, key) => {
+      const material = line.material as THREE.LineBasicMaterial;
+      if (key === selected) {
+        material.color.set(SELECTED_COLOR);
+        material.opacity = 1;
+      } else if (key === secondary) {
+        material.color.set(SECONDARY_COLOR);
+        material.opacity = 1;
+      } else if (key === hovered) {
+        material.color.set(HOVER_EDGE_COLOR);
+        material.opacity = 1;
+      } else {
+        material.color.set(baseColor);
+        material.opacity = style === "xray" ? 0.85 : 0.72;
+      }
+    });
+  };
+  syncEdgeColorsRef.current = syncEdgeColors;
+
+  const syncDraftPreview = () => {
+    const group = draftGroupRef.current;
+    if (!group) return;
+    while (group.children.length) {
+      const child = group.children[group.children.length - 1];
+      group.remove(child);
+      child.traverse((obj) => {
+        if (
+          obj instanceof THREE.Mesh ||
+          obj instanceof THREE.LineSegments ||
+          obj instanceof THREE.Line
+        ) {
+          obj.geometry.dispose();
+          const materials = Array.isArray(obj.material)
+            ? obj.material
+            : [obj.material];
+          materials.forEach((material) => material.dispose());
+        }
+      });
+    }
+    if (!draftPreview || state !== "ready") return;
+
+    const diameter =
+      draftPreview.diameter && draftPreview.diameter > 0
+        ? draftPreview.diameter
+        : 10;
+    const width =
+      draftPreview.width && draftPreview.width > 0 ? draftPreview.width : 20;
+    const height =
+      draftPreview.height && draftPreview.height > 0 ? draftPreview.height : 20;
+    const depth =
+      draftPreview.depth && draftPreview.depth > 0 ? draftPreview.depth : 10;
+    const cx = draftPreview.centerX ?? 0;
+    const cy = draftPreview.centerY ?? 0;
+    const cz = draftPreview.z ?? 0;
+
+    const isCylinderKind =
+      draftPreview.kind === "hole" ||
+      draftPreview.kind === "boss" ||
+      draftPreview.kind === "revolve" ||
+      draftPreview.kind === "groove";
+    const useCylinder =
+      isCylinderKind ||
+      (draftPreview.diameter != null && draftPreview.width == null);
+
+    const geometry: THREE.BufferGeometry = useCylinder
+      ? new THREE.CylinderGeometry(diameter / 2, diameter / 2, depth, 32)
+      : new THREE.BoxGeometry(width, height, depth);
+
+    const ghostMaterial = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.28,
+      depthWrite: false,
+    });
+    const wireMaterial = new THREE.LineBasicMaterial({
+      color: 0x7dd3fc,
+      transparent: true,
+      opacity: 0.85,
+    });
+    const ghostMesh = new THREE.Mesh(geometry, ghostMaterial);
+    const ghostWire = new THREE.LineSegments(
+      new THREE.EdgesGeometry(geometry),
+      wireMaterial,
+    );
+    ghostMesh.add(ghostWire);
+
+    const center = centerRef.current;
+    ghostMesh.position.set(cx - center.x, cy - center.y, cz - center.z);
+    if (useCylinder) {
+      if (draftPreview.axis === "radial") {
+        const rad = THREE.MathUtils.degToRad(draftPreview.angleDeg ?? 0);
+        ghostMesh.quaternion.setFromUnitVectors(
+          new THREE.Vector3(0, 1, 0),
+          new THREE.Vector3(Math.cos(rad), Math.sin(rad), 0),
+        );
+      } else {
+        ghostMesh.rotation.x = Math.PI / 2;
+      }
+    }
+    group.add(ghostMesh);
   };
 
   const syncBoundsOverlay = () => {
@@ -407,6 +575,8 @@ export default function CadModelViewer({
     const host = hostRef.current;
     if (!host) return;
     setState("loading");
+    hoveredFaceKeyRef.current = null;
+    hoveredEdgeKeyRef.current = null;
     facesRef.current = null;
     edgesRef.current = null;
     cosmeticEdgesRef.current = null;
@@ -419,6 +589,7 @@ export default function CadModelViewer({
     let disposed = false;
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x14161a);
+    sceneRef.current = scene;
 
     const persp = new THREE.PerspectiveCamera(36, 1, 0.01, 100000);
     persp.up.set(0, 0, 1);
@@ -444,6 +615,7 @@ export default function CadModelViewer({
     renderer.domElement.style.width = "100%";
     renderer.domElement.style.height = "100%";
     renderer.domElement.style.display = "block";
+    renderer.domElement.style.cursor = "grab";
     host.appendChild(renderer.domElement);
 
     const controls = new OrbitControls(activeCameraRef.current, renderer.domElement);
@@ -489,9 +661,105 @@ export default function CadModelViewer({
     scene.add(datumGroup);
     datumGroupRef.current = datumGroup;
 
+    const draftGroup = new THREE.Group();
+    scene.add(draftGroup);
+    draftGroupRef.current = draftGroup;
+
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
+    let pointerDown: { x: number; y: number; button: number } | null = null;
+    let hoverRafId = 0;
+    let hoverClientX = 0;
+    let hoverClientY = 0;
+
+    const onPointerDown = (event: PointerEvent) => {
+      pointerDown = { x: event.clientX, y: event.clientY, button: event.button };
+    };
+    renderer.domElement.addEventListener("pointerdown", onPointerDown);
+
+    const onPointerMove = (event: PointerEvent) => {
+      if (event.buttons !== 0) return;
+      hoverClientX = event.clientX;
+      hoverClientY = event.clientY;
+      if (hoverRafId !== 0) return;
+      hoverRafId = window.requestAnimationFrame(() => {
+        hoverRafId = 0;
+        if (disposed) return;
+        const cam = activeCameraRef.current;
+        if (!cam) return;
+        const rect = renderer.domElement.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        pointer.x = ((hoverClientX - rect.left) / rect.width) * 2 - 1;
+        pointer.y = -((hoverClientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(pointer, cam);
+
+        let nextEdgeKey: string | null = null;
+        if (onEdgeSelectRef.current && edgesRef.current) {
+          const edgeTargets = Array.from(edgesRef.current.values()).filter(
+            (l) => l.visible,
+          );
+          if (edgeTargets.length) {
+            const edgeHit = raycaster.intersectObjects(edgeTargets, false)[0];
+            if (edgeHit) {
+              nextEdgeKey =
+                ((edgeHit.object as THREE.Line).userData.edgeKey as string) ??
+                null;
+            }
+          }
+        }
+
+        let nextFaceKey: string | null = null;
+        if (onFaceSelectRef.current && facesRef.current) {
+          const faceTargets = Array.from(facesRef.current.values()).filter(
+            (m) => m.visible,
+          );
+          if (faceTargets.length) {
+            const faceHit = raycaster.intersectObjects(faceTargets, false)[0];
+            if (faceHit) {
+              nextFaceKey =
+                ((faceHit.object as THREE.Mesh).userData.faceKey as string) ??
+                null;
+            }
+          }
+        }
+
+        if (hoveredEdgeKeyRef.current !== nextEdgeKey) {
+          hoveredEdgeKeyRef.current = nextEdgeKey;
+          syncEdgeColorsRef.current();
+        }
+        if (hoveredFaceKeyRef.current !== nextFaceKey) {
+          hoveredFaceKeyRef.current = nextFaceKey;
+          syncFaceColorsRef.current();
+        }
+        renderer.domElement.style.cursor =
+          nextEdgeKey || nextFaceKey ? "pointer" : "grab";
+      });
+    };
+    renderer.domElement.addEventListener("pointermove", onPointerMove);
+
+    const onPointerLeave = () => {
+      if (hoverRafId !== 0) {
+        window.cancelAnimationFrame(hoverRafId);
+        hoverRafId = 0;
+      }
+      hoveredEdgeKeyRef.current = null;
+      hoveredFaceKeyRef.current = null;
+      syncEdgeColorsRef.current();
+      syncFaceColorsRef.current();
+      renderer.domElement.style.cursor = "grab";
+    };
+    renderer.domElement.addEventListener("pointerleave", onPointerLeave);
+
     const onClick = (event: MouseEvent) => {
+      const down = pointerDown;
+      pointerDown = null;
+      if (
+        down &&
+        (down.button !== 0 ||
+          Math.hypot(event.clientX - down.x, event.clientY - down.y) > 4)
+      ) {
+        return;
+      }
       const { onOperationClick: opClick } = overlayRef.current;
       const faceSelect = onFaceSelectRef.current;
       const edgeSelect = onEdgeSelectRef.current;
@@ -684,6 +952,8 @@ export default function CadModelViewer({
       });
       facesRef.current = faces;
       syncMaterialStyles();
+      syncFaceColorsRef.current();
+      syncEdgeColorsRef.current();
       renderer.domElement.dataset.topologyReady = "true";
       return true;
     };
@@ -801,7 +1071,14 @@ export default function CadModelViewer({
     return () => {
       disposed = true;
       window.cancelAnimationFrame(frame);
+      if (hoverRafId !== 0) {
+        window.cancelAnimationFrame(hoverRafId);
+        hoverRafId = 0;
+      }
       observer.disconnect();
+      renderer.domElement.removeEventListener("pointerdown", onPointerDown);
+      renderer.domElement.removeEventListener("pointermove", onPointerMove);
+      renderer.domElement.removeEventListener("pointerleave", onPointerLeave);
       renderer.domElement.removeEventListener("click", onClick);
       controls.dispose();
       scene.traverse((object) => {
@@ -819,8 +1096,12 @@ export default function CadModelViewer({
       });
       renderer.dispose();
       renderer.domElement.remove();
+      hoveredFaceKeyRef.current = null;
+      hoveredEdgeKeyRef.current = null;
       boundsGroupRef.current = null;
       datumGroupRef.current = null;
+      draftGroupRef.current = null;
+      sceneRef.current = null;
       perspCameraRef.current = null;
       orthoCameraRef.current = null;
       activeCameraRef.current = null;
@@ -870,39 +1151,16 @@ export default function CadModelViewer({
   }, [displayStyle, sectionPlane, hiddenBodyIndices, explodeFactor, selectedEdgeKey, secondaryEdgeKey]);
 
   useEffect(() => {
-    const faces = facesRef.current;
-    if (!faces) return;
-    faces.forEach((mesh, key) => {
-      const material = mesh.material as THREE.MeshStandardMaterial;
-      const bIdx = Number(mesh.userData.bodyIndex ?? 0);
-      if (key === selectedFaceKey) {
-        material.color.set(SELECTED_COLOR);
-      } else if (key === secondaryFaceKey) {
-        material.color.set(SECONDARY_COLOR);
-      } else {
-        material.color.set(bodyBaseColor(bIdx));
-      }
-    });
+    syncFaceColors();
   }, [selectedFaceKey, secondaryFaceKey]);
 
   useEffect(() => {
-    const edgeLines = edgesRef.current;
-    if (!edgeLines) return;
-    const baseColor = displayStyle === "xray" ? EDGE_XRAY_COLOR : EDGE_BASE_COLOR;
-    edgeLines.forEach((line, key) => {
-      const material = line.material as THREE.LineBasicMaterial;
-      if (key === selectedEdgeKey) {
-        material.color.set(SELECTED_COLOR);
-        material.opacity = 1;
-      } else if (key === secondaryEdgeKey) {
-        material.color.set(SECONDARY_COLOR);
-        material.opacity = 1;
-      } else {
-        material.color.set(baseColor);
-        material.opacity = displayStyle === "xray" ? 0.85 : 0.72;
-      }
-    });
+    syncEdgeColors();
   }, [selectedEdgeKey, secondaryEdgeKey, displayStyle]);
+
+  useEffect(() => {
+    syncDraftPreview();
+  }, [draftPreview, state]);
 
   useEffect(() => {
     syncBoundsOverlay();

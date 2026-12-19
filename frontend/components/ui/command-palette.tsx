@@ -10,6 +10,11 @@ import { useHelp } from "@/components/help/help-context";
 import { useCurrentUser } from "@/lib/auth-context";
 import { canUseSection, pathToSectionKey } from "@/lib/nav-catalog";
 import { httpDetail, notifyError } from "@/components/ui/primitives/Toast";
+import {
+  getCadCommands,
+  subscribeCadCommands,
+  type CadPaletteCommand,
+} from "@/lib/cad-command-bus";
 
 const API_BASE = getApiBaseUrl();
 
@@ -105,6 +110,31 @@ const NAV_ITEMS: NavItem[] = [
     label: "Canonical Items",
     href: "/canonical",
     group: "Навигация",
+  },
+  {
+    id: "cad",
+    label: "Чертежи и CAD (2D/3D)",
+    href: "/cad",
+    shortcut: "g c",
+    group: "Производство",
+  },
+  {
+    id: "drawings",
+    label: "Анализ чертежей",
+    href: "/drawings",
+    group: "Производство",
+  },
+  {
+    id: "studio",
+    label: "Графическая студия",
+    href: "/studio",
+    group: "Производство",
+  },
+  {
+    id: "technology",
+    label: "Техпроцессы",
+    href: "/technology",
+    group: "Производство",
   },
   {
     id: "collections",
@@ -217,6 +247,14 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
   const [nlResult, setNLResult] = useState<NLResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [history, setHistory] = useState<string[]>([]);
+  const [cadCommands, setCadCommands] = useState<CadPaletteCommand[]>(() =>
+    getCadCommands(),
+  );
+
+  useEffect(() => {
+    setCadCommands(getCadCommands());
+    return subscribeCadCommands(() => setCadCommands(getCadCommands()));
+  }, []);
 
   useEffect(() => {
     if (open) {
@@ -334,14 +372,40 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
         ]
       : visibleNavItems.filter((n) => fuzzyMatch(n.label, query));
 
+  const filteredCadCommands =
+    query.trim() === ""
+      ? cadCommands
+      : cadCommands.filter(
+          (c) =>
+            fuzzyMatch(c.label, query.trim()) ||
+            (c.description ? fuzzyMatch(c.description, query.trim()) : false),
+        );
+
+  const cadAsNavItems: NavItem[] = filteredCadCommands.map((c) => ({
+    id: `cad-cmd:${c.id}`,
+    label: c.label,
+    href: `#cad-cmd:${c.id}`,
+    shortcut: c.shortcut,
+    group: "Инструменты CAD",
+  }));
+
+  const navWithCad = mode === "nav" ? [...cadAsNavItems, ...filteredNav] : filteredNav;
+
   const currentItems =
     mode === "nav"
-      ? filteredNav
+      ? navWithCad
       : mode === "search"
-        ? searchResults
+        ? [...cadAsNavItems, ...searchResults]
         : (nlResult?.results ?? []);
 
   function navigateTo(item: NavItem) {
+    if (item.href.startsWith("#cad-cmd:")) {
+      const cmdId = item.href.slice("#cad-cmd:".length);
+      const cmd = cadCommands.find((c) => c.id === cmdId);
+      onClose();
+      cmd?.run();
+      return;
+    }
     if (item.href === "#toggle-theme") {
       toggleColorScheme();
       onClose();
@@ -360,10 +424,24 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
 
   function handleSelect(index: number) {
     if (mode === "nav") {
-      const item = filteredNav[index];
+      const item = navWithCad[index];
       if (item) navigateTo(item);
+    } else if (mode === "search") {
+      if (index < cadAsNavItems.length) {
+        const item = cadAsNavItems[index];
+        if (item) navigateTo(item);
+        return;
+      }
+      const item = searchResults[index - cadAsNavItems.length];
+      if (item?.kind === "email" && item.thread_id) {
+        router.push(`/email/${item.thread_id}`);
+        onClose();
+      } else if (item?.id) {
+        router.push(`/documents/${item.id}/review`);
+        onClose();
+      }
     } else {
-      const item = currentItems[index] as SearchResult;
+      const item = (nlResult?.results ?? [])[index];
       if (item?.kind === "email" && item.thread_id) {
         router.push(`/email/${item.thread_id}`);
         onClose();
@@ -481,6 +559,33 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
         <div className="max-h-72 overflow-auto">
           {mode === "nav" && (
             <>
+              {cadAsNavItems.length > 0 && (
+                <>
+                  <div className="px-4 pt-2 pb-0.5">
+                    <span className="text-[10px] uppercase tracking-wider text-sky-600 font-semibold">
+                      Инструменты CAD
+                    </span>
+                  </div>
+                  {cadAsNavItems.map((item, i) => (
+                    <button
+                      key={item.id}
+                      onClick={() => navigateTo(item)}
+                      className={`w-full flex items-center justify-between px-4 py-2 text-sm ${
+                        i === selected
+                          ? "bg-blue-50 text-blue-700"
+                          : "text-slate-700 hover:bg-slate-50"
+                      }`}
+                    >
+                      <span>{item.label}</span>
+                      {item.shortcut && (
+                        <kbd className="text-[10px] px-1.5 py-0.5 bg-slate-100 rounded border text-slate-400">
+                          {item.shortcut}
+                        </kbd>
+                      )}
+                    </button>
+                  ))}
+                </>
+              )}
               {showHistory && (
                 <div className="px-4 pt-2 pb-0.5">
                   <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
@@ -489,6 +594,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
                 </div>
               )}
               {filteredNav.map((item, i) => {
+                const flatIndex = cadAsNavItems.length + i;
                 const isRecent = recentIds.has(item.id) && query === "";
                 const showGroupLabel =
                   !isRecent &&
@@ -514,7 +620,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
                     <button
                       onClick={() => navigateTo(item)}
                       className={`w-full flex items-center justify-between px-4 py-2 text-sm ${
-                        i === selected
+                        flatIndex === selected
                           ? "bg-blue-50 text-blue-700"
                           : "text-slate-700 hover:bg-slate-50"
                       }`}
@@ -537,13 +643,40 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
             </>
           )}
 
-          {(mode === "search" || (mode === "nl" && nlResult)) &&
-            (currentItems as SearchResult[]).map((item, i) => (
+          {mode === "search" &&
+            cadAsNavItems.map((item, i) => (
               <button
                 key={item.id}
-                onClick={() => handleSelect(i)}
+                onClick={() => navigateTo(item)}
                 className={`w-full flex items-center justify-between px-4 py-2 text-sm ${
                   i === selected
+                    ? "bg-blue-50 text-blue-700"
+                    : "text-slate-700 hover:bg-slate-50"
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] px-1.5 py-0.5 bg-sky-100 text-sky-700 rounded">
+                    CAD
+                  </span>
+                  <span>{item.label}</span>
+                </div>
+                {item.shortcut && (
+                  <kbd className="text-[10px] px-1.5 py-0.5 bg-slate-100 rounded border text-slate-400">
+                    {item.shortcut}
+                  </kbd>
+                )}
+              </button>
+            ))}
+
+          {(mode === "search" || (mode === "nl" && nlResult)) &&
+            (mode === "search" ? searchResults : (nlResult?.results ?? [])).map((item, i) => {
+              const flatIndex = mode === "search" ? cadAsNavItems.length + i : i;
+              return (
+              <button
+                key={item.id}
+                onClick={() => handleSelect(flatIndex)}
+                className={`w-full flex items-center justify-between px-4 py-2 text-sm ${
+                  flatIndex === selected
                     ? "bg-blue-50 text-blue-700"
                     : "text-slate-700 hover:bg-slate-50"
                 }`}
@@ -568,11 +701,13 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
                   {item.status}
                 </span>
               </button>
-            ))}
+            );
+            })}
 
           {mode === "search" &&
             query.length >= 2 &&
             searchResults.length === 0 &&
+            cadAsNavItems.length === 0 &&
             !loading && (
               <div className="px-4 py-6 text-sm text-slate-400 text-center">
                 Ничего не найдено

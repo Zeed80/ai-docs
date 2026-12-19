@@ -14,6 +14,7 @@ import {
 
 import CadModelViewer, {
   type CadDisplayStyle,
+  type CadDraftPreview,
   type CadProjectionMode,
   type CadSectionPlane,
   type CadViewCommand,
@@ -212,6 +213,8 @@ export default function Viewport({
   explodeFactor = 0,
   onExplodeFactorChange,
   onBodiesLoaded,
+  externalViewCommand,
+  draftPreview,
 }: {
   hasModel: boolean;
   modelUrl: string;
@@ -240,11 +243,19 @@ export default function Viewport({
   explodeFactor?: number;
   onExplodeFactorChange?: (factor: number) => void;
   onBodiesLoaded?: (bodies: CadTopologyBody[]) => void;
+  externalViewCommand?: CadViewCommand | null;
+  draftPreview?: CadDraftPreview | null;
 }) {
   const [viewCommand, setViewCommand] = useState<CadViewCommand>({
     type: "fit_model",
     nonce: 0,
   });
+
+  useEffect(() => {
+    if (externalViewCommand) {
+      setViewCommand(externalViewCommand);
+    }
+  }, [externalViewCommand]);
   const [showDatumPlanes, setShowDatumPlanes] = useState(false);
   const [secondaryFaceKey, setSecondaryFaceKey] = useState<string | null>(null);
   const [secondaryEdgeKey, setSecondaryEdgeKey] = useState<string | null>(null);
@@ -338,6 +349,7 @@ export default function Viewport({
                 type="button"
                 aria-pressed={displayStyle === style}
                 onClick={() => onDisplayStyleChange?.(style)}
+                title={`${label} (W — переключить стиль)`}
                 className={`rounded px-2 py-1 text-[10px] font-medium transition-colors ${
                   displayStyle === style
                     ? "bg-sky-500/25 text-sky-200"
@@ -359,7 +371,7 @@ export default function Viewport({
                   enabled: !activeSection.enabled,
                 })
               }
-              title="Динамическое сечение (X/Y/Z)"
+              title="Динамическое сечение (X/Y/Z) (S)"
               className={`flex items-center gap-1 rounded px-2 py-1 text-[10px] font-medium transition-colors ${
                 activeSection.enabled
                   ? "bg-amber-500/25 text-amber-200"
@@ -377,7 +389,7 @@ export default function Viewport({
                 setSecondaryEdgeKey(null);
                 onMeasureActiveChange?.(!measureActive);
               }}
-              title="Рулетка: замер граней, диаметров, расстояний и углов"
+              title="Рулетка: замер граней, диаметров, расстояний и углов (M)"
               className={`flex items-center gap-1 rounded px-2 py-1 text-[10px] font-medium transition-colors ${
                 measureActive
                   ? "bg-emerald-500/25 text-emerald-200"
@@ -428,19 +440,20 @@ export default function Viewport({
             <Compass className="ml-1 h-3.5 w-3.5 text-zinc-400" />
             {(
               [
-                ["view_iso", "Изо"],
-                ["view_front", "Спереди"],
-                ["view_top", "Сверху"],
-                ["view_left", "Слева"],
-                ["view_right", "Справа"],
-                ["view_back", "Сзади"],
-                ["view_bottom", "Снизу"],
+                ["view_iso", "Изо", "0/7"],
+                ["view_front", "Спереди", "1"],
+                ["view_top", "Сверху", "5"],
+                ["view_left", "Слева", "3"],
+                ["view_right", "Справа", "4"],
+                ["view_back", "Сзади", "2"],
+                ["view_bottom", "Снизу", "6"],
               ] as const
-            ).map(([cmd, label]) => (
+            ).map(([cmd, label, shortcut]) => (
               <button
                 key={cmd}
                 type="button"
                 onClick={() => runViewCommand(cmd)}
+                title={`${label} (${shortcut})`}
                 className="rounded px-1.5 py-0.5 text-[10px] text-zinc-300 hover:bg-white/10 hover:text-white"
               >
                 {label}
@@ -454,7 +467,7 @@ export default function Viewport({
                   projectionMode === "orthographic" ? "perspective" : "orthographic",
                 )
               }
-              title="Переключить Ортогональную / Перспективную проекцию"
+              title="Переключить Ортогональную / Перспективную проекцию (O)"
               className="rounded bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-sky-200 hover:bg-sky-500/20"
             >
               {projectionMode === "orthographic" ? "Орто" : "Персп"}
@@ -624,7 +637,7 @@ export default function Viewport({
           <button
             type="button"
             aria-label="Показать всю 3D-модель"
-            title="Вписать всю модель"
+            title="Вписать всю модель (F)"
             onClick={() => runViewCommand("fit_model")}
             className="h-7 rounded px-2 text-[10px] text-zinc-300 hover:bg-white/10 hover:text-white"
           >
@@ -635,7 +648,7 @@ export default function Viewport({
             aria-label="Приблизить выбранную операцию"
             title={
               canFitSelection
-                ? "Вписать точный kernel bbox выбранной операции"
+                ? "Вписать точный kernel bbox выбранной операции (Shift+F)"
                 : "Для операции нет измеренного kernel bbox"
             }
             disabled={!canFitSelection}
@@ -671,6 +684,7 @@ export default function Viewport({
           hiddenBodyIndices={hiddenBodyIndices}
           explodeFactor={explodeFactor}
           showDatumPlanes={showDatumPlanes}
+          draftPreview={draftPreview}
           onBodiesLoaded={onBodiesLoaded}
           onTopologyLoaded={setTopologyMesh}
         />

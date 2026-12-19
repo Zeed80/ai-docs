@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 
 import PropertiesPanel from "@/components/cad/editor/PropertiesPanel";
+import type { CadDraftPreview } from "@/components/studio/CadModelViewer";
 import { engineeringApi, type AddedNativeFeature } from "@/lib/engineering-api";
 import {
   kindLabel,
@@ -69,6 +70,7 @@ export default function PropertiesPanel2({
   onSaved,
   onRebuildQueued,
   onError,
+  onDraftPreviewChange,
 }: {
   generationId: string;
   operation: EmgOperationNode | null;
@@ -91,7 +93,13 @@ export default function PropertiesPanel2({
   onSaved: () => void;
   onRebuildQueued: (taskId: string) => void;
   onError: (message: string) => void;
+  onDraftPreviewChange?: (preview: CadDraftPreview | null) => void;
 }) {
+  useEffect(() => {
+    if (!addFeatureDraft || sketchModeActive) {
+      onDraftPreviewChange?.(null);
+    }
+  }, [addFeatureDraft, sketchModeActive, onDraftPreviewChange]);
   if (patternDraftActive) {
     return (
       <PatternForm
@@ -137,6 +145,7 @@ export default function PropertiesPanel2({
         }}
         onSaved={onSaved}
         onError={onError}
+        onDraftPreviewChange={onDraftPreviewChange}
       />
     );
   }
@@ -174,6 +183,7 @@ function AddFeatureForm({
   onAdded,
   onSaved,
   onError,
+  onDraftPreviewChange,
 }: {
   generationId: string;
   kind: AddFeatureDraftKind;
@@ -191,6 +201,7 @@ function AddFeatureForm({
   onAdded: (taskId: string) => void;
   onSaved: () => void;
   onError: (message: string) => void;
+  onDraftPreviewChange?: (preview: CadDraftPreview | null) => void;
 }) {
   const isProfileKind = kind === "boss" || kind === "pocket" || kind === "rib";
   const isEdgeKind = kind === "fillet" || kind === "chamfer";
@@ -262,6 +273,103 @@ function AddFeatureForm({
   }, [pickedFace, supportsFacePlacement]);
 
   const num = (raw: string) => Number(raw.replace(",", "."));
+
+  useEffect(() => {
+    if (!onDraftPreviewChange) return;
+    const safe = (raw: string, fallback: number) => {
+      const n = Number(raw.replace(",", "."));
+      return Number.isFinite(n) && n > 0 ? n : fallback;
+    };
+    const safeCoord = (raw: string, fallback = 0) => {
+      const n = Number(raw.replace(",", "."));
+      return Number.isFinite(n) ? n : fallback;
+    };
+
+    if (kind === "hole") {
+      onDraftPreviewChange({
+        kind,
+        centerX: attachedFace
+          ? attachedFace.center_of_mass_mm.x
+          : safeCoord(centerX),
+        centerY: attachedFace
+          ? attachedFace.center_of_mass_mm.y
+          : safeCoord(centerY),
+        z: attachedFace ? attachedFace.center_of_mass_mm.z : safeCoord(axialPos),
+        diameter: safe(diameter, 10),
+        depth: through ? 30 : safe(depth, 10),
+        axis: !attachedFace && holeAxis === "radial" ? "radial" : "z",
+        angleDeg: safeCoord(angleDeg),
+      });
+    } else if (kind === "boss" || kind === "pocket" || kind === "rib") {
+      const isCircle = profile === "circle";
+      onDraftPreviewChange({
+        kind,
+        centerX: attachedFace
+          ? attachedFace.center_of_mass_mm.x
+          : safeCoord(centerX),
+        centerY: attachedFace
+          ? attachedFace.center_of_mass_mm.y
+          : safeCoord(centerY),
+        z: attachedFace ? attachedFace.center_of_mass_mm.z : 0,
+        ...(isCircle
+          ? { diameter: safe(diameter, 10) }
+          : { width: safe(width, 20), height: safe(height, 20) }),
+        depth: safe(depth, 10),
+      });
+    } else if (kind === "extrude") {
+      onDraftPreviewChange({
+        kind,
+        centerX: safeCoord(posX),
+        centerY: safeCoord(posY),
+        z: safeCoord(posZ),
+        width: safe(width, 20),
+        height: safe(height, 20),
+        depth: safe(depth, 10),
+      });
+    } else if (kind === "revolve") {
+      onDraftPreviewChange({
+        kind,
+        centerX: safeCoord(posX),
+        centerY: safeCoord(posY),
+        z: safeCoord(posZ) + safe(lengthMm, 25) / 2,
+        diameter: safe(diameter, 10),
+        depth: safe(lengthMm, 25),
+      });
+    } else if (kind === "groove") {
+      onDraftPreviewChange({
+        kind,
+        centerX: 0,
+        centerY: 0,
+        z: safeCoord(axialPos),
+        diameter: safe(diameter, 24),
+        depth: safe(width, 5),
+      });
+    } else {
+      onDraftPreviewChange(null);
+    }
+    return () => {
+      onDraftPreviewChange(null);
+    };
+  }, [
+    angleDeg,
+    attachedFace,
+    axialPos,
+    centerX,
+    centerY,
+    depth,
+    diameter,
+    height,
+    holeAxis,
+    kind,
+    lengthMm,
+    onDraftPreviewChange,
+    posX,
+    posY,
+    posZ,
+    profile,
+    through,
+    width,
+  ]);
 
   function buildFacePlacement(addsMaterial: boolean) {
     if (!attachedFace?.normal) return null;

@@ -1688,3 +1688,21 @@ export async function createBlankSheet(input: {
   });
   return jsonOrThrow<Generation>(res);
 }
+
+export async function createBlankPart(input: {
+  title?: string;
+  base_kind?: "extrude" | "revolve";
+  width_mm?: number;
+  height_mm?: number;
+  depth_mm?: number;
+  diameter_mm?: number;
+  length_mm?: number;
+  case_id?: string;
+}): Promise<Generation & { rebuild_task_id?: string }> {
+  const res = await mutFetch(`${BASE}/blank-part`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return jsonOrThrow<Generation & { rebuild_task_id?: string }>(res);
+}

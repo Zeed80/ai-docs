@@ -1,5 +1,6 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
 import {
@@ -16,6 +17,7 @@ import {
   Grid3x3,
   Layers,
   Maximize,
+  MessageSquare,
   Minimize,
   Minus,
   PenTool,
@@ -32,6 +34,7 @@ import {
   SquaresIntersect,
   SquaresUnite,
   Undo2,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -57,16 +60,32 @@ import Ribbon, {
   type RibbonTabId,
 } from "@/components/cad/editor/Ribbon";
 import SketchCanvas from "@/components/cad/editor/sketch/SketchCanvas";
+import type { SketchTargetKind } from "@/components/cad/editor/sketch/SketchToolbar";
 import FlatCadEditor from "@/components/cad/FlatCadEditor";
 import ProfileHolesEditor from "@/components/cad/ProfileHolesEditor";
 import SpecEditorPanel from "@/components/cad/SpecEditorPanel";
 import EngineeringModelGraphPanel from "@/components/engineering/EngineeringModelGraphPanel";
 import type {
   CadDisplayStyle,
+  CadDraftPreview,
   CadProjectionMode,
   CadSectionPlane,
+  CadViewCommand,
 } from "@/components/studio/CadModelViewer";
 import { getApiBaseUrl } from "@/lib/api-base";
+import { setCadCommands } from "@/lib/cad-command-bus";
+import { setActiveCadContext } from "@/lib/workspace-context";
+
+const AssistantPanel = dynamic(
+  () =>
+    import("@/components/chat/assistant-panel").then((m) => ({
+      default: m.AssistantPanel,
+    })),
+  {
+    ssr: false,
+    loading: () => <div className="h-full w-full bg-zinc-950" />,
+  },
+);
 import type { SketchProfileSegment } from "@/lib/cad-sketch-api";
 import {
   buildEmgTree,
@@ -180,17 +199,22 @@ export default function CadEditorShell({
   const [rebuildTaskId, setRebuildTaskId] = useState<string | null>(null);
   const [rebuildStatus, setRebuildStatus] = useState<string | null>(null);
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("model3d");
-  const [ribbonTab, setRibbonTab] = useState<RibbonTabId>("inspect");
+  const [ribbonTab, setRibbonTab] = useState<RibbonTabId>("features");
   const [addFeatureDraft, setAddFeatureDraft] =
     useState<AddFeatureDraftKind | null>(null);
   const [booleanDraftOp, setBooleanDraftOp] = useState<
     "fuse" | "cut" | "common"
   >("fuse");
   const [sketchModeActive, setSketchModeActive] = useState(false);
+  const [sketchTargetKind, setSketchTargetKind] =
+    useState<SketchTargetKind>("boss");
   const [exportedSketchProfile, setExportedSketchProfile] = useState<
     SketchProfileSegment[] | null
   >(null);
   const [deleteBusyId, setDeleteBusyId] = useState<string | null>(null);
+  const [pendingDeleteOpId, setPendingDeleteOpId] = useState<string | null>(
+    null,
+  );
   const [pickedEdgeKey, setPickedEdgeKey] = useState<string | null>(null);
   const [selectedFaceKey, setSelectedFaceKey] = useState<string | null>(null);
   const [selectedEdgeKey, setSelectedEdgeKey] = useState<string | null>(null);
@@ -206,6 +230,23 @@ export default function CadEditorShell({
   const [designHistory, setDesignHistory] =
     useState<EngineeringDesignHistory | null>(null);
   const [historyCursor, setHistoryCursor] = useState<number | null>(null);
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const [agentBanner, setAgentBanner] = useState<string | null>(null);
+  const [pendingAgentReload, setPendingAgentReload] = useState(false);
+  const [viewportContextMenu, setViewportContextMenu] = useState<{
+    x: number;
+    y: number;
+    opId: string | null;
+  } | null>(null);
+  const [externalViewCommand, setExternalViewCommand] =
+    useState<CadViewCommand | null>(null);
+  const [draftPreview, setDraftPreview] = useState<CadDraftPreview | null>(
+    null,
+  );
+
+  const triggerViewCommand = useCallback((type: CadViewCommand["type"]) => {
+    setExternalViewCommand((prev) => ({ type, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, []);
 
   // Classic CAD 3D Viewport controls
   const [displayStyle, setDisplayStyle] =
@@ -261,34 +302,50 @@ export default function CadEditorShell({
 
   useEffect(() => {
     if (!rebuildTaskId) return;
-    const timer = window.setInterval(() => {
+    let cancelled = false;
+    let timer = 0;
+    let ticks = 0;
+    const poll = () => {
       engineeringApi
         .getTaskStatus(rebuildTaskId)
         .then(async (task) => {
+          if (cancelled) return;
           setRebuildStatus(task.status);
           if (["SUCCESS", "FAILURE", "REVOKED"].includes(task.status)) {
-            window.clearInterval(timer);
             setRebuildTaskId(null);
             const resultError = (task.result as { error?: string } | null)
               ?.error;
             if (task.status === "SUCCESS" && !resultError) {
               await load();
+              if (pendingAgentReload) {
+                setPendingAgentReload(false);
+                setAgentBanner("Света внесла правку в 3D-модель");
+              }
             } else {
+              setPendingAgentReload(false);
               setError(
                 resultError ??
                   `Пересборка завершилась со статусом ${task.status}`,
               );
             }
+            return;
           }
+          ticks += 1;
+          timer = window.setTimeout(poll, ticks < 15 ? 400 : 1200);
         })
         .catch((e) => {
-          window.clearInterval(timer);
+          if (cancelled) return;
           setRebuildTaskId(null);
+          setPendingAgentReload(false);
           setError(String(e));
         });
-    }, 2000);
-    return () => window.clearInterval(timer);
-  }, [rebuildTaskId, load]);
+    };
+    timer = window.setTimeout(poll, 350);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [rebuildTaskId, load, pendingAgentReload]);
 
   const tree = useMemo(
     () => (graphRevision ? buildEmgTree(graphRevision.graph) : null),
@@ -563,11 +620,17 @@ export default function CadEditorShell({
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
+      if ((event.altKey && event.key.toLowerCase() === "a") || ((event.ctrlKey || event.metaKey) && event.key === "/")) {
+        event.preventDefault();
+        setAssistantOpen((v) => !v);
+        return;
+      }
       const target = event.target as HTMLElement | null;
       const typing =
         target &&
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
           target.isContentEditable);
       if (typing) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
@@ -575,22 +638,30 @@ export default function CadEditorShell({
         void restoreHistory(event.shiftKey ? "redo" : "undo");
         return;
       }
-      if (event.key === "Delete" && selectedOperationId && !deleteBusyId) {
-        const label = selectedOperation
-          ? selectedOperation.kind
-          : "выбранную операцию";
-        if (window.confirm(`Удалить операцию «${label}»?`)) {
-          void handleDeleteOperation(
-            selectedOperationId,
-            "Удалено пользователем в 3D-редакторе",
-          );
-        }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "y") {
+        event.preventDefault();
+        void restoreHistory("redo");
+        return;
+      }
+      if (event.key === "Delete" && selectedOperationId && !deleteBusyId && !sketchModeActive) {
+        event.preventDefault();
+        setPendingDeleteOpId(selectedOperationId);
         return;
       }
       if (event.key === "Escape") {
+        if (viewportContextMenu) {
+          setViewportContextMenu(null);
+          return;
+        }
+        if (pendingDeleteOpId) {
+          setPendingDeleteOpId(null);
+          return;
+        }
         if (sketchModeActive) {
-          setSketchModeActive(false);
-        } else if (edgeRepairTarget) {
+          // SketchCanvas owns Escape confirmation when non-empty.
+          return;
+        }
+        if (edgeRepairTarget) {
           setEdgeRepairTarget(null);
         } else if (addFeatureDraft) {
           setAddFeatureDraft(null);
@@ -599,21 +670,152 @@ export default function CadEditorShell({
         } else if (measureActive) {
           setMeasureActive(false);
         }
+        return;
+      }
+      if (
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !sketchModeActive &&
+        (workspaceMode === "model3d" || workspaceMode === "split")
+      ) {
+        const k = event.key.toLowerCase();
+        if (k === "f") {
+          event.preventDefault();
+          triggerViewCommand(event.shiftKey ? "fit_selection" : "fit_model");
+        } else if (event.key === "1") {
+          triggerViewCommand("view_front");
+        } else if (event.key === "2") {
+          triggerViewCommand("view_back");
+        } else if (event.key === "3") {
+          triggerViewCommand("view_left");
+        } else if (event.key === "4") {
+          triggerViewCommand("view_right");
+        } else if (event.key === "5") {
+          triggerViewCommand("view_top");
+        } else if (event.key === "6") {
+          triggerViewCommand("view_bottom");
+        } else if (event.key === "0" || event.key === "7") {
+          triggerViewCommand("view_iso");
+        } else if (k === "o") {
+          setProjectionMode((prev) =>
+            prev === "orthographic" ? "perspective" : "orthographic",
+          );
+        } else if (k === "w") {
+          const order: CadDisplayStyle[] = [
+            "shaded_edges",
+            "wireframe",
+            "xray",
+            "shaded",
+          ];
+          setDisplayStyle((prev) => order[(order.indexOf(prev) + 1) % order.length]);
+        } else if (k === "s") {
+          setSectionPlane((prev) => ({ ...prev, enabled: !prev.enabled }));
+        } else if (k === "m") {
+          setMeasureActive((v) => !v);
+        } else if (k === "k") {
+          setWorkspaceMode("model3d");
+          setAddFeatureDraft((prev) => prev ?? "boss");
+          setSketchModeActive(true);
+        }
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     selectedOperationId,
-    selectedOperation,
     deleteBusyId,
     sketchModeActive,
     edgeRepairTarget,
     addFeatureDraft,
     patternDraftActive,
     measureActive,
-    handleDeleteOperation,
+    pendingDeleteOpId,
+    viewportContextMenu,
+    workspaceMode,
     restoreHistory,
+    triggerViewCommand,
+  ]);
+
+  // Open Sveta drawer on custom event (e.g. from context menu or command palette)
+  useEffect(() => {
+    const onOpenAssistant = (ev: Event) => {
+      const prompt = (ev as CustomEvent<{ prompt?: string }>).detail?.prompt;
+      setAssistantOpen(true);
+      if (prompt) {
+        window.setTimeout(() => {
+          window.dispatchEvent(
+            new CustomEvent("aidocs:ask", { detail: { text: prompt } }),
+          );
+        }, 120);
+      }
+    };
+    window.addEventListener("cad-open-assistant", onOpenAssistant);
+    return () => window.removeEventListener("cad-open-assistant", onOpenAssistant);
+  }, []);
+
+  // Listen for live mutations emitted by Sveta in chat
+  useEffect(() => {
+    const onDocUpdated = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          generationId?: string;
+          rebuildTaskId?: string | null;
+        }>
+      ).detail;
+      if (!detail || detail.generationId !== generationId) return;
+      if (detail.rebuildTaskId) {
+        setHistoryCursor(null);
+        setPendingAgentReload(true);
+        setRebuildTaskId(detail.rebuildTaskId);
+        setRebuildStatus("QUEUED");
+      } else {
+        void load().then(() => {
+          setAgentBanner("Света внесла правку в 3D-модель");
+        });
+      }
+    };
+    window.addEventListener("cad-document-updated", onDocUpdated);
+    return () => window.removeEventListener("cad-document-updated", onDocUpdated);
+  }, [generationId, load]);
+
+  // Publish live 3D/sketch context to Sveta
+  useEffect(() => {
+    if (!gen) return;
+    if (workspaceMode === "drawing2d") return; // FlatCadEditor publishes its own 2d_flat context
+    const blockerCount =
+      graphRevision?.graph.verification?.critical_unresolved_assertion_ids
+        ?.length ?? 0;
+    setActiveCadContext({
+      generation_id: generationId,
+      mode: sketchModeActive ? "sketch" : "3d",
+      title:
+        gen.prompt ||
+        (gen.params?.source_filename as string | undefined) ||
+        undefined,
+      revision: graphRevision?.revision ?? null,
+      has_model: Boolean((gen.params?.solid_3d as Solid3dSummary | undefined)?.built),
+      selected_operation_id: selectedOperationId,
+      selected_operation_kind: selectedOperation?.kind ?? null,
+      selected_face_key: selectedFaceKey,
+      selected_edge_key: selectedEdgeKey,
+      blocker_count: blockerCount,
+      assumption_count: (gen.params?.solid_3d as Solid3dSummary | undefined)
+        ?.assumptions?.length,
+    });
+    return () => {
+      setActiveCadContext(null);
+    };
+  }, [
+    gen,
+    generationId,
+    graphRevision,
+    selectedEdgeKey,
+    selectedFaceKey,
+    selectedOperation?.kind,
+    selectedOperationId,
+    sketchModeActive,
+    workspaceMode,
   ]);
 
   const toggleBodyVisibility = useCallback((bodyIndex: number) => {
@@ -642,6 +844,122 @@ export default function CadEditorShell({
     [bodies],
   );
 
+  const openFeatureDraft = useCallback((kind: AddFeatureDraftKind) => {
+    setWorkspaceMode("model3d");
+    setPatternDraftActive(false);
+    setAddFeatureDraft(kind);
+  }, []);
+
+  // Register contextual CAD commands into Ctrl+K Command Palette
+  useEffect(() => {
+    if (workspaceMode === "drawing2d") return; // FlatCadEditor owns commands in 2D mode
+    setCadCommands([
+      {
+        id: "cad3d-sveta",
+        label: "Открыть / скрыть ассистента Свету",
+        shortcut: "Alt+A",
+        run: () => setAssistantOpen((v) => !v),
+      },
+      {
+        id: "cad3d-sketch",
+        label: "3D: Новый 2D-эскиз",
+        shortcut: "K",
+        run: () => {
+          setWorkspaceMode("model3d");
+          setAddFeatureDraft((prev) => prev ?? sketchTargetKind);
+          setSketchModeActive(true);
+        },
+      },
+      {
+        id: "cad3d-hole",
+        label: "3D: Добавить отверстие",
+        run: () => openFeatureDraft("hole"),
+      },
+      {
+        id: "cad3d-boss",
+        label: "3D: Добавить бобышку",
+        run: () => openFeatureDraft("boss"),
+      },
+      {
+        id: "cad3d-pocket",
+        label: "3D: Добавить карман (вырез)",
+        run: () => openFeatureDraft("pocket"),
+      },
+      {
+        id: "cad3d-fillet",
+        label: "3D: Скругление ребра",
+        run: () => openFeatureDraft("fillet"),
+      },
+      {
+        id: "cad3d-chamfer",
+        label: "3D: Фаска на ребре",
+        run: () => openFeatureDraft("chamfer"),
+      },
+      {
+        id: "cad3d-shell",
+        label: "3D: Оболочка",
+        run: () => openFeatureDraft("shell"),
+      },
+      {
+        id: "cad3d-section",
+        label: "3D: Включить / выключить сечение",
+        shortcut: "S",
+        run: () =>
+          setSectionPlane((prev) => ({ ...prev, enabled: !prev.enabled })),
+      },
+      {
+        id: "cad3d-measure",
+        label: "3D: Включить / выключить рулетку",
+        shortcut: "M",
+        run: () => setMeasureActive((v) => !v),
+      },
+      {
+        id: "cad3d-mass",
+        label: "3D: Показать / скрыть МЦХ и массу",
+        run: () => setShowMassProps((v) => !v),
+      },
+      {
+        id: "cad3d-ortho",
+        label: "3D: Переключить Орто / Перспектива",
+        shortcut: "O",
+        run: () =>
+          setProjectionMode((prev) =>
+            prev === "orthographic" ? "perspective" : "orthographic",
+          ),
+      },
+      {
+        id: "cad3d-fit",
+        label: "3D: Вписать всю модель",
+        shortcut: "F",
+        run: () => triggerViewCommand("fit_model"),
+      },
+      {
+        id: "cad3d-rebuild",
+        label: "3D: Пересобрать модель",
+        run: () => void handleRebuildNow(),
+      },
+      {
+        id: "cad3d-undo",
+        label: "3D: Отменить последнее действие",
+        shortcut: "Ctrl+Z",
+        run: () => void restoreHistory("undo"),
+      },
+      {
+        id: "cad3d-redo",
+        label: "3D: Повторить действие",
+        shortcut: "Ctrl+Shift+Z",
+        run: () => void restoreHistory("redo"),
+      },
+    ]);
+    return () => setCadCommands([]);
+  }, [
+    openFeatureDraft,
+    restoreHistory,
+    sketchTargetKind,
+    triggerViewCommand,
+    workspaceMode,
+  ]);
+
   if (!gen) {
     return (
       <div className="grid h-screen place-items-center bg-zinc-950 text-sm text-zinc-400">
@@ -663,12 +981,6 @@ export default function CadEditorShell({
         : undefined;
   const hasModel = Boolean(solid?.built && solid?.paths?.stl);
   const apiBase = getApiBaseUrl();
-
-  const openFeatureDraft = (kind: AddFeatureDraftKind) => {
-    setWorkspaceMode("model3d");
-    setPatternDraftActive(false);
-    setAddFeatureDraft(kind);
-  };
 
   return (
     <div
@@ -744,6 +1056,19 @@ export default function CadEditorShell({
             Пересборка… {rebuildStatus}
           </span>
         )}
+        <button
+          type="button"
+          onClick={() => setAssistantOpen((v) => !v)}
+          title="Чат со Светой по текущей модели (Alt+A)"
+          className={`flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-medium transition-colors ${
+            assistantOpen
+              ? "border-sky-400/50 bg-sky-500/20 text-sky-200"
+              : "border-white/15 text-zinc-200 hover:bg-white/5"
+          }`}
+        >
+          <MessageSquare className="h-3.5 w-3.5" />
+          Света
+        </button>
         <FullscreenButton targetRef={shellRef} />
       </header>
 
@@ -758,7 +1083,7 @@ export default function CadEditorShell({
                 onClick={() => {
                   if (!sketchModeActive) {
                     setWorkspaceMode("model3d");
-                    setAddFeatureDraft("boss");
+                    setAddFeatureDraft(sketchTargetKind);
                     setSketchModeActive(true);
                   } else {
                     setSketchModeActive(false);
@@ -768,7 +1093,7 @@ export default function CadEditorShell({
               <span className="px-2 text-[11px] text-zinc-400">
                 {sketchModeActive
                   ? "Нарисуйте замкнутый контур с ограничениями, затем нажмите «Использовать этот контур»."
-                  : "Создайте 2D-эскиз с решателем ограничений — контур сразу передастся в выдавливание / вырез."}
+                  : "Создайте 2D-эскиз с решателем ограничений — контур передастся в выбранную операцию."}
               </span>
             </RibbonGroup>
           )}
@@ -778,9 +1103,10 @@ export default function CadEditorShell({
                 <RibbonButton
                   icon={<PenTool className="h-4 w-4" />}
                   label="Эскиз"
+                  title="Открыть 2D-эскизник (K)"
                   onClick={() => {
                     setWorkspaceMode("model3d");
-                    setAddFeatureDraft("boss");
+                    setAddFeatureDraft(sketchTargetKind);
                     setSketchModeActive(true);
                   }}
                 />
@@ -1015,6 +1341,69 @@ export default function CadEditorShell({
         </Ribbon>
       )}
 
+      {agentBanner && (
+        <div className="flex items-center justify-between border-b border-sky-500/30 bg-sky-950/30 px-3 py-1.5 text-xs text-sky-200">
+          <span>{agentBanner}</span>
+          <div className="flex items-center gap-2">
+            {historyCursor !== null &&
+              designHistory?.revisions.some((item) => item.revision < historyCursor) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAgentBanner(null);
+                    void restoreHistory("undo");
+                  }}
+                  className="rounded bg-sky-500/20 px-2 py-0.5 text-[11px] text-sky-100 hover:bg-sky-500/30"
+                >
+                  ↶ Отменить правку
+                </button>
+              )}
+            <button
+              type="button"
+              onClick={() => setAgentBanner(null)}
+              className="text-zinc-400 hover:text-white"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
+      {pendingDeleteOpId && (
+        <div className="flex items-center justify-between border-b border-red-500/40 bg-red-950/30 px-3 py-1.5 text-xs text-red-200">
+          <span>
+            Удалить операцию «
+            {tree?.operations.find((o) => o.id === pendingDeleteOpId)?.kind ??
+              pendingDeleteOpId}
+            »?
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={Boolean(deleteBusyId)}
+              onClick={() => {
+                const opId = pendingDeleteOpId;
+                setPendingDeleteOpId(null);
+                void handleDeleteOperation(
+                  opId,
+                  "Удалено пользователем в 3D-редакторе",
+                );
+              }}
+              className="rounded bg-red-500/25 px-2.5 py-0.5 font-medium text-red-100 hover:bg-red-500/40"
+            >
+              Да, удалить
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingDeleteOpId(null)}
+              className="rounded border border-white/15 px-2 py-0.5 text-zinc-200 hover:bg-white/10"
+            >
+              Отмена
+            </button>
+          </div>
+        </div>
+      )}
+
       {error && (
         <div className="flex items-center justify-between border-b border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs text-red-300">
           <span>{error}</span>
@@ -1117,6 +1506,13 @@ export default function CadEditorShell({
                   hiddenBodyIndices={hiddenBodyIndices}
                   onToggleBodyVisibility={toggleBodyVisibility}
                   onIsolateBody={isolateBody}
+                  onContextMenu={(opId, ev) => {
+                    setViewportContextMenu({
+                      x: Math.min(window.innerWidth - 230, Math.max(8, ev.clientX)),
+                      y: Math.min(window.innerHeight - 260, Math.max(8, ev.clientY)),
+                      opId,
+                    });
+                  }}
                 />
               ) : (
                 <p className="p-3 text-xs text-zinc-400">
@@ -1165,15 +1561,32 @@ export default function CadEditorShell({
             ) : sketchModeActive ? (
               <SketchCanvas
                 onCancel={() => setSketchModeActive(false)}
+                targetKind={sketchTargetKind}
+                onTargetKindChange={(nextKind) => {
+                  setSketchTargetKind(nextKind);
+                  setAddFeatureDraft(nextKind);
+                }}
                 onExported={(profile) => {
                   setExportedSketchProfile(profile);
+                  setAddFeatureDraft((prev) => prev ?? sketchTargetKind);
                   setSketchModeActive(false);
                 }}
                 onError={setError}
               />
             ) : (
               <>
-                <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+                <div
+                  className="flex min-h-0 min-w-0 flex-1 overflow-hidden"
+                  onContextMenu={(e) => {
+                    if (workspaceMode !== "model3d" && workspaceMode !== "split") return;
+                    e.preventDefault();
+                    setViewportContextMenu({
+                      x: Math.min(window.innerWidth - 230, Math.max(8, e.clientX)),
+                      y: Math.min(window.innerHeight - 260, Math.max(8, e.clientY)),
+                      opId: selectedOperationId,
+                    });
+                  }}
+                >
                   {workspaceMode === "split" && (
                     <div className="flex w-1/2 flex-col border-r border-white/10 bg-zinc-950">
                       <div className="flex items-center justify-between border-b border-white/10 px-3 py-1.5 text-[11px] text-zinc-400">
@@ -1257,6 +1670,8 @@ export default function CadEditorShell({
                     explodeFactor={explodeFactor}
                     onExplodeFactorChange={setExplodeFactor}
                     onBodiesLoaded={setLoadedBodies}
+                    externalViewCommand={externalViewCommand}
+                    draftPreview={draftPreview}
                   />
                 </div>
                 <AssumptionsStrip
@@ -1344,6 +1759,7 @@ export default function CadEditorShell({
                   setRebuildStatus("QUEUED");
                 }}
                 onError={setError}
+                onDraftPreviewChange={setDraftPreview}
               />
               <TopologyPickerPanel
                 faces={faces}
@@ -1386,6 +1802,192 @@ export default function CadEditorShell({
               )}
             </aside>
           </ResizablePane>
+
+          {assistantOpen && (
+            <ResizablePane
+              storageKey="cad-editor:assistantWidth"
+              defaultWidth={380}
+              minWidth={300}
+              maxWidth={560}
+              side="right"
+            >
+              <aside className="flex h-full flex-col border-l border-white/10 bg-zinc-950">
+                <div className="flex items-center justify-between border-b border-white/10 bg-zinc-900 px-3 py-1.5 text-xs">
+                  <span className="font-medium text-sky-300">
+                    Света · CAD-ассистент
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setAssistantOpen(false)}
+                    title="Закрыть панель Светы (Alt+A)"
+                    className="rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div className="min-h-0 flex-1 overflow-hidden">
+                  <AssistantPanel />
+                </div>
+              </aside>
+            </ResizablePane>
+          )}
+        </div>
+      )}
+
+      {/* Right-click context menu for 3D viewport & feature tree */}
+      {viewportContextMenu && (
+        <div
+          className="fixed inset-0 z-40"
+          onClick={() => setViewportContextMenu(null)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setViewportContextMenu(null);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{ left: viewportContextMenu.x, top: viewportContextMenu.y }}
+            className="absolute z-50 w-56 rounded-md border border-white/15 bg-zinc-900 py-1 text-xs text-zinc-200 shadow-2xl"
+          >
+            {selectedFaceKey && (
+              <button
+                type="button"
+                onClick={() => {
+                  const face = faces.find((f) => f.key === selectedFaceKey);
+                  if (face) setPickedFace(face);
+                  setViewportContextMenu(null);
+                  openFeatureDraft("hole");
+                }}
+                className="flex w-full items-center px-3 py-1.5 text-left text-sky-200 hover:bg-sky-500/15"
+              >
+                Отверстие на выбранной грани
+              </button>
+            )}
+            {selectedEdgeKey && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPickedEdgeKey(selectedEdgeKey);
+                    setViewportContextMenu(null);
+                    openFeatureDraft("chamfer");
+                  }}
+                  className="flex w-full items-center px-3 py-1.5 text-left text-sky-200 hover:bg-sky-500/15"
+                >
+                  Фаска на выбранном ребре
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPickedEdgeKey(selectedEdgeKey);
+                    setViewportContextMenu(null);
+                    openFeatureDraft("fillet");
+                  }}
+                  className="flex w-full items-center px-3 py-1.5 text-left text-sky-200 hover:bg-sky-500/15"
+                >
+                  Скругление на выбранном ребре
+                </button>
+              </>
+            )}
+            {viewportContextMenu.opId && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedOperationId(viewportContextMenu.opId);
+                    setViewportContextMenu(null);
+                    triggerViewCommand("fit_selection");
+                  }}
+                  className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
+                >
+                  <span>Приблизить к операции</span>
+                  <span className="text-[10px] text-zinc-400">Shift+F</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedOperationId(viewportContextMenu.opId);
+                    setViewportContextMenu(null);
+                    setAddFeatureDraft(null);
+                    setPatternDraftActive(true);
+                  }}
+                  className="flex w-full items-center px-3 py-1.5 text-left hover:bg-white/10"
+                >
+                  Массив из операции…
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const opId = viewportContextMenu.opId!;
+                    setViewportContextMenu(null);
+                    setPendingDeleteOpId(opId);
+                  }}
+                  className="flex w-full items-center justify-between px-3 py-1.5 text-left text-red-300 hover:bg-red-500/15"
+                >
+                  <span>Удалить операцию</span>
+                  <span className="text-[10px] text-zinc-400">Del</span>
+                </button>
+                <div className="my-1 border-t border-white/10" />
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setViewportContextMenu(null);
+                triggerViewCommand("fit_model");
+              }}
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
+            >
+              <span>Вписать всю модель</span>
+              <span className="text-[10px] text-zinc-400">F</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewportContextMenu(null);
+                setSectionPlane((prev) => ({ ...prev, enabled: !prev.enabled }));
+              }}
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
+            >
+              <span>{sectionPlane.enabled ? "Скрыть сечение" : "Сечение X/Y/Z"}</span>
+              <span className="text-[10px] text-zinc-400">S</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewportContextMenu(null);
+                setMeasureActive((v) => !v);
+              }}
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
+            >
+              <span>{measureActive ? "Выключить рулетку" : "Рулетка 3D"}</span>
+              <span className="text-[10px] text-zinc-400">M</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const opDesc = selectedOperation
+                  ? `операции «${selectedOperation.kind}» (${selectedOperation.id})`
+                  : "текущей 3D-модели";
+                const extra = selectedFaceKey
+                  ? `, выбрана грань ${selectedFaceKey}`
+                  : selectedEdgeKey
+                    ? `, выбрано ребро ${selectedEdgeKey}`
+                    : "";
+                setViewportContextMenu(null);
+                window.dispatchEvent(
+                  new CustomEvent("cad-open-assistant", {
+                    detail: {
+                      prompt: `Посмотри параметры ${opDesc}${extra} и помоги с дальнейшим редактированием.`,
+                    },
+                  }),
+                );
+              }}
+              className="flex w-full items-center gap-1.5 border-t border-white/10 px-3 py-1.5 text-left text-sky-300 hover:bg-sky-500/15"
+            >
+              <span>✦ Спросить Свету об этом</span>
+            </button>
+          </div>
         </div>
       )}
     </div>

@@ -8,6 +8,7 @@ import { HelpTooltip } from "@/components/help/help-tooltip";
 import { useVisibleInterval } from "@/lib/use-visible-interval";
 
 import {
+  createBlankPart,
   createBlankSheet,
   Generation,
   generate,
@@ -56,6 +57,15 @@ export default function CadListPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [showNewSheet, setShowNewSheet] = useState(false);
+  const [showNewPart, setShowNewPart] = useState(false);
+  const [showScanOptions, setShowScanOptions] = useState(true);
+  const [partTitle, setPartTitle] = useState("");
+  const [partKind, setPartKind] = useState<"extrude" | "revolve">("extrude");
+  const [partW, setPartW] = useState("60");
+  const [partH, setPartH] = useState("40");
+  const [partD, setPartD] = useState("20");
+  const [partDia, setPartDia] = useState("40");
+  const [partLen, setPartLen] = useState("60");
   const [sheetFormat, setSheetFormat] = useState<SheetFormat>("A4");
   const [landscape, setLandscape] = useState(false);
   const [withFrame, setWithFrame] = useState(true);
@@ -136,6 +146,26 @@ export default function CadListPage() {
       setBusy(false);
     }
   }, [landscape, router, sheetFormat, sheetTitle, withFrame]);
+
+  const onCreatePart = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const gen = await createBlankPart({
+        title: partTitle.trim() || undefined,
+        base_kind: partKind,
+        width_mm: Number(partW) || 60,
+        height_mm: Number(partH) || 40,
+        depth_mm: Number(partD) || 20,
+        diameter_mm: Number(partDia) || 40,
+        length_mm: Number(partLen) || 60,
+      });
+      router.push(`/cad/${gen.id}/editor`);
+    } catch (e) {
+      setError(String((e as Error).message || e));
+      setBusy(false);
+    }
+  }, [partD, partDia, partH, partKind, partLen, partTitle, partW, router]);
 
   const onImport = useCallback(
     async (file: File) => {
@@ -250,12 +280,85 @@ export default function CadListPage() {
           <p className="text-sm text-zinc-400">{t("subtitle")}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => scanRef.current?.click()}
+            className="rounded bg-emerald-600 px-3 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+          >
+            {t("digitize_scan")}
+          </button>
+          <input
+            ref={scanRef}
+            type="file"
+            multiple
+            accept={ACCEPT_CAD_SCAN_FILES}
+            className="hidden"
+            onChange={(e) => {
+              const selected = e.target.files;
+              if (selected?.length) void onDigitize(selected);
+              e.target.value = "";
+            }}
+          />
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setShowNewPart((v) => !v);
+              setShowNewSheet(false);
+            }}
+            className="rounded bg-sky-600 px-3 py-2 text-sm font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+          >
+            + Новая 3D-деталь
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setShowNewSheet((v) => !v);
+              setShowNewPart(false);
+            }}
+            className="rounded border border-white/15 px-3 py-2 text-sm text-zinc-200 hover:bg-white/5 disabled:opacity-50"
+          >
+            {t("new_sheet")}
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => fileRef.current?.click()}
+            className="rounded border border-white/15 px-3 py-2 text-sm text-zinc-200 hover:bg-white/5 disabled:opacity-50"
+          >
+            {t("import_dxf")}
+          </button>
+          <input
+            ref={fileRef}
+            type="file"
+            accept=".dxf"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (file) void onImport(file);
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => setShowScanOptions((v) => !v)}
+            className="rounded border border-white/10 px-2.5 py-2 text-xs text-zinc-400 hover:bg-white/5 hover:text-zinc-200"
+          >
+            {showScanOptions ? "Скрыть опции скана" : "Опции скана"}
+          </button>
           <Link
             href="/studio"
             className="rounded border border-white/15 px-3 py-2 text-sm text-zinc-300 hover:bg-white/5"
           >
             {t("open_studio")}
           </Link>
+        </div>
+      </header>
+
+      {showScanOptions && (
+        <section className="flex flex-wrap items-center gap-2 rounded-lg border border-white/10 bg-zinc-900/40 px-3 py-2.5">
           {canBuild3d && (
             <div
               className="inline-flex rounded border border-white/15 bg-zinc-950 p-0.5 text-xs"
@@ -294,7 +397,7 @@ export default function CadListPage() {
                 setEngine3d(e.target.value as "cad_api" | "cad_native" | "views")
               }
               aria-label={t("vectorize_method")}
-              className="rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
+              className="rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200"
             >
               <option value="cad_api">{t("method_cad_api")}</option>
               <option value="cad_native">{t("method_cad_native")}</option>
@@ -303,7 +406,7 @@ export default function CadListPage() {
           )}
           {effectiveMethod !== "flat_svg" && upscaleRun !== null && (
             <label
-              className="flex items-center gap-2 rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
+              className="flex items-center gap-2 rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200"
               title={t("upscale_run_hint")}
             >
               <input
@@ -316,7 +419,7 @@ export default function CadListPage() {
           )}
           {effectiveMethod !== "flat_svg" && buildingPlan && (
             <label
-              className="flex items-center gap-2 rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
+              className="flex items-center gap-2 rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200"
               title={t("storey_height_hint")}
             >
               {t("storey_height")}
@@ -348,7 +451,7 @@ export default function CadListPage() {
                 setBuild3d(false);
               }
             }}
-            className="rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
+            className="rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200"
             title={t("digitization_type")}
           >
             {DIGITIZATION_TYPE_OPTIONS.map((option) => (
@@ -362,7 +465,7 @@ export default function CadListPage() {
             onChange={(e) =>
               setDigitizeSheetFormat(e.target.value as "" | SheetFormat)
             }
-            className="rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
+            className="rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200"
             title={t("digitization_sheet_format")}
           >
             <option value="">{t("sheet_format_unknown")}</option>
@@ -375,7 +478,7 @@ export default function CadListPage() {
           <select
             value={pdfDpi}
             onChange={(e) => setPdfDpi(Number(e.target.value))}
-            className="rounded border border-white/15 bg-zinc-950 px-2 py-2 text-xs text-zinc-200"
+            className="rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200"
             title={t("pdf_dpi")}
           >
             {[150, 300, 600].map((dpi) => (
@@ -385,7 +488,7 @@ export default function CadListPage() {
             ))}
           </select>
           <label
-            className="flex items-center gap-1 rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-300"
+            className="flex items-center gap-1 rounded border border-white/15 bg-zinc-950 px-2 py-1 text-xs text-zinc-300"
             title={t("pdf_page_prompt")}
           >
             <span>{t("pdf_page_label")}</span>
@@ -401,55 +504,8 @@ export default function CadListPage() {
               className="w-12 rounded border border-white/15 bg-zinc-900 px-1 py-0.5 text-center text-zinc-100"
             />
           </label>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => scanRef.current?.click()}
-            className="rounded bg-emerald-600 px-3 py-2 text-sm text-white hover:bg-emerald-500 disabled:opacity-50"
-          >
-            {t("digitize_scan")}
-          </button>
-          <input
-            ref={scanRef}
-            type="file"
-            multiple
-            accept={ACCEPT_CAD_SCAN_FILES}
-            className="hidden"
-            onChange={(e) => {
-              const selected = e.target.files;
-              if (selected?.length) void onDigitize(selected);
-              e.target.value = "";
-            }}
-          />
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => fileRef.current?.click()}
-            className="rounded border border-white/15 px-3 py-2 text-sm text-zinc-200 hover:bg-white/5 disabled:opacity-50"
-          >
-            {t("import_dxf")}
-          </button>
-          <input
-            ref={fileRef}
-            type="file"
-            accept=".dxf"
-            className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              e.target.value = "";
-              if (file) void onImport(file);
-            }}
-          />
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => setShowNewSheet((v) => !v)}
-            className="rounded bg-sky-600 px-3 py-2 text-sm text-white hover:bg-sky-500 disabled:opacity-50"
-          >
-            {t("new_sheet")}
-          </button>
-        </div>
-      </header>
+        </section>
+      )}
 
       {vectorizerStatus?.corpus &&
         vectorizerStatus?.candidate?.sheet_layout &&
@@ -636,6 +692,96 @@ export default function CadListPage() {
               </Link>
             </div>
           </div>
+        </section>
+      )}
+
+      {showNewPart && (
+        <section className="flex flex-wrap items-end gap-3 rounded-lg border border-sky-500/30 bg-sky-950/15 p-4">
+          <label className="flex flex-col gap-1 text-xs text-zinc-400">
+            Название детали
+            <input
+              value={partTitle}
+              onChange={(e) => setPartTitle(e.target.value)}
+              className="rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-sm text-zinc-100"
+              placeholder="Например, Фланец 120"
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-xs text-zinc-400">
+            Заготовка
+            <select
+              value={partKind}
+              onChange={(e) => setPartKind(e.target.value as "extrude" | "revolve")}
+              className="rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-sm text-zinc-100"
+            >
+              <option value="extrude">Прямоугольная призма</option>
+              <option value="revolve">Цилиндр / Вал (вращение)</option>
+            </select>
+          </label>
+          {partKind === "extrude" ? (
+            <>
+              <label className="flex flex-col gap-1 text-xs text-zinc-400">
+                Ширина X (мм)
+                <input
+                  type="number"
+                  min={1}
+                  value={partW}
+                  onChange={(e) => setPartW(e.target.value)}
+                  className="w-24 rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-sm text-zinc-100"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-xs text-zinc-400">
+                Высота Y (мм)
+                <input
+                  type="number"
+                  min={1}
+                  value={partH}
+                  onChange={(e) => setPartH(e.target.value)}
+                  className="w-24 rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-sm text-zinc-100"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-xs text-zinc-400">
+                Толщина Z (мм)
+                <input
+                  type="number"
+                  min={1}
+                  value={partD}
+                  onChange={(e) => setPartD(e.target.value)}
+                  className="w-24 rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-sm text-zinc-100"
+                />
+              </label>
+            </>
+          ) : (
+            <>
+              <label className="flex flex-col gap-1 text-xs text-zinc-400">
+                Диаметр Ø (мм)
+                <input
+                  type="number"
+                  min={1}
+                  value={partDia}
+                  onChange={(e) => setPartDia(e.target.value)}
+                  className="w-24 rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-sm text-zinc-100"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-xs text-zinc-400">
+                Длина L (мм)
+                <input
+                  type="number"
+                  min={1}
+                  value={partLen}
+                  onChange={(e) => setPartLen(e.target.value)}
+                  className="w-24 rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-sm text-zinc-100"
+                />
+              </label>
+            </>
+          )}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void onCreatePart()}
+            className="rounded bg-sky-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+          >
+            Открыть в 3D-редакторе
+          </button>
         </section>
       )}
 

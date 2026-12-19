@@ -165,8 +165,12 @@ class HumanAssertionBatchItem(BaseModel):
 
 class HumanAssertionBatchCorrectionRequest(BaseModel):
     corrections: list[HumanAssertionBatchItem] = Field(min_length=1, max_length=100)
-    note: str = Field(min_length=1, max_length=1000)
-    idempotency_key: str = Field(min_length=8, max_length=200)
+    note: str = Field(default="Правка модели", min_length=1, max_length=1000)
+    idempotency_key: str = Field(
+        default_factory=lambda: f"cad:{uuid.uuid4().hex[:16]}",
+        min_length=8,
+        max_length=200,
+    )
     rebuild: bool = False
 
     @model_validator(mode="after")
@@ -3220,13 +3224,21 @@ class AddedFeatureRequest(BaseModel):
 class AddNativeFeatureRequest(BaseModel):
     feature: AddedFeatureRequest
     note: str = Field(default="Добавлено в 3D-редакторе", max_length=1000)
-    idempotency_key: str = Field(min_length=8, max_length=200)
+    idempotency_key: str = Field(
+        default_factory=lambda: f"cad:{uuid.uuid4().hex[:16]}",
+        min_length=8,
+        max_length=200,
+    )
 
 
 class UpdateNativeFeatureRequest(BaseModel):
     params: dict[str, Any] = Field(min_length=1)
     note: str = Field(default="Изменено в 3D-редакторе", max_length=1000)
-    idempotency_key: str = Field(min_length=8, max_length=200)
+    idempotency_key: str = Field(
+        default_factory=lambda: f"cad:{uuid.uuid4().hex[:16]}",
+        min_length=8,
+        max_length=200,
+    )
 
 
 @router.patch("/{generation_id}/model-graph/features/{operation_id}")
@@ -3309,7 +3321,11 @@ class RemoveNativeFeatureRequest(BaseModel):
     """Remove one BuildOperation from the current EMG graph by its operation id."""
 
     note: str = Field(default="Удалено в 3D-редакторе", max_length=1000)
-    idempotency_key: str = Field(min_length=8, max_length=200)
+    idempotency_key: str = Field(
+        default_factory=lambda: f"cad:{uuid.uuid4().hex[:16]}",
+        min_length=8,
+        max_length=200,
+    )
 
 
 @router.delete("/{generation_id}/model-graph/features/{operation_id}")
@@ -3382,7 +3398,11 @@ class PatternFeatureRequest(BaseModel):
 
     pattern: PatternSpec
     note: str = Field(default="Массив в 3D-редакторе", max_length=1000)
-    idempotency_key: str = Field(min_length=8, max_length=200)
+    idempotency_key: str = Field(
+        default_factory=lambda: f"cad:{uuid.uuid4().hex[:16]}",
+        min_length=8,
+        max_length=200,
+    )
 
 
 @router.post("/{generation_id}/model-graph/features/{operation_id}/pattern")
@@ -3424,7 +3444,11 @@ async def pattern_generation_model_graph_feature(
 class RestoreDesignRevisionRequest(BaseModel):
     target_revision: int = Field(ge=0)
     note: str = Field(default="Откат/возврат ревизии в 3D-редакторе", max_length=1000)
-    idempotency_key: str = Field(min_length=8, max_length=200)
+    idempotency_key: str = Field(
+        default_factory=lambda: f"cad:{uuid.uuid4().hex[:16]}",
+        min_length=8,
+        max_length=200,
+    )
 
 
 @router.get("/{generation_id}/model-graph/design-history")
@@ -4482,6 +4506,136 @@ async def create_blank_sheet(
     await db.commit()
     await db.refresh(gen)
     return _gen_out(gen)
+
+
+class BlankPartRequest(BaseModel):
+    """Parametric 3D blank starter — creates a single-body extrude or revolve part."""
+
+    title: str | None = Field(default=None, max_length=200)
+    base_kind: Literal["extrude", "revolve"] = "extrude"
+    width_mm: float = Field(default=60.0, gt=0, le=5000)
+    height_mm: float = Field(default=40.0, gt=0, le=5000)
+    depth_mm: float = Field(default=20.0, gt=0, le=5000)
+    diameter_mm: float = Field(default=40.0, gt=0, le=5000)
+    length_mm: float = Field(default=60.0, gt=0, le=5000)
+    case_id: uuid.UUID | None = None
+
+
+def _build_blank_part_artifacts(body: BlankPartRequest) -> tuple[dict[str, Any], Any, str]:
+    """Construct minimal spec + FeatureTreeCandidate for a fresh 3D part."""
+    from app.ai.cad_ir.feature_tree import Feature3D, FeatureTreeCandidate, ParamProvenance
+
+    label = (body.title or "").strip() or "Новая 3D-деталь"
+    prov = lambda detail: ParamProvenance(origin="human", detail=detail)  # noqa: E731
+    if body.base_kind == "revolve":
+        r = round(body.diameter_mm / 2.0, 4)
+        length = round(body.length_mm, 3)
+        feature = Feature3D(
+            kind="revolve",
+            params={"profile_points": [{"r": r, "z": 0.0}, {"r": r, "z": length}]},
+            param_provenance={"profile_points": prov("стартовая заготовка (вал)")},
+            confidence=1.0,
+        )
+        spec = {
+            "schema_version": 1,
+            "part": label,
+            "title_block": {"name": label},
+            "main_view": {
+                "type": "shaft",
+                "outer": [{"diameter_mm": round(body.diameter_mm, 3), "length_mm": length}],
+            },
+            "views": [{"kind": "front", "view_id": "views-front", "relation": "primary"}],
+            "unresolved": [],
+        }
+    else:
+        w = round(body.width_mm, 3)
+        h = round(body.height_mm, 3)
+        d = round(body.depth_mm, 3)
+        feature = Feature3D(
+            kind="extrude",
+            params={"width_mm": w, "height_mm": h, "depth_mm": d},
+            param_provenance={
+                "width_mm": prov("стартовая заготовка (ширина)"),
+                "height_mm": prov("стартовая заготовка (высота)"),
+                "depth_mm": prov("стартовая заготовка (толщина)"),
+            },
+            confidence=1.0,
+        )
+        spec = {
+            "schema_version": 1,
+            "part": label,
+            "title_block": {"name": label},
+            "main_view": {
+                "type": "plate",
+                "profile": {
+                    "shape": "rectangle",
+                    "width_mm": w,
+                    "height_mm": h,
+                    "thickness_mm": d,
+                },
+            },
+            "views": [{"kind": "front", "view_id": "views-front", "relation": "primary"}],
+            "unresolved": [],
+        }
+    candidate = FeatureTreeCandidate(features=[feature], score=1.0, label=label)
+    return spec, candidate, label
+
+
+@router.post("/blank-part")
+async def create_blank_part(
+    body: BlankPartRequest,
+    db: AsyncSession = Depends(get_db),
+    user: UserInfo = Depends(get_current_user),
+) -> dict:
+    """Create a fresh parametric 3D part with an initial base feature and queue build."""
+    from app.services.engineering_model_graph import persist_feature_tree_revision
+    from app.tasks.cad_trace import rebuild_from_graph
+
+    if not _can_use_studio(user):
+        raise HTTPException(403, "Недостаточно прав для графической студии")
+
+    spec, candidate, label = _build_blank_part_artifacts(body)
+    gen = ImageGeneration(
+        owner_sub=user.sub,
+        operation="vectorize",
+        status=ImageGenStatus.done,
+        prompt=label,
+        params={"blank_part": True, "vectorize_method": "cad_api"},
+        source_image_paths=[],
+        case_id=body.case_id,
+    )
+    db.add(gen)
+    await db.flush()
+
+    row = await persist_feature_tree_revision(
+        db,
+        graph_id=f"image-generation:{gen.id}:design",
+        spec=spec,
+        candidate=candidate,
+        producer="human",
+        pass_id="blank-part",
+        idempotency_key=f"blank-part:{gen.id}",
+        decision_note=f"Создана 3D-заготовка ({body.base_kind})",
+        actor_sub=user.sub,
+    )
+    gen.params = {
+        **(gen.params or {}),
+        "spec": spec,
+        "engineering_model_graph": {
+            "revision_id": str(row.id),
+            "graph_id": row.graph_id,
+            "revision": row.revision,
+            "canonical_sha256": row.canonical_sha256,
+        },
+    }
+    await db.commit()
+    await db.refresh(gen)
+
+    task = rebuild_from_graph.apply_async(args=[str(gen.id), user.sub], queue="celery")
+    return {
+        **_gen_out(gen),
+        "rebuild_task_id": task.id,
+    }
 
 
 @router.post("/import-dxf")

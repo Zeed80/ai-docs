@@ -26,12 +26,85 @@ import {
   initCadWasm,
   isCadWasmReady,
 } from "@/lib/cad-wasm-accel";
+import { setCadCommands } from "@/lib/cad-command-bus";
+import { setActiveCadContext } from "@/lib/workspace-context";
 
 type FlatTool = "select" | "pan" | "line" | "rect" | "circle" | "text";
 
 interface Pt {
   x: number;
   y: number;
+}
+
+function distToSegmentPt(p: Pt, a: Pt, b: Pt): number {
+  const l2 = (b.x - a.x) ** 2 + (b.y - a.y) ** 2;
+  if (l2 === 0) return Math.hypot(p.x - a.x, p.y - a.y);
+  let t = ((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / l2;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(p.x - (a.x + t * (b.x - a.x)), p.y - (a.y + t * (b.y - a.y)));
+}
+
+function distToEntityPt(e: IrEntity, pt: Pt): number {
+  if (e.type === "segment" && e.p1 && e.p2) {
+    return distToSegmentPt(pt, e.p1, e.p2);
+  }
+  if ((e.type === "circle" || e.type === "arc") && e.center && e.radius) {
+    return Math.abs(Math.hypot(pt.x - e.center.x, pt.y - e.center.y) - e.radius);
+  }
+  if (e.type === "polyline" && e.points && e.points.length >= 2) {
+    let best = Infinity;
+    const count = e.closed ? e.points.length : e.points.length - 1;
+    for (let i = 0; i < count; i++) {
+      const d = distToSegmentPt(pt, e.points[i], e.points[(i + 1) % e.points.length]);
+      if (d < best) best = d;
+    }
+    return best;
+  }
+  if (e.type === "text" && e.position) {
+    const h = e.height ?? 14;
+    const w = Math.max(20, (e.text?.length ?? 3) * h * 0.6);
+    const dx = Math.max(e.position.x - pt.x, 0, pt.x - (e.position.x + w));
+    const dy = Math.max(e.position.y - h - pt.y, 0, pt.y - e.position.y);
+    return Math.hypot(dx, dy);
+  }
+  if (e.type === "dimension" && e.p1 && e.p2) {
+    return distToSegmentPt(pt, e.p1, e.p2);
+  }
+  return Infinity;
+}
+
+export function pickNearestEntity(
+  entities: IrEntity[],
+  pt: Pt,
+  tol: number,
+  accel?: CadSpatialAccelerator | null,
+): IrEntity | null {
+  let candidates = entities;
+  if (accel && entities.length > 0) {
+    accel.ensureSynced(entities);
+    const hitIds = new Set(
+      accel.selectRect(
+        entities,
+        { x0: pt.x - tol, y0: pt.y - tol, x1: pt.x + tol, y1: pt.y + tol },
+        true,
+      ),
+    );
+    if (hitIds.size > 0) {
+      candidates = entities.filter((e) => hitIds.has(e.id));
+    } else {
+      return null;
+    }
+  }
+  let best: IrEntity | null = null;
+  let bestD = tol;
+  for (const e of candidates) {
+    const d = distToEntityPt(e, pt);
+    if (d <= bestD) {
+      bestD = d;
+      best = e;
+    }
+  }
+  return best;
 }
 
 const LAYER_META: {
@@ -121,6 +194,16 @@ export default function FlatCadEditor({
   const [showUnresolved, setShowUnresolved] = useState(false);
   const [showLayers, setShowLayers] = useState(false);
   const [hiddenLayers, setHiddenLayers] = useState<Set<IrLineClass>>(new Set());
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    worldPt: Pt;
+  } | null>(null);
+  const [agentBanner, setAgentBanner] = useState<string | null>(null);
+  const historyRef = useRef<number[]>([]);
+  const [historyIdx, setHistoryIdx] = useState(-1);
+  const canUndo = historyIdx > 0;
+  const canRedo = historyIdx >= 0 && historyIdx < historyRef.current.length - 1;
 
   const imgW = ir?.source.image_width ?? 1600;
   const imgH = ir?.source.image_height ?? 1000;
@@ -179,6 +262,8 @@ export default function FlatCadEditor({
         if (cancelled) return;
         setIr(env.ir);
         setRevision(env.revision);
+        historyRef.current = [env.revision];
+        setHistoryIdx(0);
         setError(null);
         setLoading(false);
         requestAnimationFrame(() =>
@@ -206,6 +291,11 @@ export default function FlatCadEditor({
         const env = await patchIr(gen.id, ops);
         setIr(env.ir);
         setRevision(env.revision);
+        historyRef.current = [
+          ...historyRef.current.slice(0, historyIdx + 1),
+          env.revision,
+        ];
+        setHistoryIdx(historyRef.current.length - 1);
         onChanged();
       } catch (e) {
         setError(String((e as Error).message || e));
@@ -213,17 +303,19 @@ export default function FlatCadEditor({
         setSaving(false);
       }
     },
-    [gen.id, onChanged],
+    [gen.id, historyIdx, onChanged],
   );
 
   const handleUndo = useCallback(async () => {
-    if (revision <= 1 || saving) return;
+    if (!canUndo || saving) return;
+    const targetRev = historyRef.current[historyIdx - 1];
     setSaving(true);
     setError(null);
     try {
-      const env = await revertIr(gen.id, revision - 1);
+      const env = await revertIr(gen.id, targetRev);
       setIr(env.ir);
       setRevision(env.revision);
+      setHistoryIdx((i) => Math.max(0, i - 1));
       setSelectedIds(new Set());
       onChanged();
     } catch (e) {
@@ -231,7 +323,26 @@ export default function FlatCadEditor({
     } finally {
       setSaving(false);
     }
-  }, [gen.id, onChanged, revision, saving]);
+  }, [canUndo, gen.id, historyIdx, onChanged, saving]);
+
+  const handleRedo = useCallback(async () => {
+    if (!canRedo || saving) return;
+    const targetRev = historyRef.current[historyIdx + 1];
+    setSaving(true);
+    setError(null);
+    try {
+      const env = await revertIr(gen.id, targetRev);
+      setIr(env.ir);
+      setRevision(env.revision);
+      setHistoryIdx((i) => Math.min(historyRef.current.length - 1, i + 1));
+      setSelectedIds(new Set());
+      onChanged();
+    } catch (e) {
+      setError(String((e as Error).message || e));
+    } finally {
+      setSaving(false);
+    }
+  }, [canRedo, gen.id, historyIdx, onChanged, saving]);
 
   const handleDeleteSelected = useCallback(async () => {
     if (selectedIds.size === 0 || saving) return;
@@ -335,7 +446,13 @@ export default function FlatCadEditor({
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
-        void handleUndo();
+        if (e.shiftKey) void handleRedo();
+        else void handleUndo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        void handleRedo();
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") {
@@ -366,6 +483,7 @@ export default function FlatCadEditor({
       if (e.key === "Escape") {
         setDraftStart(null);
         setEditingText(null);
+        setContextMenu(null);
         setSelectedIds(new Set());
         setTool("select");
         return;
@@ -410,11 +528,51 @@ export default function FlatCadEditor({
     handleDeleteSelected,
     handleDuplicateSelected,
     handleExplodeSelected,
+    handleRedo,
     handleUndo,
     hiddenLayers,
     ir,
     selectedIds.size,
   ]);
+
+  // Publish live 2D CAD context for Sveta & listen for live mutations from chat
+  useEffect(() => {
+    setActiveCadContext({
+      generation_id: gen.id,
+      mode: "2d_flat",
+      title: gen.prompt || undefined,
+      revision,
+      selected_entity_ids: Array.from(selectedIds).slice(0, 20),
+      entity_count: ir?.entities.length ?? 0,
+    });
+    return () => {
+      setActiveCadContext(null);
+    };
+  }, [gen.id, gen.prompt, ir?.entities.length, revision, selectedIds]);
+
+  useEffect(() => {
+    const onDocUpdated = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{ generationId?: string; action?: string }>
+      ).detail;
+      if (!detail || detail.generationId !== gen.id) return;
+      void getIr(gen.id)
+        .then((env) => {
+          setIr(env.ir);
+          setRevision(env.revision);
+          historyRef.current = [
+            ...historyRef.current.slice(0, historyIdx + 1),
+            env.revision,
+          ];
+          setHistoryIdx(historyRef.current.length - 1);
+          setAgentBanner("Света обновила 2D-чертёж");
+          onChanged();
+        })
+        .catch((err) => setError(String((err as Error).message || err)));
+    };
+    window.addEventListener("cad-document-updated", onDocUpdated);
+    return () => window.removeEventListener("cad-document-updated", onDocUpdated);
+  }, [gen.id, historyIdx, onChanged]);
 
   // Coordinate helper: client -> world (image pixel space)
   const clientToWorld = useCallback(
@@ -558,7 +716,33 @@ export default function FlatCadEditor({
 
       const world = clientToWorld(e.clientX, e.clientY);
 
+      setContextMenu(null);
       if (tool === "select") {
+        // Support single-click picking even in WASM Turbo Canvas mode where
+        // unselected primitives are rendered on <canvas> instead of SVG DOM.
+        const tol = 10 / Math.max(0.2, zoom);
+        const hit = pickNearestEntity(
+          visibleEntities,
+          world,
+          tol,
+          wasmReady ? accelRef.current : null,
+        );
+        if (hit) {
+          if (e.shiftKey) {
+            setSelectedIds((prev) => {
+              const next = new Set(prev);
+              if (next.has(hit.id)) next.delete(hit.id);
+              else next.add(hit.id);
+              return next;
+            });
+          } else {
+            if (!selectedIds.has(hit.id)) {
+              setSelectedIds(new Set([hit.id]));
+            }
+            setDragMove({ start: world, dx: 0, dy: 0 });
+          }
+          return;
+        }
         // Clicked empty canvas -> start box selection
         if (!e.shiftKey) setSelectedIds(new Set());
         setBoxSelect({ start: world, end: world });
@@ -660,6 +844,9 @@ export default function FlatCadEditor({
       snapOrRaw,
       spacePressed,
       tool,
+      visibleEntities,
+      wasmReady,
+      zoom,
     ],
   );
 
@@ -907,6 +1094,106 @@ export default function FlatCadEditor({
     [gen.id, gen.prompt],
   );
 
+  useEffect(() => {
+    setCadCommands([
+      {
+        id: "flat-select",
+        label: "2D: Выбор (Выделить)",
+        shortcut: "V",
+        run: () => setTool("select"),
+      },
+      {
+        id: "flat-pan",
+        label: "2D: Панорама (Рука)",
+        shortcut: "H",
+        run: () => setTool("pan"),
+      },
+      {
+        id: "flat-line",
+        label: "2D: Отрезок (Линия)",
+        shortcut: "L",
+        run: () => {
+          setDraftStart(null);
+          setTool("line");
+        },
+      },
+      {
+        id: "flat-rect",
+        label: "2D: Прямоугольник",
+        shortcut: "R",
+        run: () => {
+          setDraftStart(null);
+          setTool("rect");
+        },
+      },
+      {
+        id: "flat-circle",
+        label: "2D: Окружность",
+        shortcut: "C",
+        run: () => {
+          setDraftStart(null);
+          setTool("circle");
+        },
+      },
+      {
+        id: "flat-text",
+        label: "2D: Текст",
+        shortcut: "T",
+        run: () => {
+          setDraftStart(null);
+          setTool("text");
+        },
+      },
+      {
+        id: "flat-fit",
+        label: "2D: Вписать чертёж в экран",
+        shortcut: "F",
+        run: () => fitToView(),
+      },
+      {
+        id: "flat-undo",
+        label: "2D: Отменить",
+        shortcut: "Ctrl+Z",
+        run: () => void handleUndo(),
+      },
+      {
+        id: "flat-redo",
+        label: "2D: Повторить",
+        shortcut: "Ctrl+Y",
+        run: () => void handleRedo(),
+      },
+      {
+        id: "flat-layers",
+        label: "2D: Переключить панель слоёв",
+        run: () => setShowLayers((v) => !v),
+      },
+      {
+        id: "flat-dxf",
+        label: "2D: Скачать DXF",
+        run: () => void handleDownload("dxf"),
+      },
+      {
+        id: "flat-svg",
+        label: "2D: Скачать SVG",
+        run: () => void handleDownload("svg"),
+      },
+      {
+        id: "flat-ask-sveta",
+        label: "Спросить Свету по текущему 2D-чертежу",
+        run: () => {
+          const prompt = `Проверь и помоги с текущим 2D-чертежом (${gen.id}).`;
+          window.dispatchEvent(
+            new CustomEvent("cad-open-assistant", { detail: { prompt } }),
+          );
+          window.dispatchEvent(
+            new CustomEvent("aidocs:ask", { detail: { text: prompt } }),
+          );
+        },
+      },
+    ]);
+    return () => setCadCommands([]);
+  }, [fitToView, gen.id, handleDownload, handleRedo, handleUndo]);
+
   const flatReport = (gen.params?.flat_svg_report ?? null) as
     | {
         recall_4px?: number;
@@ -1021,12 +1308,21 @@ export default function FlatCadEditor({
         <div className="flex items-center gap-1">
           <button
             type="button"
-            disabled={revision <= 1 || saving}
+            disabled={!canUndo || saving}
             onClick={() => void handleUndo()}
             title="Отменить последнее действие (Ctrl+Z)"
             className="rounded border border-white/10 px-2 py-1 text-zinc-200 hover:bg-white/10 disabled:opacity-40"
           >
             ↶ Отменить
+          </button>
+          <button
+            type="button"
+            disabled={!canRedo || saving}
+            onClick={() => void handleRedo()}
+            title="Повторить отменённое действие (Ctrl+Shift+Z / Ctrl+Y)"
+            className="rounded border border-white/10 px-2 py-1 text-zinc-200 hover:bg-white/10 disabled:opacity-40"
+          >
+            ↷ Повторить
           </button>
           <button
             type="button"
@@ -1201,6 +1497,33 @@ export default function FlatCadEditor({
         </div>
       </div>
 
+      {agentBanner && (
+        <div className="flex items-center justify-between border-b border-sky-500/30 bg-sky-950/30 px-3 py-1.5 text-xs text-sky-200">
+          <span>{agentBanner}</span>
+          <div className="flex items-center gap-2">
+            {canUndo && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAgentBanner(null);
+                  void handleUndo();
+                }}
+                className="rounded bg-sky-500/20 px-2 py-0.5 text-[11px] text-sky-100 hover:bg-sky-500/30"
+              >
+                ↶ Отменить правку
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setAgentBanner(null)}
+              className="text-zinc-400 hover:text-white"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {error && (
         <div className="border-b border-red-500/40 bg-red-500/15 px-3 py-1.5 text-xs text-red-200">
           {error}
@@ -1230,7 +1553,28 @@ export default function FlatCadEditor({
           onPointerDown={onCanvasPointerDown}
           onPointerMove={onCanvasPointerMove}
           onPointerUp={onCanvasPointerUp}
-          onContextMenu={(e) => e.preventDefault()}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            const rect = containerRef.current?.getBoundingClientRect();
+            const worldPt = clientToWorld(e.clientX, e.clientY);
+            const tol = 10 / Math.max(0.2, zoom);
+            const hit = pickNearestEntity(
+              visibleEntities,
+              worldPt,
+              tol,
+              wasmReady ? accelRef.current : null,
+            );
+            if (hit && !selectedIds.has(hit.id)) {
+              setSelectedIds(new Set([hit.id]));
+            }
+            if (rect) {
+              setContextMenu({
+                x: Math.min(rect.width - 210, Math.max(8, e.clientX - rect.left)),
+                y: Math.min(rect.height - 220, Math.max(8, e.clientY - rect.top)),
+                worldPt,
+              });
+            }
+          }}
         >
           <defs>
             <pattern
@@ -1501,6 +1845,144 @@ export default function FlatCadEditor({
                 ✎ Изменить текст
               </button>
             )}
+          </div>
+        )}
+
+        {/* Right-click context menu */}
+        {contextMenu && (
+          <div
+            className="fixed inset-0 z-30"
+            onClick={() => setContextMenu(null)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setContextMenu(null);
+            }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{ left: contextMenu.x, top: contextMenu.y }}
+              className="absolute z-40 w-52 rounded-md border border-white/15 bg-zinc-900 py-1 text-xs text-zinc-200 shadow-2xl"
+            >
+              {selectedIds.size > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setContextMenu(null);
+                      void handleDuplicateSelected();
+                    }}
+                    className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
+                  >
+                    <span>Дублировать</span>
+                    <span className="text-[10px] text-zinc-400">Ctrl+D</span>
+                  </button>
+                  {canExplodeSelected && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenu(null);
+                        void handleExplodeSelected();
+                      }}
+                      className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
+                    >
+                      <span>Разбить контур</span>
+                      <span className="text-[10px] text-zinc-400">X</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setContextMenu(null);
+                      void handleDeleteSelected();
+                    }}
+                    className="flex w-full items-center justify-between px-3 py-1.5 text-left text-red-300 hover:bg-red-500/15"
+                  >
+                    <span>Удалить ({selectedIds.size})</span>
+                    <span className="text-[10px] text-zinc-400">Del</span>
+                  </button>
+                  <div className="my-1 border-t border-white/10 px-3 py-1 text-[10px] text-zinc-400">
+                    Слой объекта:
+                  </div>
+                  <div className="grid grid-cols-2 gap-0.5 px-2 pb-1">
+                    {LAYER_META.map((l) => (
+                      <button
+                        key={l.id}
+                        type="button"
+                        onClick={() => {
+                          setContextMenu(null);
+                          void changeSelectedLayer(l.id);
+                        }}
+                        className="flex items-center gap-1 rounded px-1.5 py-1 text-left text-[10px] hover:bg-white/10"
+                      >
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full"
+                          style={{ background: l.color }}
+                        />
+                        <span className="truncate">{l.id}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="my-1 border-t border-white/10" />
+                </>
+              )}
+              <button
+                type="button"
+                disabled={!canUndo}
+                onClick={() => {
+                  setContextMenu(null);
+                  void handleUndo();
+                }}
+                className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10 disabled:opacity-40"
+              >
+                <span>Отменить</span>
+                <span className="text-[10px] text-zinc-400">Ctrl+Z</span>
+              </button>
+              <button
+                type="button"
+                disabled={!canRedo}
+                onClick={() => {
+                  setContextMenu(null);
+                  void handleRedo();
+                }}
+                className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10 disabled:opacity-40"
+              >
+                <span>Повторить</span>
+                <span className="text-[10px] text-zinc-400">Ctrl+Y</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null);
+                  fitToView();
+                }}
+                className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
+              >
+                <span>Вписать в экран</span>
+                <span className="text-[10px] text-zinc-400">F</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null);
+                  const target = singleSelected
+                    ? `Объясни или помоги поправить объект ${singleSelected.type} (${singleSelected.id}) на слое ${singleSelected.line_class} в этом 2D-чертеже.`
+                    : `Проверь и помоги с этим 2D-чертежом (${gen.id}).`;
+                  window.dispatchEvent(
+                    new CustomEvent("cad-open-assistant", {
+                      detail: { prompt: target },
+                    }),
+                  );
+                  window.dispatchEvent(
+                    new CustomEvent("aidocs:ask", {
+                      detail: { text: target },
+                    }),
+                  );
+                }}
+                className="flex w-full items-center gap-1.5 border-t border-white/10 px-3 py-1.5 text-left text-sky-300 hover:bg-sky-500/15"
+              >
+                <span>✦ Спросить Свету</span>
+              </button>
+            </div>
           </div>
         )}
       </div>

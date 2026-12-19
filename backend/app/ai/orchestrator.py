@@ -329,8 +329,10 @@ class AgentOrchestrator:
         self._workspace_before = _workspace_updated_at_snapshot()
         await self._announce_plan(plan)
 
-        if recipe_hint:
-            self._executor.inject_orchestrator_hint(recipe_hint)
+        cad_hint = self._format_active_cad_hint()
+        combined_hint = "\n\n".join(part for part in (recipe_hint, cad_hint) if part)
+        if combined_hint:
+            self._executor.inject_orchestrator_hint(combined_hint)
         # Size the response budget to the task: cheap/fast for short answers,
         # roomy for reports/tables. Avoids the old hardcoded 4096 on every turn.
         self._executor.set_response_budget(_response_budget_for(tier, plan))
@@ -809,6 +811,47 @@ class AgentOrchestrator:
     def _active_tabular_surface(self) -> dict[str, Any]:
         surface = self._workspace_context.get("active_tabular_surface")
         return surface if isinstance(surface, dict) else {}
+
+    def _format_active_cad_hint(self) -> str:
+        """Describe the open 2D/3D CAD editor state so the agent acts directly on it."""
+        cad = self._workspace_context.get("active_cad_context")
+        if not isinstance(cad, dict):
+            return ""
+        gen_id = str(cad.get("generation_id") or "").strip()
+        if not gen_id:
+            return ""
+        parts = [f"generation_id={gen_id}"]
+        if cad.get("mode"):
+            parts.append(f"режим={cad['mode']}")
+        if cad.get("title"):
+            parts.append(f"документ=«{cad['title']}»")
+        if cad.get("revision") is not None:
+            parts.append(f"ревизия=r{cad['revision']}")
+        if cad.get("selected_operation_id"):
+            kind = cad.get("selected_operation_kind") or ""
+            parts.append(
+                f"выбрана_операция={cad['selected_operation_id']}" + (f" ({kind})" if kind else "")
+            )
+        if cad.get("selected_face_key"):
+            parts.append(f"выбрана_грань={cad['selected_face_key']}")
+        if cad.get("selected_edge_key"):
+            parts.append(f"выбрано_ребро={cad['selected_edge_key']}")
+        selected_ids = cad.get("selected_entity_ids")
+        if isinstance(selected_ids, list) and selected_ids:
+            shown = ", ".join(str(x) for x in selected_ids[:10])
+            parts.append(f"выделены_примитивы_2d=[{shown}]")
+        if cad.get("blocker_count"):
+            parts.append(f"блокеров={cad['blocker_count']}")
+        if cad.get("unresolved_count"):
+            parts.append(f"спорных_зон_2d={cad['unresolved_count']}")
+        return (
+            "[КОНТЕКСТ АКТИВНОГО CAD-РЕДАКТОРА] Пользователь сейчас работает в редакторе: "
+            + "; ".join(parts)
+            + ". Используй инструменты `cad_editor` (или `cad_review` для чтения/нормоконтроля) "
+            "сразу с этим `generation_id`, не переспрашивая ID у пользователя. "
+            "Перед 3D-правками при необходимости прочитай `cad_editor(action='get_model_graph')` "
+            "или `cad_editor(action='get_ir')` для 2D."
+        )
 
     async def _replay_recipe(
         self,

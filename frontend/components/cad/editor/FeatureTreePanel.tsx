@@ -196,6 +196,7 @@ export default function FeatureTreePanel({
   hiddenBodyIndices,
   onToggleBodyVisibility,
   onIsolateBody,
+  onContextMenu,
 }: {
   operations: EmgOperationNode[];
   guessedOperationIds: Set<string>;
@@ -208,6 +209,7 @@ export default function FeatureTreePanel({
   hiddenBodyIndices?: Set<number>;
   onToggleBodyVisibility?: (bodyIndex: number) => void;
   onIsolateBody?: (bodyIndex: number) => void;
+  onContextMenu?: (operationId: string, event: React.MouseEvent) => void;
 }) {
   const [filter, setFilter] = useState<
     "all" | "review" | "issues" | "without_guess"
@@ -361,6 +363,12 @@ export default function FeatureTreePanel({
                   tabIndex={0}
                   data-operation-index={visibleIndex}
                   onClick={() => onSelect(op.id)}
+                  onContextMenu={(event) => {
+                    if (!onContextMenu) return;
+                    event.preventDefault();
+                    onSelect(op.id);
+                    onContextMenu(op.id, event);
+                  }}
                   onKeyDown={(event) => {
                     if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();

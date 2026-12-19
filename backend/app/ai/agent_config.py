@@ -400,7 +400,7 @@ def get_builtin_agent_config() -> BuiltinAgentConfig:
             merged["max_worker_steps"] = 64
             changed = True
         raw_deferred = list(merged.get("deferred_capabilities") or [])
-        promoted = {"tech", "engineering", "cad_review", "sheets", "workbench"}
+        promoted = {"tech", "engineering", "cad_review", "cad_editor", "sheets", "workbench"}
         cleaned_deferred = [c for c in raw_deferred if c not in promoted]
         if cleaned_deferred != raw_deferred:
             merged["deferred_capabilities"] = cleaned_deferred

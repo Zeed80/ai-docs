@@ -281,7 +281,13 @@ async def _proxy(
             elif method == "PATCH":
                 resp = await client.patch(url, params=query or None, json=payload, headers=headers)
             elif method == "DELETE":
-                resp = await client.delete(url, params=query or None, headers=headers)
+                resp = await client.request(
+                    "DELETE",
+                    url,
+                    params=query or None,
+                    json=payload or None,
+                    headers=headers,
+                )
             else:
                 return {"error": f"Unsupported method: {method}"}
 
