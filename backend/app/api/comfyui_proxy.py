@@ -65,6 +65,7 @@ _ALLOWED_PATH_PREFIXES = (
     "view",
     "prompt",
     "queue",
+    "free",
     "interrupt",
     "settings",
     "system_stats",
@@ -173,6 +174,15 @@ async def bridge_js(user: UserInfo = Depends(get_current_user)) -> Response:
     return Response(content=_BRIDGE_JS, media_type="application/javascript")
 
 
+async def _evict_llms_for_comfyui_prompt() -> None:
+    try:
+        from app.ai import gpu_lock
+
+        await asyncio.to_thread(gpu_lock.unload_llm_servers)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("comfyui_proxy_llm_unload_failed", error=str(exc)[:160])
+
+
 # Registered BEFORE the catch-all below: Starlette matches HTTP routes in
 # declaration order, and `/{path:path}` matches any suffix including
 # `__bridge.js` — without this ordering the catch-all would shadow it and
@@ -195,6 +205,8 @@ async def proxy(
         return Response(
             content="Путь ComfyUI не разрешен прокси.", status_code=403, media_type="text/plain"
         )
+    if request.method == "POST" and path.strip("/") in ("prompt", "api/prompt"):
+        await _evict_llms_for_comfyui_prompt()
     base_url = _comfyui_base_url()
     upstream_url = f"{base_url}/{path}"
     body = await request.body()

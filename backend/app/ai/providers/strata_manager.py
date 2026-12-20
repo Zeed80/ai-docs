@@ -240,7 +240,7 @@ _SWITCH_REVISION_KEY = "strata:switch_revision"
 # enough free VRAM (`min_free_vram_mib`), else answers 503 "the GPU is in use
 # by another program" instead of starting into a full card.
 RUNTIME_FILE_NAME = "aiw-runtime.json"
-IDLE_CHOICES = (0, 60, 300, 600, 1800)
+IDLE_CHOICES = (0, 60, 300, 600, 1800, 3600, 7200, 14400)
 # Measured 2026-10-06 (IQ2_XS, 128K, RTX 3090 + 59 GB): "parallel": 2 costs a
 # solo request ~0-4% and the GPU ~9% of its expert cache, gives two concurrent
 # requests +20% and lets a short request through in 6.6 s instead of waiting
@@ -2380,12 +2380,11 @@ def _save_runtime(runtime: dict) -> None:
 def _maya_config_keys(runtime: dict, vid: str | None = None) -> dict:
     """Run-config keys tailored for Project Maya (uses /opt/maya/.venv/bin/python)."""
     idle = int(runtime["idle_unload_s"])
+    free_comfy = bool(runtime["free_comfyui"])
     out: dict = {
         "idle_unload_s": idle or None,
-        "min_free_vram_mib": int(runtime["min_free_vram_mib"]) if idle else None,
-        "before_load": (
-            _comfyui_free_command("maya") if idle and runtime["free_comfyui"] else None
-        ),
+        "min_free_vram_mib": int(runtime["min_free_vram_mib"]) if (idle or free_comfy) else None,
+        "before_load": _comfyui_free_command("maya") if free_comfy else None,
     }
     if vid and vid in QUANTS:
         eff = effective_variant_settings(vid, runtime)
@@ -2417,14 +2416,13 @@ def _config_keys(runtime: dict, vid: str | None = None) -> dict:
     if engine == "maya":
         return _maya_config_keys(runtime, target)
     idle = int(runtime["idle_unload_s"])
+    free_comfy = bool(runtime["free_comfyui"])
     parallel = _parallel_for(target, runtime)
     profile = _runtime_profile(target)
     out: dict = {
         "idle_unload_s": idle or None,
-        "min_free_vram_mib": int(runtime["min_free_vram_mib"]) if idle else None,
-        "before_load": (
-            _comfyui_free_command("strata") if idle and runtime["free_comfyui"] else None
-        ),
+        "min_free_vram_mib": int(runtime["min_free_vram_mib"]) if (idle or free_comfy) else None,
+        "before_load": _comfyui_free_command("strata") if free_comfy else None,
         "parallel": parallel if parallel > 1 else None,
     }
     if runtime.get("agent_cache_optimize", True):

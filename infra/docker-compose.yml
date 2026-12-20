@@ -329,9 +329,12 @@ services:
     environment:
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      AI_DOCS_BACKEND_URL: http://backend:8000
+      AGENT_SERVICE_KEY: ${AGENT_SERVICE_KEY:-}
     volumes:
       - comfyui_models:/root/ComfyUI/models
       - comfyui_output:/root/ComfyUI/output
+      - ./comfyui-custom-nodes/ai_docs_gpu_handoff:/root/ComfyUI/custom_nodes/ai_docs_gpu_handoff:ro
     deploy:
       resources:
         reservations:

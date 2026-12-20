@@ -163,7 +163,6 @@ export function StrataSettingsTab({
             <input
               type="checkbox"
               checked={freeComfy}
-              disabled={idle === 0}
               onChange={(e) => setFreeComfy(e.target.checked)}
             />
             Перед загрузкой просить ComfyUI освободить VRAM
@@ -200,9 +199,12 @@ export function StrataSettingsTab({
             </summary>
             <p className="mt-1 leading-relaxed">
               Выгруженная модель загружается обратно при первом запросе (~30 с).
-              Задачи Студии сами выгружают сервер перед запуском. Чем больше
-              запас ОЗУ системе, тем меньше экспертов держится в памяти (модель
-              переходит в low-RAM или streaming с диска и отвечает медленнее).
+              ComfyUI (и из Студии, и при прямом запуске воркфлоу в ComfyUI) сама
+              принудительно выгружает Strata, Project Maya, Ollama, vLLM и llama.cpp
+              перед генерацией, поэтому простой можно увеличивать до 1–4 часов или
+              ставить «никогда». Чем больше запас ОЗУ системе, тем меньше экспертов
+              держится в памяти (модель переходит в low-RAM или streaming с диска и
+              отвечает медленнее).
             </p>
           </details>
         </div>

@@ -23,8 +23,8 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from app.auth.jwt import require_role
-from app.auth.models import UserRole
+from app.auth.jwt import get_current_user, require_role
+from app.auth.models import UserInfo, UserRole
 from app.utils.docker_http import docker_async_client
 
 router = APIRouter()
@@ -123,6 +123,23 @@ async def status() -> dict:
         "devices": (stats or {}).get("devices"),
         "queue": queue,
     }
+
+
+@router.post("/free-gpu")
+async def free_gpu_for_comfyui(user: UserInfo = Depends(get_current_user)) -> dict:
+    """Evict resident local LLM weights (Strata, Project Maya, GPU-Ollama, vLLM, llama.cpp)
+    so ComfyUI can allocate VRAM immediately without waiting for idle_unload_s."""
+    allowed = (
+        user.sub == "agent-service"
+        or UserRole.admin in (user.roles or [])
+        or UserRole.engineer in (user.roles or [])
+    )
+    if not allowed:
+        raise HTTPException(403, "Недостаточно прав для освобождения GPU под ComfyUI")
+    from app.ai import gpu_lock
+
+    summary = await asyncio.to_thread(gpu_lock.unload_llm_servers)
+    return {"ok": True, **summary}
 
 
 @router.get("/object-info", dependencies=_admin)

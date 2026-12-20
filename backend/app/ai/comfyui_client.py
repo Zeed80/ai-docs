@@ -518,6 +518,14 @@ class ComfyUIClient:
 
     async def queue_workflow(self, graph: dict[str, Any]) -> str:
         """Queue an API-format graph; returns the prompt_id."""
+        import asyncio
+
+        try:
+            from app.ai import gpu_lock
+
+            await asyncio.to_thread(gpu_lock.unload_llm_servers)
+        except Exception as exc:  # noqa: BLE001 — best-effort VRAM handoff
+            logger.warning("comfyui_queue_llm_unload_failed", error=str(exc)[:160])
         payload = {"prompt": graph, "client_id": self.client_id}
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:

@@ -51,7 +51,13 @@ export const ctxLabel = (n: number) =>
   n >= 1048576 ? `${Math.round(n / 1048576)}M` : `${Math.round(n / 1024)}K`;
 
 export const idleLabel = (sec: number) =>
-  sec === 0 ? "никогда" : sec < 60 ? `${sec} с` : `${Math.round(sec / 60)} мин`;
+  sec === 0
+    ? "никогда"
+    : sec < 60
+      ? `${sec} с`
+      : sec >= 3600 && sec % 3600 === 0
+        ? `${sec / 3600} ч`
+        : `${Math.round(sec / 60)} мин`;
 
 export const familyTitle = (st: StrataStatus, family: string) =>
   st.families.find((f) => f.family === family)?.title ?? family;

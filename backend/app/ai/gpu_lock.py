@@ -17,13 +17,20 @@ run now holds.
 from __future__ import annotations
 
 import json
+import os
+import time
+import urllib.error
 import urllib.request
+from typing import Any
 
 import structlog
 
 from app.config import settings
 
 logger = structlog.get_logger()
+
+_LAST_LLM_UNLOAD_MONO: float = 0.0
+_LLM_UNLOAD_DEBOUNCE_S: float = 2.5
 
 GPU_LOCK_KEY = "gpu:training_lock"
 GPU_LOCK_TTL_S = 15 * 60  # refreshed by the training task every few minutes
@@ -153,67 +160,250 @@ def clear_stop(run_id: str) -> None:
         pass
 
 
+def _gpu_ollama_urls() -> list[str]:
+    """Return deduplicated GPU Ollama base URLs (default + GPU-bound registry nodes)."""
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str | None) -> None:
+        cleaned = (raw or "").strip().rstrip("/")
+        if cleaned and cleaned.lower() not in seen:
+            seen.add(cleaned.lower())
+            urls.append(cleaned)
+
+    _add(settings.ollama_url)
+    try:
+        from app.ai import gpu_runtime, provider_registry
+        from app.ai.schemas import ProviderKind
+
+        for inst in provider_registry.list_instances(ProviderKind.OLLAMA):
+            if not getattr(inst, "enabled", True):
+                continue
+            extra = getattr(inst, "extra", None) or {}
+            if "gpu_device" in extra:
+                if getattr(inst, "gpu_device_id", None) is not None:
+                    _add(inst.base_url)
+            elif gpu_runtime.is_gpu_ollama(inst.base_url):
+                _add(inst.base_url)
+    except Exception:  # noqa: BLE001 — fallback to settings.ollama_url only
+        pass
+    return urls
+
+
 def unload_ollama() -> int:
-    """Politely evict all resident Ollama models from VRAM (keep_alive=0).
+    """Politely evict all resident GPU Ollama models from VRAM (keep_alive=0).
     Best-effort — the server stays up, only weights leave the GPU; they
     reload on the next inference request. Returns how many were unloaded.
 
     Used both before LoRA training AND before every ComfyUI diffusion run:
     Ollama and ComfyUI share the one card, and a resident 20GB LLM leaves no
     room for the diffusion model → OOM (confirmed live 2026-07-05)."""
-    ollama = settings.ollama_url.rstrip("/")
     n = 0
-    try:
-        loaded = json.loads(urllib.request.urlopen(f"{ollama}/api/ps", timeout=15).read()).get(
-            "models", []
-        )
-        for m in loaded:
-            body = json.dumps({"model": m["name"], "keep_alive": 0}).encode()
-            req = urllib.request.Request(
-                f"{ollama}/api/generate",
-                data=body,
-                headers={"Content-Type": "application/json"},
+    for ollama in _gpu_ollama_urls():
+        try:
+            loaded = json.loads(urllib.request.urlopen(f"{ollama}/api/ps", timeout=15).read()).get(
+                "models", []
             )
-            urllib.request.urlopen(req, timeout=60).read()
-            logger.info("gpu_unloaded_ollama_model", model=m["name"])
-            n += 1
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("gpu_ollama_unload_failed", error=str(exc)[:120])
+            for m in loaded:
+                body = json.dumps({"model": m["name"], "keep_alive": 0}).encode()
+                req = urllib.request.Request(
+                    f"{ollama}/api/generate",
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                )
+                urllib.request.urlopen(req, timeout=60).read()
+                logger.info("gpu_unloaded_ollama_model", model=m["name"], url=ollama)
+                n += 1
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("gpu_ollama_unload_failed", url=ollama, error=str(exc)[:120])
     return n
 
 
-def unload_strata() -> bool:
+def _strata_api_key() -> str:
+    key = (settings.strata_api_key or "").strip()
+    if key:
+        return key
+    try:
+        from app.ai import provider_registry
+        from app.ai.schemas import ProviderKind
+
+        inst = provider_registry.select_instance(ProviderKind.STRATA)
+        return str(getattr(inst, "api_key", "") or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def unload_strata(*, wait_busy_s: float = 15.0) -> bool:
     """Ask a loaded Strata to unload now (its own POST /v1/unload).
 
     The container stays up and loads again on the next request, like an
-    Ollama model with keep_alive=0. 409 = a request is running: it is left
-    alone (cutting an answer off is worse than a slower diffusion run).
+    Ollama model with keep_alive=0. On HTTP 409 (a request is currently
+    finishing), polls briefly up to ``wait_busy_s`` before giving up.
     Best-effort; False when nothing was unloaded.
     """
     if not settings.strata_url:
         return False
     base = settings.strata_url.rstrip("/").removesuffix("/v1")
     headers = {"Content-Type": "application/json"}
-    if settings.strata_api_key:
-        headers["Authorization"] = f"Bearer {settings.strata_api_key}"
+    api_key = _strata_api_key()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     try:
         health = json.loads(urllib.request.urlopen(f"{base}/health", timeout=3).read())
         if not health.get("loaded"):
             return False
-        req = urllib.request.Request(f"{base}/v1/unload", data=b"{}", headers=headers)
-        urllib.request.urlopen(req, timeout=30).read()
-        logger.info("gpu_unloaded_strata")
-        return True
-    except Exception as exc:  # noqa: BLE001 — not running, busy (409) or unreachable
+    except Exception as exc:  # noqa: BLE001 — not running or unreachable
         logger.info("gpu_strata_unload_skipped", reason=str(exc)[:120])
         return False
 
+    deadline = time.monotonic() + max(0.0, float(wait_busy_s))
+    while True:
+        try:
+            req = urllib.request.Request(f"{base}/v1/unload", data=b"{}", headers=headers)
+            urllib.request.urlopen(req, timeout=30).read()
+            logger.info("gpu_unloaded_strata")
+            return True
+        except urllib.error.HTTPError as exc:
+            if exc.code == 409 and time.monotonic() + 1.0 <= deadline:
+                time.sleep(1.0)
+                try:
+                    health = json.loads(urllib.request.urlopen(f"{base}/health", timeout=3).read())
+                    if not health.get("loaded"):
+                        logger.info("gpu_unloaded_strata")
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            logger.info("gpu_strata_unload_skipped", reason=f"HTTP {exc.code}")
+            return False
+        except Exception as exc:  # noqa: BLE001
+            logger.info("gpu_strata_unload_skipped", reason=str(exc)[:120])
+            return False
 
-def unload_llm_servers() -> None:
-    """Evict the LLM servers' weights (Ollama models, Strata) before a
-    ComfyUI run: they reload on the next inference request."""
-    unload_ollama()
-    unload_strata()
+
+def unload_maya(*, wait_busy_s: float = 15.0) -> bool:
+    """Ask a loaded Project Maya server to unload weights (POST /models/unload).
+
+    The container stays up and reloads on the next inference request. On HTTP 409
+    (a request is currently running), polls briefly up to ``wait_busy_s``.
+    """
+    maya_url = (getattr(settings, "maya_url", "") or "").strip()
+    if not maya_url:
+        return False
+    base = maya_url.rstrip("/").removesuffix("/v1")
+    headers = {"Content-Type": "application/json"}
+    api_key = _strata_api_key()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        health = json.loads(urllib.request.urlopen(f"{base}/health", timeout=2).read())
+        if health.get("unloaded") is True:
+            return False
+    except Exception as exc:  # noqa: BLE001 — not running or unreachable
+        logger.debug("gpu_maya_unload_skipped", reason=str(exc)[:120])
+        return False
+
+    deadline = time.monotonic() + max(0.0, float(wait_busy_s))
+    while True:
+        try:
+            req = urllib.request.Request(f"{base}/models/unload", data=b"{}", headers=headers)
+            urllib.request.urlopen(req, timeout=30).read()
+            logger.info("gpu_unloaded_maya")
+            return True
+        except urllib.error.HTTPError as exc:
+            if exc.code == 409 and time.monotonic() + 1.0 <= deadline:
+                time.sleep(1.0)
+                try:
+                    health = json.loads(urllib.request.urlopen(f"{base}/health", timeout=2).read())
+                    if health.get("unloaded") is True:
+                        logger.info("gpu_unloaded_maya")
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            logger.info("gpu_maya_unload_skipped", reason=f"HTTP {exc.code}")
+            return False
+        except Exception as exc:  # noqa: BLE001
+            logger.info("gpu_maya_unload_skipped", reason=str(exc)[:120])
+            return False
+
+
+def _docker_uds_path() -> str | None:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    return "/var/run/docker.sock"
+
+
+def unload_container_llm_servers() -> list[str]:
+    """Stop running container-pinned LLM servers (llama-server, vllm-server) to free VRAM.
+
+    AIRouter automatically starts them on demand via ``server_lifecycle.ensure_running``
+    on the next LLM call. Best-effort; returns the list of stopped compose services.
+    """
+    uds = _docker_uds_path()
+    if not uds:
+        return []
+    try:
+        from app.utils.docker_http import docker_socket_available, docker_sync_client
+
+        if not docker_socket_available(uds):
+            return []
+        services = (
+            os.environ.get("LLAMACPP_SERVICE_NAME", "llama-server"),
+            os.environ.get("VLLM_SERVICE_NAME", "vllm-server"),
+        )
+        stopped: list[str] = []
+        with docker_sync_client(timeout=15.0, default_sock=uds) as client:
+            for svc in services:
+                filters = json.dumps(
+                    {"label": [f"com.docker.compose.service={svc}"], "status": ["running"]}
+                )
+                r = client.get("/containers/json", params={"filters": filters})
+                if r.status_code != 200:
+                    continue
+                for container in r.json() or []:
+                    cid = container.get("Id")
+                    if not cid:
+                        continue
+                    sr = client.post(f"/containers/{cid}/stop", params={"t": "10"})
+                    if sr.status_code in (204, 304):
+                        stopped.append(svc)
+                        logger.info("gpu_stopped_llm_container", service=svc)
+        return stopped
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("gpu_container_llm_unload_skipped", reason=str(exc)[:120])
+        return []
+
+
+def unload_llm_servers(*, force_check: bool = False) -> dict[str, Any]:
+    """Evict resident weights from all local GPU LLM servers (GPU-Ollama, Strata,
+    Project Maya, llama.cpp, vLLM) before a ComfyUI run so VRAM is freed immediately."""
+    global _LAST_LLM_UNLOAD_MONO
+    now = time.monotonic()
+    if (
+        not force_check
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+        and _LAST_LLM_UNLOAD_MONO > 0.0
+        and (now - _LAST_LLM_UNLOAD_MONO) < _LLM_UNLOAD_DEBOUNCE_S
+    ):
+        return {
+            "ollama_unloaded": 0,
+            "strata_unloaded": False,
+            "maya_unloaded": False,
+            "containers_stopped": [],
+            "debounced": True,
+        }
+    ollama_n = unload_ollama()
+    strata_ok = unload_strata()
+    maya_ok = unload_maya()
+    stopped = unload_container_llm_servers()
+    _LAST_LLM_UNLOAD_MONO = time.monotonic()
+    return {
+        "ollama_unloaded": ollama_n,
+        "strata_unloaded": strata_ok,
+        "maya_unloaded": maya_ok,
+        "containers_stopped": stopped,
+    }
 
 
 def unload_comfyui() -> None:

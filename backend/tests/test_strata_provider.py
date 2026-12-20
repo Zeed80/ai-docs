@@ -380,6 +380,11 @@ def test_idle_unload_keys_land_in_every_installed_config(tmp_path, monkeypatch):
     strata_manager.write_runtime(idle_unload_s=0, free_comfyui=True)
     strata_manager.apply_runtime_keys()
     cfg = json.loads(cfg_path.read_text())
+    assert "idle_unload_s" not in cfg and cfg["before_load"][-1].endswith("/free")
+
+    strata_manager.write_runtime(idle_unload_s=0, free_comfyui=False)
+    strata_manager.apply_runtime_keys()
+    cfg = json.loads(cfg_path.read_text())
     assert "idle_unload_s" not in cfg and "before_load" not in cfg
 
     with pytest.raises(strata_manager.StrataError):
@@ -413,6 +418,92 @@ def test_unload_strata_skips_a_model_that_is_not_loaded(monkeypatch):
     monkeypatch.setattr(gpu_lock.urllib.request, "urlopen", urlopen)
     assert gpu_lock.unload_strata() is False
     assert posted == []
+
+
+def test_unload_strata_retries_on_409_busy_then_succeeds(monkeypatch):
+    import io
+    import urllib.error
+
+    from app.ai import gpu_lock
+
+    attempts = {"unload": 0}
+    monkeypatch.setattr(gpu_lock.time, "sleep", lambda _s: None)
+
+    def urlopen(req, timeout=0):
+        url = req if isinstance(req, str) else req.full_url
+        if url.endswith("/health"):
+            return io.BytesIO(b'{"loaded": true}')
+        attempts["unload"] += 1
+        if attempts["unload"] == 1:
+            raise urllib.error.HTTPError(url, 409, "busy", {}, None)
+        return io.BytesIO(b'{"status": "unloaded"}')
+
+    monkeypatch.setattr(gpu_lock.urllib.request, "urlopen", urlopen)
+    assert gpu_lock.unload_strata(wait_busy_s=5.0) is True
+    assert attempts["unload"] == 2
+
+
+def test_unload_maya_skips_when_already_unloaded_and_unloads_when_loaded(monkeypatch):
+    import io
+
+    from app.ai import gpu_lock
+
+    posted: list[str] = []
+    state = {"unloaded": True}
+
+    def urlopen(req, timeout=0):
+        url = req if isinstance(req, str) else req.full_url
+        if url.endswith("/health"):
+            return io.BytesIO(json.dumps({"unloaded": state["unloaded"]}).encode())
+        posted.append(url)
+        return io.BytesIO(b'{"status": {"value": "unloaded"}}')
+
+    monkeypatch.setattr(gpu_lock.urllib.request, "urlopen", urlopen)
+    assert gpu_lock.unload_maya() is False
+    assert posted == []
+
+    state["unloaded"] = False
+    assert gpu_lock.unload_maya() is True
+    assert len(posted) == 1 and posted[0].endswith("/models/unload")
+
+
+def test_unload_container_llm_servers_stops_running_llama_and_vllm(monkeypatch):
+    import httpx
+
+    from app.ai import gpu_lock
+    from app.utils import docker_http
+
+    stopped_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/containers/json":
+            flt = request.url.params.get("filters", "")
+            if "llama-server" in flt:
+                return httpx.Response(200, json=[{"Id": "cid-llama"}])
+            if "vllm-server" in flt:
+                return httpx.Response(200, json=[{"Id": "cid-vllm"}])
+            return httpx.Response(200, json=[])
+        if request.url.path.endswith("/stop"):
+            stopped_paths.append(request.url.path)
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    class _FakeClient(httpx.Client):
+        def __init__(self, *args, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(handler)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(gpu_lock, "_docker_uds_path", lambda: "/fake/docker.sock")
+    monkeypatch.setattr(docker_http, "docker_socket_available", lambda _p: True)
+    monkeypatch.setattr(
+        docker_http,
+        "docker_sync_client",
+        lambda **_kw: _FakeClient(base_url="http://docker"),
+    )
+
+    stopped = gpu_lock.unload_container_llm_servers()
+    assert stopped == ["llama-server", "vllm-server"]
+    assert stopped_paths == ["/containers/cid-llama/stop", "/containers/cid-vllm/stop"]
 
 
 def test_slotless_tasks_move_to_strata_and_come_back(monkeypatch):
@@ -585,6 +676,12 @@ def test_runtime_file_carries_ready_config_keys_for_the_container(tmp_path, monk
 
     strata_manager.write_runtime(idle_unload_s=0, free_comfyui=True)
     keys = json.loads((tmp_path / "aiw-runtime.json").read_text())["config_keys"]
+    assert keys["idle_unload_s"] is None
+    assert keys["min_free_vram_mib"] == 12000
+    assert keys["before_load"][-1].endswith("/free")
+
+    strata_manager.write_runtime(idle_unload_s=0, free_comfyui=False)
+    keys = json.loads((tmp_path / "aiw-runtime.json").read_text())["config_keys"]
     assert keys == {
         "idle_unload_s": None,
         "min_free_vram_mib": None,
@@ -598,6 +695,10 @@ def test_runtime_file_carries_ready_config_keys_for_the_container(tmp_path, monk
         "ling32_mtp_mode": None,
     }
     assert strata_manager.read_runtime()["idle_unload_s"] == 0
+
+    for extended in (3600, 7200, 14400):
+        strata_manager.write_runtime(idle_unload_s=extended)
+        assert strata_manager.read_runtime()["idle_unload_s"] == extended
 
 
 def test_unwritable_volume_is_a_readable_error_not_a_500(tmp_path, monkeypatch):

@@ -204,3 +204,67 @@ async def test_comfyui_proxy_post_is_exempt_from_csrf(monkeypatch):
 
     assert result == "downstream response"
     call_next.assert_awaited_once_with(request)
+
+
+@pytest.mark.asyncio
+async def test_proxy_evicts_llm_servers_before_forwarding_prompt_post(
+    client: AsyncClient, monkeypatch
+):
+    from app.ai import gpu_lock
+
+    events: list[str] = []
+    monkeypatch.setattr(
+        gpu_lock,
+        "unload_llm_servers",
+        lambda: events.append("unload") or {"strata_unloaded": True},
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        events.append(f"{request.method}:{request.url.path}")
+        return httpx.Response(
+            200, json={"prompt_id": "p1"}, headers={"content-type": "application/json"}
+        )
+
+    _mock_upstream(monkeypatch, handler)
+
+    r_get = await client.get("/api/comfyui-proxy/api/system_stats")
+    assert r_get.status_code == 200
+    assert events == ["GET:/api/system_stats"]
+
+    events.clear()
+    r1 = await client.post("/api/comfyui-proxy/prompt", json={"prompt": {}})
+    assert r1.status_code == 200
+    assert events == ["unload", "POST:/prompt"]
+
+    events.clear()
+    r2 = await client.post("/api/comfyui-proxy/api/prompt", json={"prompt": {}})
+    assert r2.status_code == 200
+    assert events == ["unload", "POST:/api/prompt"]
+
+
+@pytest.mark.asyncio
+async def test_comfyui_admin_free_gpu_endpoint_unloads_llm_servers(
+    client: AsyncClient, monkeypatch
+):
+    from app.ai import gpu_lock
+
+    monkeypatch.setattr(
+        gpu_lock,
+        "unload_llm_servers",
+        lambda: {
+            "ollama_unloaded": 1,
+            "strata_unloaded": True,
+            "maya_unloaded": False,
+            "containers_stopped": ["vllm-server"],
+        },
+    )
+
+    resp = await client.post("/api/comfyui-admin/free-gpu")
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "ok": True,
+        "ollama_unloaded": 1,
+        "strata_unloaded": True,
+        "maya_unloaded": False,
+        "containers_stopped": ["vllm-server"],
+    }
