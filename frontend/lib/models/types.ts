@@ -542,6 +542,7 @@ export interface StrataStatus {
     low_ram: string;
     known: boolean;
     valid: boolean;
+    engine?: StrataEngine;
     origin: string;
     setup_id: string | null;
     catalog_key: string | null;

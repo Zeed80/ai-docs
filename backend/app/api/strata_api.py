@@ -804,10 +804,18 @@ async def strata_load(
         if vid not in strata_manager.installed_quants():
             raise strata_manager.StrataError(f"{vid} не скачана — сначала скачайте её")
         desired = strata_manager.read_desired()
-        if vid == desired["id"]:
+        target_eng = strata_manager.variant_engine(vid)
+        target_c = (
+            await maya_lifecycle.find_container()
+            if target_eng == "maya"
+            else await strata_manager._find_container()
+        )
+        target_running = bool(target_c and target_c.get("State") == "running")
+        gpu_owned = gpu_runtime.current_owner() == gpu_runtime.STRATA
+        if vid == desired["id"] and (target_running or not gpu_owned):
             raise strata_manager.StrataError(f"{vid} уже выбрана")
-        if strata_manager.variant_engine(vid) == "maya":
-            if await maya_lifecycle.find_container() is None:
+        if target_eng == "maya":
+            if target_c is None:
                 raise strata_manager.StrataError(maya_lifecycle.NOT_INSTALLED)
         else:
             current = await strata_lifecycle.server_version()

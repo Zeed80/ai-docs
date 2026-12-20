@@ -201,21 +201,22 @@ def check_call(
     owner = current_owner() if eff_device == 0 else current_owner(device_id=eff_device)
     if owner is None:
         return
+    eng_name = "Project Maya" if strata_engine() == "maya" else "Strata"
     if provider == STRATA and owner != STRATA:
         raise GpuRuntimeUnavailable(
-            "Strata выключена: видеокарта отдана Ollama. Включите Strata в «Модели → "
+            f"{eng_name} выключена: видеокарта отдана Ollama. Включите {eng_name} в «Модели → "
             "Провайдеры» или назначьте слот на модель Ollama."
         )
     if provider == OLLAMA and owner == STRATA:
         raise GpuRuntimeUnavailable(
-            "Видеокарта отдана Strata: модели Ollama на GPU сейчас не запускаются. "
-            "Назначьте слот на Strata или переключите видеокарту обратно на Ollama "
+            f"Видеокарта отдана {eng_name}: модели Ollama на GPU сейчас не запускаются. "
+            f"Назначьте слот на {eng_name} или переключите видеокарту обратно на Ollama "
             "в «Модели → Провайдеры»."
         )
     if provider == STRATA and model:
         served = strata_model()
         if served and model.strip().lower() != served.strip().lower():
             raise GpuRuntimeUnavailable(
-                f"В Strata сейчас загружена {served}, а вызов просит {model}. Загрузите нужную "
-                "модель в Strata («Модели → Провайдеры») или переназначьте слот."
+                f"В {eng_name} сейчас загружена {served}, а вызов просит {model}. Загрузите нужную "
+                f"модель в {eng_name} («Модели → Провайдеры») или переназначьте слот."
             )

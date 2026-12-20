@@ -152,18 +152,53 @@ LOW_RAM_HEADROOM_GB = 10
 BUDGET_RAM_LEFT_GB = 24
 
 
+def _resolve_known_variant(
+    family: str | None,
+    model: str,
+    *,
+    setup_id: str | None = None,
+    variant_id_raw: str | None = None,
+) -> str | None:
+    if variant_id_raw and variant_id_raw in QUANTS:
+        return variant_id_raw
+    if family is not None:
+        if family not in FAMILIES:
+            return None
+        cand = variant_id(family, model)
+        if cand in QUANTS and QUANTS[cand].get("family") == family:
+            return cand
+        if model in QUANTS and QUANTS[model].get("family") == family:
+            return model
+        if setup_id and setup_id in QUANTS and QUANTS[setup_id].get("family") == family:
+            return setup_id
+        for vid, q in QUANTS.items():
+            if q.get("family") != family:
+                continue
+            if setup_id and q.get("setup_id") == setup_id:
+                return vid
+            if q.get("model") == model:
+                return vid
+        return None
+    if model in QUANTS:
+        return model
+    cand = variant_id(DEFAULT_FAMILY, model)
+    if cand in QUANTS:
+        return cand
+    for vid, q in QUANTS.items():
+        if q.get("setup_id") == model:
+            return vid
+    return None
+
+
 def resolve_variant(family: str | None, model: str) -> str:
     """The variant id for an API's (family, model); a bare id is accepted as is."""
-    if family is None:
-        if model in QUANTS:
-            return model
-        family = DEFAULT_FAMILY
-    if family not in FAMILIES:
+    if family is not None and family not in FAMILIES:
         raise StrataError(f"Неизвестное семейство моделей Strata: {family}")
-    vid = variant_id(family, model)
-    if vid not in QUANTS:
-        raise StrataError(f"Неизвестное квантование: {model} ({FAMILIES[family]['title']})")
-    return vid
+    found = _resolve_known_variant(family, model)
+    if found is None:
+        eff_fam = family if family is not None else DEFAULT_FAMILY
+        raise StrataError(f"Неизвестное квантование: {model} ({FAMILIES[eff_fam]['title']})")
+    return found
 
 
 def catalog_key(vid: str) -> str:
@@ -738,7 +773,18 @@ def read_desired() -> dict:
     values = _read_env_file(_env_path())
     family = values.get("FAMILY", DEFAULT_FAMILY)
     model = values.get("MODEL", DEFAULT_QUANT)
-    vid = variant_id(family, model) if family in FAMILIES else model
+    setup_id_val = values.get("SETUP_ID")
+    matched = _resolve_known_variant(
+        family if family in FAMILIES else None,
+        model,
+        setup_id=setup_id_val,
+        variant_id_raw=values.get("VARIANT_ID"),
+    )
+    vid = (
+        matched
+        if matched is not None
+        else (variant_id(family, model) if family in FAMILIES else model)
+    )
     try:
         context = int(values.get("CONTEXT", DEFAULT_CONTEXT))
     except ValueError:
@@ -771,7 +817,9 @@ def read_desired() -> dict:
         "low_ram": values.get("LOW_RAM", "auto"),
         "known": known,
         "valid": valid,
-        "engine": variant_engine(vid) if known else "strata",
+        "engine": (
+            variant_engine(vid) if known else (FAMILIES.get(family, {}).get("engine") or "strata")
+        ),
         "origin": quant.get("origin", "official") if known else "unknown",
         "setup_id": quant.get("setup_id", vid) if known else None,
         "catalog_key": catalog_key(vid) if known else None,
@@ -3134,9 +3182,18 @@ _MAYA_OWN_DIRS: dict[str, tuple[str, ...]] = {
     "deepseek-v4.1-flash-maya-xs": ("DeepSeek-V4.1-Flash-1017-GGUF/Maya-XS",),
     "deepseek-v4.1-flash-maya-s": ("DeepSeek-V4.1-Flash-1017-GGUF/Maya-S",),
     "deepseek-v4.1-flash-maya-m": ("DeepSeek-V4.1-Flash-1017-GGUF/Maya-M",),
-    "deepseek-1214-maya-xs": ("DeepSeek-V4.1-Flash-1214-GGUF/Maya-XS",),
-    "deepseek-1214-maya-s": ("DeepSeek-V4.1-Flash-1214-GGUF/Maya-S",),
-    "deepseek-1214-maya-m": ("DeepSeek-V4.1-Flash-1214-GGUF/Maya-M",),
+    "deepseek-1214-maya-xs": (
+        "DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-XS",
+        "DeepSeek-V4.1-Flash-1214-GGUF/Maya-XS",
+    ),
+    "deepseek-1214-maya-s": (
+        "DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-S",
+        "DeepSeek-V4.1-Flash-1214-GGUF/Maya-S",
+    ),
+    "deepseek-1214-maya-m": (
+        "DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-M",
+        "DeepSeek-V4.1-Flash-1214-GGUF/Maya-M",
+    ),
     "glm-maya-xs": ("Maya-XS", "GLM-5.3-Flash/Maya-XS"),
     "glm-maya-s24": ("Maya-S24", "GLM-5.3-Flash/Maya-S24"),
     "glm-maya-s": ("Maya-S-v2-IQ2_XXS", "GLM-5.3-Flash/Maya-S-v2-IQ2_XXS"),
@@ -4063,7 +4120,8 @@ def _phase(
     if install_only:
         return "installing"
     if h is not None:
-        return "ready" if h.get("loaded", True) else "unloaded"
+        is_loaded = bool(h.get("loaded", True)) and not bool(h.get("unloaded", False))
+        return "ready" if is_loaded else "unloaded"
     tail = "\n".join(logs[-15:]).lower()
     if "download" in tail or "setting up" in tail or "setup step" in tail or "%|" in tail:
         return "installing"
@@ -4472,14 +4530,20 @@ async def _compute_status() -> dict:
         )
         or (maya_image and (catalog.get("source") == "bundled" or maya_image not in source_rev))
     )
-    served_name_now = (h or {}).get("model") or (h or {}).get("loaded_model")
-    expected_served = {served_name(desired["id"])} if desired["known"] else set()
+    served_name_now = (
+        str((h or {}).get("model") or (h or {}).get("loaded_model") or "").strip().lower()
+    )
+    expected_served = {served_name(desired["id"]).lower()} if desired["known"] else set()
     if desired["known"]:
-        expected_served.add(f"{served_name(desired['id'])}-{desired['model'].lower()}")
+        expected_served.add(f"{served_name(desired['id'])}-{desired['model']}".lower())
         expected_served.add(_setup_id(desired["id"]).lower())
+        cfg_model_name = str(active_cfg.get("model_name") or "").strip().lower()
+        if cfg_model_name:
+            expected_served.add(cfg_model_name)
+    is_loaded_now = bool(h and h.get("loaded", True) and not h.get("unloaded", False))
     active_variant_id = (
         desired["id"]
-        if desired["known"] and h and h.get("loaded", True) and served_name_now in expected_served
+        if desired["known"] and is_loaded_now and served_name_now in expected_served
         else None
     )
     desired_plan = (
@@ -5882,7 +5946,14 @@ async def restart_if_running() -> bool:
     mc = await maya_lifecycle.find_container()
     strata_running = bool(sc and sc.get("State") == "running")
     maya_running = bool(mc and mc.get("State") == "running")
-    if not (strata_running or maya_running):
+    target_exists = (mc is not None) if eng == "maya" else (sc is not None)
+    should_start_owned = (
+        gpu_runtime.current_owner() == gpu_runtime.STRATA
+        and desired["known"]
+        and not desired["install_only"]
+        and target_exists
+    )
+    if not (strata_running or maya_running or should_start_owned):
         return False
     if not desired["install_only"]:
         apply_runtime_keys()

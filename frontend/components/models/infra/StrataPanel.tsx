@@ -220,8 +220,12 @@ export function StrataPanel() {
       setSt(r.status);
       setConfirm(null);
       if (confirm === "strata") {
+        const engLabel =
+          r.status.active_engine === "maya" || r.status.desired.engine === "maya"
+            ? "Project Maya"
+            : "Strata";
         toast.ok(
-          "Видеокарта отдана Strata",
+          `Видеокарта отдана ${engLabel}`,
           `Перенесено слотов: ${r.moved.length}; выгружено из Ollama: ${r.ollama_unloaded.length}.`,
         );
       } else {
@@ -232,6 +236,23 @@ export function StrataPanel() {
       }
     } catch (e) {
       toast.error("Переключение не выполнено", errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const restartStoppedOwner = async () => {
+    setBusy(true);
+    try {
+      const r = await strataSwitch({ target: "strata", move_slots: [] });
+      setSt(r.status);
+      const engLabel =
+        r.status.active_engine === "maya" || r.status.desired.engine === "maya"
+          ? "Project Maya"
+          : "Strata";
+      toast.ok(`Контейнер ${engLabel} запускается`);
+    } catch (e) {
+      toast.error("Не удалось запустить контейнер", errText(e));
     } finally {
       setBusy(false);
     }
@@ -298,6 +319,10 @@ export function StrataPanel() {
     !!st.server?.job ||
     !!st.maya_server?.job;
   const activeTab: PanelTab = tab ?? "installed";
+  const activeEngineLabel =
+    st.active_engine === "maya" || st.desired.engine === "maya"
+      ? "Project Maya"
+      : "Strata";
 
   return (
     <div id="strata-panel" className={card}>
@@ -305,7 +330,7 @@ export function StrataPanel() {
       <div className={`${cardH} flex-wrap gap-2`}>
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm font-medium text-slate-100">
-            Видеокарта: Ollama ⇄ Strata
+            Видеокарта: Ollama ⇄ Strata / Project Maya
           </span>
           <span className={`text-xs px-2 py-0.5 rounded ${phase.cls}`}>
             {st.active_engine === "maya" ? "Maya" : "Strata"}: {phase.text}
@@ -375,9 +400,19 @@ export function StrataPanel() {
           </div>
         )}
         {st.down_while_owner && (
-          <div className="text-xs text-red-200 bg-red-950/40 border border-red-900 rounded p-2.5">
-            Видеокарта отдана Strata, но контейнер не работает. Включите его
-            снова или верните видеокарту Ollama.
+          <div className="text-xs text-red-200 bg-red-950/40 border border-red-900 rounded p-2.5 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Видеокарта отдана {activeEngineLabel}, но контейнер не работает.
+              Включите его снова или верните видеокарту Ollama.
+            </span>
+            <button
+              type="button"
+              className={btnPrimary}
+              disabled={busy}
+              onClick={() => void restartStoppedOwner()}
+            >
+              Включить {activeEngineLabel}
+            </button>
           </div>
         )}
         {st.docker_error && (

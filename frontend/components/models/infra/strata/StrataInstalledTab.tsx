@@ -426,7 +426,7 @@ export function StrataInstalledTab({
                     >
                       Обновить файлы
                     </button>
-                    {!selected && q.loadable && (
+                    {(!selected || st.down_while_owner) && q.loadable && (
                       <button
                         type="button"
                         className={btnSecondary}

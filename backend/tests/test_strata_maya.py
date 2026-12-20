@@ -2634,3 +2634,78 @@ def test_strata_nemochonk_vision_grid_patch_expands_3_placeholders_to_4092_token
     patched_tpl = mod.patch_template(sample_tpl)
     assert patched_tpl.count('{{- "[IMG]" -}}') == 2
     assert 'msg["content"] is sequence' in patched_tpl
+
+
+def test_every_catalog_variant_roundtrips_through_write_and_read_desired(tmp_path, monkeypatch):
+    """All variants (incl. deepseek-1214-maya-xs, cyber-frost, ornith-*, etc. where
+    FAMILIES[fam]['tag'] + model != vid) must resolve cleanly via resolve_variant and
+    read_desired without falling back to known=False / engine='strata'."""
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(strata_manager, "check_vram_fit", lambda *a, **kw: None)
+    for vid, q in list(strata_manager.QUANTS.items()):
+        if not strata_manager.variant_supported(vid):
+            continue
+        assert strata_manager.resolve_variant(None, vid) == vid
+        assert strata_manager.resolve_variant(q["family"], q["model"]) == vid
+        ctx = strata_manager.context_choices(vid)[0]
+        strata_manager.write_desired(model=vid, context=ctx, vision=True, reinstall=False)
+        desired = strata_manager.read_desired()
+        assert desired["id"] == vid, f"mismatch for {vid}: {desired}"
+        assert desired["known"] is True, f"unknown for {vid}: {desired}"
+        assert desired["engine"] == strata_manager.variant_engine(vid)
+
+
+def test_phase_honors_maya_unloaded_flag():
+    assert strata_manager._phase("running", {"status": "ok", "unloaded": True}, []) == "unloaded"
+    assert strata_manager._phase("running", {"status": "ok", "unloaded": False}, []) == "ready"
+    assert strata_manager._phase("running", {"status": "ok", "loaded": False}, []) == "unloaded"
+
+
+@pytest.mark.asyncio
+async def test_restart_if_running_starts_stopped_maya_when_gpu_is_owned(tmp_path, monkeypatch):
+    """When owner=='strata' and both containers are stopped (down_while_owner),
+    restart_if_running must start Project Maya for deepseek-1214-maya-xs."""
+    from app.ai import gpu_runtime
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(strata_manager, "check_vram_fit", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        strata_manager,
+        "QUANTS",
+        {
+            **strata_manager.QUANTS,
+            "deepseek-1214-maya-xs": {
+                "id": "deepseek-1214-maya-xs",
+                "setup_id": "deepseek-1214-maya-xs",
+                "family": "deepseek41",
+                "model": "deepseek-1214-maya-xs",
+                "ram_gb": 96.0,
+                "engine": "maya",
+            },
+        },
+    )
+    strata_manager.write_desired(
+        model="deepseek-1214-maya-xs", context=65536, vision=True, reinstall=False
+    )
+    assert strata_manager.read_desired()["id"] == "deepseek-1214-maya-xs"
+    assert strata_manager.read_desired()["engine"] == "maya"
+
+    started: list[str] = []
+
+    async def _find_strata():
+        return {"Id": "s1", "State": "exited"}
+
+    async def _find_maya():
+        return {"Id": "m1", "State": "exited"}
+
+    async def _start_maya():
+        started.append("maya")
+
+    monkeypatch.setattr(gpu_runtime, "current_owner", lambda: gpu_runtime.STRATA)
+    monkeypatch.setattr(strata_manager, "_find_container", _find_strata)
+    monkeypatch.setattr(maya_lifecycle, "find_container", _find_maya)
+    monkeypatch.setattr(maya_lifecycle, "start_server", _start_maya)
+
+    ok = await strata_manager.restart_if_running()
+    assert ok is True
+    assert started == ["maya"]
