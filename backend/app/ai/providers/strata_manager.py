@@ -291,6 +291,7 @@ _RUNTIME_CONTEXTS = {
 }
 LOOP_ADAPTER_FILENAME = "Qwen4-35B-A3B-Loop.safetensors"
 QWEN4_GGUF_CONTEXTS = (8192, 32768, 65536, 131072, 262144, 524288, 1048576)
+QWEN4_TRAINED_CONTEXT = 262144
 QWEN4_EFFORT_CHOICES = ("off", "low", "high", "xhigh")
 QWEN4_MTP_CHOICES = ("auto", "on", "off")
 LING32_MTP_CHOICES = ("auto", "on", "off")
@@ -1091,7 +1092,11 @@ def recommended_variant_settings(vid: str) -> dict:
         parallel = raw_par
     elif loop or len(p_choices) == 1:
         parallel = 1
-    elif FAMILIES[fam_id]["kind"] == "own":
+    elif (
+        FAMILIES[fam_id]["kind"] == "own"
+        or profile in ("qwen4_shape", "nemochonk_shape", "ling32_shape")
+        or float(meta.get("ram_gb") or 0) >= 28.0
+    ):
         parallel = 1
     else:
         parallel = 2 if 2 in p_choices else p_choices[0]
@@ -1185,13 +1190,14 @@ def default_nemochonk_vram_reserve_gb(
     """Free VRAM headroom (GiB) reserved for NemoChonk's GPU vision tower + activations.
 
     Project Maya loads the vision tower on demand (`2.5 GiB` on <=32.5 GiB cards).
-    Strata's `strata-nemochonk` keeps `1.68 GiB` resident on GPU and needs extra
-    activation headroom for 1540–2048 px images (`4.5 GiB` on <=32.5 GiB cards).
+    Strata's `strata-nemochonk` keeps `1.68 GiB` resident on GPU plus an internal
+    allocator margin, so `2.5 GiB` on <=32.5 GiB cards leaves ~3.7 GiB free for
+    1540–2048 px vision activations while maximizing GPU hot-expert residency.
     """
     if vision and str(vision_device or "gpu").strip().lower() != "cpu":
         vram = _vram_gb()
         if profile == "nemochonk_shape":
-            return 4.5 if (0 < vram <= 32.5) else 2.5
+            return 2.5 if (0 < vram <= 32.5) else 2.0
         return 2.5 if (0 < vram <= 32.5) else 1.8
     return 0.4
 
@@ -1612,12 +1618,19 @@ def write_variant_override(
     overrides = dict(runtime.get("variant_overrides") or {})
     if reset:
         overrides.pop(vid, None)
+        rec = recommended_variant_settings(vid)
+        rec_par = int(rec.get("parallel") or 1)
+        desired = read_desired()
+        if desired.get("known") and desired.get("id") == vid:
+            runtime["parallel"] = rec_par
+            _set_env_value("PARALLEL", str(rec_par))
+        if rec_par != int(runtime.get("parallel") or 1):
+            overrides[vid] = {"parallel": rec_par}
         cfg_path = _config_path(vid)
         if cfg_path.is_file():
             try:
                 cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
                 if isinstance(cfg, dict):
-                    rec = recommended_variant_settings(vid)
                     rec_keys: dict = {}
                     rec_args: dict = {}
                     if rec.get("sampling"):
@@ -1769,6 +1782,16 @@ def write_variant_override(
                 raise StrataError(
                     f"Количество параллельных агентов для этой модели должно быть от 1 до {pmax}"
                 )
+            if _env_path().is_file():
+                desired = read_desired()
+                if desired.get("known") and desired.get("id") == vid:
+                    check_vram_fit(
+                        vid,
+                        desired["context"],
+                        vision=desired["vision"],
+                        parallel=p,
+                        kv_type_override=entry.get("kv_type"),
+                    )
             entry["parallel"] = p
         overrides[vid] = entry
     runtime["variant_overrides"] = overrides
@@ -1850,6 +1873,37 @@ def apply_recommended_runtime_for_variant(vid: str, *, loop_override: bool | Non
     return rec
 
 
+def _qwen4_gguf_ram_need_gib(
+    vid: str,
+    context: int,
+    parallel: int,
+    *,
+    kv_fmt: str = "q8",
+    conv_cache_mib: int = 0,
+) -> tuple[float, float]:
+    """Estimated host RAM (GiB) for Qwen4 GGUF to keep PLE locked and avoid SSD thrashing.
+
+    Calibrated from Strata 0.2.35 C++ allocator telemetry:
+    - Locked PLE n-gram table: 10.73 GiB
+    - CPU expert arena: ~0.81 * experts_gb (19.92 GiB for UD-Q4_K_XL)
+    - Pinned KV streaming above 32K resident cells: 11264 B/tok (int8) or 22528 B/tok (fp16)
+      (491520 * 11264 / 2^30 = 5.16 GiB per slot at 512K int8); --batch N allocates 1 + N buffers.
+    - Conversation cache + 8 GiB OS/dense/headroom floor.
+    """
+    q_meta = QUANTS[vid]
+    ple_gib = 10.73
+    raw_experts = float(
+        q_meta.get("experts_gb") or max(12.0, float(q_meta.get("ram_gb") or 37.0) - 12.3)
+    )
+    arena_gib = raw_experts * 0.81
+    conv_gib = max(0.0, float(conv_cache_mib)) / 1024.0
+    kv_bpt = 22528 if kv_fmt == "f16" else 11264
+    slot_kv_gib = max(0, int(context) - 32768) * kv_bpt / (2**30)
+    kv_buffers = 1 if parallel <= 1 else (1 + int(parallel))
+    headroom_gib = 8.0
+    return ple_gib + arena_gib + conv_gib + kv_buffers * slot_kv_gib + headroom_gib, slot_kv_gib
+
+
 def check_vram_fit(
     vid: str,
     context: int,
@@ -1857,24 +1911,87 @@ def check_vram_fit(
     vision: bool = True,
     parallel: int | None = None,
     vram_gb: float | None = None,
+    ram_gb: float | None = None,
+    kv_type_override: str | None = None,
 ) -> None:
-    """Refuse an own-path setup whose sessions cannot fit the card (the engine would not start)."""
-    if FAMILIES[QUANTS[vid]["family"]]["kind"] != "own":
+    """Refuse setups whose sessions cannot fit GPU VRAM (own-path) or host RAM (Qwen4 GGUF PLE)."""
+    runtime = read_runtime()
+    n = _parallel_for(vid, runtime) if parallel is None else int(parallel)
+    if FAMILIES[QUANTS[vid]["family"]]["kind"] == "own":
+        vram = _vram_gb() if vram_gb is None else vram_gb
+        slot = context * OWN_KV_BYTES_PER_TOKEN / 2**30 + OWN_STATE_GB
+        free = vram - OWN_TAKEN_GIB[bool(vision)]
+        if n * slot > free:
+            fitting = [
+                c
+                for c in CONTEXTS
+                if n * (c * OWN_KV_BYTES_PER_TOKEN / 2**30 + OWN_STATE_GB) <= free
+            ]
+            hint = (
+                f"контекст не больше {max(fitting) // 1024}K" if fitting else "один запрос за раз"
+            )
+            raise StrataError(
+                f"{vid}: {n} × {slot:.1f} ГБ видеопамяти под кэш при контексте {context // 1024}K, "
+                f"а свободно ~{free:.1f} ГБ — Strata не запустится. Нужен {hint}"
+                + (" или один запрос за раз." if n > 1 and fitting else ".")
+            )
         return
-    vram = _vram_gb() if vram_gb is None else vram_gb
-    n = read_runtime()["parallel"] if parallel is None else parallel
-    slot = context * OWN_KV_BYTES_PER_TOKEN / 2**30 + OWN_STATE_GB
-    free = vram - OWN_TAKEN_GIB[bool(vision)]
-    if n * slot > free:
-        fitting = [
-            c for c in CONTEXTS if n * (c * OWN_KV_BYTES_PER_TOKEN / 2**30 + OWN_STATE_GB) <= free
-        ]
-        hint = f"контекст не больше {max(fitting) // 1024}K" if fitting else "один запрос за раз"
-        raise StrataError(
-            f"{vid}: {n} × {slot:.1f} ГБ видеопамяти под кэш при контексте {context // 1024}K, "
-            f"а свободно ~{free:.1f} ГБ — Strata не запустится. Нужен {hint}"
-            + (" или один запрос за раз." if n > 1 and fitting else ".")
+    if _is_qwen4_gguf(vid) and (n > 1 or int(context) > QWEN4_TRAINED_CONTEXT):
+        if ram_gb is not None:
+            usable_ram: float | None = float(ram_gb)
+        else:
+            total = ram_total_gb()
+            reserve = float(runtime.get("ram_reserve_gb") or 0)
+            usable_ram = (total - reserve) if (total and reserve) else total
+        if usable_ram is None or usable_ram <= 0:
+            return
+        overrides_map = (
+            runtime.get("variant_overrides")
+            if isinstance(runtime.get("variant_overrides"), dict)
+            else {}
         )
+        user_ovr = overrides_map.get(vid) if isinstance(overrides_map.get(vid), dict) else {}
+        kv_fmt = str(kv_type_override or user_ovr.get("kv_type") or "").strip().lower()
+        if not kv_fmt:
+            cfg = _installed_config(vid)
+            raw_kv = (
+                _parse_arg_value([str(a) for a in (cfg.get("args") or [])], "--kv") or ""
+            ).lower()
+            kv_fmt = "f16" if raw_kv in ("fp16", "f16") else "q8"
+        conv_mib = int(runtime.get("conversation_cache_mib") or 0)
+        needed_gib, slot_kv_gib = _qwen4_gguf_ram_need_gib(
+            vid, context, n, kv_fmt=kv_fmt, conv_cache_mib=conv_mib
+        )
+        if needed_gib > usable_ram:
+            fitting_ctxs = [
+                c
+                for c in context_choices(vid)
+                if _qwen4_gguf_ram_need_gib(vid, c, n, kv_fmt=kv_fmt, conv_cache_mib=conv_mib)[0]
+                <= usable_ram
+            ]
+            fitting_pars = [
+                p_cand
+                for p_cand in range(1, parallel_max(vid) + 1)
+                if _qwen4_gguf_ram_need_gib(
+                    vid, context, p_cand, kv_fmt=kv_fmt, conv_cache_mib=conv_mib
+                )[0]
+                <= usable_ram
+            ]
+            hints: list[str] = []
+            if fitting_ctxs:
+                hints.append(f"контекст не больше {max(fitting_ctxs) // 1024}K")
+            if fitting_pars and max(fitting_pars) < n:
+                mp = max(fitting_pars)
+                hints.append(
+                    "1 параллельный агент" if mp == 1 else f"не более {mp} параллельных агентов"
+                )
+            hint_str = " или ".join(hints) if hints else "меньший контекст или 1 параллельный агент"
+            raise StrataError(
+                f"{vid}: при контексте {context // 1024}K и параллелизме {n} требуется ~{needed_gib:.1f} ГБ ОЗУ "
+                f"(таблица PLE 10.7 ГБ + эксперты + pinned KV-кэш {slot_kv_gib:.1f} ГБ/слот), "
+                f"а доступно {usable_ram:.1f} ГБ — таблица PLE будет вытеснена на SSD и чтение промпта замедлится в 8 раз. "
+                f"Выберите {hint_str}."
+            )
 
 
 def config_ram_mode(cfg: dict) -> str | None:
@@ -2561,6 +2678,19 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
         st_kv_map = {"f16": "fp16", "q8": "int8"}
         if kv_ovr in st_kv_map:
             out_args["--kv"] = st_kv_map[kv_ovr]
+    if _is_qwen4_gguf(target):
+        desired = read_desired()
+        if desired.get("known") and desired.get("id") == target:
+            q4_ctx = int(desired.get("context") or 0)
+        else:
+            q4_ctx = int(installed_settings(target).get("context") or 0)
+        if q4_ctx > QWEN4_TRAINED_CONTEXT:
+            scale = q4_ctx / QWEN4_TRAINED_CONTEXT
+            out_args["--rope-scaling"] = "yarn"
+            out_args["--rope-scale"] = f"{scale:g}"
+        else:
+            out_args["--rope-scaling"] = None
+            out_args["--rope-scale"] = None
     return out_args
 
 

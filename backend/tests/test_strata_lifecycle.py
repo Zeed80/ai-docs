@@ -1196,3 +1196,45 @@ def test_source_build_dockerfile_patch_has_no_unbound_vars_and_sets_origin_rpath
             assert out_archs == "--arch sm_86 --arch compute_86"
         else:
             assert out_archs == "--arch sm_75 --arch sm_86 --arch compute_86"
+
+
+def test_entrypoint_exports_slot_ram_reserve_gib():
+    assert 'export STRATA_SLOT_RAM_RESERVE_GIB="${STRATA_SLOT_RAM_RESERVE_GIB:-8}"' in (
+        strata_lifecycle.ENTRYPOINT_SCRIPT
+    )
+
+
+def test_qwen4_gguf_ram_ple_fit_and_yarn_rope_scaling(tmp_path, monkeypatch):
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    vid = "qwen4-35b-a3b-UD-Q4_K_XL"
+
+    # Heavy Qwen4 GGUF model recommends 1 parallel slot by default.
+    assert strata_manager.recommended_variant_settings(vid)["parallel"] == 1
+
+    # 55.2 GiB usable RAM (64 GB host minus 4 GB reserve) with default 6 GiB conv cache:
+    # 512K x 4 slots would evict the 10.7 GiB PLE table onto SSD -> must fail closed.
+    strata_manager.write_runtime(conversation_cache_mib=4096)
+    with pytest.raises(strata_manager.StrataError, match="PLE"):
+        strata_manager.check_vram_fit(vid, 524288, parallel=4, ram_gb=55.2)
+
+    # 256K x 1, 256K x 2, and 512K x 1 all keep PLE locked in RAM.
+    strata_manager.check_vram_fit(vid, 262144, parallel=1, ram_gb=55.2)
+    strata_manager.check_vram_fit(vid, 262144, parallel=2, ram_gb=55.2)
+    strata_manager.check_vram_fit(vid, 524288, parallel=1, ram_gb=55.2)
+
+    # Resetting overrides to recommended must restore parallel=1 even if legacy runtime["parallel"] == 4.
+    strata_manager._save_runtime({**strata_manager.read_runtime(), "parallel": 4})
+    eff_reset = strata_manager.write_variant_override(vid, reset=True)
+    assert eff_reset["parallel"] == 1
+
+    # Auto-emit YaRN RoPE scaling above 262144 and strip it at/below 262144.
+    monkeypatch.setattr(strata_manager, "ram_total_gb", lambda: 64.0)
+    strata_manager.write_desired(model=vid, context=524288, vision=True, reinstall=False)
+    args_512k = strata_manager._config_args(strata_manager.read_runtime(), vid)
+    assert args_512k["--rope-scaling"] == "yarn"
+    assert args_512k["--rope-scale"] == "2"
+
+    strata_manager.write_desired(model=vid, context=262144, vision=True, reinstall=False)
+    args_256k = strata_manager._config_args(strata_manager.read_runtime(), vid)
+    assert args_256k["--rope-scaling"] is None
+    assert args_256k["--rope-scale"] is None

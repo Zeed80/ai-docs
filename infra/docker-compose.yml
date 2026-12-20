@@ -1166,6 +1166,9 @@ services:
           max|""|*[!0-9]*) unset STRATA_MEMORY_LIMIT_MIB ;;
           *) export STRATA_MEMORY_LIMIT_MIB=$$((cg_limit / 1048576)) ;;
         esac
+        # Keep at least 8 GiB RAM free when --batch carves pinned KV slots so the
+        # C++ allocator never unlocks the 10.7 GiB PLE table or thrashes page cache.
+        export STRATA_SLOT_RAM_RESERVE_GIB="$${STRATA_SLOT_RAM_RESERVE_GIB:-8}"
         if [ "$$data_dir" != "/data/Strata-data" ]; then
           sed "s|--data-dir /data/Strata-data|--data-dir $$data_dir|g" /opt/strata/entrypoint.sh > /tmp/aiw-entrypoint.sh
           exec /bin/sh /tmp/aiw-entrypoint.sh run
