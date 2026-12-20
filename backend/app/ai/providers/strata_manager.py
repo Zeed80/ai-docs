@@ -1031,16 +1031,34 @@ def recommended_variant_settings(vid: str) -> dict:
         out["drafting"] = str(
             rec_raw.get("drafting") or ("off" if 0 < _vram_gb() <= 32.5 else "auto")
         )
+    elif profile == "nemochonk_shape":
+        vdev = str(rec_raw.get("vision_device") or "gpu")
+        out["vision_device"] = vdev
+        out["vram_reserve_gb"] = default_nemochonk_vram_reserve_gb(
+            vision, vdev, profile="nemochonk_shape"
+        )
     elif profile in ("maya_ling", "maya_qwen4"):
         out["kv_type"] = str(rec_raw.get("kv_type") or "f16")
         out["drafting"] = str(rec_raw.get("drafting") or "auto")
     return out
 
 
-def default_nemochonk_vram_reserve_gb(vision: bool, vision_device: str = "gpu") -> float:
-    """Free VRAM headroom (GiB) reserved for NemoChonk's on-demand GPU vision tower + CUDA graphs."""
+def default_nemochonk_vram_reserve_gb(
+    vision: bool,
+    vision_device: str = "gpu",
+    *,
+    profile: str = "maya_nemochonk",
+) -> float:
+    """Free VRAM headroom (GiB) reserved for NemoChonk's GPU vision tower + activations.
+
+    Project Maya loads the vision tower on demand (`2.5 GiB` on <=32.5 GiB cards).
+    Strata's `strata-nemochonk` keeps `1.68 GiB` resident on GPU and needs extra
+    activation headroom for 1540–2048 px images (`4.5 GiB` on <=32.5 GiB cards).
+    """
     if vision and str(vision_device or "gpu").strip().lower() != "cpu":
         vram = _vram_gb()
+        if profile == "nemochonk_shape":
+            return 4.5 if (0 < vram <= 32.5) else 2.5
         return 2.5 if (0 < vram <= 32.5) else 1.8
     return 0.4
 
@@ -1169,6 +1187,15 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
         else:
             vision_device = "gpu"
         vision_device_choices = ["gpu", "cpu"]
+    elif profile == "nemochonk_shape":
+        cfg_vdev = str(cfg.get("nemochonk_vision_device") or "").strip().lower()
+        if "vision_device" in user_ovr and user_ovr["vision_device"] in ("gpu", "cpu"):
+            vision_device = str(user_ovr["vision_device"])
+        elif cfg_vdev in ("gpu", "cpu"):
+            vision_device = cfg_vdev
+        else:
+            vision_device = "gpu"
+        vision_device_choices = ["gpu", "cpu"]
     elif profile == "ling32_shape":
         vision_device = (
             str(user_ovr.get("vision_device") or rt.get("ling32_vision_device") or "gpu")
@@ -1209,6 +1236,35 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
                 vram_reserve_gb = round(float(raw_res), 2)
             except ValueError:
                 vram_reserve_gb = None
+    elif profile == "nemochonk_shape":
+        key_mib = cfg.get("vram_reserve_mib")
+        applied_mib = cfg.get("ui_reserve_applied")
+        if (
+            key_mib is not None
+            and str(key_mib).strip() != ""
+            and (applied_mib is None or str(key_mib) != str(applied_mib))
+        ):
+            try:
+                rv = float(key_mib) / 1024.0
+                vram_reserve_gb = round(rv, 2) if rv > 0 else None
+            except (TypeError, ValueError):
+                vram_reserve_gb = default_nemochonk_vram_reserve_gb(
+                    vision, vision_device, profile="nemochonk_shape"
+                )
+        else:
+            raw_mib = _parse_arg_value(str_args, "--vram-reserve-mib")
+            if raw_mib is not None:
+                try:
+                    rv = float(raw_mib) / 1024.0
+                    vram_reserve_gb = round(rv, 2) if rv > 0 else None
+                except ValueError:
+                    vram_reserve_gb = default_nemochonk_vram_reserve_gb(
+                        vision, vision_device, profile="nemochonk_shape"
+                    )
+            else:
+                vram_reserve_gb = default_nemochonk_vram_reserve_gb(
+                    vision, vision_device, profile="nemochonk_shape"
+                )
     elif engine == "strata" and profile != "ling32_shape":
         raw_mib = _parse_arg_value(str_args, "--vram-reserve-mib")
         if raw_mib is not None:
@@ -1319,6 +1375,19 @@ def write_variant_override(
                             rec_args["--drafting"] = str(rec.get("drafting") or "off")
                     else:
                         rec_keys["reasoning_budget_tokens"] = rec.get("thinking_budget")
+                        if _runtime_profile(vid) == "nemochonk_shape":
+                            vdev = str(rec.get("vision_device") or "gpu")
+                            rv = default_nemochonk_vram_reserve_gb(
+                                bool(rec.get("vision", True)), vdev, profile="nemochonk_shape"
+                            )
+                            rec_keys["nemochonk_vision_device"] = vdev
+                            rec_keys["ui_reserve_applied"] = None
+                            rec_keys["vram_reserve_mib"] = (
+                                int(round(rv * 1024))
+                                if (bool(rec.get("vision", True)) and vdev != "cpu" and rv > 0)
+                                else None
+                            )
+                            rec_args["--vram-reserve-mib"] = None
                     cfg = merge_run_config(cfg, rec_keys, rec_args)
                     _atomic_write(cfg_path, json.dumps(cfg, indent=1))
             except (OSError, ValueError, StrataError):
@@ -1937,6 +2006,21 @@ def _config_keys(runtime: dict, vid: str | None = None) -> dict:
         else {}
     )
     user_ovr = overrides_map.get(target) if isinstance(overrides_map.get(target), dict) else {}
+    if profile == "nemochonk_shape":
+        eff_nc = effective_variant_settings(target, runtime)
+        vdev = str(eff_nc.get("vision_device") or "gpu").strip().lower()
+        if vdev not in ("gpu", "cpu"):
+            vdev = "gpu"
+        v_on = bool(eff_nc.get("vision", True))
+        res_gb = eff_nc.get("vram_reserve_gb")
+        want_reserve = (v_on and vdev != "cpu") or bool(user_ovr.get("vram_reserve_gb"))
+        out["nemochonk_vision_device"] = vdev
+        out["ui_reserve_applied"] = None
+        out["vram_reserve_mib"] = (
+            int(round(float(res_gb) * 1024))
+            if (want_reserve and res_gb is not None and float(res_gb) > 0)
+            else None
+        )
     if user_ovr:
         eff = effective_variant_settings(target, runtime)
         strata_sampling: dict = {}
@@ -2036,7 +2120,9 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
             args["--vision-device"] = None
             args["--vision-max-pixels"] = None
             args["--vram-budget-gib"] = None
-            if "vram_reserve_gb" in user_ovr:
+            if profile == "nemochonk_shape":
+                args["--vram-reserve-mib"] = None
+            elif "vram_reserve_gb" in user_ovr:
                 rv = float(user_ovr["vram_reserve_gb"] or 0)
                 args["--vram-reserve-mib"] = str(int(round(rv * 1024))) if rv > 0 else None
         return args

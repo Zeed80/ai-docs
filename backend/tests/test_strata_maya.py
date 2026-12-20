@@ -1556,3 +1556,86 @@ def test_summarize_maya_telemetry_and_parse_loading_info():
         ["Uvicorn running on http://0.0.0.0:8080"], "maya"
     )
     assert info_api["stage_label"] == "Запуск HTTP API…"
+
+
+def test_nemochonk_shape_reserves_vram_for_gpu_vision_and_respects_cpu_mode(monkeypatch, tmp_path):
+    vid = "nemochonk-Compact"
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(strata_manager, "_vram_gb", lambda: 24.0)
+    monkeypatch.setattr(
+        strata_manager,
+        "FAMILIES",
+        {
+            "nemochonk": {
+                "id": "nemochonk",
+                "title": "NemoChonk",
+                "engine": "strata",
+                "kind": "shape",
+                "runtime_profile": "nemochonk_shape",
+                "capability": {
+                    "modalities": ["text", "vision"],
+                    "thinking_levels": ["low", "high"],
+                },
+            }
+        },
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "QUANTS",
+        {vid: {"id": vid, "family": "nemochonk", "model": "Compact", "ram_gb": 32}},
+    )
+    monkeypatch.setattr(strata_manager, "family_supports_vision", lambda _fam: True)
+    monkeypatch.setattr(
+        strata_manager,
+        "_family_capability",
+        lambda _fam: {"modalities": ["text", "vision"], "thinking_levels": ["low", "high"]},
+    )
+    monkeypatch.setattr(strata_manager, "_installed_config", lambda _v: {})
+
+    runtime = {**strata_manager.DEFAULT_RUNTIME, "variant_overrides": {}}
+    rec = strata_manager.recommended_variant_settings(vid)
+    assert rec["vision_device"] == "gpu"
+    assert rec["vram_reserve_gb"] == 4.5
+
+    eff = strata_manager.effective_variant_settings(vid, runtime)
+    assert eff["vision_device"] == "gpu"
+    assert eff["vision_device_choices"] == ["gpu", "cpu"]
+    assert eff["vram_reserve_gb"] == 4.5
+
+    keys = strata_manager._config_keys(runtime, vid)
+    assert keys["nemochonk_vision_device"] == "gpu"
+    assert keys["vram_reserve_mib"] == 4608
+    assert keys["ui_reserve_applied"] is None
+    args = strata_manager._config_args(runtime, vid)
+    assert args["--vram-reserve-mib"] is None
+
+    # Switching vision to CPU drops the automatic VRAM reserve unless user sets one explicitly.
+    cpu_runtime = {
+        **runtime,
+        "variant_overrides": {vid: {"vision_device": "cpu"}},
+    }
+    cpu_keys = strata_manager._config_keys(cpu_runtime, vid)
+    assert cpu_keys["nemochonk_vision_device"] == "cpu"
+    assert cpu_keys["vram_reserve_mib"] is None
+
+    cpu_ovr_runtime = {
+        **runtime,
+        "variant_overrides": {vid: {"vision_device": "cpu", "vram_reserve_gb": 1.5}},
+    }
+    cpu_ovr_keys = strata_manager._config_keys(cpu_ovr_runtime, vid)
+    assert cpu_ovr_keys["nemochonk_vision_device"] == "cpu"
+    assert cpu_ovr_keys["vram_reserve_mib"] == 1536
+    assert strata_manager._config_args(cpu_ovr_runtime, vid)["--vram-reserve-mib"] is None
+
+    # ui_reserve_applied matching vram_reserve_mib must be ignored (treated as unconfigured).
+    monkeypatch.setattr(
+        strata_manager,
+        "_installed_config",
+        lambda _v: {
+            "args": ["--vision", "/data/Vision.strata", "--vision-mode", "gpu"],
+            "vram_reserve_mib": 128,
+            "ui_reserve_applied": 128,
+        },
+    )
+    assert strata_manager.effective_variant_settings(vid, runtime)["vram_reserve_gb"] == 4.5
+    assert strata_manager.default_nemochonk_vram_reserve_gb(True, "gpu") == 2.5

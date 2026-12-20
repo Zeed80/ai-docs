@@ -578,7 +578,7 @@ unset LOW_RAM RESIDENT_BUDGET_GIB REINSTALL HOST INSTALL_ONLY AIW_ENV_FILE QWEN4
 # binary probe finds their names. Shape engines reject those flags; Hy4 also
 # accepts only one request, so its config must not grow cache slots via parallel.
 case "$FAMILY" in
-  hy4-flash|inkling-2-mini|ling-3.2-air) export STRATA_NO_AUTO_CONVERSATION_CACHE=1 ;;
+  hy4-flash|inkling-2-mini|ling-3.2-air|nemochonk) export STRATA_NO_AUTO_CONVERSATION_CACHE=1 ;;
   qwen4-35b-a3b)
     case "$MODEL" in
       Compact|Balanced|Ultra) export STRATA_NO_AUTO_CONVERSATION_CACHE=1 ;;
