@@ -966,10 +966,18 @@ async def strata_config(
         rec_loop = (
             desired.get("loop", False) if recorded.get("loop") is None else bool(recorded["loop"])
         )
-        settings_changed = (body.context, body.vision) != (
-            recorded.get("context") or desired["context"],
-            desired["vision"] if recorded.get("vision") is None else recorded["vision"],
-        ) or (supports_loop and want_loop != rec_loop)
+        recorded_vision = (
+            desired["vision"] if recorded.get("vision") is None else recorded["vision"]
+        )
+        context_changed = body.context != (recorded.get("context") or desired["context"])
+        vision_changed = body.vision != recorded_vision
+        loop_changed = supports_loop and want_loop != rec_loop
+        is_maya = strata_manager.variant_engine(vid) == "maya"
+        # All Maya engines except maya_hy4 accept --max-context directly in args without a setup pass.
+        maya_needs_setup = vision_changed or (fam_id == "maya_hy4" and context_changed)
+        settings_changed = (
+            maya_needs_setup if is_maya else (context_changed or vision_changed or loop_changed)
+        )
         plan = strata_manager.ram_plan(vid, body.context)
         new_key = strata_manager.catalog_key(vid)
         blockers = _follow_blockers(new_key, body.vision)

@@ -2709,3 +2709,80 @@ async def test_restart_if_running_starts_stopped_maya_when_gpu_is_owned(tmp_path
     ok = await strata_manager.restart_if_running()
     assert ok is True
     assert started == ["maya"]
+
+
+def test_maya_ds4_and_mm3_controls_fast_context_and_calibration_preservation(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(strata_manager, "check_vram_fit", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        strata_manager,
+        "QUANTS",
+        {
+            **strata_manager.QUANTS,
+            "deepseek-1214-maya-xs": {
+                "id": "deepseek-1214-maya-xs",
+                "setup_id": "deepseek-1214-maya-xs",
+                "family": "deepseek41",
+                "model": "deepseek-1214-maya-xs",
+                "ram_gb": 96.0,
+                "engine": "maya",
+            },
+        },
+    )
+
+    cfg_dir = tmp_path / "maya" / "configs"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "maya-deepseek-1214-maya-xs.json").write_text(
+        json.dumps(
+            {
+                "exe": "/opt/maya/build/maya-ds4",
+                "args": ["--pack", "/p", "--max-context", "65536", "--dspark", "none"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    strata_manager.write_desired(
+        model="deepseek-1214-maya-xs", context=262144, vision=True, reinstall=False
+    )
+
+    eff = strata_manager.effective_variant_settings("deepseek-1214-maya-xs")
+    assert eff["supports_kv_type"] is False  # native MLA FP4
+    assert eff["supports_vram_reserve"] is True
+    assert eff["drafting_choices"] == ["auto", "dspark", "lookup", "dspark+lookup", "off"]
+    assert eff["drafting"] == "off"
+
+    strata_manager.write_variant_override(
+        "deepseek-1214-maya-xs", drafting="dspark+lookup", vram_reserve_gb=1.5
+    )
+    args = strata_manager._config_args(strata_manager.read_runtime(), "deepseek-1214-maya-xs")
+    assert args["--dspark"] == "on"
+    assert args["--suffix-draft"] == "3"
+    assert args["--reserve-mib"] == "1536"
+    assert args["--max-context"] == "262144"
+
+    # MiniMax M3.1 exposes FP16/Q8/Q4 KV cache and DSpark drafting.
+    mm3_eff = strata_manager.effective_variant_settings("minimax-maya-xs")
+    assert mm3_eff["kv_type_choices"] == ["f16", "q8", "q4"]
+    assert mm3_eff["supports_vram_reserve"] is True
+    assert mm3_eff["drafting_choices"] == ["auto", "dspark", "lookup", "dspark+lookup", "off"]
+    strata_manager.write_variant_override("minimax-maya-xs", kv_type="q4", drafting="dspark")
+    mm3_args = strata_manager._config_args(strata_manager.read_runtime(), "minimax-maya-xs")
+    assert mm3_args["--kv-cache"] == "fp4"
+    assert mm3_args["--dspark"] == "on"
+
+    # MAYA_ENTRYPOINT_SCRIPT preserves existing speed_calibration across setup passes.
+    assert "speed_calibration" in maya_lifecycle.MAYA_ENTRYPOINT_SCRIPT
+    assert '"--drafting"' in maya_lifecycle.MAYA_ENTRYPOINT_SCRIPT
+
+    # Loading stage parser distinguishes speed calibration and weight loading from KV cache warmup.
+    cal_info = strata_manager._parse_loading_info(
+        ["Speed calibration: the DSpark drafter or none?", "[1/2] warming up - one short answer"],
+        "maya",
+    )
+    assert "Калибровка скорости" in cal_info["stage_label"]
+    wt_info = strata_manager._parse_loading_info(
+        ["17:36:42 [maya] starting the engine: reading the model's weights ..."], "maya"
+    )
+    assert "Загрузка весов" in wt_info["stage_label"]

@@ -1494,10 +1494,17 @@ def merge_maya_discovery(
             mc_keys = set(mc.get("keys") or ())
             mc_not_yet = set(mc.get("not_yet") or ())
             if mc_keys:
-                fam_cap_upd["supports_vram_reserve"] = (
-                    "reserve_gb" in mc_keys and "reserve_gb" not in mc_not_yet
-                )
-                if "kv" in mc_keys and "kv" not in mc_not_yet:
+                if mfam in ("deepseek", "minimax"):
+                    fam_cap_upd["supports_vram_reserve"] = True
+                else:
+                    fam_cap_upd["supports_vram_reserve"] = (
+                        "reserve_gb" in mc_keys and "reserve_gb" not in mc_not_yet
+                    )
+                if mfam == "deepseek":
+                    fam_cap_upd["kv_type_choices"] = None
+                elif mfam == "minimax":
+                    fam_cap_upd["kv_type_choices"] = ["f16", "q8", "q4"]
+                elif "kv" in mc_keys and "kv" not in mc_not_yet:
                     fam_cap_upd["kv_type_choices"] = ["f16", "q8"]
                 else:
                     fam_cap_upd["kv_type_choices"] = None
@@ -1509,6 +1516,14 @@ def merge_maya_discovery(
                             "mtp",
                             "lookup",
                             "mtp+lookup",
+                        ]
+                    elif mfam in ("deepseek", "minimax"):
+                        fam_cap_upd["drafting_choices"] = [
+                            "auto",
+                            "dspark",
+                            "lookup",
+                            "dspark+lookup",
+                            "off",
                         ]
                     elif mfam == "glm":
                         fam_cap_upd["drafting_choices"] = ["auto", "mtp", "dflash2", "off"]

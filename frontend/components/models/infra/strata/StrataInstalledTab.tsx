@@ -33,8 +33,10 @@ const DRAFTING_LABELS: Record<string, string> = {
   off: "Выключен",
   mtp: "MTP (драфтер)",
   dflash2: "DFlash 2 (блочный драфтер)",
+  dspark: "DSpark (драфтер DeepSeek/MiniMax)",
   lookup: "Lookup (повтор из контекста)",
   "mtp+lookup": "MTP + Lookup (макс. скорость)",
+  "dspark+lookup": "DSpark + Lookup (макс. скорость)",
 };
 
 const KV_TYPE_LABELS: Record<string, string> = {
@@ -1308,6 +1310,17 @@ function InstalledModelSettingsPanel({
                   ))}
                 </select>
               </label>
+            )}
+            {!supportsKvType && q.family === "deepseek41" && (
+              <div
+                className="flex items-center gap-1.5 text-slate-300"
+                title="Движок maya-ds4 хранит сжатый MLA KV-кэш сразу в FP4 (~1.1 КБ на токен: контекст 256K занимает всего ~280 МБ VRAM, 1M — ~1.1 ГБ), поэтому ручной выбор формата KV не требуется"
+              >
+                <span>KV-кэш:</span>
+                <span className="px-2 py-0.5 rounded bg-emerald-950/60 border border-emerald-800/60 text-emerald-300 font-medium">
+                  MLA FP4 (встроенный, ~1.1 КБ/токен)
+                </span>
+              </div>
             )}
             {draftingChoices.length > 0 && !isLing32 && (
               <label className="flex items-center gap-1.5 text-slate-300">

@@ -299,6 +299,19 @@ maya.build_step = lambda a, pc, llama, target="maya": {
 if hasattr(maya, "compile_vision"):
     maya.compile_vision = lambda *a, **kw: False
 
+prev_cal = None
+if cfg_file.is_file():
+    try:
+        _prev_txt = cfg_file.read_text(encoding="utf-8")
+        _prev_obj = json.loads(_prev_txt)
+        if isinstance(_prev_obj, dict):
+            _cal = (_prev_obj.get("installer") or {}).get("speed_calibration")
+            if isinstance(_cal, dict) and _cal.get("kept"):
+                prev_cal = dict(_cal)
+        (pathlib.Path("/opt/maya") / cfg_file.name).write_text(_prev_txt, encoding="utf-8")
+    except Exception:
+        pass
+
 before = set(glob.glob("/opt/maya/*.json"))
 argv = [
     "/opt/maya/maya.py",
@@ -309,6 +322,9 @@ argv = [
     "--download-model",
     "--no-start",
 ]
+if isinstance(prev_cal, dict) and prev_cal.get("kept"):
+    _kept = str(prev_cal.get("kept") or "").strip().lower()
+    argv += ["--drafting", "off" if _kept in ("none", "off", "") else "on"]
 if str(vision).lower() in ("no", "off", "false", "0"):
     argv.append("--no-vision")
 sys.argv = argv
@@ -328,6 +344,8 @@ if cfg_file.is_file():
         import maya_quants as _mq  # type: ignore[import-not-found]
 
         _c = json.loads(cfg_file.read_text(encoding="utf-8"))
+        if isinstance(prev_cal, dict) and not prev_cal.get("skipped"):
+            _c.setdefault("installer", {})["speed_calibration"] = prev_cal
         _rec_s, _rec_e = _mq.model_defaults(_c)
         if not isinstance(_c.get("sampling"), dict) and isinstance(_rec_s, dict):
             _c["sampling"] = dict(_rec_s)

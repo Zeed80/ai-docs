@@ -493,7 +493,17 @@ DEFAULT_RUNTIME = {
     # Per-variant user overrides (sampling, thinking, vision_device, vram_reserve_gb, kv_type, drafting, parallel).
     "variant_overrides": {},
 }
-DRAFTING_CHOICES = ("auto", "on", "off", "mtp", "dflash2", "lookup", "mtp+lookup")
+DRAFTING_CHOICES = (
+    "auto",
+    "on",
+    "off",
+    "mtp",
+    "dflash2",
+    "dspark",
+    "lookup",
+    "mtp+lookup",
+    "dspark+lookup",
+)
 MAYA_DRAFTING_CHOICES = DRAFTING_CHOICES
 KV_TYPE_CHOICES = ("f16", "q8", "q4")
 NEMOCHONK_DMTP5_FILE = "NemoChonk-Nano-95B-A7B-DMTP5.strata"
@@ -1447,7 +1457,9 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
     dyn_vram_res = q.get("supports_vram_reserve")
     if dyn_vram_res is None:
         dyn_vram_res = fam.get("supports_vram_reserve")
-    if isinstance(dyn_vram_res, bool):
+    if profile in ("maya_ds4", "maya_mm3"):
+        supports_vram_reserve = True
+    elif isinstance(dyn_vram_res, bool):
         supports_vram_reserve = dyn_vram_res
     else:
         supports_vram_reserve = profile in ("maya_nemochonk", "maya_qwen4") or (
@@ -1466,11 +1478,18 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
                 vram_reserve_gb = default_nemochonk_vram_reserve_gb(vision, vision_device)
         else:
             vram_reserve_gb = default_nemochonk_vram_reserve_gb(vision, vision_device)
-    elif profile == "maya_qwen4":
+    elif profile in ("maya_qwen4", "maya_mm3", "maya_ling", "maya_pack"):
         raw_res = _parse_arg_value(str_args, "--reserve-gb")
         if raw_res is not None:
             try:
                 vram_reserve_gb = round(float(raw_res), 2)
+            except ValueError:
+                vram_reserve_gb = None
+    elif profile in ("maya_ds4", "maya_glm", "maya_qwen"):
+        raw_mib = _parse_arg_value(str_args, "--reserve-mib", "--vram-reserve-mib")
+        if raw_mib is not None:
+            try:
+                vram_reserve_gb = round(float(raw_mib) / 1024.0, 2)
             except ValueError:
                 vram_reserve_gb = None
     elif profile == "nemochonk_shape":
@@ -1512,7 +1531,12 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
 
     # KV cache format (dynamic catalog metadata first, static profile fallback)
     dyn_kv = q.get("kv_type_choices") or fam.get("kv_type_choices")
-    if isinstance(dyn_kv, (list, tuple)) and dyn_kv:
+    if profile == "maya_ds4":
+        # DeepSeek-V4.1-Flash (maya-ds4) uses native compressed MLA FP4 KV cache (~1.1 KB/token).
+        kv_type_choices = []
+    elif profile == "maya_mm3":
+        kv_type_choices = ["f16", "q8", "q4"]
+    elif isinstance(dyn_kv, (list, tuple)) and dyn_kv:
         kv_type_choices = [str(x) for x in dyn_kv]
     elif profile == "nemochonk_shape":
         kv_type_choices = ["f16", "q8", "q4"]
@@ -1535,6 +1559,14 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
     if supports_kv_type:
         if "kv_type" in user_ovr and user_ovr["kv_type"] in kv_type_choices:
             kv_type = str(user_ovr["kv_type"])
+        elif profile == "maya_mm3":
+            raw_kv = (_parse_arg_value(str_args, "--kv-cache") or "").lower()
+            if raw_kv == "fp4":
+                kv_type = "q4"
+            elif raw_kv in ("bf16", "f16", "fp16"):
+                kv_type = "f16"
+            else:
+                kv_type = "q8"
         else:
             raw_kv = (_parse_arg_value(str_args, "--kv") or "").lower()
             if raw_kv in ("q4", "q4_0") and "q4" in kv_type_choices:
@@ -1546,7 +1578,9 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
 
     # Speculative drafting (dynamic catalog metadata first, static profile fallback)
     dyn_dr = q.get("drafting_choices") or fam.get("drafting_choices")
-    if isinstance(dyn_dr, (list, tuple)) and dyn_dr:
+    if profile in ("maya_ds4", "maya_mm3"):
+        drafting_choices = ["auto", "dspark", "lookup", "dspark+lookup", "off"]
+    elif isinstance(dyn_dr, (list, tuple)) and dyn_dr:
         drafting_choices = [str(x) for x in dyn_dr]
     elif profile in ("maya_nemochonk", "maya_ling"):
         drafting_choices = ["off", "auto", "mtp", "lookup", "mtp+lookup"]
@@ -1581,8 +1615,29 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
         drafting_choices = []
     drafting: str | None = None
     if drafting_choices:
-        if "drafting" in user_ovr and user_ovr["drafting"] in drafting_choices:
+        raw_ovr_dr = str(user_ovr.get("drafting") or "").strip().lower()
+        if (
+            profile in ("maya_ds4", "maya_mm3")
+            and raw_ovr_dr in ("mtp", "on")
+            and "dspark" in drafting_choices
+        ):
+            drafting = "dspark"
+        elif "drafting" in user_ovr and user_ovr["drafting"] in drafting_choices:
             drafting = str(user_ovr["drafting"])
+        elif profile in ("maya_ds4", "maya_mm3"):
+            raw_ds = (_parse_arg_value(str_args, "--dspark") or "").lower()
+            raw_lkp = _parse_arg_value(str_args, "--suffix-draft")
+            has_lkp = raw_lkp is not None and raw_lkp != "0"
+            if raw_ds == "on" and has_lkp:
+                drafting = "dspark+lookup"
+            elif raw_ds == "on":
+                drafting = "dspark"
+            elif has_lkp:
+                drafting = "lookup"
+            elif raw_ds in ("none", "off"):
+                drafting = "off"
+            else:
+                drafting = "auto"
         elif profile == "nemochonk_shape":
             raw_cfg_dr = str(cfg.get("drafting") or "").strip().lower()
             if cfg.get("nemochonk_dmtp5"):
@@ -2627,6 +2682,34 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
         elif profile == "maya_glm":
             if "drafting" in user_ovr and eff.get("drafting") in ("auto", "mtp", "dflash2", "off"):
                 m_args["--drafting"] = eff["drafting"]
+        elif profile in ("maya_ds4", "maya_mm3"):
+            off_dspark = "off" if profile == "maya_mm3" else "none"
+            if "drafting" in user_ovr:
+                dr = str(user_ovr["drafting"]).strip().lower()
+                if dr in ("dspark", "mtp", "on"):
+                    m_args["--dspark"] = "on"
+                    m_args["--suffix-draft"] = None
+                elif dr == "lookup":
+                    m_args["--dspark"] = off_dspark
+                    m_args["--suffix-draft"] = "3"
+                elif dr == "dspark+lookup":
+                    m_args["--dspark"] = "on"
+                    m_args["--suffix-draft"] = "3"
+                elif dr == "off":
+                    m_args["--dspark"] = off_dspark
+                    m_args["--suffix-draft"] = None
+            if "vram_reserve_gb" in user_ovr:
+                rv = float(user_ovr["vram_reserve_gb"] or 0)
+                if profile == "maya_ds4":
+                    m_args["--reserve-mib"] = str(int(round(rv * 1024))) if rv > 0 else None
+                else:
+                    m_args["--reserve-gb"] = f"{round(rv, 2):g}" if rv > 0 else None
+            if profile == "maya_mm3" and "kv_type" in user_ovr:
+                mm3_kv = {"f16": "bf16", "q8": "int8", "q4": "fp4"}.get(
+                    str(eff.get("kv_type") or "")
+                )
+                if mm3_kv:
+                    m_args["--kv-cache"] = mm3_kv
         elif profile == "maya_pack":
             if "drafting" in user_ovr and eff.get("drafting") in (
                 eff.get("drafting_choices") or []
@@ -2634,12 +2717,22 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
                 m_args["--drafting"] = eff["drafting"]
         if (
             "--reserve-gb" not in m_args
+            and "--reserve-mib" not in m_args
+            and "--vram-reserve-mib" not in m_args
             and "vram_reserve_gb" in user_ovr
             and eff.get("supports_vram_reserve")
         ):
             rv = float(user_ovr["vram_reserve_gb"] or 0)
-            m_args["--reserve-gb"] = f"{round(rv, 2):g}" if rv > 0 else None
-        if "--kv" not in m_args and "kv_type" in user_ovr and eff.get("supports_kv_type"):
+            if profile in ("maya_glm", "maya_qwen"):
+                m_args["--vram-reserve-mib"] = str(int(round(rv * 1024))) if rv > 0 else None
+            else:
+                m_args["--reserve-gb"] = f"{round(rv, 2):g}" if rv > 0 else None
+        if (
+            "--kv" not in m_args
+            and "--kv-cache" not in m_args
+            and "kv_type" in user_ovr
+            and eff.get("supports_kv_type")
+        ):
             kv_ovr = eff.get("kv_type")
             if kv_ovr in KV_TYPE_CHOICES:
                 if profile in ("maya_nemochonk", "maya_qwen4"):
@@ -2650,6 +2743,12 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
             par = _parallel_for(target, runtime)
             if "parallel" in user_ovr or par > 1:
                 m_args["--parallel"] = str(par) if par > 1 else None
+        if QUANTS.get(target, {}).get("family") != "maya_hy4":
+            desired = read_desired()
+            if desired.get("known") and desired.get("id") == target:
+                cfg_cur = _installed_config(target)
+                if "--max-context" in (cfg_cur.get("args") or []):
+                    m_args["--max-context"] = str(int(desired["context"]))
         return m_args
     if not _supports_generic_strata_cache(target):
         args: dict = {
@@ -4423,6 +4522,12 @@ def _parse_loading_info(logs: list[str], active_engine: str) -> dict:
         for tok in ("listening", "uvicorn running", "server ready", "http server", "ready to serve")
     ):
         stage_label = "Запуск HTTP API…"
+    elif "speed calibration" in tail:
+        stage_label = "Калибровка скорости драфтера (первый запуск)…"
+    elif "engram" in tail and "sha256" in tail:
+        stage_label = "Проверка таблиц Engram (SHA-256)…"
+    elif "reading the model's weights" in tail:
+        stage_label = "Загрузка весов в VRAM/ОЗУ…"
     elif any(tok in tail for tok in ("kv cache", "warming up", "warmup", "allocat")):
         stage_label = "Подготовка KV-кэша и буферов…"
     elif any(tok in tail for tok in ("vision", "mmproj", "projector", "clip")):
