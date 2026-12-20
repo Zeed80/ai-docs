@@ -3226,6 +3226,42 @@ def _collect_disk_and_quants_sync(
             if (not is_installed and vid != active_dl_vid and size_on_disk and size_on_disk > 0)
             else None
         )
+        label_l = str(meta.get("label") or "").lower()
+        fam_vision = vision_by_family.get(meta["family"], True)
+        if "text only" in label_l:
+            var_vision = False
+        elif "reads pictures" in label_l:
+            var_vision = True
+        else:
+            var_vision = fam_vision
+        model_group = meta.get("model_group")
+        quant_source = meta.get("quant_source")
+        if model_group is None or quant_source is None:
+            from app.ai.providers.strata_catalog_source import (
+                _classify_maya_variant_meta,
+                _classify_strata_variant_meta,
+            )
+
+            if eng == "maya":
+                fb_group, fb_source = _classify_maya_variant_meta(
+                    meta["family"],
+                    str(meta.get("setup_id") or vid),
+                    meta["model"],
+                    "",
+                    "",
+                )
+            else:
+                fb_group, fb_source = _classify_strata_variant_meta(
+                    meta["family"],
+                    str(family.get("title") or meta["family"]),
+                    meta["model"],
+                    str(meta.get("label") or ""),
+                    meta.get("format"),
+                )
+            if model_group is None:
+                model_group = fb_group
+            if quant_source is None:
+                quant_source = fb_source
         quants.append(
             {
                 "id": vid,
@@ -3233,6 +3269,8 @@ def _collect_disk_and_quants_sync(
                 "engine": eng,
                 "model": meta["model"],
                 "label": meta["label"],
+                "model_group": model_group,
+                "quant_source": quant_source,
                 "download_gb": meta["download_gb"],
                 "disk_need_gb": disk_need_gb(vid) if supported else None,
                 "experts_gb": meta.get("experts_gb"),
@@ -3248,7 +3286,7 @@ def _collect_disk_and_quants_sync(
                 # Model files + the expert pack built from them.
                 "size_on_disk_gb": size_on_disk if is_installed else None,
                 "partial_on_disk_gb": partial_gb,
-                "supports_vision": vision_by_family.get(meta["family"], True),
+                "supports_vision": var_vision,
                 "supports_loop": family_supports_loop(meta["family"]),
                 # Below setup's own figure the model runs in the low-RAM mode
                 # (slower: the GPU holds the hot experts, the rest is in RAM).

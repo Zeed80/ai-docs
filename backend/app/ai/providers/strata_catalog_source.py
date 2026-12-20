@@ -446,6 +446,101 @@ def _resolve_maya_family_spec(
     )
 
 
+def _classify_strata_variant_meta(
+    family_id: str,
+    family_title: str,
+    model: str,
+    about: str,
+    fmt: str | None,
+) -> tuple[str | None, str | None]:
+    """Derive display ``(model_group, quant_source)`` for an upstream Strata variant."""
+    ml = model.lower()
+    al = (about or "").lower()
+    model_group: str | None = None
+    if "abliterated" in ml:
+        model_group = f"{family_title} — Abliterated"
+    elif "fine-tune" in al:
+        m = re.match(r"^([A-Za-z0-9._-]+)'s\s+([A-Za-z0-9._-]+)\s+fine-tune", about or "")
+        if m:
+            model_group = f"{family_title} — {m.group(1)} {m.group(2)} (fine-tune)"
+        else:
+            prefix = re.split(r"-(?:GSQ|UD|Q\d|IQ\d)", model, maxsplit=1)[0].strip("-")
+            if prefix and prefix.lower() != ml:
+                model_group = f"{family_title} — {prefix} (fine-tune)"
+            else:
+                model_group = f"{family_title} (fine-tune)"
+
+    if "gsq-rco" in ml:
+        quant_source = "GSQ-RCO GGUF"
+    elif model.upper().startswith("UD-") or "unsloth" in al:
+        quant_source = "Unsloth GGUF"
+    elif fmt == "gguf":
+        quant_source = "GGUF"
+    elif "nvfp4" in family_id.lower() or "nvfp4" in ml:
+        quant_source = "NVFP4"
+    elif "gyro" in family_id.lower() or "gyro" in ml:
+        quant_source = "Gyro"
+    else:
+        quant_source = "Официальные (.strata)"
+    return model_group, quant_source
+
+
+def _classify_maya_variant_meta(
+    fam_id: str,
+    setup_id: str,
+    model: str,
+    name: str,
+    by: str,
+    section: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Derive display ``(model_group, quant_source)`` for a Project Maya variant."""
+    del section
+    sid_l = setup_id.lower()
+    mod_l = model.lower()
+    by_clean = (by or "").strip()
+    by_l = by_clean.lower()
+
+    prefix = name.split("·", 1)[0].strip() if "·" in (name or "") else ""
+    if "abliterated" in sid_l or "abliterated" in mod_l:
+        if fam_id == "deepseek41":
+            model_group: str | None = "DeepSeek V4.1 Abliterated"
+        else:
+            model_group = f"{prefix or fam_id} Abliterated"
+    elif prefix:
+        model_group = "DeepSeek V4.1 (1017)" if prefix == "DeepSeek V4.1" else prefix
+    elif fam_id == "deepseek41":
+        if sid_l.startswith("deepseek-1214-"):
+            model_group = "DeepSeek V4.1 1214"
+        else:
+            model_group = "DeepSeek V4.1 (1017)"
+    elif fam_id == "glm53_flash":
+        model_group = "GLM-5.3 (744B)" if sid_l.startswith("glm-5.3-") else "GLM-5.3-Flash"
+    elif fam_id == "maya_ik2":
+        model_group = "Inkling 2 Small" if sid_l.startswith("inkling-2-small") else "Inkling 2 Mini"
+    elif fam_id == "maya_qwen":
+        model_group = (
+            "Qwen-3.8-Flash-Next (CYBER-FROST)" if sid_l == "cyber-frost" else "Qwen-3.8-Flash-Next"
+        )
+    else:
+        model_group = None
+
+    if "fitq" in sid_l or "fitq" in mod_l:
+        quant_source: str | None = "FITQ"
+    elif "exl3" in sid_l or "exl3" in mod_l:
+        quant_source = "EXL3"
+    elif "gsq-rco" in sid_l or "gsq-rco" in mod_l or by_l == "ista-daslab":
+        quant_source = "GSQ-RCO"
+    elif "abliterated" in sid_l or "abliterated" in mod_l:
+        quant_source = "Abliterated"
+    elif by_l == "unsloth" or "ud-" in mod_l or "ud-" in sid_l or "-gguf-" in sid_l:
+        quant_source = "Unsloth GGUF"
+    elif by_l == "maya" or mod_l.startswith("maya-") or "maya-" in sid_l:
+        quant_source = "Maya"
+    else:
+        quant_source = by_clean or None
+    return model_group, quant_source
+
+
 def _infer_dynamic_strata_family(family_id: str, raw_family: dict) -> StrataFamily | None:
     """Auto-classify a newly discovered official Strata family from MCP metadata.
 
@@ -764,6 +859,14 @@ def parse_model_table(
                 var_rec_params["recommended"] = True
 
             variant_available = available and size.get("available", True) is not False
+            fam_title = str(raw_family.get("title") or family.title)
+            model_group, quant_source = _classify_strata_variant_meta(
+                family_id,
+                fam_title,
+                model,
+                str(size.get("about") or label),
+                size.get("format"),
+            )
             variants.append(
                 StrataVariant(
                     id=old.id if old else setup_id,
@@ -783,6 +886,8 @@ def parse_model_table(
                     recommended_context=recommended_context,
                     min_version=min_version,
                     engine_min=size.get("engine_min"),
+                    model_group=model_group,
+                    quant_source=quant_source,
                     recommended_params=var_rec_params
                     if family.runtime_profile != "unknown"
                     else None,
@@ -977,6 +1082,7 @@ def merge_maya_discovery(
                 "size_gb": item.get("size_gb"),
                 "note": str(item.get("note") or ""),
                 "by": str(item.get("by") or "Maya"),
+                "section": str(item.get("section") or ""),
                 "recommended": bool(item.get("recommended")) if "recommended" in item else False,
             }
         )
@@ -999,6 +1105,7 @@ def merge_maya_discovery(
                 "size_gb": cmeta.get("size_gb"),
                 "note": str(cmeta.get("note") or ""),
                 "by": str(cmeta.get("by") or "Maya"),
+                "section": str(cmeta.get("section") or ""),
                 "recommended": bool(cmeta.get("recommended")) if "recommended" in cmeta else False,
             }
         )
@@ -1168,14 +1275,24 @@ def merge_maya_discovery(
         existing_v_idx = variant_by_setup.get(setup_id.lower())
         if existing_v_idx is None:
             existing_v_idx = variant_by_id.get(setup_id.lower())
+        model_group, quant_source = _classify_maya_variant_meta(
+            fam_id,
+            setup_id,
+            variants[existing_v_idx].model if existing_v_idx is not None else tier,
+            entry["name"],
+            entry["by"],
+            entry.get("section"),
+        )
         if existing_v_idx is not None:
-            # Update real download_gb, availability, and recommended parameters on existing Maya variant.
+            # Update real download_gb, availability, grouping, and recommended parameters.
             old_v = variants[existing_v_idx]
             updates: dict[str, Any] = {
                 "upstream_present": True,
                 "available": True,
                 "recommended_context": rec_ctx,
                 "recommended_params": var_rec_params,
+                "model_group": model_group,
+                "quant_source": quant_source,
             }
             if isinstance(raw_size, (int, float)) and float(raw_size) > 0:
                 updates["download_gb"] = float(raw_size)
@@ -1208,6 +1325,8 @@ def merge_maya_discovery(
             min_version=min_version,
             engine="maya",
             format="gguf",
+            model_group=model_group,
+            quant_source=quant_source,
             recommended_params=var_rec_params,
             upstream_present=True,
             origin="official",
@@ -1217,6 +1336,21 @@ def merge_maya_discovery(
         variant_by_id[safe_id.lower()] = len(variants)
         variant_pairs.add((fam_id, model_slug.lower()))
         variants.append(new_v)
+
+    # Backfill model_group/quant_source on bundled or retired Maya variants too.
+    maya_fam_ids = {f.id for f in families if f.engine == "maya"}
+    for idx, v in enumerate(variants):
+        if (v.engine == "maya" or v.family in maya_fam_ids) and (
+            v.model_group is None or v.quant_source is None
+        ):
+            mg, qs = _classify_maya_variant_meta(v.family, v.setup_id, v.model, "", "")
+            if mg != v.model_group or qs != v.quant_source:
+                variants[idx] = v.model_copy(
+                    update={
+                        "model_group": v.model_group if v.model_group is not None else mg,
+                        "quant_source": v.quant_source if v.quant_source is not None else qs,
+                    }
+                )
     return catalog.model_copy(update={"families": families, "variants": variants})
 
 

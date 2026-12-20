@@ -597,3 +597,172 @@ async def test_store_refreshed_catalog_skips_duplicate_snapshot_when_only_fetche
     assert store._REDIS_RAW_VALUE is not None
     snapshots = (await db_session.execute(select(StrataCatalogSnapshot))).scalars().all()
     assert len(snapshots) == 1
+
+
+def test_maya_discovery_assigns_distinct_model_groups_and_quant_sources():
+    base = load_bundled_catalog()
+    maya_payload = {
+        "families": {
+            "deepseek": {"model": "DeepSeek-V4.1-Flash", "shown": "DeepSeek-V4.1-Flash"},
+            "glm": {"model": "GLM-5.3-Flash", "shown": "GLM-5.3-Flash"},
+            "ik2": {"model": "Inkling 2", "shown": "Inkling 2"},
+            "future": {"model": "FutureModel", "shown": "FutureModel"},
+        },
+        "catalog": [
+            {
+                "id": "deepseek-1214-maya-xs",
+                "family": "deepseek",
+                "name": "DeepSeek V4.1 1214 · Maya-XS",
+                "by": "Maya",
+                "size_gb": 278.1,
+                "note": "reads pictures",
+                "section": "deepseek-1214",
+            },
+            {
+                "id": "deepseek-1214-ud-q4_k_xl",
+                "family": "deepseek",
+                "name": "DeepSeek V4.1 1214 · unsloth UD-Q4_K_XL",
+                "by": "unsloth",
+                "size_gb": 459.2,
+                "note": "",
+                "section": "deepseek-1214",
+            },
+            {
+                "id": "deepseek-maya-xs",
+                "family": "deepseek",
+                "name": "DeepSeek V4.1 · Maya-XS",
+                "by": "Maya",
+                "size_gb": 275.0,
+                "note": "",
+            },
+            {
+                "id": "deepseek-abliterated-128g",
+                "family": "deepseek",
+                "name": "DeepSeek V4.1 · orcarouter Abliterated Mix-128G",
+                "by": "orcarouter",
+                "size_gb": 275.3,
+                "note": "",
+            },
+            {
+                "id": "glm-maya-xs",
+                "family": "glm",
+                "name": "GLM-5.3-Flash · Maya-XS",
+                "by": "Maya",
+                "size_gb": 73.4,
+                "note": "",
+            },
+            {
+                "id": "glm-5.3-maya-xs",
+                "family": "glm",
+                "name": "GLM-5.3 (744B) · Maya-XS",
+                "by": "Maya",
+                "size_gb": 170.0,
+                "note": "text only",
+            },
+            {
+                "id": "inkling-2-mini-maya-l",
+                "family": "ik2",
+                "name": "Inkling 2 Mini · Maya-L",
+                "by": "Maya",
+                "size_gb": 18.7,
+                "note": "reads pictures",
+            },
+            {
+                "id": "inkling-2-small",
+                "family": "ik2",
+                "name": "Inkling 2 Small · IQ2_XXS-mix",
+                "by": "peasantsmith",
+                "size_gb": 154.1,
+                "note": "reads pictures",
+            },
+            {
+                "id": "future-v2-maya-s",
+                "family": "future",
+                "name": "FutureModel v2 · Maya-S",
+                "by": "Maya",
+                "size_gb": 50.0,
+                "note": "",
+            },
+        ],
+    }
+    merged = source.merge_maya_discovery(base, maya_payload, previous=base)
+    by_id = {v.id: v for v in merged.variants}
+    assert by_id["deepseek-1214-maya-xs"].model_group == "DeepSeek V4.1 1214"
+    assert by_id["deepseek-1214-maya-xs"].quant_source == "Maya"
+    assert by_id["deepseek-1214-ud-q4_k_xl"].model_group == "DeepSeek V4.1 1214"
+    assert by_id["deepseek-1214-ud-q4_k_xl"].quant_source == "Unsloth GGUF"
+    assert by_id["deepseek-v4.1-flash-maya-xs"].model_group == "DeepSeek V4.1 (1017)"
+    assert by_id["deepseek-abliterated-128g"].model_group == "DeepSeek V4.1 Abliterated"
+    assert by_id["glm-maya-xs"].model_group == "GLM-5.3-Flash"
+    assert by_id["glm-5.3-maya-xs"].model_group == "GLM-5.3 (744B)"
+    assert by_id["inkling-2-mini-maya-l"].model_group == "Inkling 2 Mini"
+    assert by_id["inkling-2-small"].model_group == "Inkling 2 Small"
+    assert by_id["future-v2-maya-s"].model_group == "FutureModel v2"
+    assert by_id["future-v2-maya-s"].quant_source == "Maya"
+
+
+def test_strata_parse_model_table_assigns_quant_source_and_finetune_model_group():
+    mcp_payload = {
+        "families": [
+            {
+                "family": "qwen4-35b-a3b",
+                "title": "Qwen Qwen4-35B-A3B",
+                "about": "35B MoE",
+                "sizes": [
+                    {
+                        "model": "Compact",
+                        "about": "official build",
+                        "download_gb": 28.1,
+                        "experts_gb": 20.0,
+                        "ram_needed_gb": 16.0,
+                    },
+                    {
+                        "model": "UD-Q4_K_XL",
+                        "about": "Unsloth's UD-Q4_K_XL GGUF of the model",
+                        "format": "gguf",
+                        "download_gb": 38.9,
+                        "experts_gb": 24.0,
+                        "ram_needed_gb": 24.0,
+                    },
+                    {
+                        "model": "GSQ-RCO-IQ3_S",
+                        "about": "ISTA-DASLab's GSQ-RCO IQ3_S GGUF",
+                        "format": "gguf",
+                        "download_gb": 39.3,
+                        "experts_gb": 24.0,
+                        "ram_needed_gb": 24.0,
+                    },
+                    {
+                        "model": "UkisAI-GSQ-RCO-IQ2_S",
+                        "about": "UkisAI's Swift fine-tune as a GSQ-RCO IQ2_S GGUF",
+                        "format": "gguf",
+                        "download_gb": 36.0,
+                        "experts_gb": 22.0,
+                        "ram_needed_gb": 20.0,
+                    },
+                    {
+                        "model": "GSQ-RCO-IQ2_S-abliterated",
+                        "about": "SC117's abliterated GSQ-RCO IQ2_S GGUF",
+                        "format": "gguf",
+                        "download_gb": 36.0,
+                        "experts_gb": 22.0,
+                        "ram_needed_gb": 20.0,
+                    },
+                ],
+            }
+        ]
+    }
+    res = source.parse_model_table(
+        mcp_payload, previous=load_bundled_catalog(), revision="image:0.2.35"
+    )
+    by_id = {v.id: v for v in res.catalog.variants}
+    assert by_id["qwen4-35b-a3b-Compact"].model_group is None
+    assert by_id["qwen4-35b-a3b-Compact"].quant_source == "Официальные (.strata)"
+    assert by_id["qwen4-35b-a3b-UD-Q4_K_XL"].quant_source == "Unsloth GGUF"
+    assert by_id["qwen4-35b-a3b-GSQ-RCO-IQ3_S"].quant_source == "GSQ-RCO GGUF"
+    assert by_id["qwen4-35b-a3b-UkisAI-GSQ-RCO-IQ2_S"].model_group == (
+        "Qwen Qwen4-35B-A3B — UkisAI Swift (fine-tune)"
+    )
+    assert by_id["qwen4-35b-a3b-GSQ-RCO-IQ2_S-abliterated"].model_group == (
+        "Qwen Qwen4-35B-A3B — Abliterated"
+    )

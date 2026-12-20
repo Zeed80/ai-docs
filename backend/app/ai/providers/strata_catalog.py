@@ -159,6 +159,8 @@ class StrataVariant(_CatalogModel):
     min_version: str | None = Field(default=None, max_length=80)
     engine_min: str | None = Field(default=None, max_length=80)
     engine: EngineKind | None = None
+    model_group: str | None = Field(default=None, max_length=200)
+    quant_source: str | None = Field(default=None, max_length=120)
     recommended_params: dict[str, Any] | None = None
     upstream_present: bool
     origin: CatalogOrigin

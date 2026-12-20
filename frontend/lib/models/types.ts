@@ -352,6 +352,8 @@ export interface StrataQuant {
   engine?: StrataEngine;
   model: string;
   label: string;
+  model_group?: string | null;
+  quant_source?: string | null;
   download_gb: number | null;
   disk_need_gb: number | null;
   experts_gb: number | null;

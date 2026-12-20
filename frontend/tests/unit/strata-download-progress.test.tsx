@@ -472,4 +472,88 @@ describe("Project Maya download progress parity in StrataPanel & StrataCatalogTa
       screen.getByText(/Доступно обновление Strata 0\.2\.36 на вкладке «Движки»/),
     ).toBeInTheDocument();
   });
+
+  it("StrataCatalogTab splits distinct model_groups into top-level sections with collapsible large secondary quant sources", () => {
+    const ds1214Maya = makeNemoQuant({
+      id: "deepseek-1214-maya-xs",
+      family: "deepseek41",
+      model: "deepseek-1214-maya-xs",
+      label: "Maya-XS · reads pictures",
+      model_group: "DeepSeek V4.1 1214",
+      quant_source: "Maya",
+      download_gb: 278.1,
+      disk_need_gb: 278.1,
+    });
+    const ds1214Unsloth = Array.from({ length: 7 }, (_, i) =>
+      makeNemoQuant({
+        id: `deepseek-1214-ud-q${i}`,
+        family: "deepseek41",
+        model: `unsloth-UD-Q${i}`,
+        label: `unsloth UD-Q${i}`,
+        model_group: "DeepSeek V4.1 1214",
+        quant_source: "Unsloth GGUF",
+        download_gb: 300 + i * 20,
+        disk_need_gb: 300 + i * 20,
+      }),
+    );
+    const ds1017Maya = makeNemoQuant({
+      id: "deepseek-v4.1-flash-maya-xs",
+      family: "deepseek41",
+      model: "maya-xs",
+      label: "Maya-XS (1017)",
+      model_group: "DeepSeek V4.1 (1017)",
+      quant_source: "Maya",
+      download_gb: 275.0,
+      disk_need_gb: 275.0,
+    });
+    const st = makeDownloadingStatus({
+      installer: null,
+      desired: {
+        ...makeDownloadingStatus().desired,
+        id: "deepseek-1214-maya-xs",
+        family: "deepseek41",
+      },
+      families: [
+        {
+          family: "deepseek41",
+          title: "DeepSeek-V4.1-Flash",
+          about: "MoE",
+          catalog_key: "strata_deepseek_v4_1_flash",
+          engine: "maya",
+          supports_vision: true,
+        },
+      ],
+      quants: [ds1214Maya, ...ds1214Unsloth, ds1017Maya],
+    });
+
+    render(
+      <ToastProvider>
+        <StrataCatalogTab st={st} onStatus={vi.fn()} />
+      </ToastProvider>,
+    );
+
+    // Distinct model revisions appear as separate top-level accordion headers.
+    expect(screen.getByText("DeepSeek V4.1 1214")).toBeInTheDocument();
+    expect(screen.getByText("DeepSeek V4.1 (1017)")).toBeInTheDocument();
+    expect(screen.getByText("278–420 ГБ")).toBeInTheDocument();
+
+    // Primary Maya group is open; large (>6) secondary Unsloth GGUF group is collapsed by default.
+    expect(screen.getByText("Maya-XS · reads pictures")).toBeInTheDocument();
+    expect(screen.queryByText("unsloth UD-Q0")).not.toBeInTheDocument();
+    const unslothToggle = screen.getByRole("button", {
+      name: /Unsloth GGUF \(7\)/,
+    });
+    fireEvent.click(unslothToggle);
+    expect(screen.getByText("unsloth UD-Q0")).toBeInTheDocument();
+
+    // Search filters by model_group / quant_source cleanly.
+    fireEvent.change(
+      screen.getByPlaceholderText("Поиск модели или кванта…"),
+      { target: { value: "1017" } },
+    );
+    expect(screen.getByText("Maya-XS (1017)")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Maya-XS · reads pictures"),
+    ).not.toBeInTheDocument();
+  });
 });
