@@ -12,6 +12,7 @@ import json
 import structlog
 from sqlalchemy import select
 
+from app.tasks.async_runner import run_async
 from app.tasks.celery_app import celery_app
 
 logger = structlog.get_logger()
@@ -22,7 +23,7 @@ _FILE_UPDATE_SUMMARY_KEY = "strata:file_update_summary"
 
 
 def _run_async(coro):
-    return asyncio.run(coro)
+    return run_async(coro)
 
 
 async def _notify_engine_release(engine: str, current_ver: str | None, latest_ver: str) -> None:
@@ -257,13 +258,35 @@ async def _run_update_all_queue_async() -> dict:
                 # Poll until sidecar installer finishes (up to 45 min per model).
                 eng = strata_manager.variant_engine(vid)
                 lc = maya_lifecycle if eng == "maya" else strata_lifecycle
+                cancelled = False
+                timed_out = True
                 for _ in range(540):
                     if r.get(strata_manager._UPDATE_ALL_CANCEL_KEY):
+                        cancelled = True
                         break
                     await asyncio.sleep(5)
-                    active = await lc.installer_variant()
-                    if active != vid:
+                    if r.get(strata_manager._UPDATE_ALL_CANCEL_KEY):
+                        cancelled = True
                         break
+                    inst = await lc.installer_status()
+                    if inst is None or inst.get("variant") != vid:
+                        timed_out = False
+                        break
+                    if inst.get("stage") == "failed":
+                        exit_code = inst.get("exit_code")
+                        try:
+                            await lc.stop_installer()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        raise RuntimeError(f"Installer failed (exit {exit_code})")
+                if cancelled or r.get(strata_manager._UPDATE_ALL_CANCEL_KEY):
+                    break
+                if timed_out:
+                    try:
+                        await lc.stop_installer()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise TimeoutError(f"Installer timed out for {vid}")
                 sv = await strata_lifecycle.server_version()
                 mv = await maya_lifecycle.server_version()
                 rev = strata_manager.current_engine_revision(

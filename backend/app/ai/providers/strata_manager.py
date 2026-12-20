@@ -5163,6 +5163,8 @@ def inspect_installed_file_updates(
             continue
         cfg = _installed_config(vid)
         cfg_path = _config_path(vid)
+        if not cfg_path.is_file():
+            cfg_path = _legacy_config_path(vid)
         profile = _runtime_profile(vid)
         eng = variant_engine(vid)
         user_ovr = overrides_map.get(vid) if isinstance(overrides_map.get(vid), dict) else {}
@@ -5224,6 +5226,7 @@ def cleanup_stale_orphan_backups() -> int:
     removed = 0
     scan_dirs = [
         (data_dir() / INSTALL_DIR, "strata-"),
+        (data_dir() / LEGACY_CONFIG_DIR, "strata-"),
         (data_dir() / MAYA_CONFIG_DIR, "maya-"),
     ]
     for directory, prefix in scan_dirs:

@@ -2450,3 +2450,112 @@ def test_maintenance_backup_cleanup_automation_flags_and_file_update_detection(
     hy4_args = strata_manager._config_args(strata_manager.read_runtime(), "hy4-flash-maya-s")
     assert hy4_args["--kv"] == "int8"
     assert hy4_args["--reserve-gb"] == "2.5"
+
+
+async def test_bulk_update_queue_handles_failed_and_cancelled_installers_and_image_created(
+    tmp_path, monkeypatch
+):
+    from app.ai.providers import maya_lifecycle, strata_lifecycle
+    from app.tasks import strata_maintenance
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+
+    # 1. server_version() propagates Docker image Created timestamp for both engines.
+    async def fake_image(_image_id: str) -> dict:
+        return {
+            "Created": "2026-12-20T05:08:58Z",
+            "Config": {
+                "Labels": {
+                    strata_lifecycle.LABEL_VERSION: "0.2.35",
+                    maya_lifecycle.LABEL_VERSION: "1.2.32",
+                }
+            },
+        }
+
+    monkeypatch.setattr(strata_lifecycle, "_image", fake_image)
+    sv = await strata_lifecycle.server_version(
+        {"Id": "s1", "ImageID": "sha256:s", "Image": "ai-workspace/strata:0.2.35"}
+    )
+    mv = await maya_lifecycle.server_version(
+        {"Id": "m1", "ImageID": "sha256:m", "Image": "ai-workspace/project-maya:current"}
+    )
+    assert sv["created"] == "2026-12-20T05:08:58Z"
+    assert mv["created"] == "2026-12-20T05:08:58Z"
+
+    # 2. Failed sidecar installer records item in failed[] (not completed[]) and skips mark_refreshed.
+    class _FakeRedis:
+        def __init__(self) -> None:
+            self.kv: dict[str, str] = {}
+            self.lists: dict[str, list[str]] = {}
+
+        def get(self, k: str):
+            return self.kv.get(k)
+
+        def set(self, k: str, v: str, ex: int | None = None):
+            self.kv[k] = v
+
+        def delete(self, k: str):
+            self.kv.pop(k, None)
+            self.lists.pop(k, None)
+
+        def lrange(self, k: str, start: int, end: int):
+            items = self.lists.get(k, [])
+            return items[start:] if end == -1 else items[start : end + 1]
+
+        def lpop(self, k: str):
+            items = self.lists.get(k, [])
+            return items.pop(0) if items else None
+
+    fake_r = _FakeRedis()
+    fake_r.lists[strata_manager._UPDATE_ALL_QUEUE_KEY] = ["swift-IQ3_XXS"]
+    monkeypatch.setattr("app.utils.redis_client.get_sync_redis", lambda: fake_r)
+
+    async def fake_sleep(_s: float) -> None:
+        return None
+
+    async def fake_update_installed(_vid: str) -> str:
+        return _vid
+
+    stopped: list[str] = []
+
+    async def fake_stop_installer() -> None:
+        stopped.append("stopped")
+
+    async def fake_failed_status() -> dict:
+        return {"variant": "swift-IQ3_XXS", "stage": "failed", "exit_code": 1}
+
+    monkeypatch.setattr(strata_maintenance.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(strata_manager, "update_installed_strata", fake_update_installed)
+    monkeypatch.setattr(strata_lifecycle, "installer_status", fake_failed_status)
+    monkeypatch.setattr(strata_lifecycle, "stop_installer", fake_stop_installer)
+
+    res = await strata_maintenance._run_update_all_queue_async()
+    assert res["completed"] == []
+    assert len(res["failed"]) == 1
+    assert res["failed"][0]["id"] == "swift-IQ3_XXS"
+    assert "exit 1" in res["failed"][0]["error"]
+    assert stopped == ["stopped"]
+    assert "swift-IQ3_XXS" not in (
+        strata_manager.read_runtime().get("model_refreshed_revision") or {}
+    )
+
+    # 3. Cancelled queue mid-download stops without marking active item completed or refreshed.
+    fake_r.lists[strata_manager._UPDATE_ALL_QUEUE_KEY] = ["swift-IQ3_XXS"]
+    fake_r.delete(strata_manager._UPDATE_ALL_STATE_KEY)
+
+    async def fake_sleep_and_cancel(_s: float) -> None:
+        fake_r.set(strata_manager._UPDATE_ALL_CANCEL_KEY, "1")
+
+    async def fake_running_status() -> dict:
+        return {"variant": "swift-IQ3_XXS", "stage": "downloading"}
+
+    monkeypatch.setattr(strata_maintenance.asyncio, "sleep", fake_sleep_and_cancel)
+    monkeypatch.setattr(strata_lifecycle, "installer_status", fake_running_status)
+
+    res_cancel = await strata_maintenance._run_update_all_queue_async()
+    assert res_cancel["running"] is False
+    assert res_cancel["completed"] == []
+    assert res_cancel["failed"] == []
+    assert "swift-IQ3_XXS" not in (
+        strata_manager.read_runtime().get("model_refreshed_revision") or {}
+    )

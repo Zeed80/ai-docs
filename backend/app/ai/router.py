@@ -529,12 +529,12 @@ class AIRouter:
             if request.thinking_level != eff_level:
                 request = request.model_copy(update={"thinking_level": eff_level})
             eff_loop: bool | None = None
-            if model.loop_supported:
+            if getattr(model, "loop_supported", False):
                 eff_loop = request.loop
                 if eff_loop is None:
                     eff_loop = routing.loop
                 if eff_loop is None:
-                    eff_loop = bool(model.loop_enabled)
+                    eff_loop = bool(getattr(model, "loop_enabled", False))
             if request.loop is not eff_loop:
                 request = request.model_copy(update={"loop": eff_loop})
             logical_call_no = None

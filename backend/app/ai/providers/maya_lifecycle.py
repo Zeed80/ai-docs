@@ -463,7 +463,13 @@ async def server_version(container: dict | None = None) -> dict | None:
         tag = image.rsplit(":", 1)[1]
         if tag != CURRENT_TAG:
             version = tag.split("-", 1)[0]
-    return {"version": version, "commit": commit, "image": image, "image_id": image_id}
+    return {
+        "version": version,
+        "commit": commit,
+        "image": image,
+        "image_id": image_id,
+        "created": (info or {}).get("Created"),
+    }
 
 
 async def latest_release(*, force: bool = False) -> dict:
@@ -1210,6 +1216,15 @@ async def installer_status() -> dict | None:
     if state.get("Running"):
         stage = "downloading"
     elif state.get("ExitCode") == 0 and vid in strata_manager.installed_quants():
+        try:
+            mv = await server_version()
+            ver = (mv or {}).get("version")
+            if ver and vid:
+                strata_manager.mark_model_files_refreshed(
+                    vid, strata_manager.current_engine_revision(vid, maya_ver=ver)
+                )
+        except Exception:  # noqa: BLE001
+            pass
         await strata_lifecycle._remove(c["Id"])
         return None
     else:
