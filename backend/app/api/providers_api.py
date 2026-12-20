@@ -626,13 +626,20 @@ async def refresh_models(instance_id: str, db: AsyncSession = Depends(get_db)) -
 
     # 1) Embedded Strata / Project Maya: refresh official catalog + capabilities from both images.
     if kind == ProviderKind.STRATA and gpu_runtime.is_embedded_strata(base):
+        from app.ai.providers import maya_lifecycle, strata_lifecycle, strata_manager
         from app.ai.providers.strata_catalog_source import load_official_catalog
         from app.ai.providers.strata_catalog_store import refresh_strata_catalog
 
+        for probe in (strata_lifecycle.latest_release, maya_lifecycle.latest_release):
+            try:
+                await probe(force=True)
+            except Exception:  # noqa: BLE001 — offline or rate-limited; local catalog still refreshes
+                pass
         try:
             catalog, counts = await refresh_strata_catalog(db, load_official_catalog)
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(502, f"Не удалось обновить каталог Strata/Maya: {exc}") from exc
+        strata_manager.invalidate_status_cache()
         keys = [f.catalog_key for f in catalog.families]
         return {
             "ok": True,

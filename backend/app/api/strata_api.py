@@ -398,6 +398,7 @@ async def strata_status() -> dict:
 @router.post("/catalog/refresh", dependencies=_admin)
 async def strata_refresh_catalog(db: AsyncSession = Depends(get_db)) -> dict:
     """Re-read the installed image and upstream catalog; never installs a release."""
+    prev_family_ids = {f.id for f in strata_catalog_store.current_catalog().families}
     for probe in (strata_lifecycle.latest_release, maya_lifecycle.latest_release):
         try:
             await probe(force=True)
@@ -414,7 +415,14 @@ async def strata_refresh_catalog(db: AsyncSession = Depends(get_db)) -> dict:
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     strata_manager.invalidate_status_cache()
-    return {**counts, "status": strata_catalog_store.catalog_status()}
+    added_families = [f.id for f in _catalog.families if f.id not in prev_family_ids]
+    return {
+        **counts,
+        "added_families": added_families,
+        "total_families": len(_catalog.families),
+        "total_variants": len(_catalog.variants),
+        "status": strata_catalog_store.catalog_status(),
+    }
 
 
 @router.get("/slot-plan", response_model=list[SlotPlanItem], dependencies=_admin)

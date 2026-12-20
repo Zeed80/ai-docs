@@ -94,9 +94,12 @@ export function StrataCatalogTab({
       const result = await strataRefreshCatalog();
       const nextStatus = await (await import("@/lib/models/api")).strataStatus();
       onStatus(nextStatus);
-      const addedFamilies = nextStatus.families
-        .map((f) => f.family)
-        .filter((fid) => !prevFamilies.has(fid));
+      const addedFamilies =
+        result.added_families?.length
+          ? result.added_families
+          : nextStatus.families
+              .map((f) => f.family)
+              .filter((fid) => !prevFamilies.has(fid));
       if (addedFamilies.length > 0) {
         setExpanded((prev) => {
           const next = new Set(prev);
@@ -104,10 +107,37 @@ export function StrataCatalogTab({
           return next;
         });
       }
-      toast.ok(
-        "Каталог моделей обновлён",
-        `Новых: ${result.added}; обновлено: ${result.updated}; снято с публикации: ${result.retired}`,
-      );
+      const totalFamilies = result.total_families ?? nextStatus.families.length;
+      const totalVariants = result.total_variants ?? nextStatus.quants.length;
+      const engineUpdates: string[] = [];
+      if (nextStatus.server?.update_available) {
+        engineUpdates.push(
+          `Strata ${nextStatus.server.latest?.version ?? ""}`.trim(),
+        );
+      }
+      if (nextStatus.maya_server?.update_available) {
+        engineUpdates.push(
+          `Project Maya ${nextStatus.maya_server.latest?.version ?? ""}`.trim(),
+        );
+      }
+      if (result.added === 0 && result.updated === 0 && result.retired === 0) {
+        const parts = [`${totalFamilies} семейств, ${totalVariants} вариантов`];
+        if (engineUpdates.length > 0) {
+          parts.push(
+            `Доступно обновление ${engineUpdates.join(" и ")} на вкладке «Движки»`,
+          );
+        }
+        toast.ok("Каталог моделей актуален", parts.join(" · "));
+      } else {
+        const parts = [
+          `Новых: ${result.added}; обновлено: ${result.updated}; снято с публикации: ${result.retired}`,
+        ];
+        if (addedFamilies.length > 0) {
+          parts.push(`Добавлены: ${addedFamilies.join(", ")}`);
+        }
+        parts.push(`Всего: ${totalFamilies} семейств, ${totalVariants} вариантов`);
+        toast.ok("Каталог моделей обновлён", parts.join(" · "));
+      }
     } catch (e) {
       toast.error("Каталог не обновлён; прежний список сохранён", errText(e));
     } finally {
@@ -280,6 +310,22 @@ export function StrataCatalogTab({
       {st.catalog.last_error && (
         <div className="text-xs text-amber-300">
           Последняя ошибка каталога: {st.catalog.last_error}
+        </div>
+      )}
+      {(st.server?.update_available || st.maya_server?.update_available) && (
+        <div className="rounded border border-sky-800/70 bg-sky-950/30 px-2.5 py-1.5 text-xs text-sky-200">
+          Доступна новая версия движка (
+          {[
+            st.server?.update_available
+              ? `Strata ${st.server.latest?.version ?? ""}`.trim()
+              : null,
+            st.maya_server?.update_available
+              ? `Project Maya ${st.maya_server.latest?.version ?? ""}`.trim()
+              : null,
+          ]
+            .filter(Boolean)
+            .join(", ")}
+          ) — обновите её на вкладке «Движки», чтобы скачать новые модели.
         </div>
       )}
 

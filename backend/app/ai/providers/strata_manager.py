@@ -254,6 +254,7 @@ SHAPE_RUNTIME_PROFILES = {
     "inkling_shape",
     "ling32_shape",
     "qwen4_shape",
+    "nemochonk_shape",
     "generic_shape",
 }
 MAYA_RUNTIME_PROFILES = {
@@ -272,6 +273,7 @@ _RUNTIME_CONTEXTS = {
     "inkling_shape": (8192, 32768, 65536, 131072, 262144),
     "ling32_shape": (8192, 32768, 65536, 131072, 262144),
     "qwen4_shape": (8192, 32768, 65536, 131072, 262144, 524288),
+    "nemochonk_shape": (8192, 32768, 65536, 131072, 262144, 524288, 1048576),
     "generic_shape": (8192, 32768, 65536, 131072, 262144),
     "maya_glm": (32768, 65536, 131072, 262144),
     "maya_ds4": (32768, 65536, 131072, 262144),
@@ -322,7 +324,7 @@ def context_choices(vid: str) -> tuple[int, ...]:
 
 def parallel_choices(vid: str) -> tuple[int, ...]:
     profile = _runtime_profile(vid)
-    if profile in ("hy4_shape", "ling32_shape", "generic_shape"):
+    if profile in ("hy4_shape", "ling32_shape", "nemochonk_shape", "generic_shape"):
         return (1,)
     if profile == "qwen4_shape":
         return PARALLEL_CHOICES if _is_qwen4_gguf(vid) else (1,)
@@ -896,6 +898,7 @@ _FALLBACK_PROFILE_SAMPLING: dict[str, dict[str, float | int]] = {
     "inkling_shape": {"temperature": 1.0},
     "ling32_shape": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
     "qwen4_shape": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+    "nemochonk_shape": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
     "generic_shape": {"temperature": 0.7, "top_p": 0.95},
     "maya_glm": {"temperature": 1.0, "top_p": 0.95},
     "maya_ds4": {"temperature": 1.0, "top_p": 1.0},
@@ -1007,7 +1010,14 @@ def recommended_variant_settings(vid: str) -> dict:
         out["thinking_budget"] = int(rec_raw["thinking_budget"])
     if rec_raw.get("mtp_mode") is not None:
         out["mtp_mode"] = str(rec_raw["mtp_mode"])
-    elif profile in ("qwen4_shape", "ling32_shape", "maya_nemochonk", "maya_ling", "maya_qwen4"):
+    elif profile in (
+        "qwen4_shape",
+        "nemochonk_shape",
+        "ling32_shape",
+        "maya_nemochonk",
+        "maya_ling",
+        "maya_qwen4",
+    ):
         out["mtp_mode"] = "auto"
     if profile == "ling32_shape":
         out["turbo_ssd"] = bool(rec_raw.get("turbo_ssd", True))

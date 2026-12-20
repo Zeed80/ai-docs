@@ -44,6 +44,7 @@ RuntimeProfile = Literal[
     "inkling_shape",
     "ling32_shape",
     "qwen4_shape",
+    "nemochonk_shape",
     "generic_shape",
     "maya_glm",
     "maya_ds4",

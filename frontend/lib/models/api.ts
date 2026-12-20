@@ -326,6 +326,9 @@ export const strataRefreshCatalog = async () => {
     added: number;
     updated: number;
     retired: number;
+    added_families?: string[];
+    total_families?: number;
+    total_variants?: number;
     status: StrataStatus["catalog"];
   }>("/api/local-models/strata/catalog/refresh", { method: "POST" });
   emitModelsUpdated();

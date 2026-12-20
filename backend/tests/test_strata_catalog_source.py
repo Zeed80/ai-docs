@@ -456,3 +456,144 @@ async def test_refresh_endpoint_maps_source_failure_to_502(db_session, monkeypat
     with pytest.raises(HTTPException) as error:
         await strata_refresh_catalog(db_session)
     assert error.value.status_code == 502
+
+
+def test_nemochonk_strata_family_uses_nemochonk_shape_profile():
+    from app.ai.providers import strata_manager
+    from app.ai.providers.strata_catalog import merge_catalogs
+
+    mcp_payload = {
+        "families": [
+            {
+                "family": "nemochonk",
+                "title": "Mistral 5 Nano NemoChonk-Nano-95B-A7B",
+                "about": "95B-A7B MoE",
+                "images": True,
+                "sizes": [
+                    {
+                        "model": "Compact",
+                        "about": "small",
+                        "download_gb": 40.0,
+                        "experts_gb": 32.7,
+                        "ram_needed_gb": 16.0,
+                    }
+                ],
+            }
+        ]
+    }
+    res = source.parse_model_table(
+        mcp_payload, previous=load_bundled_catalog(), revision="image:0.2.35"
+    )
+    fam = next(f for f in res.catalog.families if f.id == "nemochonk")
+    assert fam.runtime_profile == "nemochonk_shape"
+    var = next(v for v in res.catalog.variants if v.id == "nemochonk-Compact")
+    assert var.recommended_params["sampling"] == {
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "min_p": 0.005,
+    }
+    assert var.recommended_params["vision_device"] == "gpu"
+    assert 1048576 in strata_manager._RUNTIME_CONTEXTS["nemochonk_shape"]
+
+    # Promote an older snapshot where nemochonk was stored as generic_shape.
+    old_fam = fam.model_copy(update={"runtime_profile": "generic_shape"})
+    old_cat = res.catalog.model_copy(update={"families": [old_fam]})
+    promoted, counts = merge_catalogs(old_cat, res.catalog)
+    assert counts["updated"] >= 1
+    assert next(f for f in promoted.families if f.id == "nemochonk").runtime_profile == (
+        "nemochonk_shape"
+    )
+
+
+def test_strata_feed_discovery_merges_signed_feed_models_and_sets_feed_revision():
+    base = load_bundled_catalog()
+    feed = {
+        "sequence": 161,
+        "app": {"version": "0.2.36", "notes": ""},
+        "control": {"version": "0.1.86"},
+        "models": [
+            {
+                "id": "gemma4-flash",
+                "family": "gemma4",
+                "title": "Gemma 4 Flash",
+                "about": "From signed feed",
+                "pictures": True,
+                "context": 262144,
+                "min_engine": "0.1.87",
+                "quants": [
+                    {"id": "Compact", "label": "Compact", "bytes": 24_000_000_000},
+                ],
+            }
+        ],
+        "shape_engines": {"packages": []},
+    }
+    updated, warnings = source.merge_strata_feed_discovery(
+        base, feed, installed_version="0.2.35", previous=base
+    )
+    assert updated.feed_revision == "seq:161:v0.2.36"
+    fam = next(f for f in updated.families if f.id == "gemma4-flash")
+    assert fam.feed is True
+    assert fam.origin == "official"
+    assert fam.min_version == "0.2.36"
+    var = next(v for v in updated.variants if v.id == "gemma4-flash-Compact")
+    assert var.download_gb == 24.0
+    assert var.min_version == "0.2.36"
+    assert any("0.2.36" in w for w in warnings)
+
+
+def test_strata_feed_discovery_previews_new_upstream_shape_before_image_update():
+    base = load_bundled_catalog()
+    feed = {
+        "sequence": 162,
+        "app": {
+            "version": "0.2.36",
+            "notes": "- **Ultra** (47.22 GiB)\n- **Compact** (35.53 GiB)\n",
+        },
+        "control": {"version": "0.1.86"},
+        "shape_engines": {
+            "packages": [
+                {"shape": "gemma4", "platform": "linux-x86_64", "backend": "cuda"},
+            ]
+        },
+    }
+    updated, warnings = source.merge_strata_feed_discovery(
+        base, feed, installed_version="0.2.35", previous=base
+    )
+    fam = next(f for f in updated.families if f.id == "gemma4")
+    assert fam.feed is True
+    assert fam.min_version == "0.2.36"
+    preview_vars = [v for v in updated.variants if v.family == "gemma4"]
+    assert {v.model for v in preview_vars} == {"Ultra", "Compact"}
+    assert all(v.min_version == "0.2.36" for v in preview_vars)
+    assert any("gemma4" in w and "Движки" in w for w in warnings)
+
+
+@pytest.mark.asyncio
+async def test_store_refreshed_catalog_skips_duplicate_snapshot_when_only_fetched_at_changes(
+    db_session, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import select
+
+    cache = {}
+    monkeypatch.setattr(store, "_redis_get_json", lambda key: cache.get(key))
+    monkeypatch.setattr(store, "_redis_set_json", lambda key, value: cache.__setitem__(key, value))
+    monkeypatch.setattr(store, "_MEMORY_CATALOG", None)
+
+    async def noop_hydrate(_db):
+        pass
+
+    monkeypatch.setattr(store, "hydrate_runtime_cache", noop_hydrate)
+    base = await store.ensure_strata_catalog(db_session)
+
+    later = base.model_copy(update={"fetched_at": datetime.now(UTC) + timedelta(minutes=5)})
+
+    async def loader():
+        return source.StrataSourceResult(catalog=later, warnings=[])
+
+    _merged, counts = await store.refresh_strata_catalog(db_session, loader)
+    assert counts["changed"] is False
+    assert store._REDIS_RAW_VALUE is not None
+    snapshots = (await db_session.execute(select(StrataCatalogSnapshot))).scalars().all()
+    assert len(snapshots) == 1

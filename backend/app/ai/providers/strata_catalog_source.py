@@ -160,6 +160,7 @@ _DEFAULT_CONTEXT_BY_RUNTIME = {
     "inkling_shape": 32768,
     "ling32_shape": 131072,
     "qwen4_shape": 131072,
+    "nemochonk_shape": 131072,
     "generic_shape": 65536,
 }
 
@@ -224,6 +225,13 @@ _STRATA_PROFILE_DEFAULTS: dict[str, dict[str, Any]] = {
         "context": 131072,
         "parallel": 1,
         "mtp_mode": "auto",
+    },
+    "nemochonk_shape": {
+        "sampling": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+        "thinking_level": "high",
+        "context": 131072,
+        "parallel": 1,
+        "vision_device": "gpu",
     },
     "generic_shape": {
         "sampling": {"temperature": 0.7, "top_p": 0.95},
@@ -460,7 +468,9 @@ def _infer_dynamic_strata_family(family_id: str, raw_family: dict) -> StrataFami
     ]
     if not valid_sizes:
         return None
-    if any(bool(s.get("mem_total")) for s in valid_sizes):
+    if family_id == "nemochonk":
+        kind, profile = "shape", "nemochonk_shape"
+    elif any(bool(s.get("mem_total")) for s in valid_sizes):
         kind, profile = "mem_total", "gyro_gguf"
     elif all(s.get("format") == "gguf" for s in valid_sizes):
         kind, profile = "own", "qwen36_own"
@@ -540,7 +550,11 @@ def parse_model_table(
             continue
         family = curated_families.get(family_id) or previous_families.get(family_id)
         if family is None or (
-            family_id not in curated_families and family.runtime_profile == "unknown"
+            family_id not in curated_families
+            and (
+                family.runtime_profile == "unknown"
+                or (family_id == "nemochonk" and family.runtime_profile == "generic_shape")
+            )
         ):
             inferred = _infer_dynamic_strata_family(family_id, raw_family)
             if inferred is not None:
@@ -1357,6 +1371,338 @@ async def _fetch_upstream_maya_quants_best_effort(
         return None, None
 
 
+STRATA_FEED_URL = (
+    f"https://github.com/{strata_lifecycle.REPO}/releases/latest/download/strata-feed.json"
+)
+_SHAPE_TO_FAMILY_ID: dict[str, str] = {
+    "hy4": "hy4-flash",
+    "inkling2": "inkling-2-mini",
+    "ling32": "ling-3.2-air",
+    "q4_lite": "qwen4-35b-a3b",
+    "nemochonk": "nemochonk",
+}
+_SHAPE_TO_PROFILE: dict[str, str] = {
+    "hy4": "hy4_shape",
+    "inkling2": "inkling_shape",
+    "ling32": "ling32_shape",
+    "q4_lite": "qwen4_shape",
+    "nemochonk": "nemochonk_shape",
+}
+_PREVIEW_SIZE_RE = re.compile(
+    r"\*\*([A-Za-z0-9._-]+)\*\*\s*\(\s*([0-9]+(?:\.[0-9]+)?)\s*GiB\b|\b(Ultra|Compact|Balanced|Small|Medium|Large)\s*\(\s*([0-9]+(?:\.[0-9]+)?)\s*GiB\b",
+    re.IGNORECASE,
+)
+
+
+def _version_tuple(v: str | None) -> tuple[int, ...]:
+    if not v or not isinstance(v, str):
+        return ()
+    cleaned = v.strip().lstrip("vV")
+    parts: list[int] = []
+    for tok in cleaned.split("."):
+        m = re.match(r"(\d+)", tok)
+        if not m:
+            break
+        parts.append(int(m.group(1)))
+    return tuple(parts)
+
+
+def _version_gt(a: str | None, b: str | None) -> bool:
+    ta, tb = _version_tuple(a), _version_tuple(b)
+    if not ta or not tb:
+        return False
+    width = max(len(ta), len(tb))
+    return ta + (0,) * (width - len(ta)) > tb + (0,) * (width - len(tb))
+
+
+def _extract_preview_sizes_from_notes(notes: str) -> list[tuple[str, float]]:
+    found: list[tuple[str, float]] = []
+    seen: set[str] = set()
+    for m in _PREVIEW_SIZE_RE.finditer(notes or ""):
+        name = (m.group(1) or m.group(3) or "").strip()
+        raw_num = m.group(2) or m.group(4)
+        if not name or not raw_num or name.lower() in seen:
+            continue
+        gb = round(float(raw_num) * 1.07374, 1)
+        if 0.5 <= gb <= 1000.0:
+            seen.add(name.lower())
+            found.append((name, gb))
+    return found
+
+
+def parse_strata_feed_models(
+    feed: dict[str, Any], *, installed_version: str | None = None
+) -> dict[str, Any]:
+    app = feed.get("app") if isinstance(feed.get("app"), dict) else {}
+    control = feed.get("control") if isinstance(feed.get("control"), dict) else {}
+    app_version = str(app.get("version")).strip() if app.get("version") else None
+    control_version = str(control.get("version")).strip() if control.get("version") else None
+    sequence = feed.get("sequence")
+    app_notes = str(app.get("notes") or "")
+    if sequence is not None and app_version:
+        feed_revision: str | None = f"seq:{sequence}:v{app_version}"
+    elif app_version:
+        feed_revision = f"v{app_version}"
+    elif sequence is not None:
+        feed_revision = f"seq:{sequence}"
+    else:
+        feed_revision = None
+
+    feed_families: list[StrataFamily] = []
+    feed_variants: list[StrataVariant] = []
+    for item in feed.get("models") or []:
+        if not isinstance(item, dict):
+            continue
+        fam_id = str(item.get("id") or "").strip()
+        if not fam_id:
+            continue
+        raw_fam = str(item.get("family") or "").strip()
+        profile = _SHAPE_TO_PROFILE.get(raw_fam) or _SHAPE_TO_PROFILE.get(fam_id) or "generic_shape"
+        title = str(item.get("title") or fam_id)
+        about = str(item.get("about") or "Модель из подписанного фида обновлений Strata")
+        min_eng = str(item.get("min_engine")).strip() if item.get("min_engine") else None
+        min_ver = (
+            app_version
+            if (min_eng and control_version and _version_gt(min_eng, control_version))
+            else min_eng
+            if (min_eng and _version_tuple(min_eng))
+            else None
+        )
+        safe_key = re.sub(r"[^a-z0-9]+", "_", fam_id.lower()).strip("_") or "model"
+        modalities = ["text", "tool_calling"]
+        if item.get("pictures"):
+            modalities = ["text", "vision", "tool_calling"]
+        ctx = int(item.get("context") or 131072)
+        feed_families.append(
+            StrataFamily(
+                id=fam_id,
+                title=title,
+                about=about,
+                tag=f"{fam_id}-",
+                kind="shape",
+                catalog_key=f"strata_{safe_key}",
+                served_name=fam_id,
+                runtime_profile=profile,  # type: ignore[arg-type]
+                setup_policy="default",
+                disk_layout="strata_standard",
+                min_version=min_ver,
+                upstream_present=True,
+                origin="official",
+                available=True,
+                feed=True,
+                capability={
+                    "status": "candidate",
+                    "modalities": modalities,
+                    "max_context_tokens": min(max(ctx, 8192), 1_048_576),
+                    "supports_structured_output": True,
+                    "supports_tool_calling": True,
+                    "thinking_supported": True,
+                    "thinking_enabled": True,
+                    "local_only": True,
+                    "vram_gb_estimate": 22.0,
+                    "quality_score": 0.88,
+                    "speed_score": 0.7,
+                    "notes": f"Discovered from signed Strata update feed ({fam_id}).",
+                },
+            )
+        )
+        for q in item.get("quants") or []:
+            if not isinstance(q, dict):
+                continue
+            model = str(q.get("id") or q.get("model") or q.get("name") or "").strip()
+            if not model:
+                continue
+            raw_gb = q.get("download_gb")
+            if isinstance(raw_gb, (int, float)) and float(raw_gb) > 0:
+                download_gb = round(float(raw_gb), 1)
+            else:
+                raw_bytes = q.get("bytes") or q.get("size") or 0
+                download_gb = (
+                    round(float(raw_bytes) / 1e9, 1)
+                    if isinstance(raw_bytes, (int, float)) and float(raw_bytes) > 0
+                    else 1.0
+                )
+            raw_ram = q.get("ram_gb")
+            ram_gb = (
+                round(float(raw_ram), 1)
+                if isinstance(raw_ram, (int, float)) and float(raw_ram) > 0
+                else max(8.0, round(download_gb * 0.7, 1))
+            )
+            vid = f"{fam_id}-{model}"
+            feed_variants.append(
+                StrataVariant(
+                    id=vid,
+                    setup_id=vid,
+                    family=fam_id,
+                    model=model,
+                    label=str(q.get("label") or model),
+                    download_gb=download_gb,
+                    ram_gb=ram_gb,
+                    min_version=min_ver,
+                    upstream_present=True,
+                    origin="official",
+                    available=True,
+                )
+            )
+
+    shape_pkgs = (
+        (feed.get("shape_engines") or {}).get("packages")
+        if isinstance(feed.get("shape_engines"), dict)
+        else []
+    ) or []
+    cuda_shapes = {
+        str(p.get("shape")).strip()
+        for p in shape_pkgs
+        if isinstance(p, dict)
+        and p.get("shape")
+        and p.get("platform") == "linux-x86_64"
+        and p.get("backend") == "cuda"
+    }
+    if not cuda_shapes:
+        cuda_shapes = {
+            str(p.get("shape")).strip()
+            for p in shape_pkgs
+            if isinstance(p, dict) and p.get("shape")
+        }
+    return {
+        "app_version": app_version,
+        "control_version": control_version,
+        "sequence": sequence,
+        "feed_revision": feed_revision,
+        "app_notes": app_notes,
+        "feed_families": feed_families,
+        "feed_variants": feed_variants,
+        "shapes": sorted(cuda_shapes),
+    }
+
+
+def merge_strata_feed_discovery(
+    catalog: StrataCatalogV1,
+    feed: dict[str, Any],
+    *,
+    installed_version: str | None = None,
+    previous: StrataCatalogV1 | None = None,
+) -> tuple[StrataCatalogV1, list[str]]:
+    del previous
+    parsed = parse_strata_feed_models(feed, installed_version=installed_version)
+    families = list(catalog.families)
+    variants = list(catalog.variants)
+    warnings: list[str] = []
+    existing_fam_ids = {f.id for f in families}
+    existing_var_ids = {v.id for v in variants}
+
+    for fam in parsed["feed_families"]:
+        if fam.id not in existing_fam_ids:
+            families.append(fam)
+            existing_fam_ids.add(fam.id)
+    for var in parsed["feed_variants"]:
+        if var.id not in existing_var_ids and var.family in existing_fam_ids:
+            variants.append(var)
+            existing_var_ids.add(var.id)
+
+    app_version = parsed["app_version"]
+    is_newer = bool(
+        app_version and (not installed_version or _version_gt(app_version, installed_version))
+    )
+    if is_newer and app_version:
+        preview_names: list[str] = []
+        preview_sizes = _extract_preview_sizes_from_notes(parsed["app_notes"]) or [
+            ("Default", 40.0)
+        ]
+        for shape in parsed["shapes"]:
+            fam_id = _SHAPE_TO_FAMILY_ID.get(shape, shape)
+            if fam_id in existing_fam_ids:
+                continue
+            profile = _SHAPE_TO_PROFILE.get(shape, "generic_shape")
+            safe_key = re.sub(r"[^a-z0-9]+", "_", fam_id.lower()).strip("_") or "model"
+            families.append(
+                StrataFamily(
+                    id=fam_id,
+                    title=f"{shape} (Strata {app_version})",
+                    about=f"Новое семейство в релизе Strata v{app_version}. Обновите движок на вкладке «Движки».",
+                    tag=f"{fam_id}-",
+                    kind="shape",
+                    catalog_key=f"strata_{safe_key}",
+                    served_name=fam_id,
+                    runtime_profile=profile,  # type: ignore[arg-type]
+                    setup_policy="default",
+                    disk_layout="strata_standard",
+                    min_version=app_version,
+                    upstream_present=True,
+                    origin="official",
+                    available=True,
+                    feed=True,
+                    capability={
+                        "status": "candidate",
+                        "modalities": ["text", "tool_calling"],
+                        "max_context_tokens": 131072,
+                        "supports_structured_output": True,
+                        "supports_tool_calling": True,
+                        "thinking_supported": True,
+                        "thinking_enabled": True,
+                        "local_only": True,
+                        "vram_gb_estimate": 22.0,
+                        "quality_score": 0.88,
+                        "speed_score": 0.7,
+                        "notes": f"Preview from Strata v{app_version} update feed ({shape}).",
+                    },
+                )
+            )
+            existing_fam_ids.add(fam_id)
+            preview_names.append(fam_id)
+            for model, gb in preview_sizes:
+                vid = f"{fam_id}-{model}"
+                if vid in existing_var_ids:
+                    continue
+                variants.append(
+                    StrataVariant(
+                        id=vid,
+                        setup_id=vid,
+                        family=fam_id,
+                        model=model,
+                        label=f"{model} (требуется Strata {app_version}+)",
+                        download_gb=gb,
+                        ram_gb=max(8.0, round(gb * 0.7, 1)),
+                        min_version=app_version,
+                        upstream_present=True,
+                        origin="official",
+                        available=True,
+                    )
+                )
+                existing_var_ids.add(vid)
+        if preview_names:
+            warnings.append(
+                f"В Strata v{app_version} появились новые модели ({', '.join(preview_names)}) — "
+                "обновите движок на вкладке «Движки»"
+            )
+        else:
+            warnings.append(
+                f"Доступен релиз Strata v{app_version} (установлен {installed_version}) — "
+                "обновите движок на вкладке «Движки»"
+            )
+
+    updated = catalog.model_copy(
+        update={
+            "families": families,
+            "variants": variants,
+            "feed_revision": parsed["feed_revision"] or catalog.feed_revision,
+        }
+    )
+    return updated, warnings
+
+
+async def _fetch_upstream_strata_feed_best_effort() -> dict[str, Any] | None:
+    try:
+        async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
+            r = await client.get(STRATA_FEED_URL)
+            if r.status_code != 200 or len(r.text) > 2_000_000:
+                return None
+            data = r.json()
+            return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 async def load_official_catalog() -> StrataSourceResult:
     from app.ai.providers import maya_lifecycle
 
@@ -1376,6 +1722,7 @@ async def load_official_catalog() -> StrataSourceResult:
     except Exception:  # noqa: BLE001
         maya_server = None
     maya_payload = await _run_maya_python_json(_MAYA_CATALOG_CODE)
+    strata_feed = await _fetch_upstream_strata_feed_best_effort()
 
     upstream_maya_payload: dict | None = None
     upstream_maya_version: str | None = None
@@ -1386,7 +1733,7 @@ async def load_official_catalog() -> StrataSourceResult:
             upstream_maya_version,
         ) = await _fetch_upstream_maya_quants_best_effort(installed_maya_ver)
 
-    if strata_payload is None and maya_payload is None:
+    if strata_payload is None and maya_payload is None and strata_feed is None:
         if isinstance(strata_err, StrataCatalogSourceError):
             raise strata_err
         raise StrataCatalogSourceError(
@@ -1422,6 +1769,14 @@ async def load_official_catalog() -> StrataSourceResult:
             previous=current_catalog(),
             min_version=upstream_maya_version,
         )
+    if strata_feed:
+        catalog, feed_warnings = merge_strata_feed_discovery(
+            catalog,
+            strata_feed,
+            installed_version=(strata_server or {}).get("version"),
+            previous=current_catalog(),
+        )
+        warnings.extend(feed_warnings)
     return StrataSourceResult(catalog=catalog, warnings=warnings)
 
 

@@ -97,14 +97,24 @@ def _payload_fingerprint(payload: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _content_digest(payload: dict[str, Any]) -> str:
+    content = {k: v for k, v in payload.items() if k != "fetched_at"}
+    return _digest(content)
+
+
 def _cache_catalog(catalog: Any) -> None:
     global \
         _MEMORY_CATALOG, \
+        _REDIS_RAW_LAST_CHECK, \
+        _REDIS_RAW_VALUE, \
         _PARSED_CATALOG_FINGERPRINT, \
         _PARSED_CATALOG_PAYLOAD, \
         _PARSED_CATALOG_OBJ
     payload = _payload(catalog)
+    raw = json.dumps(payload, ensure_ascii=False)
     _MEMORY_CATALOG = payload
+    _REDIS_RAW_VALUE = raw
+    _REDIS_RAW_LAST_CHECK = time.monotonic()
     _PARSED_CATALOG_FINGERPRINT = _payload_fingerprint(payload)
     _PARSED_CATALOG_PAYLOAD = payload
     _PARSED_CATALOG_OBJ = catalog
@@ -280,7 +290,10 @@ async def store_refreshed_catalog(db: AsyncSession, incoming: Any):
         else current_catalog()
     )
     merged, counts = merge_catalogs(previous, incoming)
-    if snapshot is not None and _digest(_payload(merged)) == snapshot.sha256:
+    merged_payload = _payload(merged)
+    if snapshot is not None and _content_digest(merged_payload) == _content_digest(
+        snapshot.payload
+    ):
         await _publish_families(db, merged)
         await db.commit()
         _cache_catalog(merged)

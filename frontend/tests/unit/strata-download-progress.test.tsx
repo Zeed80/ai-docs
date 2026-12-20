@@ -423,4 +423,53 @@ describe("Project Maya download progress parity in StrataPanel & StrataCatalogTa
     expect(screen.getByText("q8")).toBeInTheDocument();
     expect(screen.getByText("2 мин 5 с")).toBeInTheDocument();
   });
+
+  it("StrataCatalogTab shows up-to-date toast with engine update hint when refresh adds 0 models", async () => {
+    const refreshSpy = vi
+      .spyOn(modelsApi, "strataRefreshCatalog")
+      .mockResolvedValue({
+        changed: false,
+        added: 0,
+        updated: 0,
+        retired: 0,
+        total_families: 1,
+        total_variants: 1,
+        status: makeDownloadingStatus().catalog,
+      });
+    const st = makeDownloadingStatus({
+      installer: null,
+      server: {
+        current: {
+          version: "0.2.35",
+          commit: "abc",
+          image: "strata:0.2.35",
+          image_id: "sha256:1",
+        },
+        latest: { version: "0.2.36" },
+        update_available: true,
+        job: null,
+      },
+    });
+    vi.spyOn(modelsApi, "strataStatus").mockResolvedValue(st);
+
+    render(
+      <ToastProvider>
+        <StrataCatalogTab st={st} onStatus={vi.fn()} />
+      </ToastProvider>,
+    );
+
+    expect(screen.getByText(/Доступна новая версия движка/)).toHaveTextContent(
+      "Strata 0.2.36",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Обновить модели" }));
+
+    await waitFor(() => expect(refreshSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getByText("Каталог моделей актуален")).toBeInTheDocument(),
+    );
+    expect(
+      screen.getByText(/Доступно обновление Strata 0\.2\.36 на вкладке «Движки»/),
+    ).toBeInTheDocument();
+  });
 });
