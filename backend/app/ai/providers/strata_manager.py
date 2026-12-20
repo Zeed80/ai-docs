@@ -249,6 +249,7 @@ IDLE_CHOICES = (0, 60, 300, 600, 1800)
 # 60K tokens for 28 s (4 parked chats took 3 GB of the 6 GB budget).
 PARALLEL_CHOICES = (1, 2, 4, 8)
 INKLING_PARALLEL_CHOICES = (1, 2, 4, 8, 32, 64)
+QWEN4_STRATA_PARALLEL_CHOICES = (1, 2, 4, 8, 16, 32, 64)
 MAYA_PARALLEL_CHOICES = (1, 2, 4, 8)
 STRATA_PARALLEL_MAX = 8
 INKLING_PARALLEL_MAX = 64
@@ -271,7 +272,7 @@ MAYA_RUNTIME_PROFILES = {
     "maya_nemochonk",
     "maya_pack",
 }
-_MAYA_SINGLE_SLOT_PROFILES = frozenset({"maya_ling", "maya_qwen4", "maya_nemochonk", "maya_qwen"})
+_MAYA_SINGLE_SLOT_PROFILES = frozenset({"maya_ling", "maya_nemochonk", "maya_qwen"})
 _RUNTIME_CONTEXTS = {
     "hy4_shape": (8192, 32768, 65536, 131072),
     "inkling_shape": (8192, 32768, 65536, 131072, 262144),
@@ -332,7 +333,7 @@ def parallel_choices(vid: str) -> tuple[int, ...]:
     if profile in ("hy4_shape", "ling32_shape", "nemochonk_shape", "generic_shape"):
         return (1,)
     if profile == "qwen4_shape":
-        return PARALLEL_CHOICES if _is_qwen4_gguf(vid) else (1,)
+        return PARALLEL_CHOICES if _is_qwen4_gguf(vid) else QWEN4_STRATA_PARALLEL_CHOICES
     if profile == "inkling_shape":
         return INKLING_PARALLEL_CHOICES
     if profile in _MAYA_SINGLE_SLOT_PROFILES or (profile == "maya_pack" and fam_id == "maya_hy4"):
@@ -2362,6 +2363,9 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
                 m_args["--kv"] = eff["kv_type"]
             if "drafting" in user_ovr and eff.get("drafting") in ("off", "auto", "mtp"):
                 m_args["--drafting"] = eff["drafting"]
+            par = _parallel_for(target, runtime)
+            if "parallel" in user_ovr or par > 1:
+                m_args["--parallel"] = str(par) if par > 1 else None
             return m_args
         if profile == "maya_ling":
             m_args = {}

@@ -2162,6 +2162,14 @@ def test_per_model_parallel_override_supports_custom_counts_for_strata_and_maya(
                 "runtime_profile": "maya_nemochonk",
                 "capability": {"modalities": ["text", "vision"]},
             },
+            "maya_qwen4": {
+                "id": "maya_qwen4",
+                "title": "Qwen4-35B-A3B (Project Maya)",
+                "engine": "maya",
+                "kind": "maya",
+                "runtime_profile": "maya_qwen4",
+                "capability": {"modalities": ["text"]},
+            },
         },
     )
     monkeypatch.setattr(
@@ -2181,6 +2189,13 @@ def test_per_model_parallel_override_supports_custom_counts_for_strata_and_maya(
                 "model": "maya-l",
                 "engine": "maya",
                 "ram_gb": 36,
+            },
+            "qwen4-35b-a3b-maya-m": {
+                "id": "qwen4-35b-a3b-maya-m",
+                "family": "maya_qwen4",
+                "model": "maya-m",
+                "engine": "maya",
+                "ram_gb": 22,
             },
         },
     )
@@ -2219,3 +2234,26 @@ def test_per_model_parallel_override_supports_custom_counts_for_strata_and_maya(
     assert strata_manager.parallel_max("nemochonk-maya-l") == 1
     with pytest.raises(strata_manager.StrataError, match="только 1"):
         strata_manager.write_variant_override("nemochonk-maya-l", parallel=2)
+
+    # 5. Qwen4 .strata build (Balanced): supports continuous batching 1..64.
+    eff_q4 = strata_manager.write_variant_override("qwen4-35b-a3b-Balanced", parallel=12)
+    assert eff_q4["parallel"] == 12
+    assert eff_q4["parallel_max"] == 64
+    assert eff_q4["parallel_choices"] == [1, 2, 4, 8, 16, 32, 64]
+    assert (
+        strata_manager._config_keys(strata_manager.read_runtime(), "qwen4-35b-a3b-Balanced")[
+            "parallel"
+        ]
+        == 12
+    )
+
+    # 6. Maya Qwen4-35B-A3B (maya_qwen4): supports --parallel up to 8.
+    eff_mq4 = strata_manager.write_variant_override("qwen4-35b-a3b-maya-m", parallel=4)
+    assert eff_mq4["parallel"] == 4
+    assert eff_mq4["parallel_max"] == 8
+    assert (
+        strata_manager._config_args(strata_manager.read_runtime(), "qwen4-35b-a3b-maya-m")[
+            "--parallel"
+        ]
+        == "4"
+    )

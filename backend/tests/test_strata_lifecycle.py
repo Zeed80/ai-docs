@@ -837,7 +837,7 @@ def test_qwen4_settings_and_bare_flag_merge(data):
     assert runtime["qwen4_loop"] is False
 
     # .strata build: standalone engine (1 slot, 512K max, no generic cache flags)
-    assert strata_manager.parallel_choices("qwen4-35b-a3b-Balanced") == (1,)
+    assert strata_manager.parallel_choices("qwen4-35b-a3b-Balanced") == (1, 2, 4, 8, 16, 32, 64)
     assert max(strata_manager.context_choices("qwen4-35b-a3b-Balanced")) == 524288
     assert (
         strata_manager._config_args(runtime, "qwen4-35b-a3b-Balanced")["--prompt-cache-spread"]
