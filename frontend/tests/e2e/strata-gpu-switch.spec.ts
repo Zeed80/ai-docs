@@ -382,14 +382,12 @@ test("idle unload is saved and the LAN key is shown on request", async ({
   await page.getByRole("tab", { name: "Настройки и сеть" }).click();
 
   await page.getByLabel("Выгрузка по простою").selectOption("600");
-  await page.getByLabel("Параллельно").selectOption("1");
   await page.getByLabel("Кэш разговоров").selectOption("4096");
   await page.getByRole("button", { name: "Применить настройки" }).click();
   await expect.poll(() => runtimeBodies.length).toBe(1);
   expect(runtimeBodies[0]).toEqual({
     idle_unload_s: 600,
     free_comfyui: true,
-    parallel: 1,
     conversation_cache_mib: 4096,
     ram_reserve_gb: 0,
     prompt_cache_spread: true,

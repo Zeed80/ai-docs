@@ -404,6 +404,9 @@ export interface StrataQuant {
     supports_kv_type?: boolean;
     drafting?: string | null;
     drafting_choices?: string[];
+    parallel?: number | null;
+    parallel_choices?: number[] | null;
+    parallel_max?: number | null;
     supports_min_p?: boolean;
   } | null;
   recommended_settings?: StrataRecommendedSettings | null;

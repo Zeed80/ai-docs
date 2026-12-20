@@ -2134,3 +2134,88 @@ async def test_maya_delete_keeps_config_when_weight_removal_hits_permission_erro
         await strata_manager.delete_quant("nemochonk-maya-m")
     assert (cfg_dir / "maya-nemochonk-maya-m.json").exists()
     assert maya_m_dir.exists()
+
+
+def test_per_model_parallel_override_supports_custom_counts_for_strata_and_maya(
+    tmp_path, monkeypatch
+):
+    """Any integer 1..parallel_max(vid) can be saved per model on both Strata and Maya."""
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        strata_manager,
+        "FAMILIES",
+        {
+            **dict(strata_manager.FAMILIES),
+            "nemochonk": {
+                "id": "nemochonk",
+                "title": "NemoChonk",
+                "engine": "strata",
+                "kind": "shape",
+                "runtime_profile": "nemochonk_shape",
+                "capability": {"modalities": ["text", "vision"]},
+            },
+            "maya_nemochonk": {
+                "id": "maya_nemochonk",
+                "title": "NemoChonk (Project Maya)",
+                "engine": "maya",
+                "kind": "maya",
+                "runtime_profile": "maya_nemochonk",
+                "capability": {"modalities": ["text", "vision"]},
+            },
+        },
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "QUANTS",
+        {
+            **dict(strata_manager.QUANTS),
+            "nemochonk-Compact": {
+                "id": "nemochonk-Compact",
+                "family": "nemochonk",
+                "model": "Compact",
+                "ram_gb": 32,
+            },
+            "nemochonk-maya-l": {
+                "id": "nemochonk-maya-l",
+                "family": "maya_nemochonk",
+                "model": "maya-l",
+                "engine": "maya",
+                "ram_gb": 36,
+            },
+        },
+    )
+
+    # 1. Strata multi-slot (swift-IQ3_XXS): custom parallel=3 propagates to config_keys & env.
+    eff = strata_manager.write_variant_override("swift-IQ3_XXS", parallel=3)
+    assert eff["parallel"] == 3
+    assert eff["parallel_max"] == 8
+    assert eff["parallel_choices"] == [1, 2, 4, 8]
+    rt = strata_manager.read_runtime()
+    assert strata_manager._config_keys(rt, "swift-IQ3_XXS")["parallel"] == 3
+    assert "PARALLEL=3" in strata_manager._env_lines("swift-IQ3_XXS", 65536, True, None)
+    with pytest.raises(strata_manager.StrataError, match="от 1 до 8"):
+        strata_manager.write_variant_override("swift-IQ3_XXS", parallel=9)
+
+    # 2. Strata single-slot (nemochonk-Compact): rejects parallel=2.
+    assert strata_manager.parallel_max("nemochonk-Compact") == 1
+    with pytest.raises(strata_manager.StrataError, match="только 1"):
+        strata_manager.write_variant_override("nemochonk-Compact", parallel=2)
+
+    # 3. Maya multi-slot (glm-maya-xs): custom parallel=3 emits --parallel 3; 1 removes it.
+    eff_glm = strata_manager.write_variant_override("glm-maya-xs", parallel=3)
+    assert eff_glm["parallel"] == 3
+    assert eff_glm["parallel_max"] == 8
+    assert (
+        strata_manager._config_args(strata_manager.read_runtime(), "glm-maya-xs")["--parallel"]
+        == "3"
+    )
+    strata_manager.write_variant_override("glm-maya-xs", parallel=1)
+    assert (
+        strata_manager._config_args(strata_manager.read_runtime(), "glm-maya-xs")["--parallel"]
+        is None
+    )
+
+    # 4. Maya single-slot (nemochonk-maya-l): rejects parallel=2.
+    assert strata_manager.parallel_max("nemochonk-maya-l") == 1
+    with pytest.raises(strata_manager.StrataError, match="только 1"):
+        strata_manager.write_variant_override("nemochonk-maya-l", parallel=2)

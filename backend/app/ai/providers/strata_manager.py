@@ -247,9 +247,12 @@ IDLE_CHOICES = (0, 60, 300, 600, 1800)
 # 24 s behind a 60K-token read. The conversation cache parks up to 4 chats in
 # RAM: an agent turn after a foreign request read 0.5 s instead of re-reading
 # 60K tokens for 28 s (4 parked chats took 3 GB of the 6 GB budget).
-PARALLEL_CHOICES = (1, 2)
+PARALLEL_CHOICES = (1, 2, 4, 8)
 INKLING_PARALLEL_CHOICES = (1, 2, 4, 8, 32, 64)
-MAYA_PARALLEL_CHOICES = (1, 2, 4)
+MAYA_PARALLEL_CHOICES = (1, 2, 4, 8)
+STRATA_PARALLEL_MAX = 8
+INKLING_PARALLEL_MAX = 64
+MAYA_PARALLEL_MAX = 8
 SHAPE_RUNTIME_PROFILES = {
     "hy4_shape",
     "inkling_shape",
@@ -268,7 +271,7 @@ MAYA_RUNTIME_PROFILES = {
     "maya_nemochonk",
     "maya_pack",
 }
-_MAYA_SINGLE_SLOT_PROFILES = frozenset({"maya_ling", "maya_qwen4", "maya_nemochonk"})
+_MAYA_SINGLE_SLOT_PROFILES = frozenset({"maya_ling", "maya_qwen4", "maya_nemochonk", "maya_qwen"})
 _RUNTIME_CONTEXTS = {
     "hy4_shape": (8192, 32768, 65536, 131072),
     "inkling_shape": (8192, 32768, 65536, 131072, 262144),
@@ -296,7 +299,7 @@ LING32_THINKING_CHOICES = ("on", "off")
 
 
 def _runtime_profile(vid: str) -> str:
-    return FAMILIES[QUANTS[vid]["family"]]["runtime_profile"]
+    return FAMILIES[QUANTS[vid]["family"]].get("runtime_profile", "unknown")
 
 
 def _is_qwen4_gguf(vid: str) -> bool:
@@ -325,17 +328,23 @@ def context_choices(vid: str) -> tuple[int, ...]:
 
 def parallel_choices(vid: str) -> tuple[int, ...]:
     profile = _runtime_profile(vid)
+    fam_id = (QUANTS.get(vid) or {}).get("family", "")
     if profile in ("hy4_shape", "ling32_shape", "nemochonk_shape", "generic_shape"):
         return (1,)
     if profile == "qwen4_shape":
         return PARALLEL_CHOICES if _is_qwen4_gguf(vid) else (1,)
     if profile == "inkling_shape":
         return INKLING_PARALLEL_CHOICES
-    if profile in _MAYA_SINGLE_SLOT_PROFILES:
+    if profile in _MAYA_SINGLE_SLOT_PROFILES or (profile == "maya_pack" and fam_id == "maya_hy4"):
         return (1,)
     if profile in MAYA_RUNTIME_PROFILES:
         return MAYA_PARALLEL_CHOICES
     return PARALLEL_CHOICES
+
+
+def parallel_max(vid: str) -> int:
+    """Maximum supported concurrent agent slots for ``vid``."""
+    return max(parallel_choices(vid))
 
 
 def _parallel_for(vid: str, runtime: dict, *, loop: bool | None = None) -> int:
@@ -344,9 +353,27 @@ def _parallel_for(vid: str, runtime: dict, *, loop: bool | None = None) -> int:
     loop_on = bool(runtime.get("qwen4_loop")) if loop is None else bool(loop)
     if loop_on and family_supports_loop(fam):
         return 1
-    configured = int(runtime["parallel"])
-    choices = parallel_choices(vid)
-    return configured if configured in choices else choices[0]
+    pmax = parallel_max(vid)
+    if pmax <= 1:
+        return 1
+    overrides_map = (
+        runtime.get("variant_overrides")
+        if isinstance(runtime.get("variant_overrides"), dict)
+        else {}
+    )
+    user_ovr = overrides_map.get(vid) if isinstance(overrides_map.get(vid), dict) else {}
+    if user_ovr.get("parallel") is not None:
+        try:
+            ovr_p = int(user_ovr["parallel"])
+            if ovr_p >= 1:
+                return min(ovr_p, pmax)
+        except (TypeError, ValueError):
+            pass
+    try:
+        configured = int(runtime.get("parallel", 2))
+    except (TypeError, ValueError):
+        configured = 1
+    return max(1, min(configured, pmax)) if configured >= 1 else 1
 
 
 CONVERSATION_CACHE_CHOICES = (0, 2048, 4096, 6144, 8192)
@@ -1472,6 +1499,9 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
         "supports_kv_type": supports_kv_type,
         "drafting": drafting,
         "drafting_choices": drafting_choices,
+        "parallel": _parallel_for(vid, rt) if vid in QUANTS else 1,
+        "parallel_choices": list(parallel_choices(vid)) if vid in QUANTS else [1],
+        "parallel_max": parallel_max(vid) if vid in QUANTS else 1,
         "supports_min_p": supports_min_p,
         "user_temperature_set": "temperature" in user_ovr and user_ovr["temperature"] is not None,
     }
@@ -1492,6 +1522,7 @@ def write_variant_override(
     vram_reserve_gb: float | None = None,
     kv_type: str | None = None,
     drafting: str | None = None,
+    parallel: int | None = None,
 ) -> dict:
     """Persist per-variant generation/engine overrides in runtime.json and return effective settings."""
     if vid not in QUANTS:
@@ -1524,8 +1555,13 @@ def write_variant_override(
                             rec_args["--reserve-gb"] = f"{round(rv, 2):g}"
                             rec_args["--kv"] = str(rec.get("kv_type") or "f16")
                             rec_args["--drafting"] = str(rec.get("drafting") or "off")
+                        if parallel_max(vid) > 1:
+                            rec_par = int(rec.get("parallel") or 1)
+                            rec_args["--parallel"] = str(rec_par) if rec_par > 1 else None
                     else:
                         rec_keys["reasoning_budget_tokens"] = rec.get("thinking_budget")
+                        rec_par = int(rec.get("parallel") or 1)
+                        rec_keys["parallel"] = rec_par if rec_par > 1 else None
                         if _runtime_profile(vid) == "nemochonk_shape":
                             vdev = str(rec.get("vision_device") or "gpu")
                             rv = default_nemochonk_vram_reserve_gb(
@@ -1643,6 +1679,16 @@ def write_variant_override(
                 runtime["ling32_mtp_mode"] = (
                     "on" if dr == "mtp" else ("off" if dr == "off" else "auto")
                 )
+        if parallel is not None:
+            p = int(parallel)
+            pmax = parallel_max(vid)
+            if pmax <= 1 and p != 1:
+                raise StrataError("Этот движок поддерживает только 1 параллельный запрос")
+            if not (1 <= p <= pmax):
+                raise StrataError(
+                    f"Количество параллельных агентов для этой модели должно быть от 1 до {pmax}"
+                )
+            entry["parallel"] = p
         overrides[vid] = entry
     runtime["variant_overrides"] = overrides
     _save_runtime(runtime)
@@ -1656,10 +1702,19 @@ def apply_recommended_runtime_for_variant(vid: str, *, loop_override: bool | Non
     runtime = read_runtime()
     fam_id = QUANTS[vid]["family"]
     eff_loop = rec["loop"] if loop_override is None else bool(loop_override)
-    p_choices = parallel_choices(vid)
-    want_parallel = 1 if (eff_loop and family_supports_loop(fam_id)) else rec["parallel"]
-    if want_parallel not in p_choices:
-        want_parallel = p_choices[0]
+    pmax = parallel_max(vid)
+    overrides_map = (
+        runtime.get("variant_overrides")
+        if isinstance(runtime.get("variant_overrides"), dict)
+        else {}
+    )
+    user_ovr = overrides_map.get(vid) if isinstance(overrides_map.get(vid), dict) else {}
+    if eff_loop and family_supports_loop(fam_id):
+        want_parallel = 1
+    elif user_ovr.get("parallel") is not None:
+        want_parallel = max(1, min(int(user_ovr["parallel"]), pmax))
+    else:
+        want_parallel = max(1, min(int(rec.get("parallel") or 1), pmax))
     runtime["parallel"] = want_parallel
     if fam_id == "qwen4-35b-a3b":
         eff = rec["thinking_level"]
@@ -1881,6 +1936,9 @@ def installed_settings(vid: str) -> dict:
                 "supports_kv_type": eff["supports_kv_type"],
                 "drafting": eff["drafting"],
                 "drafting_choices": eff["drafting_choices"],
+                "parallel": eff["parallel"],
+                "parallel_choices": eff["parallel_choices"],
+                "parallel_max": eff["parallel_max"],
                 "supports_min_p": eff["supports_min_p"],
             }
         )
@@ -1960,11 +2018,22 @@ def write_runtime(
     if parallel is not None:
         desired = read_desired()
         vid = desired["id"] if desired["known"] else DEFAULT_QUANT
-        choices = parallel_choices(vid)
-        if parallel not in choices:
-            raise StrataError("Параллельных запросов может быть: " + ", ".join(map(str, choices)))
-        check_vram_fit(vid, desired["context"], vision=desired["vision"], parallel=parallel)
-        runtime["parallel"] = parallel
+        p = int(parallel)
+        pmax = parallel_max(vid)
+        if pmax <= 1 and p != 1:
+            raise StrataError("Этот движок поддерживает только 1 параллельный запрос")
+        if not (1 <= p <= pmax):
+            raise StrataError(
+                f"Количество параллельных агентов для этой модели должно быть от 1 до {pmax}"
+            )
+        check_vram_fit(vid, desired["context"], vision=desired["vision"], parallel=p)
+        runtime["parallel"] = p
+        if desired["known"]:
+            overrides = dict(runtime.get("variant_overrides") or {})
+            entry = dict(overrides.get(vid) or {})
+            entry["parallel"] = p
+            overrides[vid] = entry
+            runtime["variant_overrides"] = overrides
     if conversation_cache_mib is not None:
         desired = read_desired()
         if desired["known"] and not _supports_generic_strata_cache(desired["id"]):
@@ -2312,6 +2381,9 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
             m_args = {}
             if "drafting" in user_ovr and eff.get("drafting") in ("auto", "mtp", "dflash2", "off"):
                 m_args["--drafting"] = eff["drafting"]
+            par = _parallel_for(target, runtime)
+            if "parallel" in user_ovr or par > 1:
+                m_args["--parallel"] = str(par) if par > 1 else None
             return m_args
         if profile == "maya_pack":
             m_args = {}
@@ -2319,6 +2391,16 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
                 eff.get("drafting_choices") or []
             ):
                 m_args["--drafting"] = eff["drafting"]
+            if parallel_max(target) > 1:
+                par = _parallel_for(target, runtime)
+                if "parallel" in user_ovr or par > 1:
+                    m_args["--parallel"] = str(par) if par > 1 else None
+            return m_args
+        if profile in ("maya_ds4", "maya_mm3"):
+            m_args = {}
+            par = _parallel_for(target, runtime)
+            if "parallel" in user_ovr or par > 1:
+                m_args["--parallel"] = str(par) if par > 1 else None
             return m_args
         return {}
     if not _supports_generic_strata_cache(target):

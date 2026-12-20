@@ -101,6 +101,7 @@ class ConfigIn(BaseModel):
     vram_reserve_gb: float | None = None
     kv_type: str | None = None
     drafting: str | None = None
+    parallel: int | None = None
 
 
 class LoadIn(BaseModel):
@@ -983,8 +984,21 @@ async def strata_config(
                 body.vram_reserve_gb,
                 body.kv_type,
                 body.drafting,
+                body.parallel,
             )
         )
+        if body.parallel is not None:
+            want_par = 1 if (supports_loop and want_loop) else int(body.parallel)
+            pmax = strata_manager.parallel_max(vid)
+            if pmax <= 1 and want_par != 1:
+                raise strata_manager.StrataError(
+                    "Этот движок поддерживает только 1 параллельный запрос"
+                )
+            if not (1 <= want_par <= pmax):
+                raise strata_manager.StrataError(
+                    f"Количество параллельных агентов для этой модели должно быть от 1 до {pmax}"
+                )
+            strata_manager.check_vram_fit(vid, body.context, vision=body.vision, parallel=want_par)
         if has_override_fields:
             strata_manager.write_variant_override(
                 vid,
@@ -1000,6 +1014,7 @@ async def strata_config(
                 vram_reserve_gb=body.vram_reserve_gb,
                 kv_type=body.kv_type,
                 drafting=body.drafting,
+                parallel=body.parallel,
             )
         reinstall_for_dmtp5 = (
             strata_manager._runtime_profile(vid) == "nemochonk_shape"

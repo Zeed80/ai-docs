@@ -845,7 +845,7 @@ def test_qwen4_settings_and_bare_flag_merge(data):
     )
 
     # GGUF build: main strata binary (2 slots, 1M max, supports --prompt-cache-spread & conversation cache)
-    assert strata_manager.parallel_choices("qwen4-35b-a3b-UD-IQ4_XS") == (1, 2)
+    assert strata_manager.parallel_choices("qwen4-35b-a3b-UD-IQ4_XS") == (1, 2, 4, 8)
     assert max(strata_manager.context_choices("qwen4-35b-a3b-UD-IQ4_XS")) == 1048576
     gguf_args = strata_manager._config_args(runtime, "qwen4-35b-a3b-UD-IQ4_XS")
     assert gguf_args["--prompt-cache-spread"] is True

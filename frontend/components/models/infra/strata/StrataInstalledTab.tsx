@@ -285,6 +285,9 @@ export function StrataInstalledTab({
                           ? ` · effort=${q.installed_settings.thinking_level}`
                           : ""}
                       {q.installed_settings?.loop && " · Loop"}
+                      {typeof q.installed_settings?.parallel === "number" &&
+                        q.installed_settings.parallel > 1 &&
+                        ` · ${q.installed_settings.parallel} паралл.`}
                       {q.ram_mode && RAM_MODE[q.ram_mode]
                         ? ` · ${RAM_MODE[q.ram_mode]}`
                         : ""}
@@ -521,6 +524,20 @@ function InstalledModelSettingsPanel({
   const draftingChoices = inst?.drafting_choices ?? [];
   const baseDrafting =
     inst?.drafting ?? rec?.drafting ?? (isMayaNemo || isStrataNemo ? "off" : "auto");
+  const parallelChoices =
+    inst?.parallel_choices && inst.parallel_choices.length > 0
+      ? inst.parallel_choices
+      : [1];
+  const parallelMax =
+    typeof inst?.parallel_max === "number"
+      ? inst.parallel_max
+      : Math.max(1, ...parallelChoices);
+  const baseParallel =
+    typeof inst?.parallel === "number"
+      ? inst.parallel
+      : typeof rec?.parallel === "number"
+        ? rec.parallel
+        : 1;
 
   const baseQwen4Effort = st.runtime.qwen4_effort ?? "high";
   const baseQwen4MtpMode = st.runtime.qwen4_mtp_mode ?? "auto";
@@ -545,6 +562,7 @@ function InstalledModelSettingsPanel({
   const [vramReserveGb, setVramReserveGb] = useState<number>(baseVramReserveGb);
   const [kvType, setKvType] = useState<string>(baseKvType);
   const [drafting, setDrafting] = useState<string>(baseDrafting);
+  const [parallel, setParallel] = useState<number>(baseParallel);
   const [resetPending, setResetPending] = useState<boolean>(false);
 
   const [qwen4Effort, setQwen4Effort] = useState<
@@ -582,6 +600,7 @@ function InstalledModelSettingsPanel({
     setVramReserveGb(baseVramReserveGb);
     setKvType(baseKvType);
     setDrafting(baseDrafting);
+    setParallel(baseParallel);
     setResetPending(false);
     setQwen4Effort(baseQwen4Effort);
     setQwen4MtpMode(baseQwen4MtpMode);
@@ -605,6 +624,7 @@ function InstalledModelSettingsPanel({
     baseVramReserveGb,
     baseKvType,
     baseDrafting,
+    baseParallel,
     baseQwen4Effort,
     baseQwen4MtpMode,
     baseLing32MtpMode,
@@ -628,6 +648,9 @@ function InstalledModelSettingsPanel({
     supportsVramReserve && Math.abs(vramReserveGb - baseVramReserveGb) > 1e-6;
   const kvChanged = supportsKvType && kvType !== baseKvType;
   const draftingChanged = draftingChoices.length > 0 && drafting !== baseDrafting;
+  const effectiveParallel = supportsLoop && loop ? 1 : parallel;
+  const parallelChanged =
+    parallelMax > 1 && !(supportsLoop && loop) && parallel !== baseParallel;
 
   const modelParamsChanged =
     resetPending ||
@@ -640,7 +663,8 @@ function InstalledModelSettingsPanel({
     visionDevChanged ||
     vramReserveChanged ||
     kvChanged ||
-    draftingChanged;
+    draftingChanged ||
+    parallelChanged;
 
   const configChanged =
     context !== baseContext ||
@@ -718,6 +742,7 @@ function InstalledModelSettingsPanel({
           if (vramReserveChanged) cfgPayload.vram_reserve_gb = vramReserveGb;
           if (kvChanged) cfgPayload.kv_type = kvType;
           if (draftingChanged) cfgPayload.drafting = drafting;
+          if (parallelChanged) cfgPayload.parallel = parallel;
         }
         const r = await strataConfig(cfgPayload);
         latestStatus = r.status;
@@ -773,6 +798,7 @@ function InstalledModelSettingsPanel({
       setVramReserveGb(rec.vram_reserve_gb);
     if (rec.kv_type) setKvType(rec.kv_type);
     if (rec.drafting) setDrafting(rec.drafting);
+    setParallel(typeof rec.parallel === "number" ? rec.parallel : 1);
     setResetPending(true);
     const rt = rec.runtime ?? {};
     if (isQwen4) {
@@ -830,6 +856,9 @@ function InstalledModelSettingsPanel({
             Рекомендуется: {ctxLabel(rec.context)}
             {rec.vision ? " · картинки" : " · текст"}
             {rec.loop ? " · Loop" : ""}
+            {typeof rec.parallel === "number" && rec.parallel > 1
+              ? ` · ${rec.parallel} паралл.`
+              : ""}
             {typeof rec.sampling?.temperature === "number"
               ? ` · T=${rec.sampling.temperature}`
               : ""}
@@ -853,6 +882,63 @@ function InstalledModelSettingsPanel({
             ))}
           </select>
         </label>
+
+        {parallelMax > 1 ? (
+          <div className="flex flex-wrap items-center gap-1.5 text-slate-300">
+            <span>Параллельные агенты</span>
+            <select
+              aria-label="Параллельные агенты (пресет)"
+              className={`${select} !w-auto`}
+              disabled={supportsLoop && loop}
+              value={
+                parallelChoices.includes(effectiveParallel)
+                  ? String(effectiveParallel)
+                  : "custom"
+              }
+              onChange={(e) => {
+                if (e.target.value !== "custom") {
+                  setResetPending(false);
+                  setParallel(Number(e.target.value));
+                }
+              }}
+            >
+              {parallelChoices.map((c) => (
+                <option key={c} value={String(c)}>
+                  {c === 1 ? "1 — по очереди" : `${c}`}
+                </option>
+              ))}
+              {!parallelChoices.includes(effectiveParallel) && (
+                <option value="custom">Своё ({effectiveParallel})</option>
+              )}
+            </select>
+            <input
+              type="number"
+              aria-label="Параллельные агенты"
+              min={1}
+              max={parallelMax}
+              step={1}
+              disabled={supportsLoop && loop}
+              className={`${input} !w-16 !py-1 text-xs font-mono`}
+              value={effectiveParallel}
+              onChange={(e) => {
+                const raw = e.target.value;
+                if (raw === "") return;
+                const v = Math.floor(Number(raw));
+                if (!Number.isNaN(v)) {
+                  setResetPending(false);
+                  setParallel(Math.max(1, Math.min(parallelMax, v)));
+                }
+              }}
+            />
+            <span className="text-[11px] text-slate-500">
+              {supportsLoop && loop ? "Loop: 1 слот" : `1–${parallelMax}`}
+            </span>
+          </div>
+        ) : (
+          <span className="text-[11px] px-2 py-1 rounded border border-slate-800 bg-slate-950/50 text-slate-400">
+            Параллельные агенты: 1 (ограничение движка)
+          </span>
+        )}
 
         <label className="flex items-center gap-1.5 text-slate-300">
           <input

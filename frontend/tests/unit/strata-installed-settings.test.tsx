@@ -195,7 +195,7 @@ describe("StrataSettingsTab & StrataInstalledTab per-model settings", () => {
     expect(screen.getByText("Кэширование для агентов")).toBeInTheDocument();
     expect(
       screen.getByText(
-        "Параметры конкретных моделей (контекст, Vision, Loop, MTP-драфтер, Turbo-SSD) теперь настраиваются прямо на карточке нужной модели во вкладке «Установленные».",
+        "Параметры конкретных моделей (контекст, параллельные агенты, Vision, Loop, MTP-драфтер, Turbo-SSD) теперь настраиваются прямо на карточке нужной модели во вкладке «Установленные».",
       ),
     ).toBeInTheDocument();
 
@@ -713,5 +713,119 @@ describe("StrataSettingsTab & StrataInstalledTab per-model settings", () => {
       kv_type: "q8",
       drafting: "mtp",
     });
+  });
+
+  it("StrataInstalledTab supports preset and custom parallel agents count per model", async () => {
+    const multiQuant = makeQuant({
+      id: "swift-IQ3_XXS",
+      family: "swift",
+      engine: "strata",
+      model: "IQ3_XXS",
+      label: "Swift IQ3_XXS",
+      supports_vision: true,
+      supports_loop: false,
+      context_choices: [32768, 65536, 131072],
+      installed_settings: {
+        context: 65536,
+        vision: true,
+        loop: null,
+        parallel: 2,
+        parallel_choices: [1, 2, 4, 8],
+        parallel_max: 8,
+      },
+      recommended_settings: {
+        context: 65536,
+        vision: true,
+        loop: false,
+        parallel: 2,
+      },
+    });
+    const soloQuant = makeQuant({
+      id: "nemochonk-Compact",
+      family: "nemochonk",
+      engine: "strata",
+      model: "Compact",
+      label: "NemoChonk Compact",
+      supports_vision: true,
+      supports_loop: false,
+      context_choices: [32768, 65536],
+      installed_settings: {
+        context: 65536,
+        vision: true,
+        loop: null,
+        parallel: 1,
+        parallel_choices: [1],
+        parallel_max: 1,
+      },
+    });
+    const st = makeStatus({
+      desired: {
+        ...makeStatus().desired,
+        id: "swift-IQ3_XXS",
+        family: "swift",
+        context: 65536,
+        vision: true,
+        loop: false,
+      },
+      families: [
+        {
+          family: "swift",
+          title: "Swift",
+          about: "Swift family",
+          catalog_key: "strata_swift",
+          engine: "strata",
+          supports_vision: true,
+        },
+        {
+          family: "nemochonk",
+          title: "NemoChonk",
+          about: "NemoChonk family",
+          catalog_key: "strata_nemochonk",
+          engine: "strata",
+          supports_vision: true,
+        },
+      ],
+      installed: ["swift-IQ3_XXS", "nemochonk-Compact"],
+      quants: [multiQuant, soloQuant],
+    });
+    const configSpy = vi
+      .spyOn(modelsApi, "strataConfig")
+      .mockResolvedValue({ ok: true, restarted: true, moved: [], status: st });
+
+    render(
+      <StrataInstalledTab
+        st={st}
+        params={{ context: 65536, vision: true, loop: false }}
+        setParams={vi.fn()}
+        onStatus={vi.fn()}
+        onOpenCatalog={vi.fn()}
+      />,
+    );
+
+    // Multi-slot model exposes preset select and arbitrary integer input.
+    const numInput = screen.getByLabelText("Параллельные агенты");
+    const presetSelect = screen.getByLabelText("Параллельные агенты (пресет)");
+    expect(numInput).toHaveValue(2);
+    expect(presetSelect).toHaveValue("2");
+
+    fireEvent.change(numInput, { target: { value: "3" } });
+    expect(presetSelect).toHaveValue("custom");
+    expect(screen.getByRole("option", { name: "Своё (3)" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить настройки" }));
+    await waitFor(() => expect(configSpy).toHaveBeenCalledTimes(1));
+    expect(configSpy).toHaveBeenCalledWith({
+      model: "swift-IQ3_XXS",
+      context: 65536,
+      vision: true,
+      loop: false,
+      parallel: 3,
+    });
+
+    // Single-slot model shows read-only engine limitation badge without input.
+    fireEvent.click(screen.getByRole("button", { name: "Настройки nemochonk-Compact" }));
+    expect(
+      screen.getByText("Параллельные агенты: 1 (ограничение движка)"),
+    ).toBeInTheDocument();
   });
 });

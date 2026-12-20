@@ -23,7 +23,6 @@ export function StrataSettingsTab({
   const toast = useToast();
   const [idle, setIdle] = useState(st.runtime.idle_unload_s);
   const [freeComfy, setFreeComfy] = useState(st.runtime.free_comfyui);
-  const [parallel, setParallel] = useState(st.runtime.parallel);
   const [cacheMib, setCacheMib] = useState(st.runtime.conversation_cache_mib);
   const [reserve, setReserve] = useState(st.runtime.ram_reserve_gb ?? 0);
   const [promptCacheSpread, setPromptCacheSpread] = useState(
@@ -38,7 +37,6 @@ export function StrataSettingsTab({
   useEffect(() => {
     setIdle(st.runtime.idle_unload_s);
     setFreeComfy(st.runtime.free_comfyui);
-    setParallel(st.runtime.parallel);
     setCacheMib(st.runtime.conversation_cache_mib);
     setReserve(st.runtime.ram_reserve_gb ?? 0);
     setPromptCacheSpread(st.runtime.prompt_cache_spread ?? true);
@@ -47,7 +45,6 @@ export function StrataSettingsTab({
     st.desired.id,
     st.runtime.idle_unload_s,
     st.runtime.free_comfyui,
-    st.runtime.parallel,
     st.runtime.conversation_cache_mib,
     st.runtime.ram_reserve_gb,
     st.runtime.prompt_cache_spread,
@@ -61,7 +58,6 @@ export function StrataSettingsTab({
   const runtimeChanged =
     idle !== st.runtime.idle_unload_s ||
     freeComfy !== st.runtime.free_comfyui ||
-    parallel !== st.runtime.parallel ||
     (supportsCache && cacheMib !== st.runtime.conversation_cache_mib) ||
     reserve !== (st.runtime.ram_reserve_gb ?? 0) ||
     promptCacheSpread !== (st.runtime.prompt_cache_spread ?? true) ||
@@ -73,7 +69,6 @@ export function StrataSettingsTab({
       const payload: Parameters<typeof strataRuntime>[0] = {
         idle_unload_s: idle,
         free_comfyui: freeComfy,
-        parallel,
         ram_reserve_gb: reserve,
         prompt_cache_spread: promptCacheSpread,
         agent_cache_optimize: agentCacheOpt,
@@ -111,21 +106,6 @@ export function StrataSettingsTab({
                 {st.idle_choices.map((c) => (
                   <option key={c} value={c}>
                     {idleLabel(c)}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="flex items-center gap-1.5 text-slate-300">
-              Параллельно
-              <select
-                className={`${select} !w-auto`}
-                value={parallel}
-                disabled={st.parallel_choices.length <= 1}
-                onChange={(e) => setParallel(Number(e.target.value))}
-              >
-                {st.parallel_choices.map((c) => (
-                  <option key={c} value={c}>
-                    {c === 1 ? "1 — по очереди" : `${c} одновременно`}
                   </option>
                 ))}
               </select>
@@ -236,7 +216,7 @@ export function StrataSettingsTab({
       </div>
 
       <div className="rounded border border-slate-800/80 bg-slate-900/20 px-3 py-2 text-[11px] text-slate-400">
-        Параметры конкретных моделей (контекст, Vision, Loop, MTP-драфтер, Turbo-SSD) теперь настраиваются прямо на карточке нужной модели во вкладке «Установленные».
+        Параметры конкретных моделей (контекст, параллельные агенты, Vision, Loop, MTP-драфтер, Turbo-SSD) теперь настраиваются прямо на карточке нужной модели во вкладке «Установленные».
       </div>
 
       <div className="flex items-center gap-2">

@@ -664,8 +664,13 @@ def test_parallel_and_conversation_cache_become_config_keys_and_flags(tmp_path, 
     }
     # Unchanged settings stay as they were.
     assert strata_manager.read_runtime()["idle_unload_s"] == 300
+    # Custom parallel count (e.g. 3) is allowed within engine bounds (1..8).
+    strata_manager.write_runtime(parallel=3)
+    assert strata_manager.read_runtime()["parallel"] == 3
     with pytest.raises(strata_manager.StrataError):
-        strata_manager.write_runtime(parallel=3)
+        strata_manager.write_runtime(parallel=0)
+    with pytest.raises(strata_manager.StrataError):
+        strata_manager.write_runtime(parallel=9)
     with pytest.raises(strata_manager.StrataError):
         strata_manager.write_runtime(conversation_cache_mib=1000)
 
@@ -691,8 +696,11 @@ def test_inkling_parallel_and_shape_engine_cache_policy(tmp_path, monkeypatch):
         "--vision-max-pixels": None,
         "--vram-budget-gib": None,
     }
+    # Inkling supports any integer 1..64.
+    strata_manager.write_runtime(parallel=3)
+    assert json.loads((tmp_path / "aiw-runtime.json").read_text())["config_keys"]["parallel"] == 3
     with pytest.raises(strata_manager.StrataError):
-        strata_manager.write_runtime(parallel=3)
+        strata_manager.write_runtime(parallel=65)
     with pytest.raises(strata_manager.StrataError, match="не поддерживает"):
         strata_manager.write_runtime(conversation_cache_mib=2048)
 
@@ -712,7 +720,7 @@ def test_inkling_parallel_and_shape_engine_cache_policy(tmp_path, monkeypatch):
     )
     assert strata_manager.apply_runtime_keys() == ["inkling-2-mini-SQ-20"]
     cfg = json.loads(cfg_path.read_text())
-    assert cfg["parallel"] == 4 and cfg["args"] == []
+    assert cfg["parallel"] == 3 and cfg["args"] == []
 
 
 @pytest.mark.asyncio

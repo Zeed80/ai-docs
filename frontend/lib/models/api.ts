@@ -371,6 +371,7 @@ export const strataConfig = async (body: {
   vram_reserve_gb?: number;
   kv_type?: "f16" | "q8" | "q4" | string;
   drafting?: string;
+  parallel?: number;
 }) => {
   const res = await request<{
     ok: boolean;
