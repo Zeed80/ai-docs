@@ -469,6 +469,12 @@ elif [ "$FAMILY" = "ling-3.2-air" ]; then
   if [ "${REFRESH_MODEL_FILES:-0}" = "1" ] && [ "${LING32_MTP_MODE:-auto}" != "off" ]; then
     set -- "$@" --mtp on
   fi
+elif [ "$FAMILY" = "nemochonk" ]; then
+  if [ "${NEMOCHONK_MTP:-}" = "on" ]; then
+    set -- "$@" --mtp on
+  elif [ "${NEMOCHONK_MTP:-}" = "off" ]; then
+    set -- "$@" --mtp off
+  fi
 fi
 set -- "$@" --data-dir "$data_dir"
 case "$FAMILY" in
@@ -573,7 +579,7 @@ if [ "$FAMILY" = "qwen4-35b-a3b" ]; then
 else
   unset LOOP DRAFTING
 fi
-unset LOW_RAM RESIDENT_BUDGET_GIB REINSTALL HOST INSTALL_ONLY AIW_ENV_FILE QWEN4_LOOP QWEN4_MTP_MODE LING32_MTP_MODE REFRESH_MODEL_FILES DATA_DIR
+unset LOW_RAM RESIDENT_BUDGET_GIB REINSTALL HOST INSTALL_ONLY AIW_ENV_FILE QWEN4_LOOP QWEN4_MTP_MODE LING32_MTP_MODE NEMOCHONK_MTP REFRESH_MODEL_FILES DATA_DIR
 # The 0.2 serve layer auto-adds Flash-Next conversation-cache flags when its
 # binary probe finds their names. Shape engines reject those flags; Hy4 also
 # accepts only one request, so its config must not grow cache slots via parallel.

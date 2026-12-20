@@ -369,7 +369,7 @@ export const strataConfig = async (body: {
   thinking_budget?: number;
   vision_device?: "gpu" | "cpu" | "auto";
   vram_reserve_gb?: number;
-  kv_type?: "f16" | "q8";
+  kv_type?: "f16" | "q8" | "q4" | string;
   drafting?: string;
 }) => {
   const res = await request<{

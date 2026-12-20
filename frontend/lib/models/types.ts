@@ -340,7 +340,7 @@ export interface StrataRecommendedSettings {
   thinking_budget?: number | null;
   vision_device?: "gpu" | "cpu" | "auto" | null;
   vram_reserve_gb?: number | null;
-  kv_type?: "f16" | "q8" | null;
+  kv_type?: "f16" | "q8" | "q4" | string | null;
   drafting?: string | null;
   runtime?: Record<string, unknown>;
 }
@@ -399,7 +399,8 @@ export interface StrataQuant {
     vision_device_choices?: string[];
     vram_reserve_gb?: number | null;
     supports_vram_reserve?: boolean;
-    kv_type?: "f16" | "q8" | null;
+    kv_type?: "f16" | "q8" | "q4" | string | null;
+    kv_type_choices?: string[] | null;
     supports_kv_type?: boolean;
     drafting?: string | null;
     drafting_choices?: string[];

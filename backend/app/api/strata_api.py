@@ -1001,13 +1001,22 @@ async def strata_config(
                 kv_type=body.kv_type,
                 drafting=body.drafting,
             )
+        reinstall_for_dmtp5 = (
+            strata_manager._runtime_profile(vid) == "nemochonk_shape"
+            and body.drafting == "mtp"
+            and strata_manager._nemochonk_dmtp5_container_path(vid) is None
+        )
         strata_manager.write_desired(
             model=vid,
             context=body.context,
             vision=body.vision,
             loop=want_loop,
             reinstall=installed
-            and (settings_changed or strata_manager.ram_setup_needed(vid, plan))
+            and (
+                settings_changed
+                or strata_manager.ram_setup_needed(vid, plan)
+                or reinstall_for_dmtp5
+            )
             or (desired["reinstall_pending"] and vid == desired["id"]),
             ram=plan,
         )

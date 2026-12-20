@@ -25,6 +25,29 @@ import {
   RAM_MODE,
 } from "./shared";
 
+const DRAFTING_LABELS: Record<string, string> = {
+  auto: "auto (рекомендуется)",
+  on: "Включён",
+  off: "Выключен",
+  mtp: "MTP (драфтер)",
+  dflash2: "DFlash 2 (блочный драфтер)",
+  lookup: "Lookup (повтор из контекста)",
+  "mtp+lookup": "MTP + Lookup (макс. скорость)",
+};
+
+const KV_TYPE_LABELS: Record<string, string> = {
+  f16: "FP16 / BF16 (полная точность)",
+  q8: "Q8 / INT8 (вдвое меньше VRAM на 128K–256K)",
+  q4: "Q4 (минимум VRAM для длинного контекста)",
+};
+
+function draftingOptionLabel(mode: string, isStrataNemo: boolean): string {
+  if (isStrataNemo && mode === "mtp") {
+    return "DMTP-5 (драфтер, +1 ГБ)";
+  }
+  return DRAFTING_LABELS[mode] ?? mode;
+}
+
 const TELEMETRY_LABELS: Record<string, string> = {
   service: "Движок",
   engine_kind: "Ядро",
@@ -420,6 +443,7 @@ function InstalledModelSettingsPanel({
   const isQwen4 = q.family === "qwen4-35b-a3b";
   const isLing32 = q.family === "ling-3.2-air";
   const isMayaNemo = q.family === "maya_nemochonk";
+  const isStrataNemo = q.family === "nemochonk";
   const isMayaQwen4 = q.family === "maya_qwen4";
   const supportsLoop = Boolean(q.supports_loop || isQwen4);
   const inst = q.installed_settings;
@@ -487,13 +511,16 @@ function InstalledModelSettingsPanel({
           ? 2.5
           : 0;
   const supportsKvType = Boolean(inst?.supports_kv_type || isMayaNemo);
-  const baseKvType: "f16" | "q8" =
-    (inst?.kv_type as "f16" | "q8" | undefined) ??
-    (rec?.kv_type as "f16" | "q8" | undefined) ??
-    "f16";
+  const kvTypeChoices =
+    inst?.kv_type_choices && inst.kv_type_choices.length > 0
+      ? inst.kv_type_choices
+      : supportsKvType
+        ? ["f16", "q8"]
+        : [];
+  const baseKvType: string = inst?.kv_type ?? rec?.kv_type ?? "f16";
   const draftingChoices = inst?.drafting_choices ?? [];
   const baseDrafting =
-    inst?.drafting ?? rec?.drafting ?? (isMayaNemo ? "off" : "auto");
+    inst?.drafting ?? rec?.drafting ?? (isMayaNemo || isStrataNemo ? "off" : "auto");
 
   const baseQwen4Effort = st.runtime.qwen4_effort ?? "high";
   const baseQwen4MtpMode = st.runtime.qwen4_mtp_mode ?? "auto";
@@ -516,7 +543,7 @@ function InstalledModelSettingsPanel({
     baseVisionDevice,
   );
   const [vramReserveGb, setVramReserveGb] = useState<number>(baseVramReserveGb);
-  const [kvType, setKvType] = useState<"f16" | "q8">(baseKvType);
+  const [kvType, setKvType] = useState<string>(baseKvType);
   const [drafting, setDrafting] = useState<string>(baseDrafting);
   const [resetPending, setResetPending] = useState<boolean>(false);
 
@@ -995,14 +1022,14 @@ function InstalledModelSettingsPanel({
         </div>
       </div>
 
-      {/* Vision на GPU и память движка */}
+      {/* Ускорители (MTP / драфтинг), Vision и память GPU */}
       {(supportsVramReserve ||
         supportsKvType ||
         draftingChoices.length > 0 ||
         (supportsVision && effectiveVision && !isLing32)) && (
         <div className="rounded border border-slate-800/80 bg-slate-950/30 p-2.5 space-y-2">
           <div className="font-medium text-slate-200">
-            Vision и память GPU
+            Ускорители (MTP / драфтинг), Vision и память GPU
           </div>
           <div className="flex flex-wrap items-center gap-3">
             {supportsVision && effectiveVision && !isLing32 && (
@@ -1080,15 +1107,18 @@ function InstalledModelSettingsPanel({
                   value={kvType}
                   onChange={(e) => {
                     setResetPending(false);
-                    setKvType(e.target.value as "f16" | "q8");
+                    setKvType(e.target.value);
                   }}
                 >
-                  <option value="f16">FP16 (полная точность)</option>
-                  <option value="q8">Q8 / INT8 (вдвое меньше VRAM на 128K–256K)</option>
+                  {kvTypeChoices.map((kv) => (
+                    <option key={kv} value={kv}>
+                      {KV_TYPE_LABELS[kv] ?? kv.toUpperCase()}
+                    </option>
+                  ))}
                 </select>
               </label>
             )}
-            {draftingChoices.length > 0 && (
+            {draftingChoices.length > 0 && !isLing32 && (
               <label className="flex items-center gap-1.5 text-slate-300">
                 Драфтинг (MTP)
                 <select
@@ -1102,7 +1132,7 @@ function InstalledModelSettingsPanel({
                 >
                   {draftingChoices.map((d) => (
                     <option key={d} value={d}>
-                      {d}
+                      {draftingOptionLabel(d, isStrataNemo)}
                     </option>
                   ))}
                 </select>
@@ -1113,6 +1143,13 @@ function InstalledModelSettingsPanel({
             <div className="text-[11px] text-slate-400">
               NemoChonk выделяет ~0.8 ГБ временной VRAM при обработке картинки. Резерв{" "}
               <code className="text-slate-200">≥ 2.5 ГБ</code> гарантирует работу Vision на GPU без сброса на CPU; при контексте 256K также можно включить <code className="text-slate-200">KV-кэш = Q8</code>.
+            </div>
+          )}
+          {isStrataNemo && (
+            <div className="text-[11px] text-slate-400">
+              Для NemoChonk в Strata доступны драфтер{" "}
+              <code className="text-slate-200">DMTP-5 (+1 ГБ)</code> (при включении скачается автоматически при запуске) и{" "}
+              <code className="text-slate-200">KV-кэш = Q8 / Q4</code> для длинного контекста.
             </div>
           )}
         </div>

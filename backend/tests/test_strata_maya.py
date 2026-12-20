@@ -1639,3 +1639,139 @@ def test_nemochonk_shape_reserves_vram_for_gpu_vision_and_respects_cpu_mode(monk
     )
     assert strata_manager.effective_variant_settings(vid, runtime)["vram_reserve_gb"] == 4.5
     assert strata_manager.default_nemochonk_vram_reserve_gb(True, "gpu") == 2.5
+
+
+def test_strata_nemochonk_and_flash_next_expose_drafting_and_kv_overrides(tmp_path, monkeypatch):
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(strata_manager, "_vram_gb", lambda: 24.0)
+    monkeypatch.setattr(
+        strata_manager,
+        "FAMILIES",
+        {
+            **dict(strata_manager.FAMILIES),
+            "nemochonk": {
+                "id": "nemochonk",
+                "title": "NemoChonk",
+                "engine": "strata",
+                "kind": "shape",
+                "runtime_profile": "nemochonk_shape",
+                "capability": {
+                    "modalities": ["text", "vision"],
+                    "thinking_levels": ["low", "high"],
+                },
+            },
+        },
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "QUANTS",
+        {
+            **dict(strata_manager.QUANTS),
+            "nemochonk-Compact": {
+                "id": "nemochonk-Compact",
+                "family": "nemochonk",
+                "model": "Compact",
+                "ram_gb": 32,
+            },
+        },
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "_installed_config",
+        lambda vid: (
+            {
+                "args": [
+                    "--model",
+                    "/data/Strata-data/models/nemochonk/Compact.strata",
+                    "--kv",
+                    "q8_0",
+                ]
+            }
+            if vid == "nemochonk-Compact"
+            else {"args": ["--kv", "int8"]}
+        ),
+    )
+
+    # 1. Strata NemoChonk exposes DMTP-5 (off/mtp) and f16/q8/q4 KV cache.
+    nc_vid = "nemochonk-Compact"
+    nc_eff = strata_manager.effective_variant_settings(nc_vid, dict(strata_manager.DEFAULT_RUNTIME))
+    assert nc_eff["supports_kv_type"] is True
+    assert nc_eff["kv_type_choices"] == ["f16", "q8", "q4"]
+    assert nc_eff["kv_type"] == "q8"
+    assert nc_eff["drafting_choices"] == ["off", "mtp"]
+    assert nc_eff["drafting"] == "off"
+
+    # When DMTP5 shard exists on disk, _config_keys wires nemochonk_dmtp5.
+    dmtp5 = tmp_path / "Strata-data" / "models" / "nemochonk" / strata_manager.NEMOCHONK_DMTP5_FILE
+    dmtp5.parent.mkdir(parents=True, exist_ok=True)
+    dmtp5.write_bytes(b"dmtp5")
+    assert (
+        strata_manager._nemochonk_dmtp5_container_path(nc_vid)
+        == f"/data/Strata-data/models/nemochonk/{strata_manager.NEMOCHONK_DMTP5_FILE}"
+    )
+
+    nc_ovr_rt = {
+        **strata_manager.DEFAULT_RUNTIME,
+        "variant_overrides": {nc_vid: {"drafting": "mtp", "kv_type": "q4"}},
+    }
+    nc_keys = strata_manager._config_keys(nc_ovr_rt, nc_vid)
+    assert nc_keys["drafting"] == "mtp"
+    assert (
+        nc_keys["nemochonk_dmtp5"]
+        == f"/data/Strata-data/models/nemochonk/{strata_manager.NEMOCHONK_DMTP5_FILE}"
+    )
+    assert strata_manager._config_args(nc_ovr_rt, nc_vid)["--kv"] == "q4_0"
+
+    # Disabling drafting removes nemochonk_dmtp5.
+    nc_off_rt = {
+        **strata_manager.DEFAULT_RUNTIME,
+        "variant_overrides": {nc_vid: {"drafting": "off", "kv_type": "f16"}},
+    }
+    nc_off_keys = strata_manager._config_keys(nc_off_rt, nc_vid)
+    assert nc_off_keys["drafting"] == "off"
+    assert nc_off_keys["nemochonk_dmtp5"] is None
+    assert strata_manager._config_args(nc_off_rt, nc_vid)["--kv"] == "bf16"
+
+    # _env_lines emits NEMOCHONK_MTP=on/off matching override.
+    strata_manager.write_variant_override(nc_vid, drafting="mtp")
+    assert "NEMOCHONK_MTP=on" in strata_manager._env_lines(nc_vid, 65536, True, None)
+    strata_manager.write_variant_override(nc_vid, drafting="off")
+    assert "NEMOCHONK_MTP=off" in strata_manager._env_lines(nc_vid, 65536, True, None)
+
+    # 2. Flash-Next (swift-IQ3_XXS) exposes auto/mtp/dflash2/off and f16/q8 KV cache.
+    fn_vid = "swift-IQ3_XXS"
+    fn_eff = strata_manager.effective_variant_settings(fn_vid, dict(strata_manager.DEFAULT_RUNTIME))
+    assert fn_eff["supports_kv_type"] is True
+    assert fn_eff["kv_type_choices"] == ["f16", "q8"]
+    assert fn_eff["kv_type"] == "q8"
+    assert fn_eff["drafting_choices"] == ["auto", "mtp", "dflash2", "off"]
+    assert fn_eff["drafting"] == "auto"
+
+    fn_ovr_rt = {
+        **strata_manager.DEFAULT_RUNTIME,
+        "variant_overrides": {fn_vid: {"drafting": "dflash2", "kv_type": "f16"}},
+    }
+    fn_keys = strata_manager._config_keys(fn_ovr_rt, fn_vid)
+    assert fn_keys["drafting"] == "dflash2"
+    assert fn_keys["mtp"] is None
+    assert strata_manager._config_args(fn_ovr_rt, fn_vid)["--kv"] == "fp16"
+
+    fn_off_rt = {
+        **strata_manager.DEFAULT_RUNTIME,
+        "variant_overrides": {fn_vid: {"drafting": "off"}},
+    }
+    fn_off_keys = strata_manager._config_keys(fn_off_rt, fn_vid)
+    assert fn_off_keys["drafting"] == "off"
+    assert fn_off_keys["mtp"] is False
+
+    # 3. Default _config_args never emits --kv without an explicit override.
+    assert "--kv" not in strata_manager._config_args(dict(strata_manager.DEFAULT_RUNTIME), fn_vid)
+
+    # 4. Qwen4 Strata syncs qwen4_mtp_mode when drafting override is saved.
+    q4_eff = strata_manager.write_variant_override("qwen4-35b-a3b-UD-Q4_K_XL", drafting="off")
+    assert q4_eff["drafting"] == "off"
+    assert strata_manager.read_runtime()["qwen4_mtp_mode"] == "off"
+
+    # 5. Entrypoint script handles NEMOCHONK_MTP and is synced with docker-compose.
+    assert 'elif [ "$FAMILY" = "nemochonk" ]; then' in strata_lifecycle.ENTRYPOINT_SCRIPT
+    assert "NEMOCHONK_MTP" in strata_lifecycle.ENTRYPOINT_SCRIPT

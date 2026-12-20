@@ -381,8 +381,10 @@ DEFAULT_RUNTIME = {
     # Per-variant user overrides (sampling, thinking, vision_device, vram_reserve_gb, kv_type, drafting).
     "variant_overrides": {},
 }
-MAYA_DRAFTING_CHOICES = ("auto", "on", "off", "mtp", "lookup", "mtp+lookup")
-KV_TYPE_CHOICES = ("f16", "q8")
+DRAFTING_CHOICES = ("auto", "on", "off", "mtp", "dflash2", "lookup", "mtp+lookup")
+MAYA_DRAFTING_CHOICES = DRAFTING_CHOICES
+KV_TYPE_CHOICES = ("f16", "q8", "q4")
+NEMOCHONK_DMTP5_FILE = "NemoChonk-Nano-95B-A7B-DMTP5.strata"
 VISION_DEVICE_CHOICES = ("gpu", "cpu", "auto")
 THINKING_BUDGET_MIN = 256
 THINKING_BUDGET_MAX = 262144
@@ -694,6 +696,14 @@ def _env_lines(
         eff_loop = bool(runtime.get("qwen4_loop")) if loop is None else bool(loop)
         lines.append(f"QWEN4_LOOP={'on' if eff_loop else 'off'}")
         lines.append(f"QWEN4_MTP_MODE={runtime.get('qwen4_mtp_mode', 'auto')}")
+    if _runtime_profile(vid) == "nemochonk_shape":
+        ovr_map = (
+            runtime.get("variant_overrides")
+            if isinstance(runtime.get("variant_overrides"), dict)
+            else {}
+        )
+        dr_ovr = str((ovr_map.get(vid) or {}).get("drafting") or "").strip().lower()
+        lines.append(f"NEMOCHONK_MTP={'on' if dr_ovr == 'mtp' else 'off'}")
     return lines
 
 
@@ -1074,6 +1084,31 @@ def _parse_arg_value(args: list[str], *flags: str) -> str | None:
     return None
 
 
+def _nemochonk_dmtp5_container_path(vid: str) -> str | None:
+    """Return the container path to NemoChonk's DMTP5 drafter shard if present on disk."""
+    cfg = _installed_config(vid) if vid in QUANTS else {}
+    existing = str(cfg.get("nemochonk_dmtp5") or "").strip()
+    if existing:
+        host_p = _container_to_backend_path(existing)
+        if host_p is not None and host_p.is_file():
+            return existing
+    str_args = [str(a) for a in (cfg.get("args") or [])] if cfg else []
+    raw_model = str(cfg.get("model") or _parse_arg_value(str_args, "--model") or "").strip()
+    if raw_model:
+        cand_container = str(Path(raw_model).parent / NEMOCHONK_DMTP5_FILE)
+        host_cand = _container_to_backend_path(cand_container)
+        if host_cand is not None and host_cand.is_file():
+            return cand_container
+    for base, container_root in (
+        (models_dir(), f"{CONTAINER_PRIMARY_STRATA_DATA}/models"),
+        (extra_strata_data_dir() / "models", f"{extra_strata_data_dir()}/models"),
+    ):
+        cand = base / "nemochonk" / NEMOCHONK_DMTP5_FILE
+        if cand.is_file():
+            return f"{container_root}/nemochonk/{NEMOCHONK_DMTP5_FILE}"
+    return None
+
+
 def _maya_reasoning_effort_for(vid: str, eff: dict) -> str:
     fam_id = (QUANTS.get(vid) or {}).get("family", "")
     if not eff.get("thinking_enabled", True):
@@ -1274,34 +1309,103 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
                 vram_reserve_gb = None
 
     # KV cache format
-    supports_kv_type = profile in ("maya_nemochonk", "maya_qwen4", "maya_ling")
+    if profile == "nemochonk_shape":
+        kv_type_choices = ["f16", "q8", "q4"]
+    elif profile in (
+        "maya_nemochonk",
+        "maya_qwen4",
+        "maya_ling",
+        "maya_qwen",
+        "flash_next_pack",
+        "unsloth_budget",
+        "gyro_gguf",
+        "nvfp4_pack",
+        "qwen4_shape",
+    ):
+        kv_type_choices = ["f16", "q8"]
+    else:
+        kv_type_choices = []
+    supports_kv_type = bool(kv_type_choices)
     kv_type: str | None = None
     if supports_kv_type:
-        if "kv_type" in user_ovr and user_ovr["kv_type"] in KV_TYPE_CHOICES:
+        if "kv_type" in user_ovr and user_ovr["kv_type"] in kv_type_choices:
             kv_type = str(user_ovr["kv_type"])
         else:
             raw_kv = (_parse_arg_value(str_args, "--kv") or "").lower()
-            kv_type = "q8" if raw_kv in ("q8", "q8_0", "int8") else "f16"
+            if raw_kv in ("q4", "q4_0") and "q4" in kv_type_choices:
+                kv_type = "q4"
+            elif raw_kv in ("q8", "q8_0", "int8"):
+                kv_type = "q8"
+            else:
+                kv_type = "f16"
 
-    # Speculative drafting (MTP / lookup)
+    # Speculative drafting (MTP / DFlash2 / DMTP-5 / lookup)
     if profile in ("maya_nemochonk", "maya_ling"):
         drafting_choices = ["off", "auto", "mtp", "lookup", "mtp+lookup"]
     elif profile == "maya_qwen4":
         drafting_choices = ["off", "auto", "mtp"]
+    elif profile == "maya_glm":
+        drafting_choices = ["auto", "mtp", "dflash2", "off"]
+    elif profile == "maya_qwen":
+        drafting_choices = ["mtp", "off"]
+    elif profile == "maya_pack":
+        if fam_id == "maya_hy4":
+            drafting_choices = ["auto", "mtp", "off"]
+        elif fam_id == "maya_ik2":
+            drafting_choices = ["auto", "on", "off"]
+        else:
+            drafting_choices = []
+    elif profile == "nemochonk_shape":
+        drafting_choices = ["off", "mtp"]
+    elif profile in (
+        "flash_next_pack",
+        "unsloth_budget",
+        "gyro_gguf",
+        "nvfp4_pack",
+        "qwen4_shape",
+    ):
+        drafting_choices = ["auto", "mtp", "dflash2", "off"]
+    elif profile in ("ling32_shape", "hy4_shape"):
+        drafting_choices = ["auto", "mtp", "off"]
+    elif profile == "inkling_shape":
+        drafting_choices = ["auto", "dflash2", "off"]
     else:
         drafting_choices = []
     drafting: str | None = None
     if drafting_choices:
         if "drafting" in user_ovr and user_ovr["drafting"] in drafting_choices:
             drafting = str(user_ovr["drafting"])
+        elif profile == "nemochonk_shape":
+            raw_cfg_dr = str(cfg.get("drafting") or "").strip().lower()
+            if cfg.get("nemochonk_dmtp5"):
+                drafting = "mtp"
+            elif raw_cfg_dr in drafting_choices:
+                drafting = raw_cfg_dr
+            else:
+                drafting = "off"
+        elif profile == "maya_qwen":
+            drafting = "off" if _parse_arg_value(str_args, "--mtp-max-t") == "1" else "mtp"
+        elif engine == "strata":
+            raw_cfg_dr = str(cfg.get("drafting") or "").strip().lower()
+            if raw_cfg_dr in drafting_choices:
+                drafting = raw_cfg_dr
+            elif profile == "qwen4_shape":
+                q4_mtp = str(rt.get("qwen4_mtp_mode") or "auto").strip().lower()
+                drafting = "mtp" if q4_mtp == "on" else ("off" if q4_mtp == "off" else "auto")
+            elif profile == "ling32_shape":
+                l32_mtp = str(rt.get("ling32_mtp_mode") or "auto").strip().lower()
+                drafting = "mtp" if l32_mtp == "on" else ("off" if l32_mtp == "off" else "auto")
+            else:
+                drafting = "auto" if "auto" in drafting_choices else drafting_choices[0]
         else:
             raw_dr = (_parse_arg_value(str_args, "--drafting") or "").lower()
             if raw_dr in drafting_choices:
                 drafting = raw_dr
             else:
-                drafting = str(
+                fallback = str(
                     rec.get("drafting") or ("off" if profile == "maya_nemochonk" else "auto")
                 )
+                drafting = fallback if fallback in drafting_choices else drafting_choices[0]
 
     return {
         **rec,
@@ -1318,6 +1422,7 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
         "vram_reserve_gb": vram_reserve_gb,
         "supports_vram_reserve": supports_vram_reserve,
         "kv_type": kv_type,
+        "kv_type_choices": kv_type_choices,
         "supports_kv_type": supports_kv_type,
         "drafting": drafting,
         "drafting_choices": drafting_choices,
@@ -1387,7 +1492,28 @@ def write_variant_override(
                                 if (bool(rec.get("vision", True)) and vdev != "cpu" and rv > 0)
                                 else None
                             )
+                            rec_keys["drafting"] = "off"
+                            rec_keys["nemochonk_dmtp5"] = None
                             rec_args["--vram-reserve-mib"] = None
+                            rec_args["--kv"] = None
+                        elif _runtime_profile(vid) in (
+                            "flash_next_pack",
+                            "unsloth_budget",
+                            "gyro_gguf",
+                            "nvfp4_pack",
+                            "qwen4_shape",
+                            "ling32_shape",
+                            "hy4_shape",
+                            "inkling_shape",
+                        ):
+                            rec_keys["drafting"] = "auto"
+                            rec_keys["mtp"] = None
+                            if _runtime_profile(vid) == "qwen4_shape":
+                                runtime["qwen4_mtp_mode"] = "auto"
+                                rec_keys["qwen4_mtp_mode"] = "auto"
+                            elif _runtime_profile(vid) == "ling32_shape":
+                                runtime["ling32_mtp_mode"] = "auto"
+                                rec_keys["ling32_mtp_mode"] = "auto"
                     cfg = merge_run_config(cfg, rec_keys, rec_args)
                     _atomic_write(cfg_path, json.dumps(cfg, indent=1))
             except (OSError, ValueError, StrataError):
@@ -1458,11 +1584,19 @@ def write_variant_override(
             entry["kv_type"] = kv
         if drafting is not None:
             dr = str(drafting).strip().lower()
-            if dr not in MAYA_DRAFTING_CHOICES:
+            if dr not in DRAFTING_CHOICES:
                 raise StrataError(
-                    f"Режим драфтинга должен быть одним из: {', '.join(MAYA_DRAFTING_CHOICES)}"
+                    f"Режим драфтинга должен быть одним из: {', '.join(DRAFTING_CHOICES)}"
                 )
             entry["drafting"] = dr
+            if fam_id == "qwen4-35b-a3b":
+                runtime["qwen4_mtp_mode"] = (
+                    "on" if dr == "mtp" else ("off" if dr == "off" else "auto")
+                )
+            elif fam_id == "ling-3.2-air":
+                runtime["ling32_mtp_mode"] = (
+                    "on" if dr == "mtp" else ("off" if dr == "off" else "auto")
+                )
         overrides[vid] = entry
     runtime["variant_overrides"] = overrides
     _save_runtime(runtime)
@@ -1697,6 +1831,7 @@ def installed_settings(vid: str) -> dict:
                 "vram_reserve_gb": eff["vram_reserve_gb"],
                 "supports_vram_reserve": eff["supports_vram_reserve"],
                 "kv_type": eff["kv_type"],
+                "kv_type_choices": eff["kv_type_choices"],
                 "supports_kv_type": eff["supports_kv_type"],
                 "drafting": eff["drafting"],
                 "drafting_choices": eff["drafting_choices"],
@@ -2041,6 +2176,35 @@ def _config_keys(runtime: dict, vid: str | None = None) -> dict:
         if "thinking_budget" in user_ovr and user_ovr["thinking_budget"] is not None:
             tb = int(user_ovr["thinking_budget"])
             out["reasoning_budget_tokens"] = tb if tb > 0 else None
+        if "drafting" in user_ovr and user_ovr["drafting"]:
+            dr = str(user_ovr["drafting"]).strip().lower()
+            if profile == "nemochonk_shape":
+                if dr == "mtp":
+                    out["drafting"] = "mtp"
+                    dmtp5_path = _nemochonk_dmtp5_container_path(target)
+                    if dmtp5_path:
+                        out["nemochonk_dmtp5"] = dmtp5_path
+                elif dr == "off":
+                    out["drafting"] = "off"
+                    out["nemochonk_dmtp5"] = None
+            elif profile == "qwen4_shape":
+                out["drafting"] = dr
+                out["qwen4_mtp_mode"] = "on" if dr == "mtp" else ("off" if dr == "off" else "auto")
+                out["mtp"] = False if dr == "off" else None
+            elif profile == "ling32_shape":
+                out["drafting"] = dr
+                out["ling32_mtp_mode"] = "on" if dr == "mtp" else ("off" if dr == "off" else "auto")
+                out["mtp"] = False if dr == "off" else None
+            elif profile in (
+                "flash_next_pack",
+                "unsloth_budget",
+                "gyro_gguf",
+                "nvfp4_pack",
+                "hy4_shape",
+                "inkling_shape",
+            ):
+                out["drafting"] = dr
+                out["mtp"] = False if dr == "off" else None
     return out
 
 
@@ -2091,6 +2255,25 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
             if "drafting" in user_ovr and eff.get("drafting") in MAYA_DRAFTING_CHOICES:
                 m_args["--drafting"] = eff["drafting"]
             return m_args
+        if profile == "maya_qwen":
+            m_args = {}
+            if "kv_type" in user_ovr and eff.get("kv_type") in ("f16", "q8"):
+                m_args["--kv"] = "int8" if eff["kv_type"] == "q8" else "fp16"
+            if "drafting" in user_ovr and eff.get("drafting") in ("mtp", "off"):
+                m_args["--mtp-max-t"] = "1" if eff["drafting"] == "off" else None
+            return m_args
+        if profile == "maya_glm":
+            m_args = {}
+            if "drafting" in user_ovr and eff.get("drafting") in ("auto", "mtp", "dflash2", "off"):
+                m_args["--drafting"] = eff["drafting"]
+            return m_args
+        if profile == "maya_pack":
+            m_args = {}
+            if "drafting" in user_ovr and eff.get("drafting") in (
+                eff.get("drafting_choices") or []
+            ):
+                m_args["--drafting"] = eff["drafting"]
+            return m_args
         return {}
     if not _supports_generic_strata_cache(target):
         args: dict = {
@@ -2125,6 +2308,22 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
             elif "vram_reserve_gb" in user_ovr:
                 rv = float(user_ovr["vram_reserve_gb"] or 0)
                 args["--vram-reserve-mib"] = str(int(round(rv * 1024))) if rv > 0 else None
+        if "kv_type" in user_ovr:
+            kv_ovr = str(user_ovr["kv_type"]).strip().lower()
+            if profile == "nemochonk_shape":
+                nc_kv_map = {"f16": "bf16", "q8": "q8_0", "q4": "q4_0"}
+                if kv_ovr in nc_kv_map:
+                    args["--kv"] = nc_kv_map[kv_ovr]
+            elif profile in (
+                "flash_next_pack",
+                "unsloth_budget",
+                "gyro_gguf",
+                "nvfp4_pack",
+                "qwen4_shape",
+            ):
+                st_kv_map = {"f16": "fp16", "q8": "int8"}
+                if kv_ovr in st_kv_map:
+                    args["--kv"] = st_kv_map[kv_ovr]
         return args
     mib = int(runtime["conversation_cache_mib"])
     agent_opt = bool(runtime.get("agent_cache_optimize", True))
@@ -2144,6 +2343,11 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
     if "vram_reserve_gb" in user_ovr:
         rv = float(user_ovr["vram_reserve_gb"] or 0)
         out_args["--vram-reserve-mib"] = str(int(round(rv * 1024))) if rv > 0 else None
+    if "kv_type" in user_ovr:
+        kv_ovr = str(user_ovr["kv_type"]).strip().lower()
+        st_kv_map = {"f16": "fp16", "q8": "int8"}
+        if kv_ovr in st_kv_map:
+            out_args["--kv"] = st_kv_map[kv_ovr]
     return out_args
 
 
