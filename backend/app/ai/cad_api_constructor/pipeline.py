@@ -58,11 +58,12 @@ _CAD_API_CHEATSHEET = """ДОСТУПНЫЙ API `cad` (Python + `math`, уже �
 
 1) УНИВЕРСАЛЬНЫЙ CSG В ГЛОБАЛЬНЫХ КООРДИНАТАХ (мм) — ЛУЧШИЙ ВЫБОР ДЛЯ КОРПУСОВ, ЛИТЫХ ДЕТАЛЕЙ, ФЛАНЦЕВ, ПАТРУБКОВ ПО РАЗНЫМ ОСЯМ X/Y/Z:
    Правило: первый вызов с `op="add"` создаёт тело `body_index=0`; все последующие `op="add"` (fuse) и `op="cut"` (вырез) исполняются СТРОГО В ПОРЯДКЕ ВЫЗОВА (вырез до создания тела запрещён).
-- `cad.cylinder(diameter_mm, height_mm, base=(0,0,0), direction=(0,0,1), op="add"|"cut", bore_diameter_mm=None, body_index=0)` — цилиндр от точки `base` вдоль вектора `direction` (например `(1,0,0)` вдоль +X, `(0,1,0)` вдоль +Y, `(0,0,1)` вдоль +Z или наклонный вектор).
+- `cad.cylinder(diameter_mm, height_mm, base=(0,0,0), direction=(0,0,1), op="add"|"cut", bore_diameter_mm=None, body_index=0)` — цилиндр от точки `base` вдоль вектора `direction` (например `(1,0,0)` вдоль +X, `(0,1,0)` вдоль +Y, `(0,0,1)` вдоль +Z или наклонный вектор). НЕ передавай `roughness=` в геометрические вызовы!
+- `cad.cut_cylinder(diameter_mm, depth_mm, position_mm=[x,y,z], axis="z"|"x"|"y")` — цилиндрический вырез (параметр позиции строго `position_mm`, НЕ `center`!).
 - `cad.cone(diameter1_mm, diameter2_mm, height_mm, base=(0,0,0), direction=(0,0,1), op="add"|"cut", body_index=0)` — усечённый или полный конус от `base` вдоль `direction`.
-- `cad.box(size_x_mm, size_y_mm, size_z_mm, base=(0,0,0), centered=False, op="add"|"cut", body_index=0)` — параллелепипед (`centered=True`: `base` — центр по всем 3 осям; `centered=False`: минимальный угол).
+- `cad.box(size_x_mm, size_y_mm, size_z_mm, base=(0,0,0), centered=False, op="add"|"cut", body_index=0)` — параллелепипед (`centered=True`: `base` — центр по всем 3 осям; `centered=False`: минимальный угол; параметры строго `size_x_mm/size_y_mm/size_z_mm`, НЕ `size_x`).
 - `cad.revolve(profile_rz=[(r0,z0), (r1,z1), ...], base=(0,0,0), direction=(0,0,1), op="add"|"cut", bore_rz=None, body_index=0)` — тело вращения вдоль произвольной оси `direction` из `base`.
-- `cad.prism(points=[(u0,v0), ...], depth_mm=..., plane="XY"|"YZ"|"XZ", offset_mm=0.0, centered=False, op="add"|"cut", body_index=0)` — выдавливание 2D-контура:
+- `cad.prism(points=[(u0,v0), ...], depth_mm=..., plane="XY"|"YZ"|"XZ", offset_mm=0.0, centered=False, op="add"|"cut", body_index=0)` — выдавливание 2D-контура (`limit` составных тел <= 63; для группы отверстий используй `cad.bolt_circle` / `cad.hole_pattern` / `cad.revolve_steps`, а не десятки мелких примитивов):
   * `plane="XY"` — контур `(x, y)`, выдавливание вдоль `+Z` от `z=offset_mm`;
   * `plane="YZ"` — контур `(y, z)`, выдавливание вдоль `+X` от `x=offset_mm`;
   * `plane="XZ"` — контур `(x, z)`, выдавливание вдоль `-Y` от `y=offset_mm`;
@@ -95,7 +96,11 @@ _CAD_API_CHEATSHEET = """ДОСТУПНЫЙ API `cad` (Python + `math`, уже �
 - `cad.hole(diameter_mm, center_x_mm=0, center_y_mm=0, through=True, depth_mm=None, from_face="zmax", thread=None, on_plane=None, placement=None, body_index=0)`
 - `cad.chamfer(size_mm, at_z_mm=..., diameter_mm=...)` / `cad.fillet(radius_mm, at_z_mm=..., diameter_mm=...)`
 - `cad.shell(thickness_mm, body_index=0)` / `cad.boolean(operation="fuse"|"cut"|"common", target_body=0, tool_body=1)`
-- **ВАЖНОЕ ПРАВИЛО ПОРЯДКА**: если ты объединяешь несколько примитивов на `body_index=0` (авто-fuse через второй `extrude_*`/`revolve_*` или CSG `op="add"`), локальные операции (`hole`, `groove`, `keyway`, `chamfer`, `fillet`) НЕЛЬЗЯ вызывать ПОСЛЕ объединения тел — ядро применяет их до булевых операций и отклонит скрипт. Для составных тел вырезы и отверстия после `add` делай через CSG `cad.cylinder(..., op="cut")` / `cad.box(..., op="cut")` / `cad.prism(..., op="cut")` (`cad.thread` разрешён в любом месте).
+- **ВАЖНОЕ ПРАВИЛО ПОРЯДКА И СИГНАТУР**:
+  * НИКОГДА не передавай `roughness=` в геометрические методы (`revolve_steps`, `woodruff_keyway`, `keyway`, `hole`, `cylinder`, `box` и др.) — шероховатость передаётся ТОЛЬКО через `cad.add_roughness(value=..., target=...)` или `cad.set_part(default_roughness=...)`.
+  * `cad.add_tolerance(target, tolerance, nominal_mm=None)` требует оба позиционных/именованных аргумента `target` и `tolerance`.
+  * Если ты объединяешь несколько примитивов на `body_index=0` (авто-fuse через второй `extrude_*`/`revolve_*` или CSG `op="add"`), локальные операции (`hole`, `groove`, `keyway`, `chamfer`, `fillet`) НЕЛЬЗЯ вызывать ПОСЛЕ объединения тел — ядро применяет их до булевых операций и отклонит скрипт. Объявляй фаски/канавки ДО булевых `add` (или в CSG делай торцевые фаски через `cad.cone`, а вырезы и отверстия — через `op="cut"`).
+  * Не используй имена переменных с ведущим подчёркиванием (`_i`, `_tmp`) — песочница запрещает приватные имена.
 
 4) ИНЖЕНЕРНЫЕ ДАННЫЕ (ПЕРЕНОСИ ТОЛЬКО ТО, ЧТО РЕАЛЬНО НАПИСАНО НА ЛИСТЕ — НИЧЕГО НЕ ВЫДУМЫВАЙ):
 - `cad.add_tolerance(target="Ø60", tolerance="h6", nominal_mm=60.0)`
@@ -111,7 +116,7 @@ _SYNTHESIS_PROMPT = """Ты — главный инженер-конструкт
 
 ПРАВИЛА ИНЖЕНЕРА:
 1. Внимательно изучи обзорный чертёж на изображении И выписки размеров всех зон ниже. Помни: выписка зон сделана быстрым чтением без рассуждения и может ошибаться в классификации (`OUTER`/`BORE`/`CROSS`) или пропустить элемент — ВСЕГДА сверяй с исходным чертежом на изображении!
-2. ВСЕГДА строй деталь в номинальных миллиметрах 1:1 по написанным на чертеже цифрам (не умножай и не дели числа на масштаб штампа 1:2 / 2:1 / 4:1).
+2. ВСЕГДА строй деталь в номинальных миллиметрах 1:1 по написанным на чертеже цифрам (НИКОГДА не умножай и не дели числа на масштаб штампа 2:1 / 5:1 / 1:2: если на чертеже написано `Ø54` и `Ø56`, то диаметры в коде строго `54.0` и `56.0`, а НЕ `5.4`/`5.6`! Обязательно сверяй пропорцию `Ø_max / L_total` визуально по листу).
 3. ДЛЯ ТЕЛ ВРАЩЕНИЯ СТРОГО РАЗДЕЛЯЙ НАРУЖНЫЙ ПРОФИЛЬ (`outer`), ВНУТРЕННЮЮ РАСТОЧКУ (`bore`) И ПОПЕРЕЧНЫЕ ОТВЕРСТИЯ ПО ГОСТ 2.305:
    - НИКОГДА не ставь внутренний диаметр расточки (стрелки внутри незаштрихованного канала, посадки отверстия заглавными буквами `H7`/`H8`, внутренний конус, внутреннюю резьбу) в `outer`! Они принадлежат ТОЛЬКО `bore`!
    - ПРАВИЛО ТОРЦЕВОГО ДИАМЕТРА (ГОСТ 2.305): когда у одного торца разреза полой детали стоят ДВА концентричных размера `Ø`, проверь заштрихованную стенку! Если заштрихованная стенка доходит до самого торца по большему `Ø_out` (часто с посадкой вала `h6/js6` или соседней наружной резьбой `M...`), то `Ø_out` — это наружная ступень `outer` ВПЛОТЬ до торца (`z = 0` или `z = L_total`), а меньший концентричный `Ø_in` (и внутренняя резьба `M...`) внутри незаштрихованной полости принадлежит СТРОГО `bore` (а внутренние проточки внутри расточки — `cad.groove(..., internal=True)`). НИКОГДА не уменьшай `outer` у торца до диаметра внутренней расточки!
@@ -125,7 +130,7 @@ _SYNTHESIS_PROMPT = """Ты — главный инженер-конструкт
    - ПАРАЛЛЕЛЬНЫЕ размеры, отложенные от одного торца друг внутри друга (например `24,5` внутри `40,5` внутри общей длины `L_total`) — это КООРДИНАТЫ от одной базы, а НЕ последовательные длины ступеней! НИКОГДА не складывай параллельные размеры от одной базы! Вычитай вложенные базы (`40.5 - 24.5`, `L_total - 40.5`).
    - Размерная цепь всегда незамкнута: незаразмеренный замыкающий участок выражай алгебраически `l_closing = L_total - (sum_left + sum_right)`, чтобы сумма длин `outer` и сквозной `bore` ТОЧНО равнялась единственной общей длине `L_total`, и НЕ пиши `assert`, который роняет скрипт! Диаметр расточки `bore` на каждом участке ОБЯЗАТЕЛЬНО строго меньше `outer` на том же участке!
 6. ПРАВИЛО ЛИТЫХ / ФЛАНЦЕВЫХ КОРПУСОВ, КРОНШТЕЙНОВ И ОДНОГО ВИДА ПО ГОСТ 2.307:
-   - Если это ЛИТОЙ, ФЛАНЦЕВЫЙ или ПРИЗМАТИЧЕСКИЙ КОРПУС (несколько ортогональных видов с разными габаритами по X/Y/Z, патрубки/уши/фланцы по разным осям, рёбра, чугун `СЧ...`) — НИКОГДА не сжимай деталь в одну трубку `revolve_steps`! Строй реальный 3D-корпус универсальными CSG-примитивами (`cad.cylinder`, `cad.cone`, `cad.box`, `cad.prism`, `cad.revolve`) с `op="add"` (с взаимным перекрытием деталей для единого тела) и вырезами каналов/отверстий `op="cut"` в нужных осях X/Y/Z, проверяя, чтобы габариты `X × Y × Z` и объём соответствовали видам и массе в штампе!
+   - Если это ЛИТОЙ, ФЛАНЦЕВЫЙ или ПРИЗМАТИЧЕСКИЙ КОРПУС (несколько ортогональных видов с разными габаритами по X/Y/Z, патрубки/уши/фланцы по разным осям, рёбра, чугун `СЧ...`) — НИКОГДА не сжимай деталь в одну трубку `revolve_steps`! Строй реальный 3D-корпус универсальными CSG-примитивами (`cad.cylinder`, `cad.cone`, `cad.box`, `cad.prism`, `cad.revolve`) с `op="add"` (каждая деталь с `op="add"` обязана пересекать/перекрывать основное тело, чтобы в результате было ОДНО монолитное тело `Solids=1`, без висящих в воздухе кусков!) и вырезами каналов/отверстий `op="cut"` в нужных осях X/Y/Z, проверяя, чтобы габариты `X × Y × Z` и объём соответствовали видам и массе в штампе!
    - Если на чертеже плоская деталь/планка в ОДНОМ виде, НО указана толщина `s...` (`s3`, `s2,5`) — строй её через `cad.extrude_sketch(..., depth_mm=...)` + `cad.hole(...)` (или `cad.prism`).
    - Если на листе ровно ОДИН плоский вид не-тела-вращения БЕЗ `s...`, БЕЗ глубины и БЕЗ второго вида/разреза — либо честно откажись `cad.refuse("UNDERDETERMINED_SINGLE_VIEW: на листе один вид без толщины/глубины")`, либо (если строишь предварительный 3D-черновик) задекларируй ТОЛЬКО действительно отсутствующие/угаданные размеры через `cad.note_assumption(parameter=..., assumed_mm=..., reason=...)` (НИКОГДА не выдумывай толщину/глубину молча и не записывай в `note_assumption` размеры, которые есть на чертеже).
 7. ИНЖЕНЕРНЫЕ ДАННЫЕ (PMI) — СТРОГО БЕЗ ВЫДУМОК:
@@ -462,29 +467,34 @@ def _estimate_expected_volume_mm3(
                 pass
     if mass_kg is None:
         return None, None, ""
-    mat_src = (
-        f"{info.get('material') or ''} {info.get('designation') or ''} {notes_text[:1500]}".lower()
-    )
-    density_g_cm3 = 7.5
+    mat_explicit = str(info.get("material") or "").lower().strip()
+    mat_notes = f"{info.get('designation') or ''} {notes_text[:1500]}".lower()
+
+    def _classify_density(text: str) -> float | None:
+        if not text:
+            return None
+        if re.search(
+            r"(?:сталь|steel|stainless|нерж|1050|4543|(?<![а-яa-z0-9])(?:ст\s*\d+|40х|30хгса|09г2с|12х18н10т)(?![а-яa-z0-9]))",
+            text,
+        ):
+            return 7.85
+        if re.search(r"(?:чугун|1412|(?<![а-яa-z0-9])(?:сч|вч|кч)\s*\d*(?![а-яa-z0-9]))", text):
+            return 7.2
+        if re.search(
+            r"(?:алюмин|(?<![а-яa-z0-9])(?:амг|д16|ак4|ак6|ак7|ал2|ал9|ав)(?![а-яa-z0-9]))", text
+        ):
+            return 2.7
+        if any(k in text for k in ("бронз", "латун", "браж", "броцс", "лс59", "л63", "медь")):
+            return 8.5
+        if re.search(
+            r"(?:капролон|полиамид|фторопласт|пластик|(?<![а-яa-z0-9])(?:пом|abs|pa6|pom)(?![а-яa-z0-9]))",
+            text,
+        ):
+            return 1.38
+        return None
+
     mat_label = str(info.get("material") or "металл").strip() or "металл"
-    if any(k in mat_src for k in ("сч", "вч", "кч", "чугун", "1412")):
-        density_g_cm3 = 7.2
-    elif any(
-        k in mat_src for k in ("алюмин", "амг", "д16", "ак4", "ак6", "ак7", "ал2", "ал9", "ав")
-    ):
-        density_g_cm3 = 2.7
-    elif any(k in mat_src for k in ("бронз", "латун", "браж", "броцс", "лс59", "л63", "медь")):
-        density_g_cm3 = 8.5
-    elif any(
-        k in mat_src
-        for k in ("пом", "капролон", "полиамид", "фторопласт", "пластик", "abs", "pa6", "pom")
-    ):
-        density_g_cm3 = 1.38
-    elif any(
-        k in mat_src
-        for k in ("сталь", "ст3", "ст20", "ст45", "40х", "30хгса", "12х18н10т", "1050", "4543")
-    ):
-        density_g_cm3 = 7.85
+    density_g_cm3 = _classify_density(mat_explicit) or _classify_density(mat_notes) or 7.5
     # 1 kg / (g/cm^3) = 1e6 mm^3 / density_g_cm3
     expected_vol = (mass_kg * 1_000_000.0) / density_g_cm3
     return mass_kg, round(expected_vol, 1), mat_label
@@ -766,6 +776,7 @@ async def _ask_vlm_free(
     temperature: float = 0.1,
     timeout_s: float = 180.0,
     thinking: bool | None = False,
+    thinking_level: str | None = None,
 ) -> str:
     """Call the vision model WITHOUT strict json_schema grammar (Hermes-style)."""
     from app.ai.cad_recognize.spec_vectorize import _first_vision_model, _model_supports_thinking
@@ -782,10 +793,16 @@ async def _ask_vlm_free(
     if thinking and not _model_supports_thinking(seeing_model):
         eff_thinking = None
 
-    is_ling32 = any(tag in str(seeing_model or "").lower() for tag in ("ling_3_2", "ling-3.2"))
-    eff_max_tokens = max(int(max_tokens), 24576) if eff_thinking else int(max_tokens)
+    model_low = str(seeing_model or "").lower()
+    is_ling32 = any(tag in model_low for tag in ("ling_3_2", "ling-3.2"))
+    is_nemochonk = "nemochonk" in model_low
+    if is_nemochonk:
+        eff_max_tokens = int(max_tokens)
+    else:
+        eff_max_tokens = max(int(max_tokens), 24576) if eff_thinking else int(max_tokens)
     eff_timeout_s = max(float(timeout_s), 600.0 if eff_thinking else 300.0)
     inf_params: dict[str, Any] = {"num_ctx": 12288}
+    # Use deterministic low temperature for CAD synthesis/OCR on all vision models (except Ling-3.2 guards).
     if not is_ling32:
         inf_params["temperature"] = temperature
 
@@ -797,6 +814,7 @@ async def _ask_vlm_free(
         allow_cloud=False,
         preferred_model=seeing_model,
         thinking=eff_thinking,
+        thinking_level=thinking_level,
         max_output_tokens=eff_max_tokens,
         inference_params=inf_params,
         metadata={},
@@ -930,6 +948,7 @@ async def read_drawing_sheet(
     from PIL import Image
 
     model_name = vlm_model_name or _resolve_cad_vlm_model()
+    is_nemochonk = "nemochonk" in model_name.lower()
 
     async def _log(
         stage: str, status: str, msg: str, details: dict[str, Any] | None = None
@@ -959,7 +978,7 @@ async def read_drawing_sheet(
             _encode_pil_png(rotated_90_cw, 1800),
             router=router,
             confidential=confidential,
-            max_tokens=2560,
+            max_tokens=3072 if is_nemochonk else 2560,
             temperature=0.1,
             timeout_s=140.0,
             thinking=False,
@@ -1012,7 +1031,7 @@ async def read_drawing_sheet(
                 _encode_pil_png(pil_full.transpose(Image.Transpose.ROTATE_270), 1800),
                 router=router,
                 confidential=confidential,
-                max_tokens=2048,
+                max_tokens=3072 if is_nemochonk else 2048,
                 temperature=0.1,
                 timeout_s=120.0,
                 thinking=False,
@@ -1046,7 +1065,7 @@ async def read_drawing_sheet(
                 _encode_pil_png(z_img, 2048),
                 router=router,
                 confidential=confidential,
-                max_tokens=3072,
+                max_tokens=4096 if is_nemochonk else 3072,
                 temperature=0.1,
                 timeout_s=150.0,
                 thinking=False,
@@ -1209,12 +1228,14 @@ async def run_cad_api_pipeline(
     )
     turns = 1
     use_thinking = _cad_thinking_enabled()
+    is_nemochonk = "nemochonk" in vlm_model_name.lower()
+    synth_max_tokens = 16384 if use_thinking else 6144
     raw_reply = await _ask_vlm_free(
         synth_prompt,
         overview_b64,
         router=router,
         confidential=confidential,
-        max_tokens=16384 if use_thinking else 6144,
+        max_tokens=synth_max_tokens,
         temperature=0.1,
         timeout_s=300.0,
         thinking=use_thinking,
@@ -1345,15 +1366,17 @@ async def run_cad_api_pipeline(
                     cheatsheet=_CAD_API_CHEATSHEET,
                 )
                 repair_temp = min(0.45, 0.15 + 0.15 * attempt)
+                repair_max_tokens = (8192 if is_nemochonk else 12288) if use_thinking else 6144
                 repaired_reply = await _ask_vlm_free(
                     repair_prompt,
                     overview_b64,
                     router=router,
                     confidential=confidential,
-                    max_tokens=12288 if use_thinking else 6144,
+                    max_tokens=repair_max_tokens,
                     temperature=repair_temp,
                     timeout_s=240.0,
                     thinking=use_thinking,
+                    thinking_level="low" if (use_thinking and is_nemochonk) else None,
                 )
                 repaired_code = extract_python_code(repaired_reply)
                 await _log(
@@ -1442,6 +1465,21 @@ async def run_cad_api_pipeline(
             if audit_round > 1 and (deadline - time.monotonic()) < 110.0:
                 break
             try:
+                hard_discrepancies = _compute_hard_discrepancies(
+                    brep_summary, coverage, build_res, dropped_reasons
+                )
+                critical_discrepancies = [d for d in hard_discrepancies if "КРИТИЧНО" in d]
+                cur_kcov = float(
+                    (evaluate_unified_kernel_coverage(extracted_labels, kernel_report) or {}).get(
+                        "share"
+                    )
+                    or 0.0
+                )
+                if audit_round > 1 and not critical_discrepancies and cur_kcov >= 0.85:
+                    notes.append(
+                        f"раунд 2 визуальной сверки пропущен (критических расхождений нет, kcov={cur_kcov:.0%})"
+                    )
+                    break
                 turns += 1
                 await _log(
                     "cad_api.audit",
@@ -1456,10 +1494,6 @@ async def run_cad_api_pipeline(
                 audit_b64 = base64.b64encode(overlay_png).decode("ascii")
                 cov_found = len(coverage.get("explained") or [])
                 cov_miss = coverage.get("missing") or []
-                hard_discrepancies = _compute_hard_discrepancies(
-                    brep_summary, coverage, build_res, dropped_reasons
-                )
-                critical_discrepancies = [d for d in hard_discrepancies if "КРИТИЧНО" in d]
                 envelope_warning = "\n".join(hard_discrepancies)
                 if critical_discrepancies:
                     envelope_warning += (
@@ -1479,12 +1513,13 @@ async def run_cad_api_pipeline(
                     envelope_warning=envelope_warning,
                     code=code[:8000],
                 )
+                audit_max_tokens = 12288 if use_thinking else 6144
                 audit_reply = await _ask_vlm_free(
                     audit_prompt,
                     audit_b64,
                     router=router,
                     confidential=confidential,
-                    max_tokens=12288 if use_thinking else 6144,
+                    max_tokens=audit_max_tokens,
                     temperature=0.1,
                     timeout_s=240.0,
                     thinking=use_thinking,

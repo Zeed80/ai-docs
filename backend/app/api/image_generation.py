@@ -23,7 +23,7 @@ from urllib.parse import quote
 
 import httpx
 import structlog
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field, TypeAdapter, model_validator
 from sqlalchemy import select
@@ -4648,15 +4648,19 @@ async def import_dxf(
     file: UploadFile = File(...),
     title: str | None = Form(None),
     case_id: str | None = Form(None),
+    build_3d: bool = Form(False),
+    method: Literal["cad_api", "cad_native"] = Form("cad_api"),
+    digitization_type: str | None = Form(None),
     db: AsyncSession = Depends(get_db),
     user: UserInfo = Depends(get_current_user),
 ) -> dict:
-    """CAD-file entry point of the /cad section: an uploaded DXF becomes a
-    CAD IR document at revision 0 — same lifecycle as a digitized scan or a
-    blank sheet, no pipeline/queue involved."""
+    """CAD-file entry point of the /cad section: an uploaded DXF or DWG becomes
+    a CAD IR document at revision 0 — and when ``build_3d`` is set,
+    immediately enqueues 3D reconstruction via ``build_3d_from_ir``."""
     from app.ai.cad_ir.adapters.from_dxf import DxfImportError, dxf_to_ir
     from app.ai.cad_validate import validate_ir
     from app.services import cad_ir_store
+    from app.services.dwg_convert import DwgConversionError, convert_dwg_to_dxf
 
     if not _can_use_studio(user):
         raise HTTPException(403, "Недостаточно прав для графической студии")
@@ -4665,6 +4669,15 @@ async def import_dxf(
         raise HTTPException(400, "Пустой файл")
     if len(data) > 500 * 1024 * 1024:
         raise HTTPException(413, "Файл больше 500 МБ")
+
+    filename_l = (file.filename or "").lower()
+    is_dwg = filename_l.endswith(".dwg") or data[:4] == b"AC10"
+    if is_dwg:
+        try:
+            data = convert_dwg_to_dxf(data)
+        except DwgConversionError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
     try:
         ir = dxf_to_ir(data)
     except DxfImportError as exc:
@@ -4676,7 +4689,12 @@ async def import_dxf(
         operation="vectorize",
         status=ImageGenStatus.done,
         prompt=title or (file.filename or "").rsplit(".", 1)[0] or None,
-        params={"imported": True, "source_filename": file.filename},
+        params={
+            "imported": True,
+            "source_filename": file.filename,
+            **({"imported_from": "dwg"} if is_dwg else {"imported_from": "dxf"}),
+            **({"digitization_type": digitization_type} if digitization_type else {}),
+        },
         source_image_paths=[],
         case_id=uuid.UUID(case_id) if case_id else None,
     )
@@ -4685,7 +4703,56 @@ async def import_dxf(
     await cad_ir_store.save_revision(db, gen, ir, origin="import", created_by=user.sub)
     await db.commit()
     await db.refresh(gen)
+
+    if build_3d:
+        from app.tasks.cad_trace import build_3d_from_ir
+
+        task = build_3d_from_ir.apply_async(
+            args=[str(gen.id), user.sub, method, digitization_type],
+            queue="celery",
+        )
+        return {
+            **_gen_out(gen),
+            "rebuild_task_id": task.id,
+        }
     return _gen_out(gen)
+
+
+class Build3dFromIrRequest(BaseModel):
+    method: Literal["cad_api", "cad_native"] = "cad_api"
+    digitization_type: str | None = None
+
+
+@router.post("/{generation_id}/build-3d-from-ir")
+async def build_3d_from_ir_endpoint(
+    generation_id: uuid.UUID,
+    body: Build3dFromIrRequest = Body(default_factory=Build3dFromIrRequest),
+    db: AsyncSession = Depends(get_db),
+    user: UserInfo = Depends(get_current_user),
+) -> dict:
+    """Trigger 3D CAD model reconstruction directly from an existing vector
+    CAD IR revision (DXF, DWG, or lossless vector PDF), skipping Stage-1 OCR."""
+    from app.services import cad_ir_store
+    from app.tasks.cad_trace import build_3d_from_ir
+
+    if not _can_use_studio(user):
+        raise HTTPException(403, "Недостаточно прав для графической студии")
+    gen = await db.get(ImageGeneration, generation_id)
+    if not _owns(gen, user):
+        raise HTTPException(404, "Не найдено")
+    rev = await cad_ir_store.latest_revision(db, generation_id)
+    if rev is None:
+        raise HTTPException(409, "У чертежа нет векторного CAD IR для построения 3D")
+
+    task = build_3d_from_ir.apply_async(
+        args=[str(generation_id), user.sub, body.method, body.digitization_type],
+        queue="celery",
+    )
+    return {
+        "generation_id": str(generation_id),
+        "rebuild_task_id": task.id,
+        "method": body.method,
+    }
 
 
 @router.post("/{generation_id}/iterate")

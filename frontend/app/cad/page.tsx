@@ -172,14 +172,23 @@ export default function CadListPage() {
       setBusy(true);
       setError(null);
       try {
-        const gen = await importDxf(file);
-        router.push(`/cad/${gen.id}`);
+        const shouldBuild3d = build3d && canBuild3d;
+        const vecMethod = engine3d === "cad_native" ? "cad_native" : "cad_api";
+        const gen = await importDxf(file, {
+          build3d: shouldBuild3d,
+          method: vecMethod,
+          digitizationType: digitizationType !== "auto" ? digitizationType : undefined,
+        });
+        const q = gen.rebuild_task_id
+          ? `?task=${encodeURIComponent(gen.rebuild_task_id)}`
+          : "";
+        router.push(`/cad/${gen.id}${q}`);
       } catch (e) {
         setError(String((e as Error).message || e));
         setBusy(false);
       }
     },
-    [router],
+    [build3d, canBuild3d, digitizationType, engine3d, router],
   );
 
   const onDigitize = useCallback(
@@ -333,7 +342,7 @@ export default function CadListPage() {
           <input
             ref={fileRef}
             type="file"
-            accept=".dxf"
+            accept=".dxf,.dwg"
             className="hidden"
             onChange={(e) => {
               const file = e.target.files?.[0];

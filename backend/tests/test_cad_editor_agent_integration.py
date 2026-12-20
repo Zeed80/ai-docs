@@ -40,6 +40,7 @@ def test_cad_editor_catalog_and_grants_consistent():
         "restore_revision",
         "create_blank_part",
         "create_blank_sheet",
+        "build_3d_from_ir",
         "patch_ir",
         "revert_ir",
         "solve_constraints",

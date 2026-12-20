@@ -496,18 +496,66 @@ export async function uploadSource(
   return body.path;
 }
 
+export type ImportDxfOptions = {
+  title?: string;
+  caseId?: string;
+  build3d?: boolean;
+  method?: "cad_api" | "cad_native";
+  digitizationType?: string;
+};
+
 export async function importDxf(
   file: File,
-  title?: string,
-): Promise<Generation> {
+  titleOrOptions?: string | ImportDxfOptions,
+): Promise<Generation & { rebuild_task_id?: string }> {
+  const opts: ImportDxfOptions =
+    typeof titleOrOptions === "string"
+      ? { title: titleOrOptions }
+      : titleOrOptions ?? {};
   const form = new FormData();
   form.append("file", file);
-  if (title) form.append("title", title);
+  if (opts.title) form.append("title", opts.title);
+  if (opts.caseId) form.append("case_id", opts.caseId);
+  if (opts.build3d) form.append("build_3d", "true");
+  if (opts.method) form.append("method", opts.method);
+  if (opts.digitizationType) form.append("digitization_type", opts.digitizationType);
   const res = await mutFetch(`${BASE}/import-dxf`, {
     method: "POST",
     body: form,
   });
-  return jsonOrThrow<Generation>(res);
+  return jsonOrThrow<Generation & { rebuild_task_id?: string }>(res);
+}
+
+export async function build3dFromIr(
+  generationId: string,
+  opts?: { method?: "cad_api" | "cad_native"; digitization_type?: string | null },
+): Promise<{ generation_id: string; rebuild_task_id: string; method: string }> {
+  const res = await mutFetch(`${BASE}/${generationId}/build-3d-from-ir`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      method: opts?.method ?? "cad_api",
+      digitization_type: opts?.digitization_type ?? null,
+    }),
+  });
+  return jsonOrThrow<{
+    generation_id: string;
+    rebuild_task_id: string;
+    method: string;
+  }>(res);
+}
+
+export async function getCadTaskStatus(taskId: string): Promise<{
+  task_id: string;
+  status: string;
+  result?: Record<string, unknown> | null;
+}> {
+  const res = await apiFetch(`${API}/api/tasks/${encodeURIComponent(taskId)}`);
+  return jsonOrThrow<{
+    task_id: string;
+    status: string;
+    result?: Record<string, unknown> | null;
+  }>(res);
 }
 
 export async function generate(input: GenerateInput): Promise<Generation> {

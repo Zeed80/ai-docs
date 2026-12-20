@@ -3192,6 +3192,7 @@ async def _run_cad_api_method(
     *,
     seed_passport: dict[str, Any] | None = None,
     digitization_type: str | None = None,
+    precomputed_reading: Any | None = None,
 ) -> dict:
     """Hermes-style parametric FreeCAD API constructor (`cad_api`).
 
@@ -3213,6 +3214,7 @@ async def _run_cad_api_method(
         seed_passport=seed_passport,
         digitization_type=digitization_type,
         record=record,
+        precomputed_reading=precomputed_reading,
     )
     report: dict[str, Any] = {
         "method": "cad_api",
@@ -3331,6 +3333,7 @@ async def _run_cad_native_method(
     *,
     seed_passport: dict[str, Any] | None = None,
     digitization_type: str | None = None,
+    precomputed_reading: Any | None = None,
 ) -> dict:
     """Native FreeCAD Part Python 3D reconstruction engine (`cad_native`).
 
@@ -3352,6 +3355,7 @@ async def _run_cad_native_method(
         seed_passport=seed_passport,
         digitization_type=digitization_type,
         record=record,
+        precomputed_reading=precomputed_reading,
     )
     report: dict[str, Any] = {
         "method": "cad_native",
@@ -4821,6 +4825,44 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 )
                 vectorize_method = "cad_api"
 
+        _precomputed_vector_reading: Any | None = None
+        _pdf_vec_report_for_3d: dict[str, Any] | None = None
+        _skip_vector_raster_prep = False
+        if vectorize_method in ("cad_api", "cad_native") and raw_source.startswith(b"%PDF"):
+            from app.ai.cad_api_constructor.vector_context import reading_from_cad_ir
+            from app.ai.cad_recognize.pdf_vector_extractor import (
+                extract_cad_ir_from_vector_pdf,
+                inspect_pdf_vector_page,
+            )
+
+            _page_idx = int(params.get("pdf_page", 0))
+            _pdf_dpi = int(params.get("pdf_dpi", 300))
+            _inspection = inspect_pdf_vector_page(raw_source, page_index=_page_idx)
+            if _inspection.is_vector_drawing:
+                vec_ir, rendered_png, _pdf_vec_report_for_3d = extract_cad_ir_from_vector_pdf(
+                    raw_source,
+                    page_index=_page_idx,
+                    dpi=_pdf_dpi,
+                    source_sha256=source_sha256,
+                    sheet_format_hint=params.get("sheet_format") or None,
+                )
+                _precomputed_vector_reading = reading_from_cad_ir(vec_ir, rendered_png=rendered_png)
+                content = rendered_png
+                _skip_vector_raster_prep = True
+                await _record(
+                    "pipeline.route",
+                    "completed",
+                    (
+                        f"Векторный PDF ({_inspection.primitive_count} примитивов, "
+                        f"{_inspection.text_span_count} надписей) → точный экстракт векторного контекста для {vectorize_method}"
+                    ),
+                    {
+                        "from_method": "pdf_vector",
+                        "to_method": vectorize_method,
+                        **_pdf_vec_report_for_3d,
+                    },
+                )
+
         if content.startswith(b"%PDF"):
             try:
                 content = _pdf_page_to_png(
@@ -4834,7 +4876,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
         # Stage 0.9: dewarp a phone photo to a straight-on sheet view, dropping
         # the desk/binding background before anything is traced. No-op for a
         # clean scan (no confident paper quad).
-        if content:
+        if content and not _skip_vector_raster_prep:
             content = _dewarp_photo(content)
             await _record(
                 "source.normalize",
@@ -4850,7 +4892,14 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
         upscale_report: dict[str, Any] | None = None
         # Метод `views` меряет контуры и надписи по тому же листу: на грубом
         # (планка 600 px, линия 2 px) замкнутого контура не находилось вовсе.
-        if content and vectorize_method in ("spec", "views", "cad_api", "cad_native"):
+        if _skip_vector_raster_prep:
+            await _record(
+                "source.upscale",
+                "skipped",
+                "Исходник рендерится напрямую из векторного PDF — апскейл не требуется",
+                {"vector_pdf": True},
+            )
+        elif content and vectorize_method in ("spec", "views", "cad_api", "cad_native"):
             import asyncio as _asyncio
 
             from app.ai.cad_recognize.sheet_upscale import upscale_options, upscale_sheet
@@ -4952,6 +5001,11 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 manifest_gen.params = {
                     **(manifest_gen.params or {}),
                     "cad_pipeline_manifest": pipeline_manifest,
+                    **(
+                        {"pdf_vector_report": _pdf_vec_report_for_3d}
+                        if _pdf_vec_report_for_3d
+                        else {}
+                    ),
                     # Улучшен ли лист перед чтением и почему (E17) — рядом
                     # путь исходника, если на чтение ушёл увеличенный лист.
                     **({"source_upscale": upscale_report} if upscale_report else {}),
@@ -5497,6 +5551,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                             _record,
                             seed_passport=_seed_passport,
                             digitization_type=digitization_type.normalized,
+                            precomputed_reading=_precomputed_vector_reading,
                         )
                     elif vectorize_method == "cad_native":
                         views_result = await _run_cad_native_method(
@@ -5506,6 +5561,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                             _record,
                             seed_passport=_seed_passport,
                             digitization_type=digitization_type.normalized,
+                            precomputed_reading=_precomputed_vector_reading,
                         )
                     else:
                         views_result = await _run_views_method(
@@ -7757,5 +7813,284 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             traceback=traceback.format_exc(limit=25),
         )
         return await _fail(f"{type(exc).__name__}: {exc}")
+    finally:
+        reset_cad_process_recorder(recorder_token)
+
+
+@celery_app.task(
+    bind=True,
+    name="cad_trace.build_3d_from_ir",
+    max_retries=0,
+    soft_time_limit=1800,
+    time_limit=1900,
+)
+def build_3d_from_ir(
+    self,
+    generation_id: str,
+    actor_sub: str | None = None,
+    method: str = "cad_api",
+    digitization_type: str | None = None,
+) -> dict:
+    """Build a 3D CAD model (STEP/IGES/STL/topology + EMG) from an existing
+    vector ``CadIR`` revision (imported DXF/DWG or lossless vector PDF),
+    skipping Stage-1 VLM OCR and preserving the user's 2D vector IR."""
+    return run_async(
+        _build_3d_from_ir(
+            generation_id,
+            actor_sub=actor_sub,
+            method=method,
+            digitization_type=digitization_type,
+        )
+    )
+
+
+async def _build_3d_from_ir(
+    generation_id: str,
+    *,
+    actor_sub: str | None = None,
+    method: str = "cad_api",
+    digitization_type: str | None = None,
+) -> dict:
+    import hashlib as _hashlib
+    import json as _json
+    import uuid as _uuid
+
+    from app.ai.cad_api_constructor.vector_context import reading_from_cad_ir
+    from app.ai.cad_ir.feature_tree import FeatureTreeCandidate
+    from app.ai.cad_ir.png_render import render_ir_to_png
+    from app.ai.cad_process_log import install_cad_process_recorder, reset_cad_process_recorder
+    from app.ai.gpu_auto_switch import precision_task_session
+    from app.ai.schemas import AITask as _AITask
+    from app.ai.task_routing import get_routing_for as _get_routing_for
+    from app.config import settings as _settings
+    from app.db.models import ImageGeneration, ImageGenStatus
+    from app.db.session import _get_session_factory
+    from app.services import cad_ir_store
+    from app.storage import upload_file
+
+    factory = _get_session_factory()
+    gen_uuid = _uuid.UUID(generation_id)
+    chosen_method = "cad_native" if method == "cad_native" else "cad_api"
+
+    async with factory() as db:
+        gen = await db.get(ImageGeneration, gen_uuid)
+        if gen is None:
+            return {"ok": False, "error": "Генерация не найдена"}
+        rev = await cad_ir_store.latest_revision(db, gen_uuid)
+        if rev is None:
+            return {"ok": False, "error": "У чертежа нет векторного CAD IR для построения 3D"}
+        ir = cad_ir_store.load_ir(rev)
+        owner_sub = actor_sub or gen.owner_sub
+        gen_params = dict(gen.params or {})
+
+    async def _record(
+        stage: str,
+        status: str,
+        message: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        await _append_cad_process_event(gen_uuid, stage, status, message, details)
+
+    recorder_token = install_cad_process_recorder(_record)
+    try:
+        rendered_png = render_ir_to_png(
+            ir,
+            keep_raster=None,
+            thin_px=2,
+            thick_px=4,
+            draw_text=True,
+        )
+        norm_src_path = f"image-gen/{owner_sub or 'shared'}/{generation_id}_vector_3d.png"
+        norm_src_sha256 = _hashlib.sha256(rendered_png).hexdigest()
+        upload_file(rendered_png, norm_src_path, "image/png")
+
+        precomputed_reading = reading_from_cad_ir(ir, rendered_png=rendered_png)
+        await _record(
+            "cad_api.vector_context",
+            "completed",
+            (
+                f"Извлечён векторный контекст ({len(ir.entities)} примитивов) → "
+                f"Stage-1 OCR пропущен, запуск {chosen_method}"
+            ),
+            {
+                "entities": len(ir.entities),
+                "regions": len(precomputed_reading.detected_regions),
+                "labels": len(precomputed_reading.extracted_labels),
+                "method": chosen_method,
+            },
+        )
+        _views_task = (
+            _AITask.CAD_SPEC_READ
+            if _get_routing_for(_AITask.CAD_SPEC_READ).primary
+            else _AITask.DRAWING_ANALYSIS_VLM
+        )
+        _seed_passport = (
+            gen_params.get("seed_cad_3d_spec")
+            if isinstance(gen_params.get("seed_cad_3d_spec"), dict)
+            else None
+        )
+        async with precision_task_session(_views_task, reason=f"vector_to_3d_{chosen_method}"):
+            if chosen_method == "cad_native":
+                views_result = await _run_cad_native_method(
+                    rendered_png,
+                    generation_id,
+                    owner_sub,
+                    _record,
+                    seed_passport=_seed_passport,
+                    digitization_type=digitization_type or gen_params.get("digitization_type"),
+                    precomputed_reading=precomputed_reading,
+                )
+            else:
+                views_result = await _run_cad_api_method(
+                    rendered_png,
+                    generation_id,
+                    owner_sub,
+                    _record,
+                    seed_passport=_seed_passport,
+                    digitization_type=digitization_type or gen_params.get("digitization_type"),
+                    precomputed_reading=precomputed_reading,
+                )
+
+        views_spec = views_result.pop("views_spec", None)
+        solid = dict(views_result.get("solid_3d") or {})
+        has_solid = bool(solid.get("built"))
+        paths = dict(solid.get("paths") or {})
+        artifact_path_fields = {
+            f"{kind}_path": paths[kind]
+            for kind in ("step", "iges", "stl", "topology")
+            if paths.get(kind)
+        }
+
+        emg_ref = None
+        emg_row_id = None
+        active_spec: dict[str, Any] | None = None
+        if (
+            has_solid
+            and isinstance(solid.get("feature_tree"), dict)
+            and _settings.emg_enabled_for("mechanical")
+        ):
+            from app.services.engineering_model_graph import persist_feature_tree_revision
+
+            candidate = FeatureTreeCandidate.model_validate(solid["feature_tree"])
+            tb = dict(
+                (views_result.get("views_reading") or {}).get("part_info")
+                or (ir.sheet.title_block if ir.sheet else {})
+                or {}
+            )
+            part_name = str(tb.get("name") or "").strip() or str(
+                solid.get("label") or candidate.label or "деталь"
+            )
+            bounds = solid.get("bounds_mm") or {}
+            bx = float(bounds.get("x") or 50.0) if isinstance(bounds, dict) else 50.0
+            by = float(bounds.get("y") or 50.0) if isinstance(bounds, dict) else 50.0
+            bz = float(bounds.get("z") or 20.0) if isinstance(bounds, dict) else 20.0
+            if isinstance(views_spec, dict) and (
+                views_spec.get("main_view")
+                or views_spec.get("views")
+                or views_spec.get("engine") == "cad_native"
+            ):
+                active_spec = dict(views_spec)
+                if not active_spec.get("part"):
+                    active_spec["part"] = part_name
+            else:
+                active_spec = {
+                    "schema_version": 1,
+                    "part": part_name,
+                    "title_block": tb,
+                    "main_view": {
+                        "type": "plate",
+                        "profile": {
+                            "shape": "rectangle",
+                            "width_mm": max(1.0, round(bx, 3)),
+                            "height_mm": max(1.0, round(by, 3)),
+                            "thickness_mm": max(1.0, round(bz, 3)),
+                        },
+                    },
+                    "views": [
+                        {"kind": "front", "view_id": "views-front", "relation": "primary"},
+                        {"kind": "top", "view_id": "views-top"},
+                        {"kind": "side", "view_id": "views-side"},
+                    ],
+                    "unresolved": [],
+                }
+            patch_digest = _hashlib.sha256(
+                _json.dumps(
+                    candidate.model_dump(mode="json"),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    default=str,
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
+            async with factory() as db:
+                emg_row = await persist_feature_tree_revision(
+                    db,
+                    graph_id=f"image-generation:{gen_uuid}",
+                    spec=active_spec,
+                    candidate=candidate,
+                    producer="system",
+                    pass_id=f"vector-3d:{gen_uuid}",
+                    idempotency_key=f"vector-3d:{gen_uuid}:{patch_digest}",
+                    source_sha256=norm_src_sha256,
+                    source_uri=norm_src_path,
+                    views_reading=views_result.get("views_reading"),
+                )
+                emg_row_id = emg_row.id
+                emg_ref = {
+                    "revision_id": str(emg_row.id),
+                    "graph_id": emg_row.graph_id,
+                    "revision": emg_row.revision,
+                    "canonical_sha256": emg_row.canonical_sha256,
+                }
+                await db.commit()
+
+        async with factory() as db:
+            gen = await db.get(ImageGeneration, gen_uuid)
+            if gen is None:
+                return {"ok": False, "error": "Генерация не найдена"}
+            # Preserve the user's imported vector CadIR untouched; only link EMG + 3D artifacts.
+            if emg_row_id is not None:
+                cur_rev = await cad_ir_store.latest_revision(db, gen_uuid)
+                if cur_rev is not None:
+                    cur_rev.engineering_graph_revision_id = emg_row_id
+            next_params = {
+                **(gen.params or {}),
+                "vectorize_method": chosen_method,
+                "vector_3d_source": True,
+                "normalized_source_path": (gen.params or {}).get("normalized_source_path")
+                or norm_src_path,
+                "normalized_source_sha256": (gen.params or {}).get("normalized_source_sha256")
+                or norm_src_sha256,
+                "views_reading": views_result.get("views_reading"),
+                "solid_3d": solid,
+                **({"views_spec": views_spec} if views_spec else {}),
+                **({"spec": active_spec, "spec_source": "vector_ir"} if active_spec else {}),
+                **({"engineering_model_graph": emg_ref} if emg_ref else {}),
+                **artifact_path_fields,
+            }
+            gen.params = _json_sanitize(next_params)
+            gen.status = ImageGenStatus.done
+            gen.error = (
+                None
+                if has_solid
+                else (solid.get("error") or "Не удалось построить 3D из векторного чертежа")
+            )
+            await db.commit()
+
+        await _record(
+            "pipeline",
+            "completed" if has_solid else "failed",
+            "3D-модель построена из векторного чертежа"
+            if has_solid
+            else (solid.get("error") or "Не удалось построить 3D"),
+            {"terminal": True, "built": has_solid, "method": chosen_method},
+        )
+        return {
+            "ok": has_solid,
+            "generation_id": generation_id,
+            "method": chosen_method,
+            "built": has_solid,
+            "solid_3d": solid,
+        }
     finally:
         reset_cad_process_recorder(recorder_token)

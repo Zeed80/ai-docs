@@ -22,6 +22,7 @@ description: "Редактирование 2D-чертежей ЕСКД и 3D-м
    - Удалить операцию: `delete_feature` с `operation_id`.
    - Откатить ошибку: `restore_revision` с `target_revision`.
    - Создать деталь с нуля: `create_blank_part` (`base_kind="extrude"|"revolve"`, габариты в мм, `title`).
+   - Построить 3D-модель по уже импортированному векторному чертежу (DXF, DWG, векторный PDF / `CAD IR`): `build_3d_from_ir` (`generation_id`, опционально `method="cad_api"|"cad_native"`).
 5. Ответ write-операций содержит `rebuild_task_id`. Дождись завершения пересборки через `cad_editor(action="get_task_status", task_id=...)` (до статуса `SUCCESS` или `FAILURE`), и только потом сообщай пользователю результат и ссылку `/cad/<generation_id>/editor`.
 
 ## 3. Порядок работы с 2D-чертежом (CAD IR)

@@ -13,7 +13,13 @@ import {
 } from "@/components/cad/ViewsReadingPanel";
 import EngineeringModelGraphPanel from "@/components/engineering/EngineeringModelGraphPanel";
 import { getApiBaseUrl } from "@/lib/api-base";
-import { Generation, getGeneration, workingExportUrl } from "@/lib/studio-api";
+import {
+  build3dFromIr,
+  Generation,
+  getCadTaskStatus,
+  getGeneration,
+  workingExportUrl,
+} from "@/lib/studio-api";
 
 /** What the reader managed to get off the sheet, shown when the build is blocked.
  *
@@ -213,6 +219,17 @@ export default function CadEditorPage() {
     "drawing",
   );
   const [forceFullCad, setForceFullCad] = useState(false);
+  const [buildTaskId, setBuildTaskId] = useState<string | null>(null);
+  const [building3d, setBuilding3d] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const tId = new URLSearchParams(window.location.search).get("task");
+    if (tId) {
+      setBuildTaskId(tId);
+      setBuilding3d(true);
+    }
+  }, []);
 
   const isFlatMode =
     (gen?.params as Record<string, unknown> | undefined)?.vectorize_method ===
@@ -261,6 +278,73 @@ export default function CadEditorPage() {
     }
   }, [gen?.id, gen?.status, hasModelGraph]);
 
+  const hasBuiltSolid = Boolean(
+    (gen?.params?.solid_3d as { built?: boolean } | undefined)?.built,
+  );
+  const isVectorSource = Boolean(
+    gen?.params?.imported ||
+      gen?.params?.vectorize_method === "pdf_vector" ||
+      gen?.params?.vector_3d_source,
+  );
+
+  const onBuild3dFromIr = useCallback(async () => {
+    if (!gen) return;
+    setBuilding3d(true);
+    setError(null);
+    try {
+      const vecMethod =
+        gen.params?.vectorize_method === "cad_native" ? "cad_native" : "cad_api";
+      const res = await build3dFromIr(gen.id, {
+        method: vecMethod,
+        digitization_type:
+          typeof gen.params?.digitization_type === "string"
+            ? gen.params.digitization_type
+            : null,
+      });
+      setBuildTaskId(res.rebuild_task_id);
+    } catch (e) {
+      setError(String((e as Error).message || e));
+      setBuilding3d(false);
+    }
+  }, [gen]);
+
+  useEffect(() => {
+    if (!buildTaskId) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const st = await getCadTaskStatus(buildTaskId);
+        if (cancelled) return;
+        if (st.status === "SUCCESS") {
+          setBuildTaskId(null);
+          setBuilding3d(false);
+          const taskErr =
+            st.result && typeof st.result === "object"
+              ? (st.result.error as string | undefined) ||
+                ((st.result.solid_3d as { error?: string } | undefined)?.error)
+              : undefined;
+          if (taskErr && !(st.result as { built?: boolean } | null)?.built) {
+            setError(taskErr);
+          }
+          await load();
+        } else if (st.status === "FAILURE" || st.status === "REVOKED") {
+          setBuildTaskId(null);
+          setBuilding3d(false);
+          setError("Не удалось построить 3D-модель из векторного чертежа");
+          await load();
+        }
+      } catch {
+        // Keep polling on transient network errors
+      }
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), 2500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [buildTaskId, load]);
+
   // A digitization still in flight: poll until it lands.
   const processing = gen?.status === "queued" || gen?.status === "running";
   useEffect(() => {
@@ -290,6 +374,23 @@ export default function CadEditorPage() {
           </span>
         )}
         <span className="flex-1" />
+        {gen &&
+          gen.status === "done" &&
+          !isFlatMode &&
+          (!hasBuiltSolid || isVectorSource) && (
+            <button
+              type="button"
+              onClick={() => void onBuild3dFromIr()}
+              disabled={building3d}
+              className="rounded border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {building3d
+                ? "Строю 3D…"
+                : hasBuiltSolid
+                  ? "Пересобрать 3D из чертежа"
+                  : "Построить 3D из чертежа"}
+            </button>
+          )}
         {gen && canOpen3dEditor && (
           <div className="flex items-center gap-1.5">
             <Link

@@ -1302,7 +1302,7 @@
     "pdf_page_label": "PDF page",
     "pdf_page_prompt": "PDF page number to digitize:",
     "pdf_page_invalid": "PDF page must be an integer starting at 1",
-    "import_dxf": "Import DXF",
+    "import_dxf": "Import DXF/DWG",
     "search": "Search by name…",
     "empty": "No drawings yet — create a sheet, import a DXF or digitize a scan in the studio.",
     "open_in_studio": "Open in studio",

@@ -1524,6 +1524,13 @@ _OPERATIONS = {
         "write",
         False,
     ),
+    "cad_editor.build_3d_from_ir": (
+        "POST",
+        "/api/image-gen/{generation_id}/build-3d-from-ir",
+        ["generation_id"],
+        "write",
+        False,
+    ),
     "cad_editor.evaluate_constraints": (
         "GET",
         "/api/image-gen/{generation_id}/ir/constraints/evaluate",

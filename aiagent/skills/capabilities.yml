@@ -1498,9 +1498,9 @@ capabilities:
       с полной историей и откатом (draft-first, без потери исходного чтения).
       Если в активном контексте редактора указан generation_id, используй его
       напрямую, не переспрашивая ID.
-      3D: get_model_graph, get_design_history, create_blank_part, add_feature,
-      update_feature, delete_feature, pattern_feature, correct_assertions,
-      restore_revision, rebuild, get_task_status.
+      3D: get_model_graph, get_design_history, create_blank_part, build_3d_from_ir,
+      add_feature, update_feature, delete_feature, pattern_feature,
+      correct_assertions, restore_revision, rebuild, get_task_status.
       2D: create_blank_sheet, get_ir, patch_ir, revert_ir, evaluate_constraints,
       solve_constraints.
     path: /api/agent/cap/cad_editor
@@ -1519,12 +1519,13 @@ capabilities:
       - patch_ir
       - revert_ir
       - solve_constraints
+      - build_3d_from_ir
     parameters:
       type: object
       properties:
         action:
           type: string
-          description: "get_model_graph | get_design_history | add_feature | update_feature | delete_feature | pattern_feature | correct_assertions | restore_revision | rebuild | create_blank_part | create_blank_sheet | get_ir | patch_ir | revert_ir | solve_constraints | evaluate_constraints | get_task_status"
+          description: "get_model_graph | get_design_history | add_feature | update_feature | delete_feature | pattern_feature | correct_assertions | restore_revision | rebuild | create_blank_part | create_blank_sheet | build_3d_from_ir | get_ir | patch_ir | revert_ir | solve_constraints | evaluate_constraints | get_task_status"
         generation_id:
           type: string
           description: "ID чертежа / 3D-модели (generation_id)"
@@ -1607,6 +1608,13 @@ capabilities:
         case_id:
           type: string
           description: "Опционально: ID дела (WorkCase)"
+        method:
+          type: string
+          enum: [cad_api, cad_native]
+          description: "Для build_3d_from_ir: движок построения 3D ('cad_api' или 'cad_native')"
+        digitization_type:
+          type: string
+          description: "Для build_3d_from_ir: тип детали ('mechanical' и др., опционально)"
       required: [action]
 
   - name: procedures
