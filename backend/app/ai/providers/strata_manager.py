@@ -21,6 +21,7 @@ server's API would not guarantee for the RAM side.
 from __future__ import annotations
 
 import asyncio
+import glob
 import json
 import os
 import re
@@ -491,6 +492,51 @@ def _pack_dir(model: str) -> Path:
     if extra.exists():
         return extra
     return data_dir() / "packs" / _tag(setup_id)
+
+
+def _all_variant_model_dirs(model: str) -> list[Path]:
+    """All existing non-symlink dedicated model dirs for ``model`` across primary/extra/legacy."""
+    setup_id = _setup_id(model)
+    candidates = [
+        models_dir() / setup_id,
+        extra_strata_data_dir() / "models" / setup_id,
+        data_dir() / "models" / setup_id,
+    ]
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for p in candidates:
+        if p.is_dir() and not p.is_symlink():
+            res = p.resolve(strict=False)
+            if res not in seen:
+                seen.add(res)
+                out.append(p)
+    return out
+
+
+def _all_variant_pack_dirs(model: str) -> list[Path]:
+    """All existing non-symlink pack dirs for ``model`` across primary/extra/legacy."""
+    setup_id = _setup_id(model)
+    tag = _tag(setup_id)
+    if variant_engine(model) == "maya":
+        candidates = [
+            data_dir() / MAYA_PACKS_DIR / tag,
+            extra_root() / MAYA_PACKS_DIR / tag,
+        ]
+    else:
+        candidates = [
+            data_dir() / STRATA_DATA / "packs" / tag,
+            extra_strata_data_dir() / "packs" / tag,
+            data_dir() / "packs" / tag,
+        ]
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for p in candidates:
+        if p.is_dir() and not p.is_symlink():
+            res = p.resolve(strict=False)
+            if res not in seen:
+                seen.add(res)
+                out.append(p)
+    return out
 
 
 def _iter_strings(obj) -> list[str]:
@@ -2585,7 +2631,7 @@ def _dir_size_gb(path: Path) -> float | None:
 
 
 def _installed_referenced_names(installed: Iterable[str] | None = None) -> set[str]:
-    """Basenames of files explicitly referenced by any installed run config (+ .done markers)."""
+    """Basenames of files explicitly referenced by any installed run config (+ companions)."""
     names: set[str] = set()
     for qid in installed if installed is not None else installed_quants():
         cfg = _installed_config(qid)
@@ -2594,22 +2640,47 @@ def _installed_referenced_names(installed: Iterable[str] | None = None) -> set[s
         refs: list[str] = []
         for field in ("args", "args_written", "user_args"):
             for item in cfg.get(field) or []:
-                if isinstance(item, str) and "/" in item:
+                if isinstance(item, str) and "/" in item and not item.startswith("-"):
                     refs.append(item)
         vision = cfg.get("vision")
         if isinstance(vision, dict):
             for item in vision.values():
                 if isinstance(item, str) and "/" in item:
                     refs.append(item)
-        for key in ("qwen4_mtp", "qwen4_loop", "ling32_mtp", "tokenizer"):
+        ablate = cfg.get("ablate")
+        if isinstance(ablate, dict) and isinstance(ablate.get("file"), str) and ablate["file"]:
+            refs.append(ablate["file"])
+        for key in (
+            "qwen4_mtp",
+            "qwen4_loop",
+            "ling32_mtp",
+            "nemochonk_vision",
+            "nemochonk_dmtp5",
+            "tokenizer",
+            "chat_template",
+        ):
             val = cfg.get(key)
             if isinstance(val, str) and "/" in val:
                 refs.append(val)
         for raw in refs:
+            if raw.startswith("/opt/"):
+                continue
             base = os.path.basename(raw.rstrip("/"))
-            if base:
-                names.add(base)
-                names.add(f"{base}.done")
+            if not base:
+                continue
+            names.add(base)
+            names.add(f"{base}.done")
+            names.add(f"{base}.nc_eprof")
+            if _SHARD_RE.match(base):
+                bp = _container_to_backend_path(raw)
+                if bp is not None and bp.parent.is_dir():
+                    m = _SHARD_RE.match(base)
+                    assert m is not None
+                    stem, _idx, total, ext = m.groups()
+                    for sib in bp.parent.glob(f"{stem}-*-of-{total}{ext}"):
+                        names.add(sib.name)
+                        names.add(f"{sib.name}.done")
+                        names.add(f"{sib.name}.nc_eprof")
     return names
 
 
@@ -2914,46 +2985,63 @@ def _maya_dynamic_size_gb(model: str) -> float | None:
     return None
 
 
-def _installed_backend_ref_paths(exclude_model: str | None = None) -> set[Path]:
+def _installed_backend_ref_paths(
+    exclude_model: str | None = None,
+    *,
+    installed: Iterable[str] | None = None,
+) -> set[Path]:
     """Resolved backend paths directly referenced by other installed configs.
 
-    Excludes ``installer.model_dir`` so a shared family directory does not
-    falsely protect a sibling tier directory during deletion or cleanup.
+    Flag-agnostic: scans every storage path in ``args``, ``args_written``,
+    ``user_args``, ``vision``, ``ablate``, and known top-level asset keys.
+    Excludes ``installer.model_dir`` / ``installer.models_dir`` so a shared
+    family directory never falsely protects a sibling tier directory.
     """
     refs: set[Path] = set()
-    for other in installed_quants():
+    for other in installed if installed is not None else installed_quants():
         if other == exclude_model:
             continue
         cfg = _installed_config(other)
         if not isinstance(cfg, dict):
             continue
-        args = cfg.get("args") or []
-        for idx, item in enumerate(args):
-            if not isinstance(item, str) or idx + 1 >= len(args):
+        raw_refs: list[str] = []
+        for field in ("args", "args_written", "user_args"):
+            for item in cfg.get(field) or []:
+                if isinstance(item, str) and "/" in item and not item.startswith("-"):
+                    raw_refs.append(item)
+        vision = cfg.get("vision")
+        if isinstance(vision, dict):
+            for item in vision.values():
+                if isinstance(item, str) and "/" in item:
+                    raw_refs.append(item)
+        ablate = cfg.get("ablate")
+        if isinstance(ablate, dict) and isinstance(ablate.get("file"), str) and ablate["file"]:
+            raw_refs.append(ablate["file"])
+        for key in (
+            "tokenizer",
+            "chat_template",
+            "qwen4_mtp",
+            "qwen4_loop",
+            "ling32_mtp",
+            "nemochonk_vision",
+            "nemochonk_dmtp5",
+        ):
+            val = cfg.get(key)
+            if isinstance(val, str) and "/" in val:
+                raw_refs.append(val)
+        for raw in raw_refs:
+            if raw.startswith("/opt/"):
                 continue
-            if item not in ("--model", "--gguf", "--pack", "--mmproj", "--cal-file"):
-                continue
-            bp = _container_to_backend_path(str(args[idx + 1]))
+            bp = _container_to_backend_path(raw)
             if bp is None:
                 continue
             refs.add(bp.resolve(strict=False))
-            if item in ("--model", "--gguf") and bp.exists():
+            if bp.is_file():
                 for expanded in _expand_move_sources([bp]):
                     refs.add(expanded.resolve(strict=False))
                     eprof = expanded.with_name(expanded.name + ".nc_eprof")
                     if eprof.exists():
                         refs.add(eprof.resolve(strict=False))
-        for key in ("tokenizer", "chat_template"):
-            raw = cfg.get(key)
-            if isinstance(raw, str) and raw:
-                bp = _container_to_backend_path(raw)
-                if bp is not None:
-                    refs.add(bp.resolve(strict=False))
-        ablate = cfg.get("ablate")
-        if isinstance(ablate, dict) and isinstance(ablate.get("file"), str) and ablate["file"]:
-            bp = _container_to_backend_path(ablate["file"])
-            if bp is not None:
-                refs.add(bp.resolve(strict=False))
     return refs
 
 
@@ -2988,6 +3076,129 @@ def _dedup_nested_paths(paths: Iterable[Path]) -> list[Path]:
     return kept
 
 
+_MAYA_STOP_TOKENS = frozenset(
+    {"project", "maya", "gguf", "official", "strata", "preview", "model", "ai"}
+)
+_OWN_ARG_FLAGS = frozenset({"--model", "--gguf", "--native", "--pack", "--draft", "--dmtp5"})
+
+
+def _alnum_tokens(text: str) -> list[str]:
+    return [t for t in re.split(r"[^a-z0-9]+", text.lower()) if t]
+
+
+def _maya_generic_future_dirs(model: str) -> list[Path]:
+    """Dynamically locate tier subdirectories for future Maya families not in ``_MAYA_OWN_DIRS``."""
+    if variant_engine(model) != "maya":
+        return []
+    meta = QUANTS.get(model) or {}
+    fam_id = str(meta.get("family") or "")
+    fam = FAMILIES.get(fam_id) or {}
+    model_name = str(meta.get("model") or "").strip().lower()
+    if not model_name:
+        return []
+    tier_names = {model_name}
+    if model_name.startswith("maya-"):
+        tier_names.add(model_name)
+    raw_fam_tokens = _alnum_tokens(fam_id.removeprefix("maya_"))
+    fam_tokens = [t for t in raw_fam_tokens if t not in _MAYA_STOP_TOKENS]
+    title_tokens = [
+        t
+        for t in _alnum_tokens(str(meta.get("model_group") or fam.get("title") or ""))
+        if t not in _MAYA_STOP_TOKENS
+    ]
+    key_token_sets: list[set[str]] = []
+    if fam_tokens:
+        key_token_sets.append(set(fam_tokens))
+    if title_tokens and set(title_tokens) != set(fam_tokens):
+        key_token_sets.append(set(title_tokens))
+    if not key_token_sets:
+        return []
+    found: list[Path] = []
+    for base in _all_models_dirs():
+        if not base.is_dir():
+            continue
+        try:
+            top_dirs = [d for d in base.iterdir() if d.is_dir() and not d.is_symlink()]
+        except OSError:
+            continue
+        for top in top_dirs:
+            dir_tokens = set(_alnum_tokens(top.name))
+            dir_compact = "".join(_alnum_tokens(top.name))
+            matched_fam = False
+            for kt in key_token_sets:
+                if kt.issubset(dir_tokens):
+                    matched_fam = True
+                    break
+                joined = "".join(sorted(kt)) if len(kt) == 1 else "".join(kt)
+                if len(joined) >= 4 and joined in dir_compact:
+                    matched_fam = True
+                    break
+            if not matched_fam:
+                continue
+            try:
+                children = [c for c in top.iterdir() if c.is_dir() and not c.is_symlink()]
+            except OSError:
+                continue
+            for child in children:
+                if child.name.lower() in tier_names:
+                    found.append(child)
+    return found
+
+
+def _variant_config_own_targets(
+    cfg: dict,
+    protected_refs: set[Path] | None = None,
+) -> list[Path]:
+    """Derive variant-owned files and dedicated tier subdirs directly from a run config."""
+    if not isinstance(cfg, dict) or not cfg:
+        return []
+    raw_paths: list[Path] = []
+    args = cfg.get("args") or []
+    for idx, item in enumerate(args):
+        if not isinstance(item, str) or idx + 1 >= len(args):
+            continue
+        if item not in _OWN_ARG_FLAGS:
+            continue
+        raw = str(args[idx + 1])
+        if raw.startswith("/opt/"):
+            continue
+        bp = _container_to_backend_path(raw)
+        if bp is not None and bp.exists():
+            raw_paths.append(bp)
+    dmtp5 = cfg.get("nemochonk_dmtp5")
+    if isinstance(dmtp5, str) and dmtp5 and not dmtp5.startswith("/opt/"):
+        bp = _container_to_backend_path(dmtp5)
+        if bp is not None and bp.exists():
+            raw_paths.append(bp)
+    candidates: list[Path] = []
+    installer_dir_raw = (
+        (cfg.get("installer") or {}).get("model_dir")
+        if isinstance(cfg.get("installer"), dict)
+        else None
+    )
+    installer_dir = (
+        _container_to_backend_path(installer_dir_raw)
+        if isinstance(installer_dir_raw, str) and installer_dir_raw
+        else None
+    )
+    installer_res = installer_dir.resolve(strict=False) if installer_dir is not None else None
+    for expanded in _expand_move_sources(raw_paths):
+        candidates.append(expanded)
+        if expanded.is_file():
+            for suffix in (".nc_eprof", ".part"):
+                comp = expanded.with_name(expanded.name + suffix)
+                if comp.exists():
+                    candidates.append(comp)
+        if installer_res is not None and expanded.parent.is_dir():
+            parent_res = expanded.parent.resolve(strict=False)
+            if parent_res != installer_res and parent_res.is_relative_to(installer_res):
+                if not _is_path_protected_by_refs(expanded.parent, protected_refs or set()):
+                    candidates.append(expanded.parent)
+    if protected_refs:
+        candidates = [c for c in candidates if not _is_path_protected_by_refs(c, protected_refs)]
+    return _dedup_nested_paths(candidates)
+
+
 def _maya_own_targets(
     model: str,
     cfg: dict | None = None,
@@ -3005,36 +3216,66 @@ def _maya_own_targets(
     if match is not None:
         candidates.extend(_maya_matching_files(match[0], match[1]))
     if isinstance(cfg, dict) and cfg:
-        raw_cfg_paths: list[Path] = []
-        args = cfg.get("args") or []
-        for idx, item in enumerate(args):
-            if not isinstance(item, str) or idx + 1 >= len(args):
-                continue
-            if item not in ("--model", "--gguf", "--pack"):
-                continue
-            bp = _container_to_backend_path(str(args[idx + 1]))
-            if bp is not None and bp.exists():
-                raw_cfg_paths.append(bp)
-        for expanded in _expand_move_sources(raw_cfg_paths):
-            candidates.append(expanded)
-            if expanded.is_file():
-                for suffix in (".nc_eprof", ".part"):
-                    comp = expanded.with_name(expanded.name + suffix)
-                    if comp.exists():
-                        candidates.append(comp)
-    fallback_dir = _model_dir(model)
-    if fallback_dir.exists():
-        candidates.append(fallback_dir)
+        candidates.extend(_variant_config_own_targets(cfg, protected_refs=protected_refs))
+    candidates.extend(_all_variant_model_dirs(model))
     if protected_refs:
         candidates = [c for c in candidates if not _is_path_protected_by_refs(c, protected_refs)]
     return _dedup_nested_paths(candidates)
 
 
-def _prune_empty_maya_dirs(paths: Iterable[Path]) -> None:
+def _variant_leftover_targets(
+    model: str,
+    *,
+    cfg: dict | None = None,
+    protected_refs: set[Path] | None = None,
+    protected_names: set[str] | None = None,
+    dir_files_cache: dict[Path, list[tuple[Path, str, int]]] | None = None,
+) -> list[Path]:
+    """Single source of truth for variant-owned leftover/weight targets across all disks."""
+    eff_refs = protected_refs if protected_refs is not None else _installed_backend_ref_paths()
+    eff_names = protected_names if protected_names is not None else _installed_referenced_names()
+    candidates: list[Path] = [
+        *_all_variant_pack_dirs(model),
+        *_all_variant_model_dirs(model),
+    ]
+    if isinstance(cfg, dict) and cfg:
+        candidates.extend(_variant_config_own_targets(cfg, protected_refs=eff_refs))
+    if _runtime_profile(model) in SHAPE_RUNTIME_PROFILES:
+        candidates.extend(
+            _shape_variant_files(
+                model,
+                exclude_installed_refs=True,
+                protected_refs=eff_names,
+                dir_files_cache=dir_files_cache,
+            )
+        )
+    if variant_engine(model) == "maya":
+        maya_targets = _maya_own_targets(model, cfg=cfg, protected_refs=eff_refs)
+        candidates.extend(maya_targets)
+        if not maya_targets:
+            candidates.extend(_maya_generic_future_dirs(model))
+    mroots = {
+        *(d.resolve(strict=False) for d in _all_models_dirs()),
+        models_dir().resolve(strict=False),
+        (extra_strata_data_dir() / "models").resolve(strict=False),
+        (data_dir() / "models").resolve(strict=False),
+    }
+    filtered = [
+        c
+        for c in candidates
+        if c.exists()
+        and c.resolve(strict=False) not in mroots
+        and not _is_path_protected_by_refs(c, eff_refs)
+    ]
+    return _dedup_nested_paths(filtered)
+
+
+def _prune_empty_model_dirs(paths: Iterable[Path]) -> None:
     roots = {
         *(d.resolve(strict=False) for d in _all_models_dirs()),
         models_dir().resolve(strict=False),
         (extra_strata_data_dir() / "models").resolve(strict=False),
+        (data_dir() / "models").resolve(strict=False),
     }
     for path in paths:
         parent = path.parent
@@ -3047,6 +3288,9 @@ def _prune_empty_maya_dirs(paths: Iterable[Path]) -> None:
             except OSError:
                 break
             parent = parent.parent
+
+
+_prune_empty_maya_dirs = _prune_empty_model_dirs
 
 
 def _maya_dirs_size_gb(model: str, *, include_shared: bool = True) -> float | None:
@@ -3099,8 +3343,18 @@ def _size_on_disk_gb(
     include_shared: bool = True,
     exclude_installed_refs: bool = False,
     protected_refs: set[str] | None = None,
+    protected_path_refs: set[Path] | None = None,
     dir_files_cache: dict[Path, list[tuple[Path, str, int]]] | None = None,
 ) -> float | None:
+    if not include_shared and exclude_installed_refs:
+        targets = _variant_leftover_targets(
+            model,
+            protected_refs=protected_path_refs,
+            protected_names=protected_refs,
+            dir_files_cache=dir_files_cache,
+        )
+        total_bytes = sum(_tree_bytes(t) for t in targets)
+        return round(total_bytes / 1e9, 1) if total_bytes > 0 else None
     if variant_engine(model) == "maya":
         parts = [
             _maya_dirs_size_gb(model, include_shared=include_shared),
@@ -3549,6 +3803,7 @@ def _collect_disk_and_quants_sync(
     runtime = read_runtime()
     active_cfg = _installed_config(desired["id"]) if desired["id"] in installed_set else {}
     protected_refs = _installed_referenced_names(installed)
+    protected_path_refs = _installed_backend_ref_paths(installed=installed)
     dir_files_cache: dict[Path, list[tuple[Path, str, int]]] = {}
     vision_by_family = {fid: family_supports_vision(fid) for fid in families_dict}
 
@@ -3585,6 +3840,7 @@ def _collect_disk_and_quants_sync(
                 include_shared=False,
                 exclude_installed_refs=True,
                 protected_refs=protected_refs,
+                protected_path_refs=protected_path_refs,
                 dir_files_cache=dir_files_cache,
             )
         )
@@ -4156,31 +4412,52 @@ NOT_INSTALLED = (
 )
 
 
-def _cleanup_orphaned_family_files(model: str, *, active_download: str | None = None) -> float:
-    """Remove leftover shared family files when no variant of the family remains installed."""
+def _cleanup_orphaned_family_files(
+    model: str,
+    *,
+    active_download: str | None = None,
+    extra_family_dirs: Iterable[Path] = (),
+    protected_refs: set[Path] | None = None,
+    protected_names: set[str] | None = None,
+) -> float:
+    """Remove leftover shared family files when no variant of the family remains."""
     fam = (QUANTS.get(model) or {}).get("family")
     if not fam:
         return 0.0
+    eff_refs = protected_refs if protected_refs is not None else _installed_backend_ref_paths()
+    eff_names = protected_names if protected_names is not None else _installed_referenced_names()
     for other in installed_quants():
         if (QUANTS.get(other) or {}).get("family") == fam:
             return 0.0
     if active_download and (QUANTS.get(active_download) or {}).get("family") == fam:
         return 0.0
-    mroots = {p.resolve(strict=False) for p in _all_models_dirs()}
-    candidates: list[Path] = []
-    for base in _all_models_dirs():
-        candidates.append(base / fam)
-    for target in (_model_dir(model), _pack_dir(model)):
-        if target not in candidates:
-            candidates.append(target)
+    for other, qmeta in QUANTS.items():
+        if other == model or qmeta.get("family") != fam:
+            continue
+        if _variant_leftover_targets(other, protected_refs=eff_refs, protected_names=eff_names):
+            return 0.0
+    mroots = {
+        *(p.resolve(strict=False) for p in _all_models_dirs()),
+        models_dir().resolve(strict=False),
+        (extra_strata_data_dir() / "models").resolve(strict=False),
+        (data_dir() / "models").resolve(strict=False),
+    }
+    candidates: list[Path] = [base / fam for base in _all_models_dirs()]
+    candidates.extend(extra_family_dirs)
+    candidates.extend(_all_variant_model_dirs(model))
+    candidates.extend(_all_variant_pack_dirs(model))
+    seen: set[Path] = set()
     extra_freed = 0.0
     for target in candidates:
         if not target.exists() or target.is_symlink():
             continue
         resolved = target.resolve(strict=False)
-        if resolved in mroots or not _is_safe_storage_path(target):
+        if resolved in seen or resolved in mroots or not _is_safe_storage_path(target):
             continue
-        sz = _dir_size_gb(target) or 0.0
+        if _is_path_protected_by_refs(target, eff_refs):
+            continue
+        seen.add(resolved)
+        sz = round(_tree_bytes(target) / 1e9, 1)
         try:
             if target.is_dir():
                 shutil.rmtree(target)
@@ -4198,11 +4475,27 @@ def _cleanup_orphaned_family_files(model: str, *, active_download: str | None = 
 
 
 def _unlink_backup_configs(model: str) -> None:
-    """Remove `.json.bak` backups on explicit delete so the variant is not auto-restored."""
+    """Remove backup/prev/start-script artifacts on explicit delete or partial cleanup."""
+    candidates: list[Path] = []
     for cfg_p in (_config_path(model), _legacy_config_path(model)):
-        bak = Path(f"{cfg_p}.bak")
-        if _is_safe_storage_path(bak):
-            bak.unlink(missing_ok=True)
+        candidates.extend(
+            (
+                Path(f"{cfg_p}.bak"),
+                Path(f"{cfg_p}.prev"),
+                cfg_p.with_name(f"{cfg_p.stem}.shared-settings.json"),
+                cfg_p.with_name(f"run-{cfg_p.stem}.sh"),
+            )
+        )
+        if cfg_p.parent.is_dir():
+            candidates.extend(cfg_p.parent.glob(f"{glob.escape(cfg_p.name)}.bak-*"))
+    candidates.append(data_dir() / INSTALL_DIR / f"run-{_tag(model)}.sh")
+    candidates.append(data_dir() / INSTALL_DIR / f"run-{_tag(_setup_id(model))}.sh")
+    for path in candidates:
+        if path.exists() and _is_safe_storage_path(path):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 async def delete_quant(model: str) -> float:
@@ -4224,59 +4517,80 @@ async def delete_quant(model: str) -> float:
     )
     if running_dl == model:
         raise StrataError(f"{model} сейчас скачивается. Остановите скачивание, затем удаляйте.")
+    cfg = _installed_config(model)
+    protected_refs = _installed_backend_ref_paths(exclude_model=model)
+    installer_model_dir = (
+        (cfg.get("installer") or {}).get("model_dir") if isinstance(cfg, dict) else None
+    )
+    installer_family_dir = (
+        _container_to_backend_path(installer_model_dir)
+        if isinstance(installer_model_dir, str) and installer_model_dir
+        else None
+    )
     if eng == "maya":
-        cfg = _installed_config(model)
-        protected_refs = _installed_backend_ref_paths(exclude_model=model)
-        pack_targets = [
-            p
-            for p in (
-                data_dir() / MAYA_PACKS_DIR / _tag(_setup_id(model)),
-                extra_root() / MAYA_PACKS_DIR / _tag(_setup_id(model)),
-            )
-            if p.exists()
-        ]
-        own_targets = _maya_own_targets(model, cfg, protected_refs=protected_refs)
-        targets = [_config_path(model), *pack_targets, *own_targets]
-        # Also clean Maya's own shared family dir when no other installed variant references it
-        other_refs: set[str] = set()
-        for other in installed_quants():
-            if other != model:
-                other_refs.update(_iter_strings(_installed_config(other)))
-        installer_model_dir = (
-            (cfg.get("installer") or {}).get("model_dir") if isinstance(cfg, dict) else None
+        cfg_path = _config_path(model)
+        weight_targets = _variant_leftover_targets(model, cfg=cfg, protected_refs=protected_refs)
+        extra_fam_dirs: list[Path] = []
+        if installer_family_dir is not None and installer_family_dir.exists():
+            extra_fam_dirs.append(installer_family_dir)
+        for wt in weight_targets:
+            if wt.parent.is_dir():
+                extra_fam_dirs.append(wt.parent)
+        # Include shared family dir only when no other variant of the family remains.
+        other_installed = any(
+            other != model and (QUANTS.get(other) or {}).get("family") == QUANTS[model]["family"]
+            for other in installed_quants()
         )
-        if isinstance(installer_model_dir, str) and installer_model_dir:
-            host_dir = _container_to_backend_path(installer_model_dir)
-            if (
-                host_dir
-                and host_dir.exists()
-                and not _is_path_protected_by_refs(host_dir, protected_refs)
-                and not any(installer_model_dir in s for s in other_refs)
-            ):
-                targets.append(host_dir)
-        existing = _dedup_nested_paths([t for t in targets if t.exists()])
-        if not existing:
+        all_targets = list(weight_targets)
+        if (
+            installer_family_dir is not None
+            and installer_family_dir.exists()
+            and not other_installed
+            and not _is_path_protected_by_refs(installer_family_dir, protected_refs)
+            and not any(
+                other != model
+                and (QUANTS.get(other) or {}).get("family") == QUANTS[model]["family"]
+                and _variant_leftover_targets(other, protected_refs=protected_refs)
+                for other in QUANTS
+            )
+        ):
+            all_targets.append(installer_family_dir)
+        existing_weights = _dedup_nested_paths([t for t in all_targets if t.exists()])
+        if not existing_weights and not cfg_path.exists():
             raise StrataError(f"{model} не скачана — удалять нечего")
-        for target in existing:
+        for target in (*existing_weights, *([cfg_path] if cfg_path.exists() else [])):
             if not _is_safe_storage_path(target):
                 raise StrataError(f"Небезопасный путь установки {model}: {target.name}")
-        cfg_resolved = _config_path(model).resolve(strict=False)
-        freed_bytes = sum(
-            _tree_bytes(t) for t in existing if t.resolve(strict=False) != cfg_resolved
-        )
+        freed_bytes = sum(_tree_bytes(t) for t in existing_weights)
         freed = (
             round(freed_bytes / 1e9, 1)
             if freed_bytes > 0
             else (_size_on_disk_gb(model, include_shared=False) or 0.0)
         )
         try:
-            for target in existing:
+            # Remove weights/packs BEFORE removing config so a PermissionError never
+            # strips the config and creates an unremovable ghost entry.
+            for target in existing_weights:
                 if target.is_dir():
                     shutil.rmtree(target)
                 elif target.exists():
                     target.unlink()
+            if cfg_path.exists():
+                cfg_path.unlink(missing_ok=True)
             _unlink_backup_configs(model)
-            _prune_empty_maya_dirs(existing)
+            _prune_empty_model_dirs(existing_weights)
+            # Final sweep ensures zero leftover files remain from this variant.
+            post_refs = _installed_backend_ref_paths(exclude_model=None)
+            post_names = _installed_referenced_names()
+            for leftover in _variant_leftover_targets(
+                model, cfg=cfg, protected_refs=post_refs, protected_names=post_names
+            ):
+                if _is_safe_storage_path(leftover):
+                    if leftover.is_dir():
+                        shutil.rmtree(leftover, ignore_errors=True)
+                    else:
+                        leftover.unlink(missing_ok=True)
+            _prune_empty_model_dirs(existing_weights)
         except PermissionError as exc:
             raise StrataError(f"Нет прав на удаление файлов {model} в томе Strata.") from exc
         invalidate_status_cache()
@@ -4295,22 +4609,42 @@ async def delete_quant(model: str) -> float:
             raise StrataError(str(exc)) from exc
         _unlink_backup_configs(model)
         extra_freed = 0.0
-        if (
-            _runtime_profile(model) in SHAPE_RUNTIME_PROFILES
-            and model not in installed_quants()
-            and running_dl != model
-        ):
-            for leftover in _shape_variant_files(model, exclude_installed_refs=True):
-                if _is_safe_storage_path(leftover):
-                    try:
-                        extra_freed += leftover.stat().st_size / 1e9
-                    except OSError:
-                        pass
-                    leftover.unlink(missing_ok=True)
-        extra_freed = round(
-            extra_freed + _cleanup_orphaned_family_files(model, active_download=running_dl),
-            1,
-        )
+        if model not in installed_quants() and running_dl != model:
+            post_refs = _installed_backend_ref_paths(exclude_model=None)
+            post_names = _installed_referenced_names()
+            leftovers = _variant_leftover_targets(
+                model, cfg=cfg, protected_refs=post_refs, protected_names=post_names
+            )
+            for leftover in leftovers:
+                if not _is_safe_storage_path(leftover):
+                    continue
+                extra_freed += _tree_bytes(leftover) / 1e9
+                try:
+                    if leftover.is_dir():
+                        shutil.rmtree(leftover)
+                    else:
+                        leftover.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning(
+                        "strata_post_delete_sweep_failed",
+                        model=model,
+                        path=str(leftover),
+                        error=str(exc)[:200],
+                    )
+            _prune_empty_model_dirs(leftovers)
+            extra_freed = round(
+                extra_freed
+                + _cleanup_orphaned_family_files(
+                    model,
+                    active_download=running_dl,
+                    extra_family_dirs=(
+                        (installer_family_dir,) if installer_family_dir is not None else ()
+                    ),
+                    protected_refs=post_refs,
+                    protected_names=post_names,
+                ),
+                1,
+            )
         freed = round(
             float((result.get("plan") or {}).get("gb") or result.get("freed_gb") or 0.0)
             + extra_freed,
@@ -4325,29 +4659,37 @@ async def delete_quant(model: str) -> float:
         invalidate_status_cache()
         return float(freed)
 
-    # Legacy 0.1 images have no removal MCP. Only the old, locally curated
-    # layout is eligible; symlinked targets are never traversed or removed.
-    targets = [
-        _model_dir(model),
-        _pack_dir(model),
-        _config_path(model),
-        _legacy_config_path(model),
-        data_dir() / INSTALL_DIR / f"run-{_tag(model)}.sh",
+    # Legacy 0.1 images have no removal MCP. Remove weights/packs before config.
+    weight_targets = _dedup_nested_paths(
+        [*_all_variant_model_dirs(model), *_all_variant_pack_dirs(model)]
+    )
+    cfg_targets = [
+        p
+        for p in (
+            _config_path(model),
+            _legacy_config_path(model),
+            data_dir() / INSTALL_DIR / f"run-{_tag(model)}.sh",
+        )
+        if p.exists()
     ]
-    if not any(t.exists() for t in targets):
+    if not weight_targets and not cfg_targets:
         raise StrataError(f"{model} не скачана — удалять нечего")
-    root = data_dir().resolve()
-    for target in targets:
-        if target.is_symlink() or not target.resolve(strict=False).is_relative_to(root):
+    for target in (*weight_targets, *cfg_targets):
+        if not _is_safe_storage_path(target):
             raise StrataError(f"Небезопасный путь установки {model}: {target.name}")
-    freed = _size_on_disk_gb(model) or 0.0
+    freed_bytes = sum(_tree_bytes(t) for t in weight_targets)
+    freed = round(freed_bytes / 1e9, 1) if freed_bytes > 0 else (_size_on_disk_gb(model) or 0.0)
     try:
-        for target in targets:
+        for target in weight_targets:
             if target.is_dir():
                 shutil.rmtree(target)
             elif target.exists():
                 target.unlink()
+        for target in cfg_targets:
+            if target.exists():
+                target.unlink(missing_ok=True)
         _unlink_backup_configs(model)
+        _prune_empty_model_dirs(weight_targets)
     except PermissionError as exc:
         raise StrataError(
             f"Нет прав на удаление файлов {model} в томе Strata. Перезапустите контейнер "
@@ -4372,111 +4714,52 @@ async def cleanup_partial(model: str) -> float:
     ):
         raise StrataError(f"{model} сейчас скачивается. Сначала остановите скачивание.")
     install_env = data_dir() / INSTALL_ENV_FILE_NAME
-    if _runtime_profile(model) in SHAPE_RUNTIME_PROFILES:
-        shape_files = _shape_variant_files(model, exclude_installed_refs=True)
-        pack_targets = [p for p in (_pack_dir(model),) if p.exists()]
-        if not shape_files and not pack_targets:
-            raise StrataError(f"Остаточных файлов {model} на диске не найдено")
-        for target in (*shape_files, *pack_targets):
-            if not _is_safe_storage_path(target):
-                raise StrataError(f"Небезопасный путь {model}: {target.name}")
-        freed = _size_on_disk_gb(model, include_shared=False, exclude_installed_refs=True) or 0.0
-        try:
-            for path in shape_files:
-                path.unlink(missing_ok=True)
-            for target in pack_targets:
-                if target.is_dir():
-                    shutil.rmtree(target)
-                elif target.exists():
-                    target.unlink()
-            fam = QUANTS[model]["family"]
-            other_installed = any(
-                (QUANTS.get(q) or {}).get("family") == fam for q in installed_quants()
-            )
-            other_partial = any(
-                other != model
-                and (QUANTS.get(other) or {}).get("family") == fam
-                and _shape_variant_files(other, exclude_installed_refs=True)
-                for other in QUANTS
-            )
-            if not other_installed and not other_partial:
-                freed = round(freed + _cleanup_orphaned_family_files(model), 1)
-            else:
-                for base in _all_models_dirs():
-                    fam_dir = base / fam
-                    if fam_dir.is_dir():
-                        for walk_root, _dirs, _files in os.walk(fam_dir, topdown=False):
-                            dpath = Path(walk_root)
-                            if dpath == base:
-                                continue
-                            try:
-                                dpath.rmdir()
-                            except OSError:
-                                pass
-            if install_env.is_file() and _read_env_file(install_env).get("SETUP_ID") == _setup_id(
-                model
-            ):
-                install_env.unlink(missing_ok=True)
-        except PermissionError as exc:
-            raise StrataError(f"Нет прав на очистку остатков {model} в томе Strata.") from exc
-        logger.info("strata_partial_cleaned", model=model, freed_gb=freed)
-        invalidate_status_cache()
-        return freed
-    if variant_engine(model) == "maya":
-        protected_refs = _installed_backend_ref_paths(exclude_model=None)
-        pack_targets = [
-            p
-            for p in (
-                data_dir() / MAYA_PACKS_DIR / _tag(_setup_id(model)),
-                extra_root() / MAYA_PACKS_DIR / _tag(_setup_id(model)),
-            )
-            if p.exists()
-        ]
-        own_targets = _maya_own_targets(model, None, protected_refs=protected_refs)
-        existing = _dedup_nested_paths([*pack_targets, *own_targets])
-        if not existing:
-            raise StrataError(f"Остаточных файлов {model} на диске не найдено")
-        for target in existing:
-            if not _is_safe_storage_path(target):
-                raise StrataError(f"Небезопасный путь {model}: {target.name}")
-        freed = round(sum(_tree_bytes(t) for t in existing) / 1e9, 1)
-        try:
-            for target in existing:
-                if target.is_dir():
-                    shutil.rmtree(target)
-                elif target.exists():
-                    target.unlink()
-            _prune_empty_maya_dirs(existing)
-            if install_env.is_file() and _read_env_file(install_env).get("SETUP_ID") == _setup_id(
-                model
-            ):
-                install_env.unlink(missing_ok=True)
-        except PermissionError as exc:
-            raise StrataError(f"Нет прав на очистку остатков {model} в томе Strata.") from exc
-        logger.info("maya_partial_cleaned", model=model, freed_gb=freed)
-        invalidate_status_cache()
-        return freed
-    targets = [_model_dir(model), _pack_dir(model)]
-    existing = [t for t in targets if t.exists()]
-    if not existing:
+    protected_refs = _installed_backend_ref_paths(exclude_model=None)
+    protected_names = _installed_referenced_names()
+    targets = _variant_leftover_targets(
+        model, protected_refs=protected_refs, protected_names=protected_names
+    )
+    if not targets:
         raise StrataError(f"Остаточных файлов {model} на диске не найдено")
-    for target in existing:
+    for target in targets:
         if not _is_safe_storage_path(target):
             raise StrataError(f"Небезопасный путь {model}: {target.name}")
-    freed = _size_on_disk_gb(model) or 0.0
+    mroots = {
+        *(p.resolve(strict=False) for p in _all_models_dirs()),
+        models_dir().resolve(strict=False),
+        (extra_strata_data_dir() / "models").resolve(strict=False),
+        (data_dir() / "models").resolve(strict=False),
+    }
+    candidate_family_dirs: list[Path] = []
+    for target in targets:
+        parent = target.parent
+        pres = parent.resolve(strict=False)
+        if pres not in mroots and any(pres.is_relative_to(r) for r in mroots):
+            candidate_family_dirs.append(parent)
+    freed = round(sum(_tree_bytes(t) for t in targets) / 1e9, 1)
     try:
-        for target in existing:
+        for target in targets:
             if target.is_dir():
                 shutil.rmtree(target)
             elif target.exists():
                 target.unlink()
+        _prune_empty_model_dirs(targets)
+        _unlink_backup_configs(model)
+        extra_freed = _cleanup_orphaned_family_files(
+            model,
+            extra_family_dirs=candidate_family_dirs,
+            protected_refs=protected_refs,
+            protected_names=protected_names,
+        )
+        freed = round(freed + extra_freed, 1)
         if install_env.is_file() and _read_env_file(install_env).get("SETUP_ID") == _setup_id(
             model
         ):
             install_env.unlink(missing_ok=True)
     except PermissionError as exc:
         raise StrataError(f"Нет прав на очистку остатков {model} в томе Strata.") from exc
-    logger.info("strata_partial_cleaned", model=model, freed_gb=freed)
+    event = "maya_partial_cleaned" if variant_engine(model) == "maya" else "strata_partial_cleaned"
+    logger.info(event, model=model, freed_gb=freed)
     invalidate_status_cache()
     return freed
 
@@ -4632,6 +4915,14 @@ def _container_to_backend_path(raw: str) -> Path | None:
     if raw.startswith(CONTAINER_PRIMARY_MAYA_PACKS + "/"):
         rel = raw.removeprefix(CONTAINER_PRIMARY_MAYA_PACKS + "/")
         return data_dir() / MAYA_PACKS_DIR / rel
+    for legacy_sub in ("models", "packs", "mtp"):
+        prefix = f"/data/{legacy_sub}/"
+        if raw.startswith(prefix):
+            rel = raw.removeprefix(prefix)
+            new_p = data_dir() / STRATA_DATA / legacy_sub / rel
+            if new_p.exists() or (data_dir() / STRATA_DATA / legacy_sub).is_dir():
+                return new_p
+            return data_dir() / legacy_sub / rel
     extra_base = str(extra_root()).rstrip("/")
     if raw.startswith(extra_base + "/"):
         return Path(raw)

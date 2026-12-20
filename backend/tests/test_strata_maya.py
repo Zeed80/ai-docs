@@ -1919,3 +1919,218 @@ async def test_cleanup_partial_removes_maya_tier_dir_without_touching_installed_
     assert tok_dir.exists()
     assert (cfg_dir / "maya-nemochonk-maya-l.json").exists()
     assert strata_manager._size_on_disk_gb("nemochonk-maya-m", include_shared=False) is None
+
+
+@pytest.mark.asyncio
+async def test_future_maya_family_tier_cleanup_and_solo_shared_orphan_removal(
+    tmp_path, monkeypatch
+):
+    """A brand-new future Maya family NOT in _MAYA_OWN_DIRS is handled cleanly:
+    partial_on_disk_gb matches cleanup_partial targets, sibling stays intact, and
+    cleaning the solo interrupted download also removes orphaned shared family dirs."""
+    import json
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        strata_manager,
+        "FAMILIES",
+        {
+            **dict(strata_manager.FAMILIES),
+            "maya_kimi": {
+                "id": "maya_kimi",
+                "title": "Kimi K3 (Project Maya)",
+                "engine": "maya",
+                "kind": "maya",
+                "runtime_profile": "maya_pack",
+                "capability": {"modalities": ["text", "vision"]},
+            },
+        },
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "QUANTS",
+        {
+            **dict(strata_manager.QUANTS),
+            "kimi-k3-maya-l": {
+                "id": "kimi-k3-maya-l",
+                "setup_id": "kimi-k3-maya-l",
+                "family": "maya_kimi",
+                "model": "maya-l",
+                "engine": "maya",
+                "model_group": "Kimi K3",
+                "download_gb": 50.0,
+                "ram_gb": 32.0,
+            },
+            "kimi-k3-maya-m": {
+                "id": "kimi-k3-maya-m",
+                "setup_id": "kimi-k3-maya-m",
+                "family": "maya_kimi",
+                "model": "maya-m",
+                "engine": "maya",
+                "model_group": "Kimi K3",
+                "download_gb": 40.0,
+                "ram_gb": 28.0,
+            },
+        },
+    )
+
+    async def no_dl():
+        return None
+
+    monkeypatch.setattr(strata_lifecycle, "installer_variant", no_dl)
+    monkeypatch.setattr(maya_lifecycle, "installer_variant", no_dl)
+
+    fam_dir = tmp_path / "Strata-data" / "models" / "Kimi-K3"
+    tier_l = fam_dir / "Maya-L"
+    tier_m = fam_dir / "Maya-M"
+    vis = fam_dir / "vision"
+    for d in (tier_l, tier_m, vis):
+        d.mkdir(parents=True, exist_ok=True)
+    (tier_l / "Kimi-K3-Maya-L.gguf").write_bytes(b"L" * 2_000_000)
+    (tier_m / "Kimi-K3-Maya-M.gguf.part").write_bytes(b"M" * 3_000_000)
+    (vis / "mmproj.gguf").write_bytes(b"V" * 1_000_000)
+
+    cfg_dir = tmp_path / "maya" / "configs"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    c_root = "/data/Strata-data/models/Kimi-K3"
+    (cfg_dir / "maya-kimi-k3-maya-l.json").write_text(
+        json.dumps(
+            {
+                "args": [
+                    "--model",
+                    f"{c_root}/Maya-L/Kimi-K3-Maya-L.gguf",
+                    "--mmproj",
+                    f"{c_root}/vision/mmproj.gguf",
+                ],
+                "installer": {"model_dir": c_root},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Invariant: partial size matches what cleanup_partial removes while sibling stays intact.
+    assert (
+        strata_manager._size_on_disk_gb(
+            "kimi-k3-maya-m", include_shared=False, exclude_installed_refs=True
+        )
+        is not None
+    )
+    await strata_manager.cleanup_partial("kimi-k3-maya-m")
+    assert not tier_m.exists()
+    assert tier_l.exists()
+    assert vis.exists()
+    assert (
+        strata_manager._size_on_disk_gb(
+            "kimi-k3-maya-m", include_shared=False, exclude_installed_refs=True
+        )
+        is None
+    )
+
+    # Now simulate solo interrupted download of Maya-L (no config) + orphaned vision folder.
+    (cfg_dir / "maya-kimi-k3-maya-l.json").unlink()
+    assert "kimi-k3-maya-l" not in strata_manager.installed_quants()
+    await strata_manager.cleanup_partial("kimi-k3-maya-l")
+    assert not fam_dir.exists()
+    assert (
+        strata_manager._size_on_disk_gb(
+            "kimi-k3-maya-l", include_shared=False, exclude_installed_refs=True
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_strata_official_delete_sweeps_non_shape_leftovers_and_backups(tmp_path, monkeypatch):
+    """If Strata 0.2 remove_official_variant misses a non-shape model dir or pack dir
+    (or leaves .prev/.bak-* artifacts), the universal post-delete sweep removes them."""
+    import json
+
+    from app.ai.providers import strata_catalog_source
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    (tmp_path / "aiw.env").write_text("FAMILY=qwen\nMODEL=IQ2_XS\n")
+    inst_dir = tmp_path / "install"
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = inst_dir / "strata-swift-iq3_xxs.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "args": [
+                    "--pack",
+                    "/data/packs/swift-iq3_xxs",
+                    "--native",
+                    "/data/models/swift-IQ3_XXS/Swift-00001-of-00002.gguf",
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (inst_dir / "strata-swift-iq3_xxs.json.bak").write_text("{}")
+    (inst_dir / "strata-swift-iq3_xxs.json.prev").write_text("{}")
+    (inst_dir / "strata-swift-iq3_xxs.json.bak-20261220").write_text("{}")
+    (inst_dir / "run-swift-iq3_xxs.sh").write_text("#!/bin/sh\n")
+
+    model_dir = tmp_path / "Strata-data" / "models" / "swift-IQ3_XXS"
+    pack_dir = tmp_path / "Strata-data" / "packs" / "swift-iq3_xxs"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "Swift-00001-of-00002.gguf").write_bytes(b"s" * 2_000_000)
+    (pack_dir / "meta.json").write_text("{}")
+
+    async def fake_version():
+        return {"version": "0.2.35"}
+
+    async def no_dl():
+        return None
+
+    async def incomplete_remove(variant):
+        # Simulate upstream remover only unlinking the main config file.
+        cfg_path.unlink(missing_ok=True)
+        return {"plan": {"model": variant["setup_id"].lower(), "gb": 0.0}, "failed": []}
+
+    monkeypatch.setattr(strata_lifecycle, "server_version", fake_version)
+    monkeypatch.setattr(strata_lifecycle, "installer_variant", no_dl)
+    monkeypatch.setattr(strata_catalog_source, "remove_official_variant", incomplete_remove)
+
+    # Verify legacy /data/models/ and /data/packs/ mapping resolves to Strata-data/.
+    assert strata_manager._container_to_backend_path("/data/models/swift-IQ3_XXS") == model_dir
+    assert strata_manager._container_to_backend_path("/data/packs/swift-iq3_xxs") == pack_dir
+
+    await strata_manager.delete_quant("swift-IQ3_XXS")
+    assert not model_dir.exists()
+    assert not pack_dir.exists()
+    assert not (inst_dir / "strata-swift-iq3_xxs.json.bak").exists()
+    assert not (inst_dir / "strata-swift-iq3_xxs.json.prev").exists()
+    assert not (inst_dir / "strata-swift-iq3_xxs.json.bak-20261220").exists()
+    assert not (inst_dir / "run-swift-iq3_xxs.sh").exists()
+    assert (
+        strata_manager._size_on_disk_gb(
+            "swift-IQ3_XXS", include_shared=False, exclude_installed_refs=True
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_maya_delete_keeps_config_when_weight_removal_hits_permission_error(
+    tmp_path, monkeypatch
+):
+    """Weights must be deleted before config so a PermissionError never creates a ghost."""
+    from pathlib import Path
+
+    _family_dir, _maya_l_dir, maya_m_dir, _vision_dir, _tok_dir, cfg_dir = (
+        _setup_maya_nemochonk_fixture(tmp_path, monkeypatch)
+    )
+    orig_rmtree = strata_manager.shutil.rmtree
+
+    def fail_on_maya_m(path, *args, **kwargs):
+        if Path(path) == maya_m_dir:
+            raise PermissionError("denied")
+        return orig_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(strata_manager.shutil, "rmtree", fail_on_maya_m)
+
+    with pytest.raises(strata_manager.StrataError, match="Нет прав"):
+        await strata_manager.delete_quant("nemochonk-maya-m")
+    assert (cfg_dir / "maya-nemochonk-maya-m.json").exists()
+    assert maya_m_dir.exists()
