@@ -2559,3 +2559,78 @@ async def test_bulk_update_queue_handles_failed_and_cancelled_installers_and_ima
     assert "swift-IQ3_XXS" not in (
         strata_manager.read_runtime().get("model_refreshed_revision") or {}
     )
+
+
+def test_strata_nemochonk_vision_grid_patch_expands_3_placeholders_to_4092_tokens(tmp_path):
+    import importlib.util
+
+    from PIL import Image
+
+    from app.ai.providers import strata_lifecycle
+
+    script = strata_lifecycle.ENTRYPOINT_SCRIPT
+    marker_start = "patch_nemochonk_vision() {\n"
+    i0 = script.index(marker_start)
+    py_start = script.index("\"$PY\" - <<'PY'\n", i0) + len("\"$PY\" - <<'PY'\n")
+    py_end = script.index("\nPY\n}", py_start)
+    snippet = script[py_start:py_end]
+
+    serve_dir = tmp_path / "serve"
+    serve_dir.mkdir()
+    server_py = serve_dir / "server.py"
+    dialect_py = serve_dir / "nemochonk_dialect.py"
+    server_py.write_text(
+        "            else:\n                self.embeddings.hy4 = written\n            images = []\n",
+        encoding="utf-8",
+    )
+    dialect_py.write_text(
+        "def pinned_template(text):\n    return text.replace(_SETTINGS_OLD, _SETTINGS_NEW)\n",
+        encoding="utf-8",
+    )
+
+    patched_snippet = snippet.replace("/opt/strata/terminal/serve", str(serve_dir))
+    exec(compile(patched_snippet, "<patch_nemochonk_vision>", "exec"), {})
+    once_server = server_py.read_text(encoding="utf-8")
+    once_dialect = dialect_py.read_text(encoding="utf-8")
+    assert "_aiw_nemochonk_vision.expand_image_ids(ids, written)" in once_server
+    assert "_aiw_nemochonk_vision.patch_template(" in once_dialect
+
+    # Idempotent on second execution.
+    exec(compile(patched_snippet, "<patch_nemochonk_vision>", "exec"), {})
+    assert server_py.read_text(encoding="utf-8") == once_server
+    assert dialect_py.read_text(encoding="utf-8") == once_dialect
+
+    spec = importlib.util.spec_from_file_location(
+        "_aiw_nemochonk_vision", serve_dir / "_aiw_nemochonk_vision.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    img_paths = []
+    for idx in range(3):
+        p = tmp_path / f"img_{idx}.png"
+        Image.new("RGB", (1232, 868), (idx * 80, 100, 150)).save(p)
+        img_paths.append(str(p))
+
+    expanded = mod.expand_image_ids([1, 3, 10, 10, 10, 4], img_paths)
+    assert expanded.count(10) == 4092  # 3 * (44 * 31)
+    assert expanded.count(12) == 3 * 30  # [IMG_BREAK]
+    assert expanded.count(13) == 3  # [IMG_END]
+    assert mod.expand_image_ids(expanded, img_paths) == expanded
+
+    sample_tpl = (
+        '{%- elif part["type"] == "text" -%}\n'
+        '                    {{- part["text"] -}}\n'
+        '{%- elif msg["role"] == "tool" -%}\n'
+        '        {{- "[TOOL_RESULTS]" -}}\n'
+        '        {%- if msg["content"] is string -%}\n'
+        '            {{- msg["content"] -}}\n'
+        "        {%- else -%}\n"
+        '            {{- msg["content"] | tojson -}}\n'
+        "        {%- endif -%}\n"
+        '        {{- "[/TOOL_RESULTS]" -}}\n'
+    )
+    patched_tpl = mod.patch_template(sample_tpl)
+    assert patched_tpl.count('{{- "[IMG]" -}}') == 2
+    assert 'msg["content"] is sequence' in patched_tpl

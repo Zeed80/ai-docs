@@ -540,6 +540,127 @@ for cfg in (pathlib.Path(sys.argv[1]), launch_cfg):
         print(f"[aiw] runtime settings applied to {cfg.name}: {sorted(keys) + sorted(flags)}")
 PY
 }
+patch_nemochonk_vision() {
+  # Strata 0.2.35 upstream bug: serve/server.py sends 1 [IMG] (id 10) per image,
+  # while strata-nemochonk 0.1.85 requires the expanded Pixtral 2D [IMG]/[IMG_BREAK]/[IMG_END] grid.
+  "$PY" - <<'PY'
+import pathlib
+
+MARKER = "# aiw-nemochonk-vision-grid"
+serve_dir = pathlib.Path("/opt/strata/terminal/serve")
+helper = serve_dir / "_aiw_nemochonk_vision.py"
+sv = serve_dir / "server.py"
+nd = serve_dir / "nemochonk_dialect.py"
+if serve_dir.is_dir():
+    helper.write_text(
+        "# AIW hotfix for Strata 0.2.35 NemoChonk 2D [IMG] vision token grid.\n"
+        "from __future__ import annotations\n\n"
+        "import math\n\n"
+        "def expand_image_ids(\n"
+        "    ids: list[int],\n"
+        "    paths: list[str],\n"
+        "    *,\n"
+        "    img_id: int = 10,\n"
+        "    brk_id: int = 12,\n"
+        "    end_id: int = 13,\n"
+        "    max_size: int = 1540,\n"
+        "    factor: int = 28,\n"
+        ") -> list[int]:\n"
+        "    if not paths:\n"
+        "        return ids\n"
+        "    from PIL import Image\n\n"
+        "    spans: list[list[int]] = []\n"
+        "    total_patches = 0\n"
+        "    for p in paths:\n"
+        "        with Image.open(p) as im:\n"
+        "            w, h = im.size\n"
+        "        ratio = max(w / float(max_size), h / float(max_size))\n"
+        "        if ratio > 1.0:\n"
+        "            w = max(1, int(math.floor(w / ratio + 0.5)))\n"
+        "            h = max(1, int(math.floor(h / ratio + 0.5)))\n"
+        "        ncols = (max(1, w) - 1) // factor + 1\n"
+        "        nrows = (max(1, h) - 1) // factor + 1\n"
+        "        total_patches += nrows * ncols\n"
+        "        spans.append(([img_id] * ncols + [brk_id]) * (nrows - 1) + [img_id] * ncols + [end_id])\n"
+        "    if ids.count(img_id) == total_patches:\n"
+        "        return ids\n"
+        "    out: list[int] = []\n"
+        "    k = 0\n"
+        "    for tok in ids:\n"
+        "        if tok == img_id and k < len(spans):\n"
+        "            out.extend(spans[k])\n"
+        "            k += 1\n"
+        "        else:\n"
+        "            out.append(tok)\n"
+        "    if k != len(spans):\n"
+        '        raise ValueError(f"the prompt ({k} [IMG] slots) and its images ({len(spans)}) do not match")\n'
+        "    return out\n\n"
+        "def patch_template(out: str) -> str:\n"
+        '    a_old = \'{%- elif part["type"] == "text" -%}\\n                    {{- part["text"] -}}\'\n'
+        '    a_new = a_old + \'\\n                {%- elif part["type"] == "image" or part["type"] == "image_url" -%}\\n                    {{- "[IMG]" -}}\'\n'
+        "    if a_old in out and a_new not in out:\n"
+        "        out = out.replace(a_old, a_new, 1)\n"
+        "    t_old = (\n"
+        '        \'{%- elif msg["role"] == "tool" -%}\\n\'\n'
+        '        \'        {{- "[TOOL_RESULTS]" -}}\\n\'\n'
+        '        \'        {%- if msg["content"] is string -%}\\n\'\n'
+        '        \'            {{- msg["content"] -}}\\n\'\n'
+        '        \'        {%- else -%}\\n\'\n'
+        '        \'            {{- msg["content"] | tojson -}}\\n\'\n'
+        '        \'        {%- endif -%}\\n\'\n'
+        '        \'        {{- "[/TOOL_RESULTS]" -}}\'\n'
+        "    )\n"
+        "    t_new = (\n"
+        '        \'{%- elif msg["role"] == "tool" -%}\\n\'\n'
+        '        \'        {{- "[TOOL_RESULTS]" -}}\\n\'\n'
+        '        \'        {%- if msg["content"] is string -%}\\n\'\n'
+        '        \'            {{- msg["content"] -}}\\n\'\n'
+        '        \'        {%- elif msg["content"] is sequence -%}\\n\'\n'
+        '        \'            {%- for part in msg["content"] -%}\\n\'\n'
+        '        \'                {%- if part is mapping and part.get("type") == "text" -%}\\n\'\n'
+        '        \'                    {{- part["text"] -}}\\n\'\n'
+        '        \'                {%- elif part is mapping and (part.get("type") == "image" or part.get("type") == "image_url") -%}\\n\'\n'
+        '        \'                    {{- "[IMG]" -}}\\n\'\n'
+        '        \'                {%- else -%}\\n\'\n'
+        '        \'                    {{- part | tojson -}}\\n\'\n'
+        '        \'                {%- endif -%}\\n\'\n'
+        '        \'            {%- endfor -%}\\n\'\n'
+        '        \'        {%- else -%}\\n\'\n'
+        '        \'            {{- msg["content"] | tojson -}}\\n\'\n'
+        '        \'        {%- endif -%}\\n\'\n'
+        '        \'        {{- "[/TOOL_RESULTS]" -}}\'\n'
+        "    )\n"
+        "    if t_old in out:\n"
+        "        out = out.replace(t_old, t_new, 1)\n"
+        "    return out\n",
+        encoding="utf-8",
+    )
+if sv.is_file():
+    sv_txt = sv.read_text(encoding="utf-8")
+    sv_old = "            else:\n                self.embeddings.hy4 = written\n            images = []"
+    sv_new = (
+        "            else:\n"
+        "                self.embeddings.hy4 = written\n"
+        '                if getattr(self, "nemochonk", False):  ' + MARKER + "\n"
+        "                    from serve import _aiw_nemochonk_vision\n"
+        "                    ids = _aiw_nemochonk_vision.expand_image_ids(ids, written)\n"
+        "            images = []"
+    )
+    if MARKER not in sv_txt and sv_txt.count(sv_old) == 1:
+        sv.write_text(sv_txt.replace(sv_old, sv_new, 1), encoding="utf-8")
+        print("[aiw] patched serve/server.py for NemoChonk 2D [IMG] vision grid")
+if nd.is_file():
+    nd_txt = nd.read_text(encoding="utf-8")
+    nd_old = "    return text.replace(_SETTINGS_OLD, _SETTINGS_NEW)"
+    nd_new = (
+        "    from serve import _aiw_nemochonk_vision  " + MARKER + "\n"
+        "    return _aiw_nemochonk_vision.patch_template(text.replace(_SETTINGS_OLD, _SETTINGS_NEW))"
+    )
+    if MARKER not in nd_txt and nd_txt.count(nd_old) == 1:
+        nd.write_text(nd_txt.replace(nd_old, nd_new, 1), encoding="utf-8")
+        print("[aiw] patched serve/nemochonk_dialect.py for multimodal tool/assistant [IMG] slots")
+PY
+}
 if [ "${INSTALL_ONLY:-0}" = "1" ]; then
   # Download/setup only, then exit. The GPU stays with Ollama meanwhile.
   setup_pass "$@" || exit $?
@@ -568,6 +689,7 @@ if [ ! -f "$cfg" ] || [ "${REINSTALL:-0}" = "1" ] || [ "$loop_needs_setup" = "1"
   setup_pass "$@" || exit 1
 fi
 apply_runtime_json
+patch_nemochonk_vision
 if [ "$FAMILY" = "qwen4-35b-a3b" ]; then
   export LOOP="${QWEN4_LOOP:-off}"
   [ "$LOOP" = "on" ] && export PARALLEL=1
@@ -1620,6 +1742,9 @@ async def create_server(image: str) -> None:
 
 async def _memory_matches(container_id: str) -> bool:
     info = await _inspect(container_id)
+    cmd = (info.get("Config") or {}).get("Cmd")
+    if isinstance(cmd, list) and cmd != [ENTRYPOINT_SCRIPT]:
+        return False
     return int((info.get("HostConfig") or {}).get("Memory") or 0) == wanted_memory_bytes()
 
 
