@@ -321,9 +321,16 @@ def _supports_generic_strata_cache(vid: str) -> bool:
 
 
 def context_choices(vid: str) -> tuple[int, ...]:
+    q = QUANTS.get(vid) or {}
+    q_ctxs = q.get("context_choices")
+    if isinstance(q_ctxs, (list, tuple)) and q_ctxs:
+        return tuple(int(c) for c in q_ctxs)
     profile = _runtime_profile(vid)
     if profile == "qwen4_shape" and _is_qwen4_gguf(vid):
         return QWEN4_GGUF_CONTEXTS
+    fam_ctxs = (FAMILIES.get(q.get("family", "")) or {}).get("context_choices")
+    if isinstance(fam_ctxs, (list, tuple)) and fam_ctxs:
+        return tuple(int(c) for c in fam_ctxs)
     return _RUNTIME_CONTEXTS.get(profile, CONTEXTS)
 
 
@@ -442,7 +449,12 @@ DEFAULT_RUNTIME = {
     "ling32_vision_device": "gpu",
     "ling32_vision_max_pixels": 4194304,
     "ling32_thinking": "on",
-    # Per-variant user overrides (sampling, thinking, vision_device, vram_reserve_gb, kv_type, drafting).
+    # Automated maintenance preferences (used by Celery Beat strata_maintenance tasks).
+    "auto_refresh_catalog": True,
+    "auto_update_engines": False,
+    "auto_update_model_files": False,
+    "model_refreshed_revision": {},
+    # Per-variant user overrides (sampling, thinking, vision_device, vram_reserve_gb, kv_type, drafting, parallel).
     "variant_overrides": {},
 }
 DRAFTING_CHOICES = ("auto", "on", "off", "mtp", "dflash2", "lookup", "mtp+lookup")
@@ -1096,8 +1108,10 @@ def recommended_variant_settings(vid: str) -> dict:
         if fitting and ctx not in fitting:
             ctx = max((c for c in fitting if c <= ctx), default=fitting[0])
 
+    fam_default_sampling = (FAMILIES.get(fam_id) or {}).get("default_sampling")
     sampling = dict(
         rec_raw.get("sampling")
+        or (fam_default_sampling if isinstance(fam_default_sampling, dict) else None)
         or _FALLBACK_PROFILE_SAMPLING.get(profile)
         or {"temperature": 1.0, "top_p": 0.95}
     )
@@ -1323,6 +1337,7 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
 
     # Vision enabled & device
     vision = _config_has_vision(cfg, str_args) if cfg else bool(rec.get("vision", True))
+    dyn_vdev = q.get("vision_device_choices") or fam.get("vision_device_choices")
     if profile == "maya_nemochonk":
         if "vision_device" in user_ovr and user_ovr["vision_device"] in ("gpu", "cpu"):
             vision_device = str(user_ovr["vision_device"])
@@ -1330,7 +1345,11 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
             vision_device = "cpu"
         else:
             vision_device = "gpu"
-        vision_device_choices = ["gpu", "cpu"]
+        vision_device_choices = (
+            [str(x) for x in dyn_vdev]
+            if isinstance(dyn_vdev, (list, tuple)) and dyn_vdev
+            else ["gpu", "cpu"]
+        )
     elif profile == "nemochonk_shape":
         cfg_vdev = str(cfg.get("nemochonk_vision_device") or "").strip().lower()
         if "vision_device" in user_ovr and user_ovr["vision_device"] in ("gpu", "cpu"):
@@ -1339,7 +1358,11 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
             vision_device = cfg_vdev
         else:
             vision_device = "gpu"
-        vision_device_choices = ["gpu", "cpu"]
+        vision_device_choices = (
+            [str(x) for x in dyn_vdev]
+            if isinstance(dyn_vdev, (list, tuple)) and dyn_vdev
+            else ["gpu", "cpu"]
+        )
     elif profile == "ling32_shape":
         vision_device = (
             str(user_ovr.get("vision_device") or rt.get("ling32_vision_device") or "gpu")
@@ -1348,7 +1371,17 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
         )
         if vision_device not in VISION_DEVICE_CHOICES:
             vision_device = "gpu"
-        vision_device_choices = ["gpu", "cpu", "auto"]
+        vision_device_choices = (
+            [str(x) for x in dyn_vdev]
+            if isinstance(dyn_vdev, (list, tuple)) and dyn_vdev
+            else ["gpu", "cpu", "auto"]
+        )
+    elif isinstance(dyn_vdev, (list, tuple)) and dyn_vdev:
+        vision_device_choices = [str(x) for x in dyn_vdev]
+        cand_vdev = str(user_ovr.get("vision_device") or "gpu").strip().lower()
+        vision_device = (
+            cand_vdev if cand_vdev in vision_device_choices else vision_device_choices[0]
+        )
     elif profile == "maya_qwen4":
         vision_device = "cpu"
         vision_device_choices = []
@@ -1357,9 +1390,15 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
         vision_device_choices = []
 
     # VRAM reserve (GiB)
-    supports_vram_reserve = profile in ("maya_nemochonk", "maya_qwen4") or (
-        engine == "strata" and profile != "ling32_shape"
-    )
+    dyn_vram_res = q.get("supports_vram_reserve")
+    if dyn_vram_res is None:
+        dyn_vram_res = fam.get("supports_vram_reserve")
+    if isinstance(dyn_vram_res, bool):
+        supports_vram_reserve = dyn_vram_res
+    else:
+        supports_vram_reserve = profile in ("maya_nemochonk", "maya_qwen4") or (
+            engine == "strata" and profile != "ling32_shape"
+        )
     vram_reserve_gb: float | None = None
     if "vram_reserve_gb" in user_ovr and user_ovr["vram_reserve_gb"] is not None:
         val = float(user_ovr["vram_reserve_gb"])
@@ -1417,8 +1456,11 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
             except ValueError:
                 vram_reserve_gb = None
 
-    # KV cache format
-    if profile == "nemochonk_shape":
+    # KV cache format (dynamic catalog metadata first, static profile fallback)
+    dyn_kv = q.get("kv_type_choices") or fam.get("kv_type_choices")
+    if isinstance(dyn_kv, (list, tuple)) and dyn_kv:
+        kv_type_choices = [str(x) for x in dyn_kv]
+    elif profile == "nemochonk_shape":
         kv_type_choices = ["f16", "q8", "q4"]
     elif profile in (
         "maya_nemochonk",
@@ -1448,8 +1490,11 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
             else:
                 kv_type = "f16"
 
-    # Speculative drafting (MTP / DFlash2 / DMTP-5 / lookup)
-    if profile in ("maya_nemochonk", "maya_ling"):
+    # Speculative drafting (dynamic catalog metadata first, static profile fallback)
+    dyn_dr = q.get("drafting_choices") or fam.get("drafting_choices")
+    if isinstance(dyn_dr, (list, tuple)) and dyn_dr:
+        drafting_choices = [str(x) for x in dyn_dr]
+    elif profile in ("maya_nemochonk", "maya_ling"):
         drafting_choices = ["off", "auto", "mtp", "lookup", "mtp+lookup"]
     elif profile == "maya_qwen4":
         drafting_choices = ["off", "auto", "mtp"]
@@ -2042,6 +2087,9 @@ def write_runtime(
     ling32_vision_device: str | None = None,
     ling32_vision_max_pixels: int | None = None,
     ling32_thinking: str | None = None,
+    auto_refresh_catalog: bool | None = None,
+    auto_update_engines: bool | None = None,
+    auto_update_model_files: bool | None = None,
 ) -> dict:
     """Change some runtime settings; None leaves a setting as it is."""
     runtime = read_runtime()
@@ -2145,6 +2193,12 @@ def write_runtime(
                 f"Рассуждения Ling-3.2-Air должны быть одним из {', '.join(LING32_THINKING_CHOICES)}"
             )
         runtime["ling32_thinking"] = th
+    if auto_refresh_catalog is not None:
+        runtime["auto_refresh_catalog"] = bool(auto_refresh_catalog)
+    if auto_update_engines is not None:
+        runtime["auto_update_engines"] = bool(auto_update_engines)
+    if auto_update_model_files is not None:
+        runtime["auto_update_model_files"] = bool(auto_update_model_files)
     _save_runtime(runtime)
     if parallel is not None:
         _set_env_value("PARALLEL", str(parallel))
@@ -2415,6 +2469,20 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
                 eff.get("drafting_choices") or []
             ):
                 m_args["--drafting"] = eff["drafting"]
+        if (
+            "--reserve-gb" not in m_args
+            and "vram_reserve_gb" in user_ovr
+            and eff.get("supports_vram_reserve")
+        ):
+            rv = float(user_ovr["vram_reserve_gb"] or 0)
+            m_args["--reserve-gb"] = f"{round(rv, 2):g}" if rv > 0 else None
+        if "--kv" not in m_args and "kv_type" in user_ovr and eff.get("supports_kv_type"):
+            kv_ovr = eff.get("kv_type")
+            if kv_ovr in KV_TYPE_CHOICES:
+                if profile in ("maya_nemochonk", "maya_qwen4"):
+                    m_args["--kv"] = kv_ovr
+                else:
+                    m_args["--kv"] = "int8" if kv_ovr == "q8" else "fp16"
         if parallel_max(target) > 1:
             par = _parallel_for(target, runtime)
             if "parallel" in user_ovr or par > 1:
@@ -3892,6 +3960,10 @@ def _collect_disk_and_quants_sync(
     desired: dict,
     maya_installed: bool,
     active_dl_vid: str | None,
+    strata_ver: str | None = None,
+    maya_ver: str | None = None,
+    strata_image_ts: float | None = None,
+    maya_image_ts: float | None = None,
 ) -> tuple[list[str], list[dict], float | None, dict, dict, list[dict]]:
     """Run synchronous disk/catalog scanning off the asyncio event loop."""
     families_dict, quants_dict = _catalog_maps()
@@ -3905,6 +3977,14 @@ def _collect_disk_and_quants_sync(
     protected_path_refs = _installed_backend_ref_paths(installed=installed)
     dir_files_cache: dict[Path, list[tuple[Path, str, int]]] = {}
     vision_by_family = {fid: family_supports_vision(fid) for fid in families_dict}
+    file_updates = inspect_installed_file_updates(
+        strata_ver=strata_ver,
+        maya_ver=maya_ver,
+        strata_image_ts=strata_image_ts,
+        maya_image_ts=maya_image_ts,
+        installed=installed,
+        runtime=runtime,
+    )
 
     quants = []
     for vid, meta in quants_dict.items():
@@ -4020,6 +4100,12 @@ def _collect_disk_and_quants_sync(
                 "context_choices": list(context_choices(vid)),
                 "installed_settings": installed_settings(vid) if is_installed else None,
                 "recommended_settings": rec_settings,
+                "file_update_available": bool((file_updates.get(vid) or {}).get("update_available"))
+                if is_installed
+                else False,
+                "file_update_reason": (file_updates.get(vid) or {}).get("reason")
+                if is_installed
+                else None,
                 "origin": meta.get("origin", "official"),
                 "upstream_present": meta.get("upstream_present", True),
                 "supported": supported,
@@ -4232,6 +4318,10 @@ async def _compute_status() -> dict:
         desired=desired,
         maya_installed=maya_installed,
         active_dl_vid=active_dl_vid,
+        strata_ver=(server.get("version") or (server.get("current") or {}).get("version")),
+        maya_ver=(maya_server.get("version") or (maya_server.get("current") or {}).get("version")),
+        strata_image_ts=_parse_iso_ts((server.get("current") or {}).get("created")),
+        maya_image_ts=_parse_iso_ts((maya_server.get("current") or {}).get("created")),
     )
     if phase == "ready":
         (
@@ -4337,6 +4427,7 @@ async def _compute_status() -> dict:
         "conversation_cache_choices": cache_choices,
         "external_url": settings.strata_public_url or None,
         "switch_revision": _get_switch_revision() or ("tasks" if get_switch_tasks() else None),
+        "bulk_update": bulk_update_status(),
     }
 
 
@@ -4997,6 +5088,277 @@ async def update_installed_strata(vid: str) -> str:
     invalidate_status_cache()
     logger.info("strata_model_update_started", model=vid, storage=storage, engine=eng)
     return vid
+
+
+# ── Automated maintenance, file-update detection & bulk update queue ────────
+
+_UPDATE_ALL_QUEUE_KEY = "strata:update_all_queue"
+_UPDATE_ALL_STATE_KEY = "strata:update_all_state"
+_UPDATE_ALL_CANCEL_KEY = "strata:update_all_cancel"
+
+
+def _parse_iso_ts(raw: str | int | float | None) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw) if raw > 0 else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def current_engine_revision(
+    vid: str,
+    *,
+    strata_ver: str | None = None,
+    maya_ver: str | None = None,
+) -> str:
+    eng = variant_engine(vid)
+    if eng == "maya":
+        return f"maya:{maya_ver or 'unknown'}"
+    return f"strata:{strata_ver or 'unknown'}"
+
+
+def mark_model_files_refreshed(vid: str, revision: str | None = None) -> None:
+    """Persist the engine revision against which ``vid``'s auxiliary files were refreshed."""
+    runtime = read_runtime()
+    rev_map = dict(runtime.get("model_refreshed_revision") or {})
+    rev_map[vid] = revision or current_engine_revision(vid)
+    runtime["model_refreshed_revision"] = rev_map
+    try:
+        _save_runtime(runtime)
+    except StrataError as exc:
+        logger.warning("strata_mark_refreshed_failed", model=vid, error=str(exc)[:200])
+    invalidate_status_cache()
+
+
+def inspect_installed_file_updates(
+    *,
+    strata_ver: str | None = None,
+    maya_ver: str | None = None,
+    strata_image_ts: float | None = None,
+    maya_image_ts: float | None = None,
+    installed: Iterable[str] | None = None,
+    runtime: dict | None = None,
+) -> dict[str, dict]:
+    """Detect installed models needing auxiliary file refresh (zero network)."""
+    rt = runtime if runtime is not None else read_runtime()
+    rev_map = (
+        rt.get("model_refreshed_revision")
+        if isinstance(rt.get("model_refreshed_revision"), dict)
+        else {}
+    )
+    overrides_map = (
+        rt.get("variant_overrides") if isinstance(rt.get("variant_overrides"), dict) else {}
+    )
+    out: dict[str, dict] = {}
+    for vid in installed if installed is not None else installed_quants():
+        if vid not in QUANTS:
+            continue
+        cfg = _installed_config(vid)
+        cfg_path = _config_path(vid)
+        profile = _runtime_profile(vid)
+        eng = variant_engine(vid)
+        user_ovr = overrides_map.get(vid) if isinstance(overrides_map.get(vid), dict) else {}
+        reason: str | None = None
+
+        # 1. Missing requested auxiliary files.
+        if profile == "nemochonk_shape" and str(user_ovr.get("drafting") or "").lower() == "mtp":
+            if _nemochonk_dmtp5_container_path(vid) is None:
+                reason = "Нужно скачать драфтер DMTP-5 (1 ГБ)"
+        if (
+            reason is None
+            and profile == "qwen4_shape"
+            and bool(rt.get("qwen4_loop"))
+            and not loop_file_present()
+        ):
+            reason = "Нужно скачать адаптер Loop (~147 МБ)"
+        if reason is None and cfg:
+            str_args = [str(a) for a in (cfg.get("args") or [])]
+            if _config_has_vision(cfg, str_args):
+                vis_refs: list[str] = []
+                vis_obj = cfg.get("vision")
+                if isinstance(vis_obj, dict) and isinstance(vis_obj.get("mmproj"), str):
+                    vis_refs.append(vis_obj["mmproj"])
+                if isinstance(cfg.get("nemochonk_vision"), str):
+                    vis_refs.append(cfg["nemochonk_vision"])
+                mmproj_arg = _parse_arg_value(str_args, "--mmproj")
+                if mmproj_arg:
+                    vis_refs.append(mmproj_arg)
+                for ref in vis_refs:
+                    bp = _container_to_backend_path(ref)
+                    if bp is not None and not bp.exists():
+                        reason = "Отсутствует файл Vision (mmproj)"
+                        break
+
+        # 2. Engine image strictly newer than config mtime (+5m grace) and not yet refreshed.
+        if reason is None:
+            ver = maya_ver if eng == "maya" else strata_ver
+            img_ts = maya_image_ts if eng == "maya" else strata_image_ts
+            cur_rev = current_engine_revision(vid, strata_ver=strata_ver, maya_ver=maya_ver)
+            if ver and img_ts and rev_map.get(vid) != cur_rev and cfg_path.is_file():
+                try:
+                    mtime = cfg_path.stat().st_mtime
+                    if img_ts > mtime + 300:
+                        reason = (
+                            "Обновился движок — рекомендуется обновить вспомогательные файлы "
+                            "(драфтер, Vision, шаблон чата)"
+                        )
+                except OSError:
+                    pass
+
+        out[vid] = {"update_available": bool(reason), "reason": reason}
+    return out
+
+
+def cleanup_stale_orphan_backups() -> int:
+    """Remove stale .bak/.bak-*/.prev config files for models that are no longer installed."""
+    installed_tags = {_tag(_setup_id(v)) for v in installed_quants()}
+    installed_tags.update(_tag(v) for v in installed_quants())
+    removed = 0
+    scan_dirs = [
+        (data_dir() / INSTALL_DIR, "strata-"),
+        (data_dir() / MAYA_CONFIG_DIR, "maya-"),
+    ]
+    for directory, prefix in scan_dirs:
+        if not directory.is_dir():
+            continue
+        for entry in directory.iterdir():
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            name = entry.name
+            if not name.startswith(prefix):
+                continue
+            if ".json.bak" not in name and not name.endswith(".json.prev"):
+                continue
+            base_json = name.split(".json", 1)[0]
+            tag = base_json.removeprefix(prefix)
+            if tag in installed_tags:
+                continue
+            if _is_safe_storage_path(entry):
+                try:
+                    entry.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+    if removed:
+        logger.info("strata_stale_backups_cleaned", removed=removed)
+    return removed
+
+
+def bulk_update_status() -> dict | None:
+    try:
+        from app.utils.redis_client import get_sync_redis
+
+        raw = get_sync_redis().get(_UPDATE_ALL_STATE_KEY)
+        if not raw:
+            return None
+        data = json.loads(raw.decode() if isinstance(raw, bytes) else raw)
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _save_bulk_update_state(state: dict | None) -> None:
+    try:
+        from app.utils.redis_client import get_sync_redis
+
+        r = get_sync_redis()
+        if state is None:
+            r.delete(_UPDATE_ALL_STATE_KEY)
+        else:
+            r.set(_UPDATE_ALL_STATE_KEY, json.dumps(state, ensure_ascii=False), ex=86400)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def start_update_all_models(*, only_outdated: bool = False) -> dict:
+    """Enqueue installed variants for sequential background file refresh."""
+    from app.ai.providers import maya_lifecycle, strata_lifecycle
+    from app.utils.redis_client import get_sync_redis
+
+    running = (await strata_lifecycle.installer_variant()) or (
+        await maya_lifecycle.installer_variant()
+    )
+    if running:
+        raise StrataError(f"Уже скачивается {running}. Дождитесь окончания или остановите его.")
+    cur_state = bulk_update_status()
+    if cur_state and cur_state.get("running"):
+        raise StrataError("Очередь обновления файлов моделей уже выполняется.")
+
+    installed = [v for v in installed_quants() if v in QUANTS and variant_supported(v)]
+    if only_outdated:
+        s_ver_info = await strata_lifecycle.server_version()
+        m_ver_info = await maya_lifecycle.server_version()
+        updates = inspect_installed_file_updates(
+            strata_ver=(s_ver_info or {}).get("version"),
+            maya_ver=(m_ver_info or {}).get("version"),
+            strata_image_ts=_parse_iso_ts((s_ver_info or {}).get("created")),
+            maya_image_ts=_parse_iso_ts((m_ver_info or {}).get("created")),
+            installed=installed,
+        )
+        targets = [v for v in installed if (updates.get(v) or {}).get("update_available")]
+    else:
+        targets = installed
+    if not targets:
+        raise StrataError("Нет моделей, требующих обновления файлов.")
+
+    r = get_sync_redis()
+    r.delete(_UPDATE_ALL_CANCEL_KEY)
+    r.delete(_UPDATE_ALL_QUEUE_KEY)
+    r.rpush(_UPDATE_ALL_QUEUE_KEY, *targets)
+    state = {
+        "running": True,
+        "current": None,
+        "total": len(targets),
+        "completed": [],
+        "failed": [],
+        "remaining": targets,
+    }
+    _save_bulk_update_state(state)
+    from app.tasks.strata_maintenance import run_update_all_queue
+
+    run_update_all_queue.delay()
+    invalidate_status_cache()
+    return state
+
+
+async def cancel_update_all_models() -> dict:
+    """Cancel the running bulk model-file update queue and stop the active installer."""
+    from app.ai.providers import maya_lifecycle, strata_lifecycle
+    from app.utils.redis_client import get_sync_redis
+
+    r = get_sync_redis()
+    r.set(_UPDATE_ALL_CANCEL_KEY, "1", ex=3600)
+    r.delete(_UPDATE_ALL_QUEUE_KEY)
+    try:
+        await strata_lifecycle.stop_installer()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        await maya_lifecycle.stop_installer()
+    except Exception:  # noqa: BLE001
+        pass
+    cur = bulk_update_status() or {
+        "running": False,
+        "current": None,
+        "total": 0,
+        "completed": [],
+        "failed": [],
+        "remaining": [],
+    }
+    cur["running"] = False
+    cur["current"] = None
+    cur["remaining"] = []
+    _save_bulk_update_state(cur)
+    invalidate_status_cache()
+    return cur
 
 
 # ── Move installed quant between primary and extra disks ────────────────────

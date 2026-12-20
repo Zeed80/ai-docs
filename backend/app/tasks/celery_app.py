@@ -104,6 +104,16 @@ celery_app.conf.beat_schedule = {
         "task": "vector.sync_document_acl",
         "schedule": crontab(hour=3, minute=40),
     },
+    # Periodic Strata & Project Maya catalog sync, release monitoring, and file-update scan.
+    "strata-sync-catalog-and-releases": {
+        "task": "strata.sync_catalog_and_releases",
+        "schedule": timedelta(hours=6),
+    },
+    # Daily stale orphan backup cleanup and opted-in unattended updates during idle window.
+    "strata-nightly-maintenance": {
+        "task": "strata.nightly_maintenance",
+        "schedule": crontab(hour=3, minute=15),
+    },
     # Сводка вместо потока: проверяем ежечасно, кому сейчас пора (час выбирает
     # сам человек в настройках уведомлений).
     "notification-daily-digest": {
@@ -328,6 +338,7 @@ from app.tasks import lora_training as _lora_training  # noqa: F401
 from app.tasks import notification_digest as _notification_digest  # noqa: F401
 from app.tasks import proactive as _proactive  # noqa: F401
 from app.tasks import saved_query_alerts as _saved_query_alerts  # noqa: F401
+from app.tasks import strata_maintenance as _strata_maintenance  # noqa: F401
 from app.tasks import tp_generation as _tp_generation  # noqa: F401
 from app.tasks import vector_acl as _vector_acl  # noqa: F401
 from app.tasks import work_orders as _work_orders  # noqa: F401

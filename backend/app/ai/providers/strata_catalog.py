@@ -95,6 +95,73 @@ def _validate_parallel_choices(value: list[int] | None) -> list[int] | None:
     return sorted(set(cleaned))
 
 
+_ALLOWED_DRAFTING_VALUES = frozenset(
+    {"auto", "on", "off", "mtp", "dflash2", "lookup", "mtp+lookup"}
+)
+_ALLOWED_KV_VALUES = frozenset({"f16", "q8", "q4"})
+_ALLOWED_VISION_DEVICES = frozenset({"gpu", "cpu", "auto"})
+_ALLOWED_SAMPLING_KEYS = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "presence_penalty",
+        "frequency_penalty",
+        "repetition_penalty",
+    }
+)
+
+
+def _validate_context_choices(value: list[int] | None) -> list[int] | None:
+    if value is None:
+        return None
+    cleaned: list[int] = []
+    for item in value:
+        if (
+            isinstance(item, bool)
+            or not isinstance(item, int)
+            or not (1024 <= item <= MAX_CONTEXT_TOKENS)
+        ):
+            raise ValueError(f"invalid context choice: {item!r}")
+        cleaned.append(item)
+    if not cleaned:
+        raise ValueError("context_choices must not be empty")
+    return sorted(set(cleaned))
+
+
+def _validate_str_choices(
+    value: list[str] | None, allowed: frozenset[str], field_name: str
+) -> list[str] | None:
+    if value is None:
+        return None
+    cleaned: list[str] = []
+    for item in value:
+        norm = str(item).strip().lower()
+        if norm not in allowed:
+            raise ValueError(f"invalid {field_name} choice: {item!r}")
+        if norm not in cleaned:
+            cleaned.append(norm)
+    if not cleaned:
+        raise ValueError(f"{field_name} must not be empty")
+    return cleaned
+
+
+def _validate_default_sampling(
+    value: dict[str, float | int] | None,
+) -> dict[str, float | int] | None:
+    if value is None:
+        return None
+    out: dict[str, float | int] = {}
+    for k, v in value.items():
+        if k not in _ALLOWED_SAMPLING_KEYS:
+            raise ValueError(f"unknown default_sampling field: {k!r}")
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"invalid default_sampling value for {k!r}")
+        out[k] = v
+    return out
+
+
 class StrataFamily(_CatalogModel):
     id: str = Field(min_length=1, max_length=160)
     title: str = Field(min_length=1, max_length=300)
@@ -115,6 +182,12 @@ class StrataFamily(_CatalogModel):
     feed: bool = False
     parallel_max: int | None = Field(default=None, ge=1, le=256)
     parallel_choices: list[int] | None = None
+    context_choices: list[int] | None = None
+    drafting_choices: list[str] | None = None
+    kv_type_choices: list[str] | None = None
+    vision_device_choices: list[str] | None = None
+    supports_vram_reserve: bool | None = None
+    default_sampling: dict[str, float | int] | None = None
     capability: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("id", "catalog_key")
@@ -141,6 +214,33 @@ class StrataFamily(_CatalogModel):
     @classmethod
     def _valid_parallel_choices(cls, value: list[int] | None) -> list[int] | None:
         return _validate_parallel_choices(value)
+
+    @field_validator("context_choices")
+    @classmethod
+    def _valid_context_choices(cls, value: list[int] | None) -> list[int] | None:
+        return _validate_context_choices(value)
+
+    @field_validator("drafting_choices")
+    @classmethod
+    def _valid_drafting_choices(cls, value: list[str] | None) -> list[str] | None:
+        return _validate_str_choices(value, _ALLOWED_DRAFTING_VALUES, "drafting_choices")
+
+    @field_validator("kv_type_choices")
+    @classmethod
+    def _valid_kv_type_choices(cls, value: list[str] | None) -> list[str] | None:
+        return _validate_str_choices(value, _ALLOWED_KV_VALUES, "kv_type_choices")
+
+    @field_validator("vision_device_choices")
+    @classmethod
+    def _valid_vision_device_choices(cls, value: list[str] | None) -> list[str] | None:
+        return _validate_str_choices(value, _ALLOWED_VISION_DEVICES, "vision_device_choices")
+
+    @field_validator("default_sampling")
+    @classmethod
+    def _valid_default_sampling(
+        cls, value: dict[str, float | int] | None
+    ) -> dict[str, float | int] | None:
+        return _validate_default_sampling(value)
 
     @field_validator("capability")
     @classmethod
@@ -184,6 +284,11 @@ class StrataVariant(_CatalogModel):
     recommended_params: dict[str, Any] | None = None
     parallel_max: int | None = Field(default=None, ge=1, le=256)
     parallel_choices: list[int] | None = None
+    context_choices: list[int] | None = None
+    drafting_choices: list[str] | None = None
+    kv_type_choices: list[str] | None = None
+    vision_device_choices: list[str] | None = None
+    supports_vram_reserve: bool | None = None
     upstream_present: bool
     origin: CatalogOrigin
 
@@ -201,6 +306,26 @@ class StrataVariant(_CatalogModel):
     @classmethod
     def _valid_parallel_choices(cls, value: list[int] | None) -> list[int] | None:
         return _validate_parallel_choices(value)
+
+    @field_validator("context_choices")
+    @classmethod
+    def _valid_variant_context_choices(cls, value: list[int] | None) -> list[int] | None:
+        return _validate_context_choices(value)
+
+    @field_validator("drafting_choices")
+    @classmethod
+    def _valid_variant_drafting_choices(cls, value: list[str] | None) -> list[str] | None:
+        return _validate_str_choices(value, _ALLOWED_DRAFTING_VALUES, "drafting_choices")
+
+    @field_validator("kv_type_choices")
+    @classmethod
+    def _valid_variant_kv_type_choices(cls, value: list[str] | None) -> list[str] | None:
+        return _validate_str_choices(value, _ALLOWED_KV_VALUES, "kv_type_choices")
+
+    @field_validator("vision_device_choices")
+    @classmethod
+    def _valid_variant_vision_device_choices(cls, value: list[str] | None) -> list[str] | None:
+        return _validate_str_choices(value, _ALLOWED_VISION_DEVICES, "vision_device_choices")
 
     @field_validator("format")
     @classmethod

@@ -410,6 +410,8 @@ export interface StrataQuant {
     supports_min_p?: boolean;
   } | null;
   recommended_settings?: StrataRecommendedSettings | null;
+  file_update_available?: boolean;
+  file_update_reason?: string | null;
 }
 
 export interface StrataFamily {
@@ -590,11 +592,22 @@ export interface StrataStatus {
     ling32_thinking?: "on" | "off";
     loop_file_present?: boolean;
     loop_active?: boolean;
+    auto_refresh_catalog?: boolean;
+    auto_update_engines?: boolean;
+    auto_update_model_files?: boolean;
   };
   idle_choices: number[];
   parallel_choices: number[];
   conversation_cache_choices: number[];
   external_url: string | null;
+  bulk_update?: {
+    running: boolean;
+    current: string | null;
+    total: number;
+    completed: string[];
+    failed: { id: string; error: string }[];
+    remaining: string[];
+  } | null;
 }
 
 export interface StrataLoadPlan {

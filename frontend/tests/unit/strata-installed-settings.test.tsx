@@ -828,4 +828,79 @@ describe("StrataSettingsTab & StrataInstalledTab per-model settings", () => {
       screen.getByText("Параллельные агенты: 1 (ограничение движка)"),
     ).toBeInTheDocument();
   });
+
+  it("StrataInstalledTab renders file update badge and bulk update controls", async () => {
+    const outdatedQuant = makeQuant({
+      id: "swift-IQ3_XXS",
+      family: "swift",
+      engine: "strata",
+      model: "IQ3_XXS",
+      label: "Swift IQ3_XXS",
+      supports_vision: true,
+      file_update_available: true,
+      file_update_reason: "Обновился движок",
+    });
+    const st = makeStatus({
+      desired: { ...makeStatus().desired, id: "swift-IQ3_XXS", family: "swift" },
+      families: [
+        {
+          family: "swift",
+          title: "Swift",
+          about: "Swift family",
+          catalog_key: "strata_swift",
+          engine: "strata",
+          supports_vision: true,
+        },
+      ],
+      installed: ["swift-IQ3_XXS"],
+      quants: [outdatedQuant],
+    });
+    const bulkSpy = vi
+      .spyOn(modelsApi, "strataUpdateAllModels")
+      .mockResolvedValue({
+        ok: true,
+        bulk_update: {
+          running: true,
+          current: "swift-IQ3_XXS",
+          total: 1,
+          completed: [],
+          failed: [],
+          remaining: [],
+        },
+        status: st,
+      });
+
+    render(
+      <StrataInstalledTab
+        st={st}
+        params={{ context: 65536, vision: true, loop: false }}
+        setParams={vi.fn()}
+        onStatus={vi.fn()}
+        onOpenCatalog={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Обновление файлов")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Обновить устаревшие (1)" }));
+    await waitFor(() => expect(bulkSpy).toHaveBeenCalledWith(true));
+  });
+
+  it("StrataSettingsTab renders and saves update automation toggles", async () => {
+    const st = makeStatus();
+    const rtSpy = vi
+      .spyOn(modelsApi, "strataRuntime")
+      .mockResolvedValue({ ok: true, restarted: false, status: st });
+
+    render(<StrataSettingsTab st={st} onStatus={vi.fn()} />);
+
+    expect(screen.getByText("Автоматизация обновлений")).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByLabelText(/Автообновление движков ночью в простое/),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Применить настройки" }));
+    await waitFor(() => expect(rtSpy).toHaveBeenCalledTimes(1));
+    expect(rtSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ auto_update_engines: true }),
+    );
+  });
 });

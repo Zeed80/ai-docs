@@ -416,6 +416,23 @@ export const strataUpdateModel = (id: string) =>
     { method: "POST", body: JSON.stringify({ id }) },
   );
 
+export const strataUpdateAllModels = (onlyOutdated = false) =>
+  request<{
+    ok: boolean;
+    bulk_update: StrataStatus["bulk_update"];
+    status: StrataStatus;
+  }>("/api/local-models/strata/update-all-models", {
+    method: "POST",
+    body: JSON.stringify({ only_outdated: onlyOutdated }),
+  });
+
+export const strataCancelUpdateAllModels = () =>
+  request<{
+    ok: boolean;
+    bulk_update: StrataStatus["bulk_update"];
+    status: StrataStatus;
+  }>("/api/local-models/strata/update-all-models", { method: "DELETE" });
+
 export const strataLoadPlan = (id: string) =>
   request<StrataLoadPlan>(
     `/api/local-models/strata/load-plan?id=${encodeURIComponent(id)}`,
@@ -451,6 +468,9 @@ export const strataRuntime = (body: {
   ling32_vision_device?: "auto" | "gpu" | "cpu";
   ling32_vision_max_pixels?: number;
   ling32_thinking?: "on" | "off";
+  auto_refresh_catalog?: boolean;
+  auto_update_engines?: boolean;
+  auto_update_model_files?: boolean;
 }) =>
   request<{
     ok: boolean;

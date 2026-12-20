@@ -871,3 +871,102 @@ def test_dynamic_parallel_probe_unlocks_strata_and_maya_families():
     merged2 = source.merge_maya_discovery(merged, github_like)
     mfams2 = {f.id: f for f in merged2.families}
     assert mfams2["maya_nemochonk"].parallel_max == 8
+
+
+def test_dynamic_capability_probe_updates_contexts_kv_drafting_and_vision_choices():
+    bundled = load_bundled_catalog()
+    mcp_payload = {
+        "parallel_info": {
+            "server_max": 8,
+            "families": {
+                "nemochonk": {"parallel_max": 1, "parallel_choices": [1]},
+                "ling-3.2-air": {"parallel_max": 1, "parallel_choices": [1]},
+            },
+        },
+        "capability_info": {
+            "families": {
+                "nemochonk": {
+                    "contexts": [8192, 32768, 65536, 131072, 262144, 524288, 1048576],
+                    "kv_formats": ["bf16", "q8_0", "q4_0"],
+                    "vision_devices": ["auto", "cpu", "gpu"],
+                    "has_dmtp5": True,
+                    "default_sampling": {"temperature": 0.9, "top_p": 0.95},
+                },
+                "ling-3.2-air": {
+                    "contexts": [8192, 32768, 65536, 131072, 262144],
+                    "vision_devices": ["auto", "cpu", "gpu"],
+                    "mtp_modes": ["auto", "on", "off"],
+                    "has_mtp": True,
+                },
+            }
+        },
+        "families": [
+            {
+                "family": "nemochonk",
+                "title": "NemoChonk",
+                "sizes": [{"model": "Compact", "download_gb": 48.0, "ram_needed_gb": 32.0}],
+            },
+            {
+                "family": "ling-3.2-air",
+                "title": "Ling-3.2-air",
+                "sizes": [{"model": "SQ-96", "download_gb": 88.0, "ram_needed_gb": 48.0}],
+            },
+        ],
+    }
+    res = source.parse_model_table(mcp_payload, previous=bundled, revision="image:0.2.99")
+    fams = {f.id: f for f in res.catalog.families}
+    assert fams["nemochonk"].kv_type_choices == ["f16", "q8", "q4"]
+    assert fams["nemochonk"].drafting_choices == ["off", "mtp"]
+    assert fams["nemochonk"].vision_device_choices == ["gpu", "cpu"]
+    assert fams["nemochonk"].default_sampling == {"temperature": 0.9, "top_p": 0.95}
+    assert fams["nemochonk"].context_choices == [
+        8192,
+        32768,
+        65536,
+        131072,
+        262144,
+        524288,
+        1048576,
+    ]
+    assert fams["ling-3.2-air"].supports_vram_reserve is False
+    assert fams["ling-3.2-air"].vision_device_choices == ["gpu", "cpu", "auto"]
+    assert fams["ling-3.2-air"].drafting_choices == ["auto", "mtp", "off"]
+
+    maya_payload = {
+        "families": {
+            "qwen4moe": {"model": "Qwen4-35B-A3B", "shown": "Qwen4-35B-A3B"},
+            "hy4": {"model": "Hy4-Flash", "shown": "Hy4-Flash"},
+        },
+        "quants": [
+            {"family": "qwen4moe", "key": "Maya-M", "tier": "Maya-M", "setup_id": "qwen4-maya-m"},
+            {"family": "hy4", "key": "Maya-S", "tier": "Maya-S", "setup_id": "hy4-flash-maya-s"},
+        ],
+        "family_capabilities": {
+            "qwen4moe": {
+                "contexts": [8192, 32768, 65536, 131072, 262144, 524288, 1048576],
+                "keys": ["context", "images", "kv", "draft", "reserve_gb"],
+                "not_yet": ["images"],
+            },
+            "hy4": {
+                "contexts": [4096, 8192, 32768, 65536, 131072, 262144],
+                "keys": ["context", "kv", "draft", "reserve_gb"],
+                "not_yet": [],
+            },
+        },
+    }
+    merged = source.merge_maya_discovery(res.catalog, maya_payload)
+    mfams = {f.id: f for f in merged.families}
+    assert mfams["maya_qwen4"].context_choices == [
+        8192,
+        32768,
+        65536,
+        131072,
+        262144,
+        524288,
+        1048576,
+    ]
+    assert mfams["maya_qwen4"].kv_type_choices == ["f16", "q8"]
+    assert mfams["maya_qwen4"].drafting_choices == ["off", "auto", "mtp"]
+    assert mfams["maya_qwen4"].supports_vram_reserve is True
+    assert mfams["maya_hy4"].kv_type_choices == ["f16", "q8"]
+    assert mfams["maya_hy4"].supports_vram_reserve is True

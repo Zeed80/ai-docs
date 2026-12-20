@@ -2329,3 +2329,124 @@ def test_dynamic_catalog_parallel_max_automatically_unlocks_nemochonk_and_emits_
         strata_manager._config_keys(strata_manager.read_runtime(), "nemochonk-Compact")["parallel"]
         == 3
     )
+
+
+def test_maintenance_backup_cleanup_automation_flags_and_file_update_detection(
+    tmp_path, monkeypatch
+):
+    """Covers Packages B & C:
+    - stale orphan .bak/.prev files removed while installed backups stay untouched;
+    - automation runtime flags persist cleanly;
+    - inspect_installed_file_updates flags missing DMTP-5 and newer engine image only
+      after the grace window and resets once mark_model_files_refreshed is called;
+    - generic Maya _config_args emits --kv/--reserve-gb from dynamic capabilities."""
+    import json
+    import os
+    import time
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        strata_manager,
+        "FAMILIES",
+        {
+            **dict(strata_manager.FAMILIES),
+            "nemochonk": {
+                "id": "nemochonk",
+                "title": "NemoChonk",
+                "engine": "strata",
+                "kind": "shape",
+                "runtime_profile": "nemochonk_shape",
+                "capability": {"modalities": ["text", "vision"]},
+            },
+            "maya_hy4": {
+                "id": "maya_hy4",
+                "title": "Hy4-Flash (Project Maya)",
+                "engine": "maya",
+                "kind": "maya",
+                "runtime_profile": "maya_pack",
+                "kv_type_choices": ["f16", "q8"],
+                "supports_vram_reserve": True,
+                "capability": {"modalities": ["text"]},
+            },
+        },
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "QUANTS",
+        {
+            **dict(strata_manager.QUANTS),
+            "nemochonk-Compact": {
+                "id": "nemochonk-Compact",
+                "setup_id": "nemochonk-Compact",
+                "family": "nemochonk",
+                "model": "Compact",
+                "ram_gb": 32,
+            },
+            "hy4-flash-maya-s": {
+                "id": "hy4-flash-maya-s",
+                "setup_id": "hy4-flash-maya-s",
+                "family": "maya_hy4",
+                "model": "maya-s",
+                "engine": "maya",
+                "ram_gb": 48,
+            },
+        },
+    )
+
+    inst_dir = tmp_path / "install"
+    maya_dir = tmp_path / "maya" / "configs"
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    maya_dir.mkdir(parents=True, exist_ok=True)
+    cfg_nc = inst_dir / "strata-nemochonk-compact.json"
+    cfg_nc.write_text(json.dumps({"args": []}), encoding="utf-8")
+    old_ts = time.time() - 7200
+    os.utime(cfg_nc, (old_ts, old_ts))
+
+    (inst_dir / "strata-nemochonk-compact.json.bak").write_text("{}")  # installed -> keep
+    (maya_dir / "maya-deepseek-maya-xs.json.prev").write_text("{}")  # orphan -> delete
+    (inst_dir / "strata-old-model.json.bak-20261201").write_text("{}")  # orphan -> delete
+
+    removed = strata_manager.cleanup_stale_orphan_backups()
+    assert removed == 2
+    assert (inst_dir / "strata-nemochonk-compact.json.bak").exists()
+    assert not (maya_dir / "maya-deepseek-maya-xs.json.prev").exists()
+    assert not (inst_dir / "strata-old-model.json.bak-20261201").exists()
+
+    # Automation flags persist.
+    rt = strata_manager.write_runtime(
+        auto_refresh_catalog=False,
+        auto_update_engines=True,
+        auto_update_model_files=True,
+    )
+    assert rt["auto_refresh_catalog"] is False
+    assert rt["auto_update_engines"] is True
+    assert rt["auto_update_model_files"] is True
+
+    # Missing DMTP-5 flagged when user requested drafting=mtp on nemochonk_shape.
+    strata_manager.write_variant_override("nemochonk-Compact", drafting="mtp")
+    upd = strata_manager.inspect_installed_file_updates(
+        strata_ver="0.2.36", strata_image_ts=time.time()
+    )
+    assert upd["nemochonk-Compact"]["update_available"] is True
+    assert "DMTP-5" in upd["nemochonk-Compact"]["reason"]
+
+    # After switching drafting off, newer engine image triggers refresh recommendation.
+    strata_manager.write_variant_override("nemochonk-Compact", drafting="off")
+    upd2 = strata_manager.inspect_installed_file_updates(
+        strata_ver="0.2.36", strata_image_ts=time.time()
+    )
+    assert upd2["nemochonk-Compact"]["update_available"] is True
+    assert "Обновился движок" in upd2["nemochonk-Compact"]["reason"]
+
+    # Once refreshed for strata:0.2.36, flag clears.
+    strata_manager.mark_model_files_refreshed("nemochonk-Compact", "strata:0.2.36")
+    upd3 = strata_manager.inspect_installed_file_updates(
+        strata_ver="0.2.36", strata_image_ts=time.time()
+    )
+    assert upd3["nemochonk-Compact"]["update_available"] is False
+
+    # Generic Maya _config_args emits --kv and --reserve-gb from dynamic capabilities.
+    strata_manager.write_variant_override("hy4-flash-maya-s", kv_type="q8", vram_reserve_gb=2.5)
+    hy4_args = strata_manager._config_args(strata_manager.read_runtime(), "hy4-flash-maya-s")
+    assert hy4_args["--kv"] == "int8"
+    assert hy4_args["--reserve-gb"] == "2.5"

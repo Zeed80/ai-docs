@@ -889,6 +889,29 @@ async def strata_update_model(body: UpdateModelIn) -> dict:
     return {"ok": True, "id": vid, "status": await strata_manager.status()}
 
 
+class UpdateAllModelsIn(BaseModel):
+    only_outdated: bool = False
+
+
+@router.post("/update-all-models", dependencies=_admin)
+async def strata_update_all_models(body: UpdateAllModelsIn | None = None) -> dict:
+    """Enqueue installed Strata/Maya models for sequential background file refresh."""
+    try:
+        state = await strata_manager.start_update_all_models(
+            only_outdated=bool(body.only_outdated) if body else False
+        )
+    except strata_manager.StrataError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True, "bulk_update": state, "status": await strata_manager.status()}
+
+
+@router.delete("/update-all-models", dependencies=_admin)
+async def strata_cancel_update_all_models() -> dict:
+    """Cancel the running bulk model-file update queue."""
+    state = await strata_manager.cancel_update_all_models()
+    return {"ok": True, "bulk_update": state, "status": await strata_manager.status()}
+
+
 @router.post("/quants/{model}/move-disk", dependencies=_admin)
 async def strata_move_quant_disk(model: str, body: MoveDiskIn) -> dict:
     """Move an installed Strata or Project Maya model between primary and extra disks."""
@@ -1072,6 +1095,9 @@ class RuntimeIn(BaseModel):
     ling32_vision_device: str | None = None
     ling32_vision_max_pixels: int | None = None
     ling32_thinking: str | None = None
+    auto_refresh_catalog: bool | None = None
+    auto_update_engines: bool | None = None
+    auto_update_model_files: bool | None = None
 
 
 @router.put("/runtime", dependencies=_admin)
@@ -1100,6 +1126,9 @@ async def strata_runtime(body: RuntimeIn) -> dict:
             ling32_vision_device=body.ling32_vision_device,
             ling32_vision_max_pixels=body.ling32_vision_max_pixels,
             ling32_thinking=body.ling32_thinking,
+            auto_refresh_catalog=body.auto_refresh_catalog,
+            auto_update_engines=body.auto_update_engines,
+            auto_update_model_files=body.auto_update_model_files,
         )
         strata_manager.apply_runtime_keys()
         recreated = False

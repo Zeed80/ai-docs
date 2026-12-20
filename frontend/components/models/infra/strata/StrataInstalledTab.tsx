@@ -4,11 +4,13 @@ import { useEffect, useRef, useState } from "react";
 import { useToast } from "@/components/ui/primitives/Toast";
 import { input, select } from "@/components/ui/primitives/tokens";
 import {
+  strataCancelUpdateAllModels,
   strataCleanupPartial,
   strataConfig,
   strataLoad,
   strataMoveQuantDisk,
   strataRuntime,
+  strataUpdateAllModels,
   strataUpdateModel,
 } from "@/lib/models/api";
 import type { StorageDiskId, StrataQuant, StrataStatus } from "@/lib/models/types";
@@ -103,6 +105,8 @@ export function StrataInstalledTab({
   const extraAvailable = extraDisk?.available ?? false;
 
   const installed = st.quants.filter((q) => q.installed);
+  const outdated = installed.filter((q) => q.file_update_available);
+  const bulk = st.bulk_update;
   const partials = st.quants.filter(
     (q) => !q.installed && q.partial_on_disk_gb != null && q.partial_on_disk_gb > 0,
   );
@@ -202,8 +206,101 @@ export function StrataInstalledTab({
     }
   };
 
+  const updateAllModels = async (onlyOutdated: boolean) => {
+    setBusy(true);
+    try {
+      const r = await strataUpdateAllModels(onlyOutdated);
+      onStatus(r.status);
+      toast.ok(
+        onlyOutdated
+          ? "Запущено обновление устаревших файлов"
+          : "Запущено обновление файлов всех моделей",
+        `В очереди: ${r.bulk_update?.total ?? 0}`,
+      );
+    } catch (e) {
+      toast.error("Не удалось запустить очередь обновления", errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cancelBulkUpdate = async () => {
+    setBusy(true);
+    try {
+      const r = await strataCancelUpdateAllModels();
+      onStatus(r.status);
+      toast.ok("Очередь обновления отменена");
+    } catch (e) {
+      toast.error("Не удалось отменить очередь", errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-3">
+      {installed.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="text-slate-400">
+            Установлено: <span className="text-slate-200">{installed.length}</span>
+            {outdated.length > 0 && (
+              <span className="ml-2 text-amber-300">
+                · Есть обновления файлов: {outdated.length}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {outdated.length > 0 && (
+              <button
+                type="button"
+                className={btnSecondary}
+                disabled={busy || Boolean(bulk?.running) || st.installer?.stage === "downloading"}
+                onClick={() => void updateAllModels(true)}
+              >
+                Обновить устаревшие ({outdated.length})
+              </button>
+            )}
+            <button
+              type="button"
+              className={btnSecondary}
+              disabled={busy || Boolean(bulk?.running) || st.installer?.stage === "downloading"}
+              onClick={() => void updateAllModels(false)}
+            >
+              Обновить файлы всех моделей
+            </button>
+          </div>
+        </div>
+      )}
+
+      {bulk?.running && (
+        <div className="rounded border border-blue-800/70 bg-blue-950/30 p-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+          <div className="text-blue-200">
+            Очередь обновления файлов:{" "}
+            <span className="font-mono">
+              {bulk.completed.length}/{bulk.total}
+            </span>
+            {bulk.current && (
+              <span className="ml-2 text-slate-300">
+                сейчас: <span className="font-mono text-white">{bulk.current}</span>
+              </span>
+            )}
+            {bulk.failed.length > 0 && (
+              <span className="ml-2 text-amber-300">
+                ошибок: {bulk.failed.length}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className={btnSecondary}
+            disabled={busy}
+            onClick={() => void cancelBulkUpdate()}
+          >
+            Отменить очередь
+          </button>
+        </div>
+      )}
+
       {installed.length === 0 ? (
         <div className="rounded border border-slate-800 bg-slate-900/40 p-4 text-xs text-slate-400 flex flex-wrap items-center justify-between gap-2">
           <span>Скачанных моделей пока нет.</span>
@@ -262,6 +359,14 @@ export function StrataInstalledTab({
                       )}
                       {q.origin === "orphan" && (
                         <span className="text-amber-300">неизвестная</span>
+                      )}
+                      {q.file_update_available && (
+                        <span
+                          className="text-[10px] px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-800/60"
+                          title={q.file_update_reason ?? "Рекомендуется обновить вспомогательные файлы"}
+                        >
+                          Обновление файлов
+                        </span>
                       )}
                     </div>
                     <div className="text-slate-400 mt-0.5">

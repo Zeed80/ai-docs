@@ -30,6 +30,7 @@ _MCP_CATALOG = (
     "from tools.strata_mcp import Strata, Tools; "
     "data = Tools(Strata()).strata_models(); "
     "par = {'server_max': None, 'families': {}}; "
+    "caps = {'families': {}}; "
     "\ntry:\n"
     " sys.path.insert(0, '/opt/strata/terminal')\n"
     " from serve import server as _srv\n"
@@ -53,12 +54,31 @@ _MCP_CATALOG = (
     "    'parallel_choices': [int(c) for c in _fch if isinstance(c, int) and not isinstance(c, bool) and c >= 1] if isinstance(_fch, (list, tuple)) else None,\n"
     "    'main_parallel_max': int(_mmax) if isinstance(_mmax, int) and not isinstance(_mmax, bool) and _mmax >= 1 else None,\n"
     "   }\n"
+    "   _ctxs = getattr(_mod, 'CONTEXTS', None)\n"
+    "   _kvf = getattr(_mod, 'KV_FORMATS', None)\n"
+    "   _vdev = getattr(_mod, 'VISION_DEVICES', None)\n"
+    "   _drft = getattr(_mod, 'DRAFTERS', None)\n"
+    "   _mm = getattr(_mod, 'MTP_MODES', None)\n"
+    "   _dsamp = getattr(_mod, 'DEFAULT_SAMPLING', None) or getattr(_mod, 'SAMPLING', None)\n"
+    "   caps['families'][_fn] = {\n"
+    "    'contexts': [int(c) for c in _ctxs if isinstance(c, int) and not isinstance(c, bool) and c >= 4096] if isinstance(_ctxs, (list, tuple)) else None,\n"
+    "    'kv_formats': [str(x) for x in _kvf] if isinstance(_kvf, (list, tuple)) else None,\n"
+    "    'has_kv_flag': bool(getattr(_mod, 'STRATA_KV_FLAG', None)),\n"
+    "    'vision_devices': [str(x) for x in _vdev] if isinstance(_vdev, (list, tuple)) else None,\n"
+    "    'drafters': [str(x) for x in _drft] if isinstance(_drft, (list, tuple)) else None,\n"
+    "    'mtp_modes': [str(x) for x in _mm] if isinstance(_mm, (list, tuple)) else None,\n"
+    "    'has_dmtp5': bool(getattr(_mod, 'DMTP5_CONFIG_KEY', None)),\n"
+    "    'has_dflash2': bool(getattr(_mod, 'DFLASH2_FILE', None) or getattr(_mod, 'STRATA_DFLASH2_FLAGS', None)),\n"
+    "    'has_mtp': bool(getattr(_mod, 'MTP_FILE', None) or getattr(_mod, 'MTP_CONFIG_KEY', None)),\n"
+    "    'default_sampling': {str(k): v for k, v in _dsamp.items() if isinstance(v, (int, float)) and not isinstance(v, bool)} if isinstance(_dsamp, dict) else None,\n"
+    "   }\n"
     "  except Exception:\n"
     "   pass\n"
     "except Exception:\n"
     " pass\n"
     "\nif isinstance(data, dict):\n"
     " data['parallel_info'] = par\n"
+    " data['capability_info'] = caps\n"
     "print(json.dumps(data, ensure_ascii=False, default=str))"
 )
 _MAX_OUTPUT = 8 * 1024 * 1024
@@ -339,6 +359,79 @@ def _normalize_parallel_presets(pmax: int, raw_choices: list[int] | None = None)
     return sorted(presets)
 
 
+def _normalize_contexts(raw_contexts: list[int] | None) -> list[int] | None:
+    if not raw_contexts:
+        return None
+    vals = sorted(
+        {
+            int(c)
+            for c in raw_contexts
+            if isinstance(c, int) and not isinstance(c, bool) and 8192 <= c <= 1_048_576
+        }
+    )
+    return vals or None
+
+
+def _normalize_kv_choices(
+    raw_formats: list[str] | None,
+    has_kv_flag: bool = False,
+    *,
+    is_main_engine: bool = False,
+) -> list[str] | None:
+    out: list[str] = []
+    for fmt in raw_formats or ():
+        norm = str(fmt).strip().lower()
+        if norm in ("bf16", "fp16", "f16"):
+            mapped = "f16"
+        elif norm in ("q8_0", "q8", "int8"):
+            mapped = "q8"
+        elif norm in ("q4_0", "q4"):
+            mapped = "q4"
+        else:
+            continue
+        if mapped not in out:
+            out.append(mapped)
+    if out:
+        return out
+    if has_kv_flag or is_main_engine:
+        return ["f16", "q8"]
+    return None
+
+
+def _normalize_strata_drafting_choices(
+    cinfo: dict[str, Any] | None,
+    profile: str,
+) -> list[str] | None:
+    if not isinstance(cinfo, dict):
+        if profile in ("flash_next_pack", "unsloth_budget", "gyro_gguf", "nvfp4_pack"):
+            return ["auto", "mtp", "dflash2", "off"]
+        return None
+    if cinfo.get("has_dmtp5"):
+        return ["off", "mtp"]
+    has_df2 = bool(cinfo.get("has_dflash2"))
+    has_mtp = bool(cinfo.get("has_mtp") or cinfo.get("mtp_modes"))
+    if has_df2 and has_mtp:
+        return ["auto", "mtp", "dflash2", "off"]
+    if has_df2:
+        return ["auto", "dflash2", "off"]
+    if has_mtp or cinfo.get("drafters"):
+        return ["auto", "mtp", "off"]
+    return None
+
+
+def _normalize_vision_devices(
+    raw_devices: list[str] | None,
+    family_id: str,
+) -> list[str] | None:
+    if not raw_devices:
+        return None
+    raw_set = {str(d).strip().lower() for d in raw_devices}
+    if family_id == "nemochonk" and "gpu" in raw_set and "cpu" in raw_set:
+        return ["gpu", "cpu"]
+    ordered = [d for d in ("gpu", "cpu", "auto") if d in raw_set]
+    return ordered or None
+
+
 _MAYA_CATALOG_CODE = (
     "import json, sys\n"
     "from pathlib import Path\n"
@@ -411,6 +504,24 @@ _MAYA_CATALOG_CODE = (
     "    out['parallel_families'] = _par_fams\n"
     "    out['single_slot_families'] = _single_fams\n"
     "    out['parallel_max'] = 8\n"
+    "except Exception:\n"
+    "    pass\n"
+    "try:\n"
+    "    from serve import models as _sm\n"
+    "    _pfx_map = {'glm': 'GLM', 'deepseek': 'DS4', 'minimax': 'MM3', 'hy4': 'HY4', 'ik2': 'IK2', 'ling': 'LING', 'qwen4moe': 'QWEN4MOE', 'nemochonk': 'NEMOCHONK', 'qwen': 'QWEN'}\n"
+    "    _fam_caps = {}\n"
+    "    for _f in mq.FAMILIES:\n"
+    "        _fl = str(_f).lower()\n"
+    "        _pfx = _pfx_map.get(_fl, _fl.upper())\n"
+    "        _ctxs = getattr(_sm, f'{_pfx}_CONTEXTS', None) or getattr(_sm, 'CONTEXTS', None)\n"
+    "        _keys = getattr(_sm, f'{_pfx}_KEYS', None)\n"
+    "        _ny = getattr(_sm, f'{_pfx}_NOT_YET', None)\n"
+    "        _fam_caps[_fl] = {\n"
+    "            'contexts': [int(c) for c in _ctxs if isinstance(c, int) and not isinstance(c, bool) and c >= 4096] if isinstance(_ctxs, (list, tuple)) else None,\n"
+    "            'keys': [str(k) for k in _keys] if isinstance(_keys, (list, tuple)) else None,\n"
+    "            'not_yet': [str(k) for k in _ny.keys()] if isinstance(_ny, dict) else [],\n"
+    "        }\n"
+    "    out['family_capabilities'] = _fam_caps\n"
     "except Exception:\n"
     "    pass\n"
     "build_dir = Path('/opt/maya/build')\n"
@@ -714,6 +825,10 @@ def parse_model_table(
         else None
     )
     fam_par_map = par_info.get("families") if isinstance(par_info.get("families"), dict) else {}
+    cap_info = (
+        payload.get("capability_info") if isinstance(payload.get("capability_info"), dict) else {}
+    )
+    fam_cap_map = cap_info.get("families") if isinstance(cap_info.get("families"), dict) else {}
     families = []
     variants = []
     warnings = []
@@ -832,6 +947,42 @@ def parse_model_table(
         ):
             fam_pmax = server_max
             fam_pchoices = _normalize_parallel_presets(server_max)
+        cinfo = fam_cap_map.get(family_id) if isinstance(fam_cap_map.get(family_id), dict) else None
+        is_main_eng = family.runtime_profile in (
+            "flash_next_pack",
+            "unsloth_budget",
+            "gyro_gguf",
+            "nvfp4_pack",
+        )
+        fam_ctxs = (
+            _normalize_contexts(cinfo.get("contexts")) if cinfo else None
+        ) or family.context_choices
+        fam_kv = (
+            _normalize_kv_choices(
+                cinfo.get("kv_formats") if cinfo else None,
+                bool(cinfo.get("has_kv_flag")) if cinfo else False,
+                is_main_engine=is_main_eng,
+            )
+            or family.kv_type_choices
+        )
+        fam_dr = (
+            _normalize_strata_drafting_choices(cinfo, family.runtime_profile)
+            or family.drafting_choices
+        )
+        fam_vdev = (
+            _normalize_vision_devices(cinfo.get("vision_devices") if cinfo else None, family_id)
+            or family.vision_device_choices
+        )
+        fam_samp = (
+            cinfo.get("default_sampling")
+            if cinfo and isinstance(cinfo.get("default_sampling"), dict)
+            else family.default_sampling
+        )
+        fam_vram_res = (
+            False
+            if family.runtime_profile == "ling32_shape"
+            else (True if family.runtime_profile != "unknown" else family.supports_vram_reserve)
+        )
         families.append(
             family.model_copy(
                 update={
@@ -844,6 +995,12 @@ def parse_model_table(
                     "feed": bool(raw_family.get("feed")),
                     "parallel_max": fam_pmax,
                     "parallel_choices": fam_pchoices,
+                    "context_choices": fam_ctxs,
+                    "drafting_choices": fam_dr,
+                    "kv_type_choices": fam_kv,
+                    "vision_device_choices": fam_vdev,
+                    "supports_vram_reserve": fam_vram_res,
+                    "default_sampling": fam_samp,
                     "capability": updated_cap,
                 }
             )
@@ -1251,6 +1408,10 @@ def merge_maya_discovery(
         and raw_maya_pmax >= 1
         else 8
     )
+    has_cap_probe = "family_capabilities" in maya_payload and isinstance(
+        maya_payload.get("family_capabilities"), dict
+    )
+    maya_fam_caps = maya_payload.get("family_capabilities") if has_cap_probe else {}
     family_has_vision: dict[str, bool] = {
         str(f).strip().lower(): True
         for f in (maya_payload.get("vision_families") or [])
@@ -1324,6 +1485,41 @@ def merge_maya_discovery(
             1 if (has_parallel_probe and mfam == "ik2" and "small" in setup_id.lower()) else None
         )
         var_pchoices_upd: list[int] | None = [1] if var_pmax_upd == 1 else None
+        fam_cap_upd: dict[str, Any] = {}
+        if has_cap_probe and isinstance(maya_fam_caps.get(mfam), dict):
+            mc = maya_fam_caps[mfam]
+            mc_ctxs = _normalize_contexts(mc.get("contexts"))
+            if mc_ctxs:
+                fam_cap_upd["context_choices"] = mc_ctxs
+            mc_keys = set(mc.get("keys") or ())
+            mc_not_yet = set(mc.get("not_yet") or ())
+            if mc_keys:
+                fam_cap_upd["supports_vram_reserve"] = (
+                    "reserve_gb" in mc_keys and "reserve_gb" not in mc_not_yet
+                )
+                if "kv" in mc_keys and "kv" not in mc_not_yet:
+                    fam_cap_upd["kv_type_choices"] = ["f16", "q8"]
+                else:
+                    fam_cap_upd["kv_type_choices"] = None
+                if "draft" in mc_keys and "draft" not in mc_not_yet:
+                    if mfam in ("nemochonk", "ling"):
+                        fam_cap_upd["drafting_choices"] = [
+                            "off",
+                            "auto",
+                            "mtp",
+                            "lookup",
+                            "mtp+lookup",
+                        ]
+                    elif mfam == "glm":
+                        fam_cap_upd["drafting_choices"] = ["auto", "mtp", "dflash2", "off"]
+                    elif mfam == "qwen":
+                        fam_cap_upd["drafting_choices"] = ["mtp", "off"]
+                    elif mfam == "ik2":
+                        fam_cap_upd["drafting_choices"] = ["auto", "on", "off"]
+                    elif mfam in ("qwen4moe", "hy4"):
+                        fam_cap_upd["drafting_choices"] = ["off", "auto", "mtp"]
+                    else:
+                        fam_cap_upd["drafting_choices"] = ["auto", "mtp", "off"]
         var_rec_params: dict[str, Any] = {
             "context": rec_ctx,
             "vision": var_vision,
@@ -1390,6 +1586,7 @@ def merge_maya_discovery(
                 available=True,
                 parallel_max=fam_pmax_upd,
                 parallel_choices=fam_pchoices_upd,
+                **fam_cap_upd,
                 capability=cap,
             )
             family_idx[fam_id] = len(families)
@@ -1423,6 +1620,10 @@ def merge_maya_discovery(
             if fam_pmax_upd is not None:
                 fam_update["parallel_max"] = fam_pmax_upd
                 fam_update["parallel_choices"] = fam_pchoices_upd
+            if fam_cap_upd:
+                for ck, cv in fam_cap_upd.items():
+                    if cv is not None or ck in ("kv_type_choices", "supports_vram_reserve"):
+                        fam_update[ck] = cv
             families[idx] = existing_fam.model_copy(update=fam_update)
 
         default_dl, default_ram = _MAYA_DEFAULT_SIZES.get(mfam, (100.0, 64.0))
