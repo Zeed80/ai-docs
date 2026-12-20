@@ -766,6 +766,85 @@ def _collect_vlm_labels(vlm_texts: list[str]) -> list[str]:
     return _extract_labels_from_notes("\n\n".join(t for t in vlm_texts if t))
 
 
+@dataclass(frozen=True)
+class CadModelProfile:
+    """Universal, capability-driven profile of the active routed CAD vision model."""
+
+    read_task: Any
+    model_key: str | None
+    provider: str
+    provider_model: str
+    thinking_supported: bool
+    thinking_levels: tuple[str, ...]
+    default_thinking_level: str | None
+    supports_low_effort: bool
+    max_context_tokens: int | None
+    min_temperature: float | None
+    allow_cloud: bool
+
+
+def _resolve_cad_model_profile(router: Any | None = None) -> CadModelProfile:
+    """Resolve active CAD model capabilities from routing, registry, and wire rules."""
+    from app.ai.cad_recognize.spec_vectorize import _first_vision_model, _model_supports_thinking
+    from app.ai.model_registry import ModelRegistry
+    from app.ai.schemas import AITask
+    from app.ai.task_routing import get_routing_for
+    from app.ai.thinking_params import effective_thinking_levels, minimum_safe_temperature
+
+    cad_routing = get_routing_for(AITask.CAD_SPEC_READ)
+    read_task = (
+        AITask.CAD_SPEC_READ
+        if getattr(cad_routing, "primary", None)
+        else AITask.DRAWING_ANALYSIS_VLM
+    )
+    routing = cad_routing if read_task == AITask.CAD_SPEC_READ else get_routing_for(read_task)
+    seeing_model, _can_see = _first_vision_model(read_task)
+
+    cap = None
+    live_registry = getattr(router, "registry", None)
+    if live_registry is not None and seeing_model:
+        cap = (getattr(live_registry, "models", None) or {}).get(seeing_model)
+    if cap is None and seeing_model:
+        try:
+            yaml_reg = ModelRegistry.from_yaml("backend/app/ai/config/model_registry.yaml")
+            cap = yaml_reg.models.get(seeing_model)
+        except Exception:  # noqa: BLE001 — fall back to conservative defaults if YAML unavailable
+            cap = None
+
+    provider = cap.provider.value if (cap is not None and getattr(cap, "provider", None)) else ""
+    provider_model = str(getattr(cap, "provider_model", "") or "") if cap is not None else ""
+    thinking_supported = (
+        bool(getattr(cap, "thinking_supported", False))
+        if cap is not None
+        else _model_supports_thinking(seeing_model)
+    )
+    curated_levels = list(getattr(cap, "thinking_levels", None) or []) if cap is not None else []
+    thinking_levels = tuple(effective_thinking_levels(thinking_supported, provider, curated_levels))
+    route_level = getattr(routing, "thinking_level", None)
+    default_thinking_level = (
+        str(route_level) if (route_level and str(route_level) in thinking_levels) else None
+    )
+    raw_ctx = getattr(cap, "max_context_tokens", None) if cap is not None else None
+    max_context_tokens = int(raw_ctx) if isinstance(raw_ctx, int) and raw_ctx > 0 else None
+    min_temperature = minimum_safe_temperature(provider, provider_model or seeing_model)
+    allow_cloud = bool(
+        getattr(routing, "cloud_override", False) or getattr(routing, "allow_cloud", False)
+    )
+    return CadModelProfile(
+        read_task=read_task,
+        model_key=seeing_model,
+        provider=provider,
+        provider_model=provider_model,
+        thinking_supported=thinking_supported,
+        thinking_levels=thinking_levels,
+        default_thinking_level=default_thinking_level,
+        supports_low_effort="low" in thinking_levels,
+        max_context_tokens=max_context_tokens,
+        min_temperature=min_temperature,
+        allow_cloud=allow_cloud,
+    )
+
+
 async def _ask_vlm_free(
     prompt: str,
     image_b64: str,
@@ -778,43 +857,38 @@ async def _ask_vlm_free(
     thinking: bool | None = False,
     thinking_level: str | None = None,
 ) -> str:
-    """Call the vision model WITHOUT strict json_schema grammar (Hermes-style)."""
-    from app.ai.cad_recognize.spec_vectorize import _first_vision_model, _model_supports_thinking
-    from app.ai.schemas import AIRequest, AITask, ChatMessage
-    from app.ai.task_routing import get_routing_for
+    """Call the routed vision model WITHOUT strict json_schema grammar (Hermes-style)."""
+    from app.ai.schemas import AIRequest, ChatMessage
 
-    read_task = (
-        AITask.CAD_SPEC_READ
-        if get_routing_for(AITask.CAD_SPEC_READ).primary
-        else AITask.DRAWING_ANALYSIS_VLM
-    )
-    seeing_model, _can_see = _first_vision_model(read_task)
-    eff_thinking = thinking
-    if thinking and not _model_supports_thinking(seeing_model):
-        eff_thinking = None
+    profile = _resolve_cad_model_profile(router)
+    eff_thinking = None if (thinking and not profile.thinking_supported) else thinking
+    eff_level: str | None = None
+    if eff_thinking is True:
+        if thinking_level and thinking_level in profile.thinking_levels:
+            eff_level = thinking_level
+        else:
+            eff_level = profile.default_thinking_level
 
-    model_low = str(seeing_model or "").lower()
-    is_ling32 = any(tag in model_low for tag in ("ling_3_2", "ling-3.2"))
-    is_nemochonk = "nemochonk" in model_low
-    if is_nemochonk:
-        eff_max_tokens = int(max_tokens)
-    else:
-        eff_max_tokens = max(int(max_tokens), 24576) if eff_thinking else int(max_tokens)
+    eff_max_tokens = int(max_tokens)
+    num_ctx = 12288
+    if profile.max_context_tokens is not None:
+        eff_max_tokens = min(eff_max_tokens, max(1024, profile.max_context_tokens // 2))
+        num_ctx = min(num_ctx, profile.max_context_tokens)
+
     eff_timeout_s = max(float(timeout_s), 600.0 if eff_thinking else 300.0)
-    inf_params: dict[str, Any] = {"num_ctx": 12288}
-    # Use deterministic low temperature for CAD synthesis/OCR on all vision models (except Ling-3.2 guards).
-    if not is_ling32:
+    inf_params: dict[str, Any] = {"num_ctx": num_ctx}
+    if profile.min_temperature is None or temperature >= profile.min_temperature:
         inf_params["temperature"] = temperature
 
     req = AIRequest(
-        task=read_task,
+        task=profile.read_task,
         messages=[ChatMessage(role="user", content=prompt)],
         images=[image_b64],
         confidential=confidential,
-        allow_cloud=False,
-        preferred_model=seeing_model,
+        allow_cloud=profile.allow_cloud,
+        preferred_model=profile.model_key,
         thinking=eff_thinking,
-        thinking_level=thinking_level,
+        thinking_level=eff_level,
         max_output_tokens=eff_max_tokens,
         inference_params=inf_params,
         metadata={},
@@ -948,7 +1022,6 @@ async def read_drawing_sheet(
     from PIL import Image
 
     model_name = vlm_model_name or _resolve_cad_vlm_model()
-    is_nemochonk = "nemochonk" in model_name.lower()
 
     async def _log(
         stage: str, status: str, msg: str, details: dict[str, Any] | None = None
@@ -978,7 +1051,7 @@ async def read_drawing_sheet(
             _encode_pil_png(rotated_90_cw, 1800),
             router=router,
             confidential=confidential,
-            max_tokens=3072 if is_nemochonk else 2560,
+            max_tokens=3072,
             temperature=0.1,
             timeout_s=140.0,
             thinking=False,
@@ -1031,7 +1104,7 @@ async def read_drawing_sheet(
                 _encode_pil_png(pil_full.transpose(Image.Transpose.ROTATE_270), 1800),
                 router=router,
                 confidential=confidential,
-                max_tokens=3072 if is_nemochonk else 2048,
+                max_tokens=3072,
                 temperature=0.1,
                 timeout_s=120.0,
                 thinking=False,
@@ -1065,7 +1138,7 @@ async def read_drawing_sheet(
                 _encode_pil_png(z_img, 2048),
                 router=router,
                 confidential=confidential,
-                max_tokens=4096 if is_nemochonk else 3072,
+                max_tokens=4096,
                 temperature=0.1,
                 timeout_s=150.0,
                 thinking=False,
@@ -1228,7 +1301,7 @@ async def run_cad_api_pipeline(
     )
     turns = 1
     use_thinking = _cad_thinking_enabled()
-    is_nemochonk = "nemochonk" in vlm_model_name.lower()
+    model_profile = _resolve_cad_model_profile(router)
     synth_max_tokens = 16384 if use_thinking else 6144
     raw_reply = await _ask_vlm_free(
         synth_prompt,
@@ -1366,7 +1439,9 @@ async def run_cad_api_pipeline(
                     cheatsheet=_CAD_API_CHEATSHEET,
                 )
                 repair_temp = min(0.45, 0.15 + 0.15 * attempt)
-                repair_max_tokens = (8192 if is_nemochonk else 12288) if use_thinking else 6144
+                repair_max_tokens = (
+                    (8192 if model_profile.supports_low_effort else 12288) if use_thinking else 6144
+                )
                 repaired_reply = await _ask_vlm_free(
                     repair_prompt,
                     overview_b64,
@@ -1376,7 +1451,9 @@ async def run_cad_api_pipeline(
                     temperature=repair_temp,
                     timeout_s=240.0,
                     thinking=use_thinking,
-                    thinking_level="low" if (use_thinking and is_nemochonk) else None,
+                    thinking_level="low"
+                    if (use_thinking and model_profile.supports_low_effort)
+                    else None,
                 )
                 repaired_code = extract_python_code(repaired_reply)
                 await _log(

@@ -553,6 +553,7 @@ async def run_cad_native_pipeline(
     )
     turns = 1
     use_thinking = _api._cad_thinking_enabled()
+    model_profile = _api._resolve_cad_model_profile(router)
     raw_reply = await _api._ask_vlm_free(
         synth_prompt,
         overview_b64,
@@ -677,15 +678,21 @@ async def run_cad_native_pipeline(
                     api_guide=NATIVE_API_GUIDE,
                 )
                 repair_temp = min(0.45, 0.15 + 0.1 * attempt)
+                repair_max_tokens = (
+                    (8192 if model_profile.supports_low_effort else 12288) if use_thinking else 6144
+                )
                 repaired_reply = await _api._ask_vlm_free(
                     repair_prompt,
                     overview_b64,
                     router=router,
                     confidential=confidential,
-                    max_tokens=12288 if use_thinking else 6144,
+                    max_tokens=repair_max_tokens,
                     temperature=repair_temp,
                     timeout_s=240.0,
                     thinking=use_thinking,
+                    thinking_level="low"
+                    if (use_thinking and model_profile.supports_low_effort)
+                    else None,
                 )
                 repaired_code = extract_python_code(repaired_reply)
                 await _log(

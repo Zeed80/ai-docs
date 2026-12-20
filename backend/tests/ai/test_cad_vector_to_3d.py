@@ -211,58 +211,131 @@ def test_estimate_expected_volume_steel_not_tricked_by_russian_av_substring():
 
 
 @pytest.mark.asyncio
-async def test_ask_vlm_free_maya_m_preserves_calibrated_sampling_and_no_inflation():
-    captured_reqs: list[AIRequest] = []
+async def test_ask_vlm_free_adapts_universally_from_model_capabilities():
+    from app.ai.schemas import ModelCapability
 
-    class FakeRouter:
-        async def run(self, req: AIRequest):
-            captured_reqs.append(req)
-            return AIResponse(
-                task=req.task,
-                provider=ProviderKind.STRATA,
-                model="nemochonk-maya-m",
-                text="ok",
-            )
+    def _make_router(model_key: str, cap: ModelCapability | None):
+        captured: list[AIRequest] = []
 
+        class FakeRouter:
+            registry = SimpleNamespace(models={model_key: cap} if cap is not None else {})
+
+            async def run(self, req: AIRequest):
+                captured.append(req)
+                return AIResponse(
+                    task=req.task,
+                    provider=cap.provider if cap else ProviderKind.STRATA,
+                    model=model_key,
+                    text="ok",
+                )
+
+        return FakeRouter(), captured
+
+    # 1. Arbitrary level-capable model: forwards explicit "low", defaults to operator's "medium", never inflates to 24576
+    cap_levels = ModelCapability(
+        name="custom_vision_x",
+        provider=ProviderKind.STRATA,
+        provider_model="custom-vision-x",
+        thinking_supported=True,
+        thinking_levels=["low", "medium", "high"],
+        max_context_tokens=65536,
+    )
+    router1, reqs1 = _make_router("custom_vision_x", cap_levels)
     with (
         patch(
             "app.ai.cad_recognize.spec_vectorize._first_vision_model",
-            return_value=("nemochonk-maya-m", True),
+            return_value=("custom_vision_x", True),
         ),
         patch(
-            "app.ai.cad_recognize.spec_vectorize._model_supports_thinking",
-            return_value=True,
-        ),
-        patch(
-            "app.ai.task_routing.get_routing_for", return_value=SimpleNamespace(primary="strata")
+            "app.ai.task_routing.get_routing_for",
+            return_value=SimpleNamespace(
+                primary="custom_vision_x", thinking_level="medium", cloud_override=False
+            ),
         ),
     ):
         await _ask_vlm_free(
-            "prompt",
-            "b64",
-            router=FakeRouter(),
-            max_tokens=8192,
-            thinking=True,
-            thinking_level="low",
+            "prompt", "b64", router=router1, max_tokens=8192, thinking=True, thinking_level="low"
         )
-        await _ask_vlm_free(
-            "prompt",
-            "b64",
-            router=FakeRouter(),
-            max_tokens=1536,
-            thinking=False,
-        )
+        await _ask_vlm_free("prompt", "b64", router=router1, max_tokens=16384, thinking=True)
+        await _ask_vlm_free("prompt", "b64", router=router1, max_tokens=1536, thinking=False)
 
-    assert len(captured_reqs) == 2
-    # Thinking request on Maya-M: must NOT force 24576, forwards thinking_level="low" and deterministic temp
-    assert captured_reqs[0].max_output_tokens == 8192
-    assert (captured_reqs[0].inference_params or {}).get("temperature") == 0.1
-    assert captured_reqs[0].thinking is True
-    assert captured_reqs[0].thinking_level == "low"
-    # Non-thinking OCR request keeps explicit temperature=0.1 and requested max_tokens
-    assert captured_reqs[1].max_output_tokens == 1536
-    assert (captured_reqs[1].inference_params or {}).get("temperature") == 0.1
-    assert captured_reqs[1].thinking is False
+    assert reqs1[0].max_output_tokens == 8192
+    assert reqs1[0].thinking_level == "low"
+    assert (reqs1[0].inference_params or {}).get("temperature") == 0.1
+    assert reqs1[1].max_output_tokens == 16384
+    assert reqs1[1].thinking_level == "medium"
+    assert reqs1[2].max_output_tokens == 1536
+    assert reqs1[2].thinking is False
+    assert reqs1[2].thinking_level is None
+
+    # 2. Binary thinking model (no thinking_levels): strips unsupported thinking_level
+    cap_binary = ModelCapability(
+        name="binary_thinker",
+        provider=ProviderKind.OLLAMA,
+        provider_model="binary-vlm:latest",
+        thinking_supported=True,
+        thinking_levels=[],
+        max_context_tokens=8192,
+    )
+    router2, reqs2 = _make_router("binary_thinker", cap_binary)
+    with (
+        patch(
+            "app.ai.cad_recognize.spec_vectorize._first_vision_model",
+            return_value=("binary_thinker", True),
+        ),
+        patch(
+            "app.ai.task_routing.get_routing_for",
+            return_value=SimpleNamespace(
+                primary="binary_thinker", thinking_level="low", cloud_override=False
+            ),
+        ),
+    ):
+        await _ask_vlm_free(
+            "prompt", "b64", router=router2, max_tokens=12288, thinking=True, thinking_level="low"
+        )
+    # Small context (8192) clamps max_output_tokens -> 4096 and num_ctx -> 8192
+    assert reqs2[0].thinking_level is None
+    assert reqs2[0].max_output_tokens == 4096
+    assert (reqs2[0].inference_params or {}).get("num_ctx") == 8192
+
+    # 3. Model with minimum safe temperature floor + operator cloud_override=True
+    cap_floor = ModelCapability(
+        name="floor_model",
+        provider=ProviderKind.STRATA,
+        provider_model="ling-3.2-air-test",
+        thinking_supported=True,
+        thinking_levels=["low", "high"],
+        max_context_tokens=32768,
+    )
+    router3, reqs3 = _make_router("floor_model", cap_floor)
+    with (
+        patch(
+            "app.ai.cad_recognize.spec_vectorize._first_vision_model",
+            return_value=("floor_model", True),
+        ),
+        patch(
+            "app.ai.task_routing.get_routing_for",
+            return_value=SimpleNamespace(
+                primary="floor_model", thinking_level="high", cloud_override=True
+            ),
+        ),
+    ):
+        await _ask_vlm_free("prompt", "b64", router=router3, max_tokens=4096, thinking=True)
+    assert "temperature" not in (reqs3[0].inference_params or {})
+    assert reqs3[0].allow_cloud is True
+
+
+def test_cad_pipelines_have_no_hardcoded_model_names():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    for rel in (
+        "app/ai/cad_api_constructor/pipeline.py",
+        "app/ai/cad_native/pipeline.py",
+    ):
+        src = (root / rel).read_text(encoding="utf-8").lower()
+        for banned in ("nemochonk", "ling_3_2", "ling-3.2"):
+            assert banned not in src, f"Hardcoded model token {banned!r} found in {rel}"
 
 
 @pytest.mark.asyncio

@@ -1554,15 +1554,28 @@ async def test_openai_compatible_vision_applies_ling32_sampling_guards(
 async def test_ask_vlm_free_raises_max_tokens_and_omits_low_temp_for_ling32(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """_ask_vlm_free must give thinking headroom >=24576 and let Ling-3.2-Air guards set temp."""
+    """_ask_vlm_free respects caller max_tokens and omits low temp via minimum_safe_temperature."""
     from types import SimpleNamespace
 
     from app.ai.cad_api_constructor import pipeline
     from app.ai.cad_recognize import spec_vectorize
+    from app.ai.schemas import ModelCapability, ProviderKind
 
     seen_req: list[object] = []
 
     class _FakeRouter:
+        registry = SimpleNamespace(
+            models={
+                "strata_maya_ling_3_2_air": ModelCapability(
+                    name="strata_maya_ling_3_2_air",
+                    provider=ProviderKind.STRATA,
+                    provider_model="ling-3.2-air",
+                    thinking_supported=True,
+                    max_context_tokens=32768,
+                )
+            }
+        )
+
         async def run(self, req):
             seen_req.append(req)
             return SimpleNamespace(text="OK")
@@ -1585,5 +1598,5 @@ async def test_ask_vlm_free_raises_max_tokens_and_omits_low_temp_for_ling32(
     assert out == "OK"
     assert len(seen_req) == 1
     req = seen_req[0]
-    assert req.max_output_tokens >= 24576
+    assert req.max_output_tokens == 4096
     assert "temperature" not in (req.inference_params or {})

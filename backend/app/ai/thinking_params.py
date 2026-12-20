@@ -219,6 +219,20 @@ _LING32_FORBIDDEN_SAMPLING_KEYS = (
 )
 
 
+def minimum_safe_temperature(provider: str, model: str | None) -> float | None:
+    """Return the provider/engine minimum safe sampling temperature for ``model``, or ``None``.
+
+    Centralizes engine-level sampling constraints so callers never hardcode
+    model-name checks when requesting deterministic low temperatures.
+    """
+    if provider != "strata" or not model:
+        return None
+    low = model.lower()
+    if "ling-3.2-air" in low or "ling_3_2" in low:
+        return 0.6
+    return None
+
+
 def apply_ling32_sampling_guards(
     payload: dict[str, Any],
     *,
@@ -231,7 +245,8 @@ def apply_ling32_sampling_guards(
     Strata's Ling-3.2-Air engine rejects min_p, penalty params, and logprobs,
     and performs poorly below temperature 0.6 without top_p/top_k defaults.
     """
-    if provider != "strata" or not model or "ling-3.2-air" not in model.lower():
+    min_temp = minimum_safe_temperature(provider, model)
+    if min_temp is None:
         return
     for key in _LING32_FORBIDDEN_SAMPLING_KEYS:
         payload.pop(key, None)
@@ -244,7 +259,7 @@ def apply_ling32_sampling_guards(
         except (TypeError, ValueError):
             temp = 0.1
         if temp <= 0.25:
-            payload["temperature"] = 0.6
+            payload["temperature"] = min_temp
 
 
 def _resolve_strata_variant_for_sampling(model: str | None) -> str | None:
