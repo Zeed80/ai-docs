@@ -236,10 +236,41 @@ EXPECTED_CAPABILITIES = {
         "(identical architecture and tokenizer to Qwen3.6-35B-A3B). Vision through mmproj. "
         "Exclusive with GPU-Ollama.",
     ),
-    "gyro": {},
-    "nvfp4": {},
-    "hy4-flash": {},
-    "inkling-2-mini": {},
+    "gyro": {
+        **_capability(
+            0.9,
+            0.6,
+            "Qwen3.8-Flash-Next Gyro via Strata (compact VRAM+RAM quantization).",
+        ),
+        "max_context_tokens": 131072,
+    },
+    "nvfp4": {
+        **_capability(
+            0.95,
+            0.65,
+            "Qwen3.8-Flash-Next NVFP4 packs via Strata.",
+        ),
+        "max_context_tokens": 131072,
+    },
+    "hy4-flash": {
+        **_capability(
+            0.92,
+            0.5,
+            "Tencent Hy4-Flash (220B-A12B MoE) via Strata (strata-hy4 shape engine).",
+        ),
+        "max_context_tokens": 131072,
+        "thinking_level_default": "high",
+    },
+    "inkling-2-mini": {
+        **_capability(
+            0.9,
+            0.8,
+            "Inkling-2-Mini (26.4B-A3.4B MoE) via Strata (strata-inkling shape engine).",
+        ),
+        "max_context_tokens": 262144,
+        "thinking_level_default": "high",
+        "vram_gb_estimate": 20.0,
+    },
     "deepseek41": {
         **_capability(
             0.96,
@@ -247,7 +278,6 @@ EXPECTED_CAPABILITIES = {
             "DeepSeek-V4.1-Flash-1017 (748B MoE) via Project Maya (maya-ds4). "
             "Built-in vision tower (BF16 on RTX 30/A100+). Exclusive with GPU-Ollama and Strata.",
         ),
-        "status": "candidate",
         "max_context_tokens": 131072,
     },
     "glm53_flash": {
@@ -257,7 +287,6 @@ EXPECTED_CAPABILITIES = {
             "GLM-5.3-Flash (321B MoE) via Project Maya (maya engine). "
             "Vision via maya-vision encoder. Exclusive with GPU-Ollama and Strata.",
         ),
-        "status": "candidate",
         "max_context_tokens": 131072,
     },
     "minimax_m31": {
@@ -267,7 +296,6 @@ EXPECTED_CAPABILITIES = {
             "MiniMax-M3.1-Flash (428B MoE) via Project Maya (maya-mm3). "
             "Text-only. Exclusive with GPU-Ollama and Strata.",
         ),
-        "status": "candidate",
         "modalities": ["text", "tool_calling"],
         "max_context_tokens": 131072,
     },
@@ -275,27 +303,25 @@ EXPECTED_CAPABILITIES = {
         **_capability(
             0.94,
             0.82,
-            "Qwen4-35B-A3B (35B MoE, 3B active, PLE n-gram table + MTP draft sidecar + INT8 KV cache) "
+            "Qwen4-35B-A3B (35B MoE, 3B active, PLE n-gram table + MTP draft sidecar + Loop 2-step adapter + INT8 KV cache) "
             "via Strata (strata-q4-lite / qwen4exp). Contexts up to 512K (.strata) or 1M (Unsloth GGUF). "
             "Exclusive with GPU-Ollama.",
         ),
         "max_context_tokens": 524288,
         "thinking_levels": ["low", "medium", "high"],
         "thinking_level_default": "high",
+        "loop_supported": True,
+        "loop_enabled": False,
     },
     "ling-3.2-air": {
-        "status": "candidate",
-        "modalities": ["text", "vision", "tool_calling"],
+        **_capability(
+            0.91,
+            0.6,
+            "inclusionAI Ling-3.2-Air (104B-A7.4B MoE) via Strata (strata-ling32, MTP sidecar + Vision). Exclusive with GPU-Ollama.",
+        ),
         "max_context_tokens": 262144,
-        "supports_structured_output": True,
-        "supports_tool_calling": True,
-        "thinking_supported": True,
-        "thinking_enabled": False,
-        "local_only": True,
-        "vram_gb_estimate": 22.0,
-        "quality_score": 0.91,
-        "speed_score": 0.6,
-        "notes": "inclusionAI Ling-3.2-Air (104B-A7.4B MoE) via Strata (strata-ling32, MTP sidecar + Vision). Exclusive with GPU-Ollama.",
+        "thinking_levels": ["low", "medium", "high", "max"],
+        "thinking_level_default": "medium",
     },
     "maya_hy4": {
         **_capability(
@@ -303,7 +329,6 @@ EXPECTED_CAPABILITIES = {
             0.5,
             "Hy4-Flash via Project Maya (maya-hy4). Exclusive with GPU-Ollama and Strata.",
         ),
-        "status": "candidate",
         "max_context_tokens": 131072,
         "thinking_level_default": "high",
     },
@@ -313,7 +338,6 @@ EXPECTED_CAPABILITIES = {
             0.75,
             "Inkling-2-Mini / Inkling-2-Small via Project Maya (maya-ik2). Exclusive with GPU-Ollama and Strata.",
         ),
-        "status": "candidate",
         "modalities": ["text", "tool_calling"],
         "max_context_tokens": 131072,
         "thinking_level_default": "high",
