@@ -766,3 +766,108 @@ def test_strata_parse_model_table_assigns_quant_source_and_finetune_model_group(
     assert by_id["qwen4-35b-a3b-GSQ-RCO-IQ2_S-abliterated"].model_group == (
         "Qwen Qwen4-35B-A3B — Abliterated"
     )
+
+
+def test_dynamic_parallel_probe_unlocks_strata_and_maya_families():
+    bundled = load_bundled_catalog()
+    mcp_payload = {
+        "parallel_info": {
+            "server_max": 8,
+            "families": {
+                "nemochonk": {"parallel_max": 8, "parallel_choices": [1, 2, 4, 8]},
+                "qwen4-35b-a3b": {
+                    "parallel_max": 64,
+                    "parallel_choices": [1, 2, 4, 8, 16, 32, 64],
+                    "main_parallel_max": 8,
+                },
+                "hy4-flash": {"parallel_max": None, "parallel_choices": None},
+            },
+        },
+        "families": [
+            {
+                "family": "nemochonk",
+                "title": "NemoChonk",
+                "sizes": [{"model": "Compact", "download_gb": 48.0, "ram_needed_gb": 32.0}],
+            },
+            {
+                "family": "qwen4-35b-a3b",
+                "title": "Qwen4-35B-A3B",
+                "sizes": [
+                    {"model": "Balanced", "download_gb": 22.0, "ram_needed_gb": 16.0},
+                    {
+                        "model": "UD-Q4_K_XL",
+                        "format": "gguf",
+                        "download_gb": 24.0,
+                        "ram_needed_gb": 18.0,
+                    },
+                ],
+            },
+            {
+                "family": "hy4-flash",
+                "title": "Hy4-Flash",
+                "sizes": [{"model": "SQ-64", "download_gb": 60.0, "ram_needed_gb": 40.0}],
+            },
+        ],
+    }
+    res = source.parse_model_table(mcp_payload, previous=bundled, revision="image:0.2.99")
+    fams = {f.id: f for f in res.catalog.families}
+    vars_ = {v.id: v for v in res.catalog.variants}
+    assert fams["nemochonk"].parallel_max == 8
+    assert fams["nemochonk"].parallel_choices == [1, 2, 4, 8]
+    assert fams["qwen4-35b-a3b"].parallel_max == 64
+    assert vars_["qwen4-35b-a3b-Balanced"].parallel_max is None
+    assert vars_["qwen4-35b-a3b-UD-Q4_K_XL"].parallel_max == 8
+    assert vars_["qwen4-35b-a3b-UD-Q4_K_XL"].parallel_choices == [1, 2, 4, 8]
+    assert fams["hy4-flash"].parallel_max == 1
+    assert fams["hy4-flash"].parallel_choices == [1]
+
+    maya_payload = {
+        "families": {
+            "nemochonk": {"model": "NemoChonk", "shown": "NemoChonk Nano 95B-A7B"},
+            "ling": {"model": "Ling-3.2-air", "shown": "Ling-3.2-air"},
+            "ik2": {"model": "Inkling-2", "shown": "Inkling-2"},
+        },
+        "quants": [
+            {
+                "family": "nemochonk",
+                "key": "Maya-L",
+                "tier": "Maya-L",
+                "setup_id": "nemochonk-maya-l",
+            },
+            {
+                "family": "ling",
+                "key": "Maya-L",
+                "tier": "Maya-L",
+                "setup_id": "ling-3.2-air-maya-l",
+            },
+            {"family": "ik2", "key": "Small", "tier": "Small", "setup_id": "inkling-2-small"},
+        ],
+        "parallel_families": ["nemochonk", "ik2"],
+        "single_slot_families": ["ling"],
+        "parallel_max": 8,
+    }
+    merged = source.merge_maya_discovery(res.catalog, maya_payload)
+    mfams = {f.id: f for f in merged.families}
+    mvars = {v.id: v for v in merged.variants}
+    assert mfams["maya_nemochonk"].parallel_max == 8
+    assert mfams["maya_nemochonk"].parallel_choices == [1, 2, 4, 8]
+    assert mfams["maya_ling"].parallel_max == 1
+    assert mfams["maya_ling"].parallel_choices == [1]
+    assert mfams["maya_ik2"].parallel_max == 8
+    assert mvars["inkling-2-small"].parallel_max == 1
+
+    # Upstream merge without probe payload preserves previously probed parallel_max.
+    github_like = {
+        "families": {"nemochonk": {"model": "NemoChonk", "shown": "NemoChonk Nano 95B-A7B"}},
+        "quants": [
+            {
+                "family": "nemochonk",
+                "key": "Maya-L",
+                "tier": "Maya-L",
+                "setup_id": "nemochonk-maya-l",
+            }
+        ],
+    }
+    merged2 = source.merge_maya_discovery(merged, github_like)
+    mfams2 = {f.id: f for f in merged2.families}
+    assert mfams2["maya_nemochonk"].parallel_max == 8

@@ -327,9 +327,33 @@ def context_choices(vid: str) -> tuple[int, ...]:
     return _RUNTIME_CONTEXTS.get(profile, CONTEXTS)
 
 
+def _presets_up_to(pmax: int) -> tuple[int, ...]:
+    cap = max(1, min(int(pmax), 256))
+    if cap == 1:
+        return (1,)
+    vals = {c for c in (1, 2, 4, 8, 16, 32, 64) if c <= cap}
+    vals.add(1)
+    vals.add(cap)
+    return tuple(sorted(vals))
+
+
 def parallel_choices(vid: str) -> tuple[int, ...]:
+    q = QUANTS.get(vid) or {}
+    fam_id = q.get("family", "")
+    fam = FAMILIES.get(fam_id) or {}
+    q_ch = q.get("parallel_choices")
+    if isinstance(q_ch, (list, tuple)) and q_ch:
+        return tuple(int(c) for c in q_ch)
+    q_max = q.get("parallel_max")
+    if isinstance(q_max, int) and not isinstance(q_max, bool) and q_max >= 1:
+        return _presets_up_to(q_max)
+    f_ch = fam.get("parallel_choices")
+    if isinstance(f_ch, (list, tuple)) and f_ch:
+        return tuple(int(c) for c in f_ch)
+    f_max = fam.get("parallel_max")
+    if isinstance(f_max, int) and not isinstance(f_max, bool) and f_max >= 1:
+        return _presets_up_to(f_max)
     profile = _runtime_profile(vid)
-    fam_id = (QUANTS.get(vid) or {}).get("family", "")
     if profile in ("hy4_shape", "ling32_shape", "nemochonk_shape", "generic_shape"):
         return (1,)
     if profile == "qwen4_shape":
@@ -345,6 +369,17 @@ def parallel_choices(vid: str) -> tuple[int, ...]:
 
 def parallel_max(vid: str) -> int:
     """Maximum supported concurrent agent slots for ``vid``."""
+    q = QUANTS.get(vid) or {}
+    q_max = q.get("parallel_max")
+    if isinstance(q_max, int) and not isinstance(q_max, bool) and q_max >= 1:
+        return q_max
+    q_ch = q.get("parallel_choices")
+    if isinstance(q_ch, (list, tuple)) and q_ch:
+        return max(int(c) for c in q_ch)
+    fam = FAMILIES.get(q.get("family", "")) or {}
+    f_max = fam.get("parallel_max")
+    if isinstance(f_max, int) and not isinstance(f_max, bool) and f_max >= 1:
+        return f_max
     return max(parallel_choices(vid))
 
 
@@ -2336,12 +2371,13 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
     user_ovr = overrides_map.get(target) if isinstance(overrides_map.get(target), dict) else {}
     if variant_engine(target) == "maya":
         eff = effective_variant_settings(target, runtime)
+        m_args: dict = {}
         if profile == "maya_nemochonk":
             vdev = eff.get("vision_device") or "gpu"
             v_on = bool(eff.get("vision", True))
             res_gb = eff.get("vram_reserve_gb")
             want_reserve = (v_on and vdev != "cpu") or bool(user_ovr.get("vram_reserve_gb"))
-            m_args: dict = {
+            m_args = {
                 "--vision-cpu": True if vdev == "cpu" else None,
                 "--reserve-gb": (
                     f"{round(float(res_gb), 2):g}"
@@ -2353,9 +2389,7 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
                 m_args["--kv"] = eff["kv_type"]
             if "drafting" in user_ovr and eff.get("drafting") in MAYA_DRAFTING_CHOICES:
                 m_args["--drafting"] = eff["drafting"]
-            return m_args
-        if profile == "maya_qwen4":
-            m_args = {}
+        elif profile == "maya_qwen4":
             if "vram_reserve_gb" in user_ovr:
                 rv = float(user_ovr["vram_reserve_gb"] or 0)
                 m_args["--reserve-gb"] = f"{round(rv, 2):g}" if rv > 0 else None
@@ -2363,50 +2397,29 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
                 m_args["--kv"] = eff["kv_type"]
             if "drafting" in user_ovr and eff.get("drafting") in ("off", "auto", "mtp"):
                 m_args["--drafting"] = eff["drafting"]
-            par = _parallel_for(target, runtime)
-            if "parallel" in user_ovr or par > 1:
-                m_args["--parallel"] = str(par) if par > 1 else None
-            return m_args
-        if profile == "maya_ling":
-            m_args = {}
+        elif profile == "maya_ling":
             if "kv_type" in user_ovr and eff.get("kv_type") in KV_TYPE_CHOICES:
                 m_args["--kv"] = "int8" if eff["kv_type"] == "q8" else "fp16"
             if "drafting" in user_ovr and eff.get("drafting") in MAYA_DRAFTING_CHOICES:
                 m_args["--drafting"] = eff["drafting"]
-            return m_args
-        if profile == "maya_qwen":
-            m_args = {}
+        elif profile == "maya_qwen":
             if "kv_type" in user_ovr and eff.get("kv_type") in ("f16", "q8"):
                 m_args["--kv"] = "int8" if eff["kv_type"] == "q8" else "fp16"
             if "drafting" in user_ovr and eff.get("drafting") in ("mtp", "off"):
                 m_args["--mtp-max-t"] = "1" if eff["drafting"] == "off" else None
-            return m_args
-        if profile == "maya_glm":
-            m_args = {}
+        elif profile == "maya_glm":
             if "drafting" in user_ovr and eff.get("drafting") in ("auto", "mtp", "dflash2", "off"):
                 m_args["--drafting"] = eff["drafting"]
-            par = _parallel_for(target, runtime)
-            if "parallel" in user_ovr or par > 1:
-                m_args["--parallel"] = str(par) if par > 1 else None
-            return m_args
-        if profile == "maya_pack":
-            m_args = {}
+        elif profile == "maya_pack":
             if "drafting" in user_ovr and eff.get("drafting") in (
                 eff.get("drafting_choices") or []
             ):
                 m_args["--drafting"] = eff["drafting"]
-            if parallel_max(target) > 1:
-                par = _parallel_for(target, runtime)
-                if "parallel" in user_ovr or par > 1:
-                    m_args["--parallel"] = str(par) if par > 1 else None
-            return m_args
-        if profile in ("maya_ds4", "maya_mm3"):
-            m_args = {}
+        if parallel_max(target) > 1:
             par = _parallel_for(target, runtime)
             if "parallel" in user_ovr or par > 1:
                 m_args["--parallel"] = str(par) if par > 1 else None
-            return m_args
-        return {}
+        return m_args
     if not _supports_generic_strata_cache(target):
         args: dict = {
             "--conversation-cache-mib": None,

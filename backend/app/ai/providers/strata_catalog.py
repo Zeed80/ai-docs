@@ -82,6 +82,19 @@ def _validate_version(value: str | None) -> str | None:
     return value
 
 
+def _validate_parallel_choices(value: list[int] | None) -> list[int] | None:
+    if value is None:
+        return None
+    cleaned: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or not (1 <= item <= 256):
+            raise ValueError(f"invalid parallel choice: {item!r}")
+        cleaned.append(item)
+    if not cleaned:
+        raise ValueError("parallel_choices must not be empty")
+    return sorted(set(cleaned))
+
+
 class StrataFamily(_CatalogModel):
     id: str = Field(min_length=1, max_length=160)
     title: str = Field(min_length=1, max_length=300)
@@ -100,6 +113,8 @@ class StrataFamily(_CatalogModel):
     available: bool = True
     unavailable_reason: str | None = Field(default=None, max_length=1000)
     feed: bool = False
+    parallel_max: int | None = Field(default=None, ge=1, le=256)
+    parallel_choices: list[int] | None = None
     capability: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("id", "catalog_key")
@@ -121,6 +136,11 @@ class StrataFamily(_CatalogModel):
     @classmethod
     def _valid_version(cls, value: str | None) -> str | None:
         return _validate_version(value)
+
+    @field_validator("parallel_choices")
+    @classmethod
+    def _valid_parallel_choices(cls, value: list[int] | None) -> list[int] | None:
+        return _validate_parallel_choices(value)
 
     @field_validator("capability")
     @classmethod
@@ -162,6 +182,8 @@ class StrataVariant(_CatalogModel):
     model_group: str | None = Field(default=None, max_length=200)
     quant_source: str | None = Field(default=None, max_length=120)
     recommended_params: dict[str, Any] | None = None
+    parallel_max: int | None = Field(default=None, ge=1, le=256)
+    parallel_choices: list[int] | None = None
     upstream_present: bool
     origin: CatalogOrigin
 
@@ -174,6 +196,11 @@ class StrataVariant(_CatalogModel):
     @classmethod
     def _valid_version(cls, value: str | None) -> str | None:
         return _validate_version(value)
+
+    @field_validator("parallel_choices")
+    @classmethod
+    def _valid_parallel_choices(cls, value: list[int] | None) -> list[int] | None:
+        return _validate_parallel_choices(value)
 
     @field_validator("format")
     @classmethod

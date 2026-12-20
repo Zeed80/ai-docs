@@ -26,8 +26,40 @@ logger = structlog.get_logger()
 
 _PY = "/opt/strata/terminal/python/bin/python3"
 _MCP_CATALOG = (
-    "import json; from tools.strata_mcp import Strata, Tools; "
-    "print(json.dumps(Tools(Strata()).strata_models(), ensure_ascii=False, default=str))"
+    "import importlib, json, pathlib, sys; "
+    "from tools.strata_mcp import Strata, Tools; "
+    "data = Tools(Strata()).strata_models(); "
+    "par = {'server_max': None, 'families': {}}; "
+    "\ntry:\n"
+    " sys.path.insert(0, '/opt/strata/terminal')\n"
+    " from serve import server as _srv\n"
+    " _pm = getattr(_srv, 'PARALLEL_MAX', None)\n"
+    " if isinstance(_pm, int) and not isinstance(_pm, bool) and _pm >= 1:\n"
+    "  par['server_max'] = _pm\n"
+    "except Exception:\n"
+    " pass\n"
+    "\ntry:\n"
+    " for _fp in sorted(pathlib.Path('/opt/strata/terminal/strata_control').glob('*_family.py')):\n"
+    "  try:\n"
+    "   _mod = importlib.import_module('strata_control.' + _fp.stem)\n"
+    "   _fn = getattr(_mod, 'FAMILY', None)\n"
+    "   if not isinstance(_fn, str) or not _fn:\n"
+    "    continue\n"
+    "   _fmax = getattr(_mod, 'PARALLEL_MAX', None) or getattr(_mod, 'MAX_PARALLEL', None)\n"
+    "   _fch = getattr(_mod, 'PARALLEL_CHOICES', None)\n"
+    "   _mmax = getattr(_mod, 'MAIN_PARALLEL_MAX', None)\n"
+    "   par['families'][_fn] = {\n"
+    "    'parallel_max': int(_fmax) if isinstance(_fmax, int) and not isinstance(_fmax, bool) and _fmax >= 1 else None,\n"
+    "    'parallel_choices': [int(c) for c in _fch if isinstance(c, int) and not isinstance(c, bool) and c >= 1] if isinstance(_fch, (list, tuple)) else None,\n"
+    "    'main_parallel_max': int(_mmax) if isinstance(_mmax, int) and not isinstance(_mmax, bool) and _mmax >= 1 else None,\n"
+    "   }\n"
+    "  except Exception:\n"
+    "   pass\n"
+    "except Exception:\n"
+    " pass\n"
+    "\nif isinstance(data, dict):\n"
+    " data['parallel_info'] = par\n"
+    "print(json.dumps(data, ensure_ascii=False, default=str))"
 )
 _MAX_OUTPUT = 8 * 1024 * 1024
 _CATALOG_TIMEOUT_S = 120.0
@@ -282,7 +314,30 @@ _MAYA_DEFAULT_CONTEXTS: dict[str, int] = {
     "nemochonk": 32768,
 }
 
-_MAYA_SINGLE_SLOT_FAMILIES = frozenset({"ling", "qwen4moe", "nemochonk"})
+_MAYA_SINGLE_SLOT_FAMILIES = frozenset({"ling", "nemochonk", "hy4", "qwen"})
+
+
+def _normalize_parallel_presets(pmax: int, raw_choices: list[int] | None = None) -> list[int]:
+    """Normalize discovered parallel slot presets into a clean sorted list up to ``pmax``."""
+    cap = max(1, min(int(pmax), 256))
+    if cap == 1:
+        return [1]
+    if raw_choices:
+        vals = {
+            int(c)
+            for c in raw_choices
+            if isinstance(c, int) and not isinstance(c, bool) and 1 <= c <= cap
+        }
+        vals.add(1)
+        if cap >= 2:
+            vals.add(2)
+        vals.add(cap)
+        return sorted(vals)
+    presets = {c for c in (1, 2, 4, 8, 16, 32, 64) if c <= cap}
+    presets.add(1)
+    presets.add(cap)
+    return sorted(presets)
+
 
 _MAYA_CATALOG_CODE = (
     "import json, sys\n"
@@ -344,6 +399,18 @@ _MAYA_CATALOG_CODE = (
     "    import qwen4moe_setup as _q4s\n"
     "    if _q4s.serves_pictures(maya.qwen4_engine_flags()):\n"
     "        out['vision_families'].append('qwen4moe')\n"
+    "    import types as _types\n"
+    "    _dummy = _types.SimpleNamespace(ik2_small=False, model=None, small=False)\n"
+    "    _par_fams, _single_fams = [], []\n"
+    "    for _f in mq.FAMILIES:\n"
+    "        try:\n"
+    "            _ok = bool(maya.parallel_ok(_dummy, _f, None))\n"
+    "        except Exception:\n"
+    "            _ok = _f in getattr(maya, 'PARALLEL_FAMILIES', ())\n"
+    "        (_par_fams if _ok else _single_fams).append(str(_f).lower())\n"
+    "    out['parallel_families'] = _par_fams\n"
+    "    out['single_slot_families'] = _single_fams\n"
+    "    out['parallel_max'] = 8\n"
     "except Exception:\n"
     "    pass\n"
     "build_dir = Path('/opt/maya/build')\n"
@@ -635,6 +702,18 @@ def parse_model_table(
     }
     previous_families = {family.id: family for family in previous.families}
     previous_variants = {variant.setup_id: variant for variant in previous.variants}
+    par_info = (
+        payload.get("parallel_info") if isinstance(payload.get("parallel_info"), dict) else {}
+    )
+    raw_server_max = par_info.get("server_max")
+    server_max = (
+        int(raw_server_max)
+        if isinstance(raw_server_max, int)
+        and not isinstance(raw_server_max, bool)
+        and raw_server_max >= 1
+        else None
+    )
+    fam_par_map = par_info.get("families") if isinstance(par_info.get("families"), dict) else {}
     families = []
     variants = []
     warnings = []
@@ -735,6 +814,24 @@ def parse_model_table(
             updated_cap.setdefault("vram_gb_estimate", 22.0)
             updated_cap.setdefault("quality_score", 0.9)
             updated_cap.setdefault("speed_score", 0.7)
+        fam_pmax = family.parallel_max
+        fam_pchoices = family.parallel_choices
+        if family_id in fam_par_map and isinstance(fam_par_map[family_id], dict):
+            pinfo = fam_par_map[family_id]
+            raw_fmax = pinfo.get("parallel_max")
+            if isinstance(raw_fmax, int) and not isinstance(raw_fmax, bool) and raw_fmax >= 1:
+                fam_pmax = raw_fmax
+                fam_pchoices = _normalize_parallel_presets(fam_pmax, pinfo.get("parallel_choices"))
+            else:
+                fam_pmax = 1
+                fam_pchoices = [1]
+        elif (
+            family.runtime_profile
+            not in ("hy4_shape", "ling32_shape", "nemochonk_shape", "generic_shape", "unknown")
+            and server_max is not None
+        ):
+            fam_pmax = server_max
+            fam_pchoices = _normalize_parallel_presets(server_max)
         families.append(
             family.model_copy(
                 update={
@@ -745,6 +842,8 @@ def parse_model_table(
                     "available": available,
                     "unavailable_reason": unavailable_reason,
                     "feed": bool(raw_family.get("feed")),
+                    "parallel_max": fam_pmax,
+                    "parallel_choices": fam_pchoices,
                     "capability": updated_cap,
                 }
             )
@@ -867,6 +966,24 @@ def parse_model_table(
                 str(size.get("about") or label),
                 size.get("format"),
             )
+            var_pmax: int | None = None
+            var_pchoices: list[int] | None = None
+            if family.runtime_profile == "qwen4_shape" and (
+                size.get("format") == "gguf" or model.startswith("UD-")
+            ):
+                q4_pinfo = (
+                    fam_par_map.get(family_id)
+                    if isinstance(fam_par_map.get(family_id), dict)
+                    else {}
+                )
+                raw_main_max = q4_pinfo.get("main_parallel_max") or server_max
+                if (
+                    isinstance(raw_main_max, int)
+                    and not isinstance(raw_main_max, bool)
+                    and raw_main_max >= 1
+                ):
+                    var_pmax = raw_main_max
+                    var_pchoices = _normalize_parallel_presets(raw_main_max)
             variants.append(
                 StrataVariant(
                     id=old.id if old else setup_id,
@@ -891,6 +1008,8 @@ def parse_model_table(
                     recommended_params=var_rec_params
                     if family.runtime_profile != "unknown"
                     else None,
+                    parallel_max=var_pmax,
+                    parallel_choices=var_pchoices,
                     upstream_present=True,
                     origin="official",
                 )
@@ -1110,7 +1229,28 @@ def merge_maya_discovery(
             }
         )
 
-    # Track vision capability per Maya family from upstream probe + notes.
+    # Track vision and parallel capabilities per Maya family from upstream probe + notes.
+    has_parallel_probe = (
+        "parallel_families" in maya_payload or "single_slot_families" in maya_payload
+    )
+    probed_par_fams = {
+        str(x).strip().lower()
+        for x in (maya_payload.get("parallel_families") or [])
+        if str(x).strip()
+    }
+    probed_single_fams = {
+        str(x).strip().lower()
+        for x in (maya_payload.get("single_slot_families") or [])
+        if str(x).strip()
+    }
+    raw_maya_pmax = maya_payload.get("parallel_max")
+    maya_pmax_default = (
+        max(1, min(int(raw_maya_pmax), 64))
+        if isinstance(raw_maya_pmax, int)
+        and not isinstance(raw_maya_pmax, bool)
+        and raw_maya_pmax >= 1
+        else 8
+    )
     family_has_vision: dict[str, bool] = {
         str(f).strip().lower(): True
         for f in (maya_payload.get("vision_families") or [])
@@ -1167,9 +1307,23 @@ def merge_maya_discovery(
         )
         rec_ctx = int(family_ctx_map.get(mfam, 131072))
         var_vision = supports_vision and ("text only" not in note_l)
-        var_parallel = (
-            1 if (mfam in _MAYA_SINGLE_SLOT_FAMILIES or "one answer at a time" in note_l) else 2
+        if has_parallel_probe and mfam in probed_par_fams:
+            fam_pmax_upd: int | None = maya_pmax_default
+            fam_pchoices_upd: list[int] | None = _normalize_parallel_presets(maya_pmax_default)
+            is_single_slot = mfam == "ik2" and "small" in setup_id.lower()
+        elif has_parallel_probe and mfam in probed_single_fams:
+            fam_pmax_upd = 1
+            fam_pchoices_upd = [1]
+            is_single_slot = True
+        else:
+            fam_pmax_upd = None
+            fam_pchoices_upd = None
+            is_single_slot = mfam in _MAYA_SINGLE_SLOT_FAMILIES or "one answer at a time" in note_l
+        var_parallel = 1 if (is_single_slot or "one answer at a time" in note_l) else 2
+        var_pmax_upd: int | None = (
+            1 if (has_parallel_probe and mfam == "ik2" and "small" in setup_id.lower()) else None
         )
+        var_pchoices_upd: list[int] | None = [1] if var_pmax_upd == 1 else None
         var_rec_params: dict[str, Any] = {
             "context": rec_ctx,
             "vision": var_vision,
@@ -1234,6 +1388,8 @@ def merge_maya_discovery(
                 upstream_present=True,
                 origin="official",
                 available=True,
+                parallel_max=fam_pmax_upd,
+                parallel_choices=fam_pchoices_upd,
                 capability=cap,
             )
             family_idx[fam_id] = len(families)
@@ -1259,9 +1415,15 @@ def merge_maya_discovery(
             )
             cap["local_only"] = True
             cap["capabilities_unknown"] = False
-            families[idx] = existing_fam.model_copy(
-                update={"upstream_present": True, "available": True, "capability": cap}
-            )
+            fam_update: dict[str, Any] = {
+                "upstream_present": True,
+                "available": True,
+                "capability": cap,
+            }
+            if fam_pmax_upd is not None:
+                fam_update["parallel_max"] = fam_pmax_upd
+                fam_update["parallel_choices"] = fam_pchoices_upd
+            families[idx] = existing_fam.model_copy(update=fam_update)
 
         default_dl, default_ram = _MAYA_DEFAULT_SIZES.get(mfam, (100.0, 64.0))
         raw_size = entry.get("size_gb")
@@ -1298,6 +1460,9 @@ def merge_maya_discovery(
                 updates["download_gb"] = float(raw_size)
             if min_version is None and old_v.min_version is not None:
                 updates["min_version"] = None
+            if var_pmax_upd is not None:
+                updates["parallel_max"] = var_pmax_upd
+                updates["parallel_choices"] = var_pchoices_upd
             variants[existing_v_idx] = old_v.model_copy(update=updates)
             continue
 
@@ -1328,6 +1493,8 @@ def merge_maya_discovery(
             model_group=model_group,
             quant_source=quant_source,
             recommended_params=var_rec_params,
+            parallel_max=var_pmax_upd,
+            parallel_choices=var_pchoices_upd,
             upstream_present=True,
             origin="official",
             available=True,

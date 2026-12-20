@@ -2257,3 +2257,75 @@ def test_per_model_parallel_override_supports_custom_counts_for_strata_and_maya(
         ]
         == "4"
     )
+
+
+def test_dynamic_catalog_parallel_max_automatically_unlocks_nemochonk_and_emits_maya_flag(
+    tmp_path, monkeypatch
+):
+    """When dynamic catalog probe sets parallel_max > 1 on NemoChonk, both Strata and
+    Maya unlock custom parallel counts and Maya automatically emits --parallel."""
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        strata_manager,
+        "FAMILIES",
+        {
+            **dict(strata_manager.FAMILIES),
+            "nemochonk": {
+                "id": "nemochonk",
+                "title": "NemoChonk",
+                "engine": "strata",
+                "kind": "shape",
+                "runtime_profile": "nemochonk_shape",
+                "parallel_max": 6,
+                "parallel_choices": [1, 2, 4, 6],
+                "capability": {"modalities": ["text", "vision"]},
+            },
+            "maya_nemochonk": {
+                "id": "maya_nemochonk",
+                "title": "NemoChonk (Project Maya)",
+                "engine": "maya",
+                "kind": "maya",
+                "runtime_profile": "maya_nemochonk",
+                "parallel_max": 6,
+                "parallel_choices": [1, 2, 4, 6],
+                "capability": {"modalities": ["text", "vision"]},
+            },
+        },
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "QUANTS",
+        {
+            **dict(strata_manager.QUANTS),
+            "nemochonk-Compact": {
+                "id": "nemochonk-Compact",
+                "family": "nemochonk",
+                "model": "Compact",
+                "ram_gb": 32,
+            },
+            "nemochonk-maya-l": {
+                "id": "nemochonk-maya-l",
+                "family": "maya_nemochonk",
+                "model": "maya-l",
+                "engine": "maya",
+                "ram_gb": 36,
+            },
+        },
+    )
+
+    assert strata_manager.parallel_max("nemochonk-maya-l") == 6
+    assert strata_manager.parallel_choices("nemochonk-maya-l") == (1, 2, 4, 6)
+    eff_m = strata_manager.write_variant_override("nemochonk-maya-l", parallel=5)
+    assert eff_m["parallel"] == 5
+    assert (
+        strata_manager._config_args(strata_manager.read_runtime(), "nemochonk-maya-l")["--parallel"]
+        == "5"
+    )
+
+    assert strata_manager.parallel_max("nemochonk-Compact") == 6
+    eff_s = strata_manager.write_variant_override("nemochonk-Compact", parallel=3)
+    assert eff_s["parallel"] == 3
+    assert (
+        strata_manager._config_keys(strata_manager.read_runtime(), "nemochonk-Compact")["parallel"]
+        == 3
+    )
