@@ -2825,11 +2825,11 @@ def _sum_rel_dirs_gb(rel_dirs: tuple[str, ...]) -> float | None:
     return round(total / 1e9, 1)
 
 
-def _maya_matching_files_gb(rel_dir: str, token: str) -> float | None:
+def _maya_matching_files(rel_dir: str, token: str) -> list[Path]:
     if not token:
-        return None
+        return []
     pat = re.compile(rf"(?:^|[-_.]){re.escape(token.lower())}(?:[-_.]|$)")
-    total = 0
+    matched: list[Path] = []
     for base in _all_models_dirs():
         d = base / rel_dir
         if not d.is_dir():
@@ -2839,51 +2839,214 @@ def _maya_matching_files_gb(rel_dir: str, token: str) -> float | None:
                 low = fname.lower()
                 if "mmproj" in low:
                     continue
-                stem = low.removesuffix(".part")
+                stem = low
+                while True:
+                    stripped = (
+                        stem.removesuffix(".part").removesuffix(".done").removesuffix(".nc_eprof")
+                    )
+                    if stripped == stem:
+                        break
+                    stem = stripped
                 if not pat.search(stem):
                     continue
-                try:
-                    total += os.path.getsize(os.path.join(root, fname))
-                except OSError:
-                    pass
+                matched.append(Path(root) / fname)
+    return matched
+
+
+def _maya_matching_files_gb(rel_dir: str, token: str) -> float | None:
+    total = 0
+    for path in _maya_matching_files(rel_dir, token):
+        try:
+            total += path.stat().st_size
+        except OSError:
+            pass
     if total <= 0:
         return None
     return round(total / 1e9, 1)
 
 
-def _maya_dynamic_size_gb(model: str) -> float | None:
+def _maya_variant_rel_dirs_and_match(model: str) -> tuple[tuple[str, ...], tuple[str, str] | None]:
     meta = QUANTS.get(model) or {}
     fam = str(meta.get("family") or "")
     m = str(meta.get("model") or "")
+    rel_list: list[str] = list(_MAYA_OWN_DIRS.get(model, ()))
+    match: tuple[str, str] | None = None
     if fam == "maya_nemochonk":
         tier = m.removeprefix("maya-").upper()
-        return _sum_rel_dirs_gb((f"NemoChonk-Nano-95B-A7B-Preview/Maya-{tier}",))
-    if fam == "maya_ling":
+        rel_list.append(f"NemoChonk-Nano-95B-A7B-Preview/Maya-{tier}")
+    elif fam == "maya_ling":
         tier = m.removeprefix("maya-").upper()
-        return _sum_rel_dirs_gb((f"Ling-3.2-air/Maya-{tier}",)) or _maya_matching_files_gb(
-            "Ling-3.2-air", f"maya-{tier.lower()}"
-        )
-    if fam == "maya_qwen4":
+        rel_list.append(f"Ling-3.2-air/Maya-{tier}")
+        match = ("Ling-3.2-air", f"maya-{tier.lower()}")
+    elif fam == "maya_qwen4":
         if m:
-            return _sum_rel_dirs_gb(
-                (f"Qwen4-35B-A3B/{m}", f"Qwen4-35B-A3B/{m.upper()}")
-            ) or _maya_matching_files_gb("Qwen4-35B-A3B", m)
-        return None
-    if fam == "maya_hy4":
+            rel_list.extend((f"Qwen4-35B-A3B/{m}", f"Qwen4-35B-A3B/{m.upper()}"))
+            match = ("Qwen4-35B-A3B", m)
+    elif fam == "maya_hy4":
         tier = m.removeprefix("maya-").upper()
-        return _sum_rel_dirs_gb(
+        rel_list.extend(
             (
                 f"Hy4-Flash/Maya-{tier}",
                 f"Hy4-Flash-GGUF/Maya-{tier}",
                 f"Hy4-Flash-Maya-{tier}",
             )
         )
-    if fam == "deepseek41" and model.startswith("deepseek-1214-"):
+    elif fam == "deepseek41" and model.startswith("deepseek-1214-"):
         if m.startswith("deepseek-1214-maya-"):
             tier = m.removeprefix("deepseek-1214-maya-").upper()
-            return _sum_rel_dirs_gb((f"DeepSeek-V4.1-Flash-1214-GGUF/Maya-{tier}",))
-        return _maya_matching_files_gb("DeepSeek-V4.1-Flash-1214-GGUF", m.removeprefix("unsloth-"))
+            rel_list.append(f"DeepSeek-V4.1-Flash-1214-GGUF/Maya-{tier}")
+        else:
+            match = ("DeepSeek-V4.1-Flash-1214-GGUF", m.removeprefix("unsloth-"))
+    deduped = tuple(dict.fromkeys(r for r in rel_list if r))
+    return deduped, match
+
+
+def _maya_dynamic_size_gb(model: str) -> float | None:
+    rel_dirs, match = _maya_variant_rel_dirs_and_match(model)
+    own_rel = set(_MAYA_OWN_DIRS.get(model, ()))
+    dyn_dirs = tuple(r for r in rel_dirs if r not in own_rel)
+    if dyn_dirs:
+        sz = _sum_rel_dirs_gb(dyn_dirs)
+        if sz is not None:
+            return sz
+    if match is not None:
+        return _maya_matching_files_gb(match[0], match[1])
     return None
+
+
+def _installed_backend_ref_paths(exclude_model: str | None = None) -> set[Path]:
+    """Resolved backend paths directly referenced by other installed configs.
+
+    Excludes ``installer.model_dir`` so a shared family directory does not
+    falsely protect a sibling tier directory during deletion or cleanup.
+    """
+    refs: set[Path] = set()
+    for other in installed_quants():
+        if other == exclude_model:
+            continue
+        cfg = _installed_config(other)
+        if not isinstance(cfg, dict):
+            continue
+        args = cfg.get("args") or []
+        for idx, item in enumerate(args):
+            if not isinstance(item, str) or idx + 1 >= len(args):
+                continue
+            if item not in ("--model", "--gguf", "--pack", "--mmproj", "--cal-file"):
+                continue
+            bp = _container_to_backend_path(str(args[idx + 1]))
+            if bp is None:
+                continue
+            refs.add(bp.resolve(strict=False))
+            if item in ("--model", "--gguf") and bp.exists():
+                for expanded in _expand_move_sources([bp]):
+                    refs.add(expanded.resolve(strict=False))
+                    eprof = expanded.with_name(expanded.name + ".nc_eprof")
+                    if eprof.exists():
+                        refs.add(eprof.resolve(strict=False))
+        for key in ("tokenizer", "chat_template"):
+            raw = cfg.get(key)
+            if isinstance(raw, str) and raw:
+                bp = _container_to_backend_path(raw)
+                if bp is not None:
+                    refs.add(bp.resolve(strict=False))
+        ablate = cfg.get("ablate")
+        if isinstance(ablate, dict) and isinstance(ablate.get("file"), str) and ablate["file"]:
+            bp = _container_to_backend_path(ablate["file"])
+            if bp is not None:
+                refs.add(bp.resolve(strict=False))
+    return refs
+
+
+def _is_path_protected_by_refs(candidate: Path, protected_refs: set[Path]) -> bool:
+    if not protected_refs:
+        return False
+    res = candidate.resolve(strict=False)
+    return any(
+        res == ref or ref.is_relative_to(res) or res.is_relative_to(ref) for ref in protected_refs
+    )
+
+
+def _dedup_nested_paths(paths: Iterable[Path]) -> list[Path]:
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for p in paths:
+        res = p.resolve(strict=False)
+        if res in seen:
+            continue
+        seen.add(res)
+        unique.append(p)
+    unique.sort(key=lambda x: len(x.resolve(strict=False).parts))
+    kept: list[Path] = []
+    kept_dirs: list[Path] = []
+    for p in unique:
+        res = p.resolve(strict=False)
+        if any(res != d and res.is_relative_to(d) for d in kept_dirs):
+            continue
+        kept.append(p)
+        if p.is_dir():
+            kept_dirs.append(res)
+    return kept
+
+
+def _maya_own_targets(
+    model: str,
+    cfg: dict | None = None,
+    *,
+    protected_refs: set[Path] | None = None,
+) -> list[Path]:
+    """Return variant-owned Maya weight dirs/files, excluding protected sibling refs."""
+    rel_dirs, match = _maya_variant_rel_dirs_and_match(model)
+    candidates: list[Path] = []
+    for base in _all_models_dirs():
+        for rel in rel_dirs:
+            d = base / rel
+            if d.exists():
+                candidates.append(d)
+    if match is not None:
+        candidates.extend(_maya_matching_files(match[0], match[1]))
+    if isinstance(cfg, dict) and cfg:
+        raw_cfg_paths: list[Path] = []
+        args = cfg.get("args") or []
+        for idx, item in enumerate(args):
+            if not isinstance(item, str) or idx + 1 >= len(args):
+                continue
+            if item not in ("--model", "--gguf", "--pack"):
+                continue
+            bp = _container_to_backend_path(str(args[idx + 1]))
+            if bp is not None and bp.exists():
+                raw_cfg_paths.append(bp)
+        for expanded in _expand_move_sources(raw_cfg_paths):
+            candidates.append(expanded)
+            if expanded.is_file():
+                for suffix in (".nc_eprof", ".part"):
+                    comp = expanded.with_name(expanded.name + suffix)
+                    if comp.exists():
+                        candidates.append(comp)
+    fallback_dir = _model_dir(model)
+    if fallback_dir.exists():
+        candidates.append(fallback_dir)
+    if protected_refs:
+        candidates = [c for c in candidates if not _is_path_protected_by_refs(c, protected_refs)]
+    return _dedup_nested_paths(candidates)
+
+
+def _prune_empty_maya_dirs(paths: Iterable[Path]) -> None:
+    roots = {
+        *(d.resolve(strict=False) for d in _all_models_dirs()),
+        models_dir().resolve(strict=False),
+        (extra_strata_data_dir() / "models").resolve(strict=False),
+    }
+    for path in paths:
+        parent = path.parent
+        while True:
+            pres = parent.resolve(strict=False)
+            if pres in roots or not any(pres.is_relative_to(r) for r in roots):
+                break
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
 
 
 def _maya_dirs_size_gb(model: str, *, include_shared: bool = True) -> float | None:
@@ -4062,9 +4225,19 @@ async def delete_quant(model: str) -> float:
     if running_dl == model:
         raise StrataError(f"{model} сейчас скачивается. Остановите скачивание, затем удаляйте.")
     if eng == "maya":
-        targets = [_pack_dir(model), _config_path(model)]
         cfg = _installed_config(model)
-        # Also clean Maya's own model dir when no other installed variant references it
+        protected_refs = _installed_backend_ref_paths(exclude_model=model)
+        pack_targets = [
+            p
+            for p in (
+                data_dir() / MAYA_PACKS_DIR / _tag(_setup_id(model)),
+                extra_root() / MAYA_PACKS_DIR / _tag(_setup_id(model)),
+            )
+            if p.exists()
+        ]
+        own_targets = _maya_own_targets(model, cfg, protected_refs=protected_refs)
+        targets = [_config_path(model), *pack_targets, *own_targets]
+        # Also clean Maya's own shared family dir when no other installed variant references it
         other_refs: set[str] = set()
         for other in installed_quants():
             if other != model:
@@ -4077,22 +4250,33 @@ async def delete_quant(model: str) -> float:
             if (
                 host_dir
                 and host_dir.exists()
+                and not _is_path_protected_by_refs(host_dir, protected_refs)
                 and not any(installer_model_dir in s for s in other_refs)
             ):
                 targets.append(host_dir)
-        if not any(t.exists() for t in targets):
+        existing = _dedup_nested_paths([t for t in targets if t.exists()])
+        if not existing:
             raise StrataError(f"{model} не скачана — удалять нечего")
-        for target in targets:
+        for target in existing:
             if not _is_safe_storage_path(target):
                 raise StrataError(f"Небезопасный путь установки {model}: {target.name}")
-        freed = _size_on_disk_gb(model) or 0.0
+        cfg_resolved = _config_path(model).resolve(strict=False)
+        freed_bytes = sum(
+            _tree_bytes(t) for t in existing if t.resolve(strict=False) != cfg_resolved
+        )
+        freed = (
+            round(freed_bytes / 1e9, 1)
+            if freed_bytes > 0
+            else (_size_on_disk_gb(model, include_shared=False) or 0.0)
+        )
         try:
-            for target in targets:
+            for target in existing:
                 if target.is_dir():
                     shutil.rmtree(target)
                 elif target.exists():
                     target.unlink()
             _unlink_backup_configs(model)
+            _prune_empty_maya_dirs(existing)
         except PermissionError as exc:
             raise StrataError(f"Нет прав на удаление файлов {model} в томе Strata.") from exc
         invalidate_status_cache()
@@ -4236,6 +4420,40 @@ async def cleanup_partial(model: str) -> float:
         except PermissionError as exc:
             raise StrataError(f"Нет прав на очистку остатков {model} в томе Strata.") from exc
         logger.info("strata_partial_cleaned", model=model, freed_gb=freed)
+        invalidate_status_cache()
+        return freed
+    if variant_engine(model) == "maya":
+        protected_refs = _installed_backend_ref_paths(exclude_model=None)
+        pack_targets = [
+            p
+            for p in (
+                data_dir() / MAYA_PACKS_DIR / _tag(_setup_id(model)),
+                extra_root() / MAYA_PACKS_DIR / _tag(_setup_id(model)),
+            )
+            if p.exists()
+        ]
+        own_targets = _maya_own_targets(model, None, protected_refs=protected_refs)
+        existing = _dedup_nested_paths([*pack_targets, *own_targets])
+        if not existing:
+            raise StrataError(f"Остаточных файлов {model} на диске не найдено")
+        for target in existing:
+            if not _is_safe_storage_path(target):
+                raise StrataError(f"Небезопасный путь {model}: {target.name}")
+        freed = round(sum(_tree_bytes(t) for t in existing) / 1e9, 1)
+        try:
+            for target in existing:
+                if target.is_dir():
+                    shutil.rmtree(target)
+                elif target.exists():
+                    target.unlink()
+            _prune_empty_maya_dirs(existing)
+            if install_env.is_file() and _read_env_file(install_env).get("SETUP_ID") == _setup_id(
+                model
+            ):
+                install_env.unlink(missing_ok=True)
+        except PermissionError as exc:
+            raise StrataError(f"Нет прав на очистку остатков {model} в томе Strata.") from exc
+        logger.info("maya_partial_cleaned", model=model, freed_gb=freed)
         invalidate_status_cache()
         return freed
     targets = [_model_dir(model), _pack_dir(model)]

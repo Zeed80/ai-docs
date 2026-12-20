@@ -1775,3 +1775,147 @@ def test_strata_nemochonk_and_flash_next_expose_drafting_and_kv_overrides(tmp_pa
     # 5. Entrypoint script handles NEMOCHONK_MTP and is synced with docker-compose.
     assert 'elif [ "$FAMILY" = "nemochonk" ]; then' in strata_lifecycle.ENTRYPOINT_SCRIPT
     assert "NEMOCHONK_MTP" in strata_lifecycle.ENTRYPOINT_SCRIPT
+
+
+def _setup_maya_nemochonk_fixture(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        strata_manager,
+        "FAMILIES",
+        {
+            **dict(strata_manager.FAMILIES),
+            "maya_nemochonk": {
+                "id": "maya_nemochonk",
+                "title": "NemoChonk Nano 95B-A7B (Project Maya)",
+                "engine": "maya",
+                "kind": "maya",
+                "runtime_profile": "maya_nemochonk",
+                "capability": {"modalities": ["text", "vision"]},
+            },
+        },
+    )
+    monkeypatch.setattr(
+        strata_manager,
+        "QUANTS",
+        {
+            **dict(strata_manager.QUANTS),
+            "nemochonk-maya-l": {
+                "id": "nemochonk-maya-l",
+                "setup_id": "nemochonk-maya-l",
+                "family": "maya_nemochonk",
+                "model": "maya-l",
+                "engine": "maya",
+                "download_gb": 56.0,
+                "ram_gb": 36.0,
+            },
+            "nemochonk-maya-m": {
+                "id": "nemochonk-maya-m",
+                "setup_id": "nemochonk-maya-m",
+                "family": "maya_nemochonk",
+                "model": "maya-m",
+                "engine": "maya",
+                "download_gb": 45.9,
+                "ram_gb": 29.8,
+            },
+        },
+    )
+
+    async def no_dl():
+        return None
+
+    monkeypatch.setattr(strata_lifecycle, "installer_variant", no_dl)
+    monkeypatch.setattr(maya_lifecycle, "installer_variant", no_dl)
+
+    family_dir = tmp_path / "Strata-data" / "models" / "NemoChonk-Nano-95B-A7B-Preview"
+    maya_l_dir = family_dir / "Maya-L"
+    maya_m_dir = family_dir / "Maya-M"
+    vision_dir = family_dir / "vision"
+    tok_dir = family_dir / "maya-nemochonk" / "tokenizer"
+    for d in (maya_l_dir, maya_m_dir, vision_dir, tok_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    (maya_l_dir / "NemoChonk-Maya-L-00001-of-00002.gguf").write_bytes(b"L" * 1000)
+    (maya_l_dir / "NemoChonk-Maya-L-00002-of-00002.gguf").write_bytes(b"L" * 1000)
+    (maya_m_dir / "NemoChonk-Maya-M-00001-of-00002.gguf").write_bytes(b"M" * 2000)
+    (maya_m_dir / "NemoChonk-Maya-M-00002-of-00002.gguf").write_bytes(b"M" * 2000)
+    (maya_m_dir / "NemoChonk-Maya-M-00001-of-00002.gguf.done").write_bytes(b"ok")
+    (maya_m_dir / "NemoChonk-Maya-M-00001-of-00002.gguf.nc_eprof").write_bytes(b"prof")
+    (vision_dir / "mmproj-BF16.gguf").write_bytes(b"V" * 500)
+    (tok_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    cfg_dir = tmp_path / "maya" / "configs"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    c_root = "/data/Strata-data/models/NemoChonk-Nano-95B-A7B-Preview"
+    l_cfg = {
+        "args": [
+            "--model",
+            f"{c_root}/Maya-L/NemoChonk-Maya-L-00001-of-00002.gguf",
+            "--mmproj",
+            f"{c_root}/vision/mmproj-BF16.gguf",
+        ],
+        "tokenizer": f"{c_root}/maya-nemochonk/tokenizer",
+        "installer": {"model_dir": c_root},
+    }
+    m_cfg = {
+        "args": [
+            "--model",
+            f"{c_root}/Maya-M/NemoChonk-Maya-M-00001-of-00002.gguf",
+            "--mmproj",
+            f"{c_root}/vision/mmproj-BF16.gguf",
+        ],
+        "tokenizer": f"{c_root}/maya-nemochonk/tokenizer",
+        "installer": {"model_dir": c_root},
+    }
+    (cfg_dir / "maya-nemochonk-maya-l.json").write_text(json.dumps(l_cfg), encoding="utf-8")
+    (cfg_dir / "maya-nemochonk-maya-m.json").write_text(json.dumps(m_cfg), encoding="utf-8")
+    (tmp_path / "maya" / "packs" / "nemochonk-maya-l").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "maya" / "packs" / "nemochonk-maya-m").mkdir(parents=True, exist_ok=True)
+    return family_dir, maya_l_dir, maya_m_dir, vision_dir, tok_dir, cfg_dir
+
+
+@pytest.mark.asyncio
+async def test_delete_maya_variant_removes_own_tier_dir_while_keeping_sibling_and_shared(
+    tmp_path, monkeypatch
+):
+    family_dir, maya_l_dir, maya_m_dir, vision_dir, tok_dir, cfg_dir = (
+        _setup_maya_nemochonk_fixture(tmp_path, monkeypatch)
+    )
+
+    await strata_manager.delete_quant("nemochonk-maya-m")
+
+    assert not maya_m_dir.exists()
+    assert not (cfg_dir / "maya-nemochonk-maya-m.json").exists()
+    assert not (tmp_path / "maya" / "packs" / "nemochonk-maya-m").exists()
+    assert maya_l_dir.exists()
+    assert vision_dir.exists()
+    assert tok_dir.exists()
+    assert (cfg_dir / "maya-nemochonk-maya-l.json").exists()
+    assert strata_manager._size_on_disk_gb("nemochonk-maya-m", include_shared=False) is None
+
+    # Deleting the last remaining variant removes the entire shared family directory.
+    await strata_manager.delete_quant("nemochonk-maya-l")
+    assert not family_dir.exists()
+    assert not (cfg_dir / "maya-nemochonk-maya-l.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_partial_removes_maya_tier_dir_without_touching_installed_sibling(
+    tmp_path, monkeypatch
+):
+    _family_dir, maya_l_dir, maya_m_dir, vision_dir, tok_dir, cfg_dir = (
+        _setup_maya_nemochonk_fixture(tmp_path, monkeypatch)
+    )
+    # Simulate an uninstalled leftover: remove config and pack dir while keeping Maya-M weights.
+    (cfg_dir / "maya-nemochonk-maya-m.json").unlink()
+    assert "nemochonk-maya-m" not in strata_manager.installed_quants()
+    assert maya_m_dir.exists()
+
+    freed = await strata_manager.cleanup_partial("nemochonk-maya-m")
+    assert freed >= 0.0
+    assert not maya_m_dir.exists()
+    assert maya_l_dir.exists()
+    assert vision_dir.exists()
+    assert tok_dir.exists()
+    assert (cfg_dir / "maya-nemochonk-maya-l.json").exists()
+    assert strata_manager._size_on_disk_gb("nemochonk-maya-m", include_shared=False) is None
