@@ -96,7 +96,18 @@ def _validate_parallel_choices(value: list[int] | None) -> list[int] | None:
 
 
 _ALLOWED_DRAFTING_VALUES = frozenset(
-    {"auto", "on", "off", "mtp", "dflash2", "lookup", "mtp+lookup"}
+    {
+        "auto",
+        "on",
+        "off",
+        "mtp",
+        "dflash2",
+        "dfly2",
+        "dspark",
+        "lookup",
+        "mtp+lookup",
+        "dspark+lookup",
+    }
 )
 _ALLOWED_KV_VALUES = frozenset({"f16", "q8", "q4"})
 _ALLOWED_VISION_DEVICES = frozenset({"gpu", "cpu", "auto"})

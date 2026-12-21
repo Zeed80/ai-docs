@@ -936,10 +936,24 @@ def test_dynamic_capability_probe_updates_contexts_kv_drafting_and_vision_choice
         "families": {
             "qwen4moe": {"model": "Qwen4-35B-A3B", "shown": "Qwen4-35B-A3B"},
             "hy4": {"model": "Hy4-Flash", "shown": "Hy4-Flash"},
+            "deepseek": {"model": "DeepSeek-V4.1-Flash", "shown": "DeepSeek-V4.1-Flash"},
+            "minimax": {"model": "MiniMax-M3.1", "shown": "MiniMax-M3.1"},
         },
         "quants": [
             {"family": "qwen4moe", "key": "Maya-M", "tier": "Maya-M", "setup_id": "qwen4-maya-m"},
             {"family": "hy4", "key": "Maya-S", "tier": "Maya-S", "setup_id": "hy4-flash-maya-s"},
+            {
+                "family": "deepseek",
+                "key": "Maya-XS",
+                "tier": "Maya-XS",
+                "setup_id": "deepseek-1214-maya-xs",
+            },
+            {
+                "family": "minimax",
+                "key": "Maya-XS",
+                "tier": "Maya-XS",
+                "setup_id": "minimax-maya-xs",
+            },
         ],
         "family_capabilities": {
             "qwen4moe": {
@@ -949,6 +963,16 @@ def test_dynamic_capability_probe_updates_contexts_kv_drafting_and_vision_choice
             },
             "hy4": {
                 "contexts": [4096, 8192, 32768, 65536, 131072, 262144],
+                "keys": ["context", "kv", "draft", "reserve_gb"],
+                "not_yet": [],
+            },
+            "deepseek": {
+                "contexts": [8192, 32768, 65536, 131072, 262144],
+                "keys": ["context", "draft", "reserve_mib"],
+                "not_yet": [],
+            },
+            "minimax": {
+                "contexts": [8192, 32768, 65536, 131072, 262144],
                 "keys": ["context", "kv", "draft", "reserve_gb"],
                 "not_yet": [],
             },
@@ -970,3 +994,20 @@ def test_dynamic_capability_probe_updates_contexts_kv_drafting_and_vision_choice
     assert mfams["maya_qwen4"].supports_vram_reserve is True
     assert mfams["maya_hy4"].kv_type_choices == ["f16", "q8"]
     assert mfams["maya_hy4"].supports_vram_reserve is True
+    assert mfams["deepseek41"].drafting_choices == [
+        "auto",
+        "dspark",
+        "lookup",
+        "dspark+lookup",
+        "off",
+    ]
+    assert mfams["deepseek41"].kv_type_choices is None
+    assert mfams["deepseek41"].supports_vram_reserve is True
+    assert mfams["minimax_m31"].drafting_choices == [
+        "auto",
+        "dspark",
+        "lookup",
+        "dspark+lookup",
+        "off",
+    ]
+    assert mfams["minimax_m31"].kv_type_choices == ["f16", "q8", "q4"]

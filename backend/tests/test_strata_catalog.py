@@ -723,3 +723,23 @@ def test_capability_fields_are_validated_without_silent_extra_field_loss():
     payload["capability"]["provider"] = "ollama"
     with pytest.raises(ValidationError, match="unknown ModelCapability fields"):
         StrataFamily.model_validate(payload)
+
+
+def test_catalog_choice_allowlists_cover_manager_choices():
+    from app.ai.providers import strata_catalog, strata_manager
+
+    assert set(strata_manager.DRAFTING_CHOICES) <= strata_catalog._ALLOWED_DRAFTING_VALUES
+    assert set(strata_manager.KV_TYPE_CHOICES) <= strata_catalog._ALLOWED_KV_VALUES
+    assert set(strata_manager.VISION_DEVICE_CHOICES) <= strata_catalog._ALLOWED_VISION_DEVICES
+
+    dspark_choices = ["auto", "dspark", "lookup", "dspark+lookup", "off"]
+    bundled = load_bundled_catalog()
+    fam_payload = bundled.families[0].model_dump()
+    fam_payload["drafting_choices"] = dspark_choices
+    fam = StrataFamily.model_validate(fam_payload)
+    assert fam.drafting_choices == dspark_choices
+
+    var_payload = bundled.variants[0].model_dump()
+    var_payload["drafting_choices"] = dspark_choices
+    var = StrataVariant.model_validate(var_payload)
+    assert var.drafting_choices == dspark_choices
