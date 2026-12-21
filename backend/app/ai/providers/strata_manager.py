@@ -3418,7 +3418,12 @@ def _maya_variant_rel_dirs_and_match(model: str) -> tuple[tuple[str, ...], tuple
     elif fam == "deepseek41" and model.startswith("deepseek-1214-"):
         if m.startswith("deepseek-1214-maya-"):
             tier = m.removeprefix("deepseek-1214-maya-").upper()
-            rel_list.append(f"DeepSeek-V4.1-Flash-1214-GGUF/Maya-{tier}")
+            rel_list.extend(
+                (
+                    f"DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-{tier}",
+                    f"DeepSeek-V4.1-Flash-1214-GGUF/Maya-{tier}",
+                )
+            )
         else:
             match = ("DeepSeek-V4.1-Flash-1214-GGUF", m.removeprefix("unsloth-"))
     deduped = tuple(dict.fromkeys(r for r in rel_list if r))
@@ -3767,6 +3772,22 @@ def _maya_dirs_size_gb(model: str, *, include_shared: bool = True) -> float | No
             if isinstance(tok, str):
                 bp = _container_to_backend_path(tok)
                 if bp is not None and bp.exists():
+                    raw_paths.append(bp)
+        inst_model_dir = (
+            (cfg.get("installer") or {}).get("model_dir")
+            if isinstance(cfg.get("installer"), dict)
+            else None
+        )
+        if isinstance(inst_model_dir, str) and inst_model_dir:
+            bp = _container_to_backend_path(inst_model_dir)
+            if bp is not None and bp.is_dir():
+                mroots = {
+                    *(d.resolve(strict=False) for d in _all_models_dirs()),
+                    models_dir().resolve(strict=False),
+                    (extra_strata_data_dir() / "models").resolve(strict=False),
+                    (data_dir() / "models").resolve(strict=False),
+                }
+                if bp.parent.resolve(strict=False) not in mroots:
                     raw_paths.append(bp)
         if raw_paths:
             expanded = _expand_move_sources(raw_paths)
@@ -4905,6 +4926,7 @@ def _cleanup_orphaned_family_files(
     model: str,
     *,
     active_download: str | None = None,
+    cfg: dict | None = None,
     extra_family_dirs: Iterable[Path] = (),
     protected_refs: set[Path] | None = None,
     protected_names: set[str] | None = None,
@@ -4935,6 +4957,31 @@ def _cleanup_orphaned_family_files(
     candidates.extend(extra_family_dirs)
     candidates.extend(_all_variant_model_dirs(model))
     candidates.extend(_all_variant_pack_dirs(model))
+    if isinstance(cfg, dict) and cfg:
+        vision_refs: list[str] = []
+        vis_obj = cfg.get("vision")
+        if isinstance(vis_obj, dict) and isinstance(vis_obj.get("mmproj"), str):
+            vision_refs.append(vis_obj["mmproj"])
+        if isinstance(cfg.get("nemochonk_vision"), str):
+            vision_refs.append(cfg["nemochonk_vision"])
+        args = cfg.get("args") or []
+        for idx, item in enumerate(args):
+            if item == "--mmproj" and idx + 1 < len(args) and isinstance(args[idx + 1], str):
+                vision_refs.append(args[idx + 1])
+        vision_paths: list[Path] = []
+        for raw in vision_refs:
+            if not raw or raw.startswith("/opt/"):
+                continue
+            bp = _container_to_backend_path(raw)
+            if bp is not None and bp.exists():
+                vision_paths.append(bp)
+        for expanded in _expand_move_sources(vision_paths):
+            candidates.append(expanded)
+            if expanded.is_file():
+                for suffix in (".part", ".part.chunks"):
+                    comp = expanded.with_name(expanded.name + suffix)
+                    if comp.exists():
+                        candidates.append(comp)
     seen: set[Path] = set()
     extra_freed = 0.0
     for target in candidates:
@@ -4977,14 +5024,30 @@ def _unlink_backup_configs(model: str) -> None:
         )
         if cfg_p.parent.is_dir():
             candidates.extend(cfg_p.parent.glob(f"{glob.escape(cfg_p.name)}.bak-*"))
-    candidates.append(data_dir() / INSTALL_DIR / f"run-{_tag(model)}.sh")
-    candidates.append(data_dir() / INSTALL_DIR / f"run-{_tag(_setup_id(model))}.sh")
-    for path in candidates:
-        if path.exists() and _is_safe_storage_path(path):
+    tags = {_tag(model), _tag(_setup_id(model))}
+    for t in tags:
+        candidates.append(data_dir() / INSTALL_DIR / f"run-{t}.sh")
+        try:
+            preset = data_dir() / "config" / "strata" / "launch-presets" / f"docker-{t}.json"
+            if preset.exists():
+                candidates.append(preset)
+        except OSError:
+            pass
+        for state_dir, pattern in (
+            (data_dir() / "state" / "strata" / "launch", f"docker-{glob.escape(t)}.*"),
+            (data_dir() / "state" / "strata" / "runtime", f"launch-docker-{glob.escape(t)}*"),
+        ):
             try:
-                path.unlink(missing_ok=True)
+                if state_dir.is_dir():
+                    candidates.extend(state_dir.glob(pattern))
             except OSError:
                 pass
+    for path in candidates:
+        try:
+            if path.exists() and _is_safe_storage_path(path):
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 async def delete_quant(model: str) -> float:
@@ -5086,81 +5149,109 @@ async def delete_quant(model: str) -> float:
         logger.info("maya_quant_deleted", model=model, freed_gb=freed)
         return freed
     current = await strata_lifecycle.server_version()
-    if strata_lifecycle.version_tuple((current or {}).get("version")) >= (0, 2):
+    has_official_cfg = _config_path(model).is_file()
+    if has_official_cfg and strata_lifecycle.version_tuple((current or {}).get("version")) >= (
+        0,
+        2,
+    ):
         from app.ai.providers.strata_catalog_source import (
             StrataCatalogSourceError,
             remove_official_variant,
         )
 
+        result: dict | None = None
         try:
             result = await remove_official_variant(dict(QUANTS[model]))
         except StrataCatalogSourceError as exc:
-            raise StrataError(str(exc)) from exc
-        _unlink_backup_configs(model)
-        extra_freed = 0.0
-        if model not in installed_quants() and running_dl != model:
-            post_refs = _installed_backend_ref_paths(exclude_model=None)
-            post_names = _installed_referenced_names()
-            leftovers = _variant_leftover_targets(
-                model, cfg=cfg, protected_refs=post_refs, protected_names=post_names
-            )
-            for leftover in leftovers:
-                if not _is_safe_storage_path(leftover):
-                    continue
-                extra_freed += _tree_bytes(leftover) / 1e9
+            if "no installed model" in str(exc).lower() and not _config_path(model).is_file():
+                result = None
+            else:
+                raise StrataError(str(exc)) from exc
+        if result is not None:
+            legacy_cfg = _legacy_config_path(model)
+            if legacy_cfg.exists() and _is_safe_storage_path(legacy_cfg):
                 try:
-                    if leftover.is_dir():
-                        shutil.rmtree(leftover)
-                    else:
-                        leftover.unlink(missing_ok=True)
-                except OSError as exc:
-                    logger.warning(
-                        "strata_post_delete_sweep_failed",
-                        model=model,
-                        path=str(leftover),
-                        error=str(exc)[:200],
-                    )
-            _prune_empty_model_dirs(leftovers)
-            extra_freed = round(
-                extra_freed
-                + _cleanup_orphaned_family_files(
-                    model,
-                    active_download=running_dl,
-                    extra_family_dirs=(
-                        (installer_family_dir,) if installer_family_dir is not None else ()
+                    legacy_cfg.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            _unlink_backup_configs(model)
+            extra_freed = 0.0
+            if model not in installed_quants() and running_dl != model:
+                post_refs = _installed_backend_ref_paths(exclude_model=None)
+                post_names = _installed_referenced_names()
+                leftovers = _variant_leftover_targets(
+                    model, cfg=cfg, protected_refs=post_refs, protected_names=post_names
+                )
+                for leftover in leftovers:
+                    if not _is_safe_storage_path(leftover):
+                        continue
+                    extra_freed += _tree_bytes(leftover) / 1e9
+                    try:
+                        if leftover.is_dir():
+                            shutil.rmtree(leftover)
+                        else:
+                            leftover.unlink(missing_ok=True)
+                    except OSError as exc:
+                        logger.warning(
+                            "strata_post_delete_sweep_failed",
+                            model=model,
+                            path=str(leftover),
+                            error=str(exc)[:200],
+                        )
+                _prune_empty_model_dirs(leftovers)
+                extra_freed = round(
+                    extra_freed
+                    + _cleanup_orphaned_family_files(
+                        model,
+                        active_download=running_dl,
+                        cfg=cfg,
+                        extra_family_dirs=(
+                            (installer_family_dir,) if installer_family_dir is not None else ()
+                        ),
+                        protected_refs=post_refs,
+                        protected_names=post_names,
                     ),
-                    protected_refs=post_refs,
-                    protected_names=post_names,
-                ),
+                    1,
+                )
+            freed = round(
+                float((result.get("plan") or {}).get("gb") or result.get("freed_gb") or 0.0)
+                + extra_freed,
                 1,
             )
-        freed = round(
-            float((result.get("plan") or {}).get("gb") or result.get("freed_gb") or 0.0)
-            + extra_freed,
-            1,
-        )
-        logger.info(
-            "strata_quant_deleted_official",
-            model=model,
-            freed_gb=freed,
-            extra_freed_gb=extra_freed,
-        )
-        invalidate_status_cache()
-        return float(freed)
+            logger.info(
+                "strata_quant_deleted_official",
+                model=model,
+                freed_gb=freed,
+                extra_freed_gb=extra_freed,
+            )
+            invalidate_status_cache()
+            return float(freed)
 
-    # Legacy 0.1 images have no removal MCP. Remove weights/packs before config.
+    # Legacy 0.1 images, legacy-only /data/config configs, or stopped 0.2 containers.
+    # Remove weights/packs before config so PermissionError never creates a ghost.
     weight_targets = _dedup_nested_paths(
-        [*_all_variant_model_dirs(model), *_all_variant_pack_dirs(model)]
+        [
+            t
+            for t in (
+                *_all_variant_model_dirs(model),
+                *_all_variant_pack_dirs(model),
+                *_variant_leftover_targets(model, cfg=cfg, protected_refs=protected_refs),
+            )
+            if t.exists()
+        ]
     )
-    cfg_targets = [
-        p
-        for p in (
-            _config_path(model),
-            _legacy_config_path(model),
-            data_dir() / INSTALL_DIR / f"run-{_tag(model)}.sh",
+    cfg_targets = list(
+        dict.fromkeys(
+            p
+            for p in (
+                _config_path(model),
+                _legacy_config_path(model),
+                data_dir() / INSTALL_DIR / f"run-{_tag(model)}.sh",
+                data_dir() / INSTALL_DIR / f"run-{_tag(_setup_id(model))}.sh",
+            )
+            if p.exists()
         )
-        if p.exists()
-    ]
+    )
     if not weight_targets and not cfg_targets:
         raise StrataError(f"{model} не скачана — удалять нечего")
     for target in (*weight_targets, *cfg_targets):
@@ -5179,6 +5270,20 @@ async def delete_quant(model: str) -> float:
                 target.unlink(missing_ok=True)
         _unlink_backup_configs(model)
         _prune_empty_model_dirs(weight_targets)
+        if model not in installed_quants() and running_dl != model:
+            post_refs = _installed_backend_ref_paths(exclude_model=None)
+            post_names = _installed_referenced_names()
+            extra_freed = _cleanup_orphaned_family_files(
+                model,
+                active_download=running_dl,
+                cfg=cfg,
+                extra_family_dirs=(
+                    (installer_family_dir,) if installer_family_dir is not None else ()
+                ),
+                protected_refs=post_refs,
+                protected_names=post_names,
+            )
+            freed = round(freed + extra_freed, 1)
     except PermissionError as exc:
         raise StrataError(
             f"Нет прав на удаление файлов {model} в томе Strata. Перезапустите контейнер "

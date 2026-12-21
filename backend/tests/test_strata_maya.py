@@ -2790,3 +2790,181 @@ def test_maya_ds4_and_mm3_controls_fast_context_and_calibration_preservation(tmp
         ["17:36:42 [maya] starting the engine: reading the model's weights ..."], "maya"
     )
     assert "Загрузка весов" in wt_info["stage_label"]
+
+
+@pytest.mark.asyncio
+async def test_delete_quant_removes_legacy_only_config_on_strata_02_and_orphaned_mmproj(
+    tmp_path, monkeypatch
+):
+    """A Strata 0.1 config in config/ without install/ must delete locally on Strata 0.2+."""
+    import json
+
+    from app.ai.providers import strata_catalog_source, strata_lifecycle
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    strata_manager.write_desired(model="IQ2_XS", context=65536, vision=True, reinstall=False)
+    cfg_dir = tmp_path / "config"
+    models_dir = tmp_path / "Strata-data" / "models"
+    mtp_dir = tmp_path / "Strata-data" / "mtp" / "rt"
+    cfg_dir.mkdir(parents=True)
+    models_dir.mkdir(parents=True)
+    mtp_dir.mkdir(parents=True)
+
+    mmproj = models_dir / "mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf"
+    mmproj_done = models_dir / "mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf.done"
+    mmproj.write_bytes(b"v" * 2_000_000)
+    mmproj_done.write_text("ok", encoding="utf-8")
+    (mtp_dir / "draft.bin").write_bytes(b"m" * 1000)
+
+    legacy_cfg = cfg_dir / "strata-swift-iq3_xxs.json"
+    legacy_cfg.write_text(
+        json.dumps(
+            {
+                "exe": "/opt/strata/engine/strata",
+                "args": [
+                    "--pack",
+                    "/data/packs/swift-iq3_xxs",
+                    "--mtp",
+                    "/data/mtp/rt",
+                ],
+                "vision": {"mmproj": "/data/models/mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async def fake_version():
+        return {"version": "0.2.36"}
+
+    async def no_dl():
+        return None
+
+    async def fail_official(variant):
+        raise strata_catalog_source.StrataCatalogSourceError(
+            f"no installed model {variant['setup_id']!r}"
+        )
+
+    monkeypatch.setattr(strata_lifecycle, "server_version", fake_version)
+    monkeypatch.setattr(strata_lifecycle, "installer_variant", no_dl)
+    monkeypatch.setattr(strata_catalog_source, "remove_official_variant", fail_official)
+
+    assert "swift-IQ3_XXS" in strata_manager.installed_quants()
+    await strata_manager.delete_quant("swift-IQ3_XXS")
+    assert "swift-IQ3_XXS" not in strata_manager.installed_quants()
+    assert not legacy_cfg.exists()
+    assert not mmproj.exists()
+    assert not mmproj_done.exists()
+    # Shared cross-family MTP directory must never be touched.
+    assert (mtp_dir / "draft.bin").exists()
+
+
+@pytest.mark.asyncio
+async def test_delete_quant_unlinks_coexisting_legacy_config_after_official_02_remove(
+    tmp_path, monkeypatch
+):
+    """If both install/ and legacy config/ exist, official 0.2 removal must also clear legacy."""
+    import json
+
+    from app.ai.providers import strata_catalog_source, strata_lifecycle
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    strata_manager.write_desired(model="IQ2_XS", context=65536, vision=True, reinstall=False)
+    inst_dir = tmp_path / "install"
+    cfg_dir = tmp_path / "config"
+    models_dir = tmp_path / "Strata-data" / "models"
+    inst_dir.mkdir(parents=True)
+    cfg_dir.mkdir(parents=True)
+    models_dir.mkdir(parents=True)
+
+    mmproj = models_dir / "mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf"
+    mmproj.write_bytes(b"v" * 2_000_000)
+
+    cfg_body = json.dumps(
+        {
+            "exe": "component:strata-engine",
+            "args": ["--pack", "/data/Strata-data/packs/swift-iq3_xxs"],
+            "vision": {
+                "mmproj": "/data/Strata-data/models/mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf"
+            },
+        }
+    )
+    inst_cfg = inst_dir / "strata-swift-iq3_xxs.json"
+    legacy_cfg = cfg_dir / "strata-swift-iq3_xxs.json"
+    inst_cfg.write_text(cfg_body, encoding="utf-8")
+    legacy_cfg.write_text(cfg_body, encoding="utf-8")
+
+    async def fake_version():
+        return {"version": "0.2.36"}
+
+    async def no_dl():
+        return None
+
+    async def official_remove(variant):
+        inst_cfg.unlink(missing_ok=True)
+        return {"plan": {"model": variant["setup_id"].lower(), "gb": 0.0}, "failed": []}
+
+    monkeypatch.setattr(strata_lifecycle, "server_version", fake_version)
+    monkeypatch.setattr(strata_lifecycle, "installer_variant", no_dl)
+    monkeypatch.setattr(strata_catalog_source, "remove_official_variant", official_remove)
+
+    await strata_manager.delete_quant("swift-IQ3_XXS")
+    assert not inst_cfg.exists()
+    assert not legacy_cfg.exists()
+    assert not mmproj.exists()
+    assert "swift-IQ3_XXS" not in strata_manager.installed_quants()
+
+
+def test_maya_deepseek_1214_size_on_disk_counts_tier_shards_not_just_pack_subdir(
+    tmp_path, monkeypatch
+):
+    """DeepSeek-1214 Maya-XS stores GGUF shards in installer.model_dir, not only --pack subdir."""
+    import json
+
+    monkeypatch.setenv("STRATA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        strata_manager,
+        "QUANTS",
+        {
+            **strata_manager.QUANTS,
+            "deepseek-1214-maya-xs": {
+                "id": "deepseek-1214-maya-xs",
+                "setup_id": "deepseek-1214-maya-xs",
+                "family": "deepseek41",
+                "model": "deepseek-1214-maya-xs",
+                "label": "Maya-XS",
+                "download_gb": 278.1,
+                "ram_gb": 96.0,
+                "engine": "maya",
+            },
+        },
+    )
+    tier_dir = (
+        tmp_path / "Strata-data" / "models" / "DeepSeek-V4.1-Flash-1214-Maya-GGUF" / "Maya-XS"
+    )
+    pack_dir = tier_dir / "maya-ds4"
+    pack_dir.mkdir(parents=True)
+    (pack_dir / "sources.json").write_text("{}", encoding="utf-8")
+    shard = tier_dir / "DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00001-of-00005.gguf"
+    with shard.open("wb") as handle:
+        handle.truncate(200_000_000)
+
+    cfg_dir = tmp_path / "maya" / "configs"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "maya-deepseek-1214-maya-xs.json").write_text(
+        json.dumps(
+            {
+                "exe": "/opt/maya/build/maya-ds4",
+                "args": [
+                    "--pack",
+                    "/data/Strata-data/models/DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-XS/maya-ds4",
+                ],
+                "installer": {
+                    "model_dir": "/data/Strata-data/models/DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-XS"
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    size_gb = strata_manager._size_on_disk_gb("deepseek-1214-maya-xs")
+    assert size_gb is not None and size_gb >= 0.2
