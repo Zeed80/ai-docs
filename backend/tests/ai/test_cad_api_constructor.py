@@ -1600,3 +1600,159 @@ async def test_ask_vlm_free_raises_max_tokens_and_omits_low_temp_for_ling32(
     req = seen_req[0]
     assert req.max_output_tokens == 4096
     assert "temperature" not in (req.inference_params or {})
+
+
+def test_complex_housing_over_80_csg_primitives_helpers_and_pmi_kwargs() -> None:
+    """Complex cast housing scripts with >80 CSG ops, def helpers, _vars, multi-for comps, and PMI kwargs succeed."""
+    code = """
+import math
+cad.set_part(name="Корпус редуктора", material="СЧ15", archetype="prismatic", mass_kg=50.0)
+
+def rounded_rect(w, h, r, steps=4):
+    pts = []
+    corners = ((w - r, r, -90, 0), (w - r, h - r, 0, 90), (r, h - r, 90, 180), (r, r, 180, 270))
+    for cx, cy, a0, a1 in corners:
+        for _i in range(steps + 1):
+            ang = math.radians(a0 + (a1 - a0) * _i / steps)
+            pts.append((cx + r * math.cos(ang), cy + r * math.sin(ang)))
+    return pts
+
+cad.prism(points=rounded_rect(440.0, 175.0, 10.0), depth_mm=22.0, plane="XY", offset_mm=0.0, op="add", roughness="Ra 3,2")
+cad.box(440.0, 147.0, 10.0, base=(0.0, 14.0, 155.0), op="add", tolerance="h10", label="верхняя полка")
+cad.box(380.0, 147.0, 135.0, base=(30.0, 14.0, 20.0), op="add")
+cad.box(300.0, 120.0, 135.0, base=(70.0, 27.5, 22.0), op="cut")
+
+# >80 boolean cut primitives via multi-generator list comprehension
+hole_coords = [(x, y) for x in range(40, 401, 40) for y in (20.0, 40.0, 60.0, 80.0, 100.0, 120.0, 140.0, 155.0)]
+for hx, hy in hole_coords:
+    cad.cylinder(10.0, 24.0, base=(hx, hy, -1.0), direction=(0, 0, 1), op="cut")
+"""
+    res = execute_cad_api_script(code)
+    assert res.ok
+    assert res.candidate is not None
+    # 1 base + 3 housing add/cut + 80 hole cuts = 84 primitives (> old 32-op limit)
+    bool_feats = [f for f in res.candidate.features if f.kind == "boolean"]
+    assert len(bool_feats) >= 83
+    assert any(r.get("value") == "Ra 3,2" for r in res.pmi["roughness"])
+    assert any(t.get("tolerance") == "h10" for t in res.pmi["tolerances"])
+
+
+@pytest.mark.asyncio
+async def test_ask_vlm_free_continues_on_finish_reason_length_and_records_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from app.ai.cad_api_constructor import pipeline
+    from app.ai.cad_recognize import spec_vectorize
+    from app.ai.schemas import ModelCapability, ProviderKind
+
+    calls: list[object] = []
+
+    class _FakeRouter:
+        registry = SimpleNamespace(
+            models={
+                "strata_nemochonk": ModelCapability(
+                    name="strata_nemochonk",
+                    provider=ProviderKind.STRATA,
+                    provider_model="nemochonk",
+                    thinking_supported=True,
+                    thinking_levels=["low", "medium", "high"],
+                    max_context_tokens=131072,
+                )
+            }
+        )
+
+        async def run(self, req):
+            calls.append(req)
+            if len(calls) == 1:
+                return SimpleNamespace(
+                    text='```python\ncad.box(100, 50, 20, op="add")\ncad.cylinder(20, 22, base=(50, 25,',
+                    raw={
+                        "choices": [
+                            {
+                                "finish_reason": "length",
+                                "message": {"reasoning_content": "Step-by-step housing plan"},
+                            }
+                        ]
+                    },
+                )
+            return SimpleNamespace(
+                text=' -1), op="cut")\n```',
+                raw={"choices": [{"finish_reason": "stop", "message": {}}]},
+            )
+
+    monkeypatch.setattr(
+        spec_vectorize, "_first_vision_model", lambda _task: ("strata_nemochonk", True)
+    )
+    meta: dict[str, object] = {}
+    out = await pipeline._ask_vlm_free(
+        "Build housing",
+        "AAAA",
+        router=_FakeRouter(),
+        max_tokens=24576,
+        thinking=True,
+        expect_code=True,
+        meta_out=meta,
+    )
+    assert len(calls) == 2
+    assert calls[1].images == []
+    assert meta["thinking"] == "Step-by-step housing plan"
+    assert meta["continuations"] == 1
+    assert 'cad.cylinder(20, 22, base=(50, 25, -1), op="cut")' in out
+
+
+def test_sanitize_vlm_readout_stops_repetition_loop() -> None:
+    from app.ai.cad_api_constructor.pipeline import _sanitize_vlm_readout
+
+    raw = "SHEET_ROTATION_NEEDED: NONE\nØ70H8\nØ75H8\n" + "\n".join(["Ø20+0.1", "Ø20-0.1"] * 120)
+    cleaned = _sanitize_vlm_readout(raw)
+    assert "Ø70H8" in cleaned
+    assert "Ø75H8" in cleaned
+    assert len(cleaned.splitlines()) < 15
+
+
+def test_compute_hard_discrepancies_no_false_positive_pcd_on_prismatic_or_scale_as_mass() -> None:
+    from app.ai.cad_api_constructor.pipeline import (
+        _estimate_expected_volume_mm3,
+        compute_hard_discrepancies,
+    )
+
+    # Scale 2:1 right next to "Масса" must NOT be parsed as 2 kg
+    mass_kg, _vol, _mat = _estimate_expected_volume_mm3(
+        {"material": "Сталь 45"},
+        "Штамп: Масса | Масштаб 2:1 | Лист 1",
+    )
+    assert mass_kg is None
+
+    # Prismatic housing 440 x 175 x 165 with Ø110 in missing labels must NOT trigger critical diameter blocker
+    disc = compute_hard_discrepancies(
+        {
+            "bounds_mm": [440.0, 175.0, 165.0],
+            "diameters_mm": [75.0, 70.0, 30.0],
+            "volume_mm3": 3_500_000.0,
+            "solid_count": 1,
+        },
+        {"explained": ["440", "175", "165", "Ø75", "Ø70"], "missing": ["Ø110"]},
+        extracted_labels=["440", "175", "165", "Ø75", "Ø70", "Ø110", "380", "22", "150", "108"],
+        part_info={"archetype": "prismatic", "material": "СЧ15"},
+        merged_notes="",
+    )
+    assert not any("КРИТИЧНО (РАСХОЖДЕНИЕ ДИАМЕТРА)" in d for d in disc)
+    assert any("ВНИМАНИЕ (ПРОВЕРЬ ДИАМЕТР НА ЧЕРТЕЖЕ)" in d for d in disc)
+
+    # Incomplete Stage-1 reading must NOT fire critical length/axis discrepancies
+    disc_inc = compute_hard_discrepancies(
+        {
+            "bounds_mm": [440.0, 175.0, 165.0],
+            "diameters_mm": [75.0],
+            "volume_mm3": 3_500_000.0,
+            "solid_count": 1,
+        },
+        {"explained": ["20"], "missing": ["Ø110"]},
+        extracted_labels=["Ø20", "Ø110", "90", "20"],
+        part_info={"archetype": "prismatic"},
+        merged_notes="",
+        incomplete_reading=True,
+    )
+    assert not any("КРИТИЧНО" in d for d in disc_inc)

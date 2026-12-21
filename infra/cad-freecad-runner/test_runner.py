@@ -71,20 +71,30 @@ result = box.cut(cyl)
         "import FreeCAD as App\nApp.listDocuments()",
         "doc.save()",
         'doc.saveAs("/tmp/x")',
-        "import FreeCAD as App\nApp.Base",
+        "import FreeCAD as App\nApp.ConfigGet('x')",
         'import Part\nPart.makeWireString("a", "/tmp", 1.0)',
         "from FreeCAD import ParamGet\nresult = None",
+        "from FreeCAD.Base import open\nresult = None",
         "from Part import read\nresult = None",
         "from FreeCAD import *\nresult = None",
         "from Part import *\nresult = None",
         "from math import *\nresult = None",
         "from math import _hidden\nresult = None",
-        "import FreeCAD as fc\nfc.Base",
+        "import FreeCAD as fc\nfc.ActiveDocument",
     ],
 )
 def test_hostile_scripts_rejected(bad_code: str) -> None:
     errors = _ast_gate(bad_code)
     assert len(errors) >= 1, f"Expected AST gate to reject: {bad_code}"
+
+
+def test_freecad_base_vector_allowed() -> None:
+    for ok_code in (
+        "import FreeCAD as App\nv = App.Base.Vector(1, 2, 3)\nresult = None",
+        "from FreeCAD import Base\nv = Base.Vector(1, 2, 3)\nresult = None",
+        "from FreeCAD.Base import Vector\nv = Vector(1, 2, 3)\nresult = None",
+    ):
+        assert _ast_gate(ok_code) == [], f"Unexpected AST gate error for: {ok_code}"
 
 
 def test_concurrency_semaphore_and_health() -> None:

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import io
 import json
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -52,91 +53,84 @@ _ZONE_READ_PROMPT = """Ты — инженер-конструктор. Пере�
 Отвечай структурированным простым текстом без JSON и без повторов."""
 
 _CAD_API_CHEATSHEET = """ДОСТУПНЫЙ API `cad` (Python + `math`, уже создан объект `cad = CadBuilder()`):
+Поддерживаются обычные Python-функции (`def ...`), циклы `for`/`while`, `try/except`, генераторы списков и переменные.
 - `cad.set_part(name="...", designation=None, material=None, scale=None, archetype="rotation"|"plate"|"prismatic"|"weldment"|"sheet_metal"|"assembly", default_roughness=None, mass_kg=None, sheet_format=None, assumptions=None)`
-- `cad.note_assumption(parameter="thickness_mm", assumed_mm=10.0, reason="один вид без толщины")` — вызывай ТОЛЬКО для размеров/координат, которых ВООБЩЕ НЕТ ни на одном виде чертежа и которые пришлось угадать (например, толщину на однопроекционном листе без `s...`). НЕ пиши сюда комментарии или пересказ размеров, которые прочитаны с чертежа!
+- `cad.note_assumption(parameter="thickness_mm", assumed_mm=10.0, reason="один вид без толщины")` — вызывай ТОЛЬКО для размеров/координат, которых ВООБЩЕ НЕТ ни на одном виде чертежа и которые пришлось оценить (например, толщину на однопроекционном листе без `s...`). НЕ пиши сюда комментарии к прочитанным с чертежа размерам!
 - `cad.refuse(reason="...")` — ТОЛЬКО если это 2D-схема или на чертеже ровно ОДИН плоский вид без второго вида/разреза и без указанной толщины/глубины (3D принципиально неопределимо).
 
-1) УНИВЕРСАЛЬНЫЙ CSG В ГЛОБАЛЬНЫХ КООРДИНАТАХ (мм) — ЛУЧШИЙ ВЫБОР ДЛЯ КОРПУСОВ, ЛИТЫХ ДЕТАЛЕЙ, ФЛАНЦЕВ, ПАТРУБКОВ ПО РАЗНЫМ ОСЯМ X/Y/Z:
-   Правило: первый вызов с `op="add"` создаёт тело `body_index=0`; все последующие `op="add"` (fuse) и `op="cut"` (вырез) исполняются СТРОГО В ПОРЯДКЕ ВЫЗОВА (вырез до создания тела запрещён).
-- `cad.cylinder(diameter_mm, height_mm, base=(0,0,0), direction=(0,0,1), op="add"|"cut", bore_diameter_mm=None, body_index=0)` — цилиндр от точки `base` вдоль вектора `direction` (например `(1,0,0)` вдоль +X, `(0,1,0)` вдоль +Y, `(0,0,1)` вдоль +Z или наклонный вектор). НЕ передавай `roughness=` в геометрические вызовы!
-- `cad.cut_cylinder(diameter_mm, depth_mm, position_mm=[x,y,z], axis="z"|"x"|"y")` — цилиндрический вырез (параметр позиции строго `position_mm`, НЕ `center`!).
+1) УНИВЕРСАЛЬНЫЙ CSG В ГЛОБАЛЬНЫХ КООРДИНАТАХ (мм) — ДЛЯ КОРПУСОВ, ЛИТЫХ ДЕТАЛЕЙ, ФЛАНЦЕВ, КРОНШТЕЙНОВ, ПАТРУБКОВ ПО РАЗНЫМ ОСЯМ X/Y/Z:
+   Правило: первый вызов с `op="add"` создаёт тело `body_index=0`; все последующие `op="add"` (fuse) и `op="cut"` (вырез) исполняются СТРОГО В ПОРЯДКЕ ВЫЗОВА (вырез до создания тела запрещён). Сложные корпуса могут содержать десятки и сотни операций — не удаляй стенки, полости, фланцы и отверстия ради экономии примитивов!
+- `cad.box(size_x_mm, size_y_mm, size_z_mm, base=(0,0,0), centered=False, op="add"|"cut", body_index=0)` — параллелепипед (`centered=True`: `base` — центр по всем 3 осям; `centered=False`: минимальный угол; имена строго `size_x_mm/size_y_mm/size_z_mm`).
+- `cad.cylinder(diameter_mm, height_mm, base=(0,0,0), direction=(0,0,1), op="add"|"cut", bore_diameter_mm=None, body_index=0)` — цилиндр от точки `base` вдоль вектора `direction` (например `(1,0,0)` вдоль +X, `(0,1,0)` вдоль +Y, `(0,0,1)` вдоль +Z или наклонный вектор).
 - `cad.cone(diameter1_mm, diameter2_mm, height_mm, base=(0,0,0), direction=(0,0,1), op="add"|"cut", body_index=0)` — усечённый или полный конус от `base` вдоль `direction`.
-- `cad.box(size_x_mm, size_y_mm, size_z_mm, base=(0,0,0), centered=False, op="add"|"cut", body_index=0)` — параллелепипед (`centered=True`: `base` — центр по всем 3 осям; `centered=False`: минимальный угол; параметры строго `size_x_mm/size_y_mm/size_z_mm`, НЕ `size_x`).
 - `cad.revolve(profile_rz=[(r0,z0), (r1,z1), ...], base=(0,0,0), direction=(0,0,1), op="add"|"cut", bore_rz=None, body_index=0)` — тело вращения вдоль произвольной оси `direction` из `base`.
-- `cad.prism(points=[(u0,v0), ...], depth_mm=..., plane="XY"|"YZ"|"XZ", offset_mm=0.0, centered=False, op="add"|"cut", body_index=0)` — выдавливание 2D-контура (`limit` составных тел <= 63; для группы отверстий используй `cad.bolt_circle` / `cad.hole_pattern` / `cad.revolve_steps`, а не десятки мелких примитивов):
+- `cad.prism(points=[(u0,v0), ...], depth_mm=..., plane="XY"|"YZ"|"XZ", offset_mm=0.0, centered=False, op="add"|"cut", body_index=0)` — выдавливание 2D-контура:
   * `plane="XY"` — контур `(x, y)`, выдавливание вдоль `+Z` от `z=offset_mm`;
   * `plane="YZ"` — контур `(y, z)`, выдавливание вдоль `+X` от `x=offset_mm`;
   * `plane="XZ"` — контур `(x, z)`, выдавливание вдоль `-Y` от `y=offset_mm`;
   * `centered=True` центрирует выдавливание симметрично относительно `offset_mm`. Для дуг используй `cad.arc_points(cx, cy, r, start_deg, end_deg, steps=16)`.
+- `cad.cut_cylinder(diameter_mm, depth_mm, position_mm=[x,y,z], axis="z"|"x"|"y")` — цилиндрический вырез (позиция строго `position_mm`).
 
 2) ТЕЛА ВРАЩЕНИЯ (валы, шпиндели, втулки, фланцы, зубчатые колёса; ось вращения +Z от z=0 слева направо):
 - `cad.revolve_steps(outer=[{"d": 60, "l": 18, "tolerance": "h6", "roughness": "Ra 1,6"}, {"d": 45, "l": 20, "thread": "M45x1,5", "pitch": 1.5}, (d, L), (d_start, L, d_end)], bore=[{"d": 32, "l": 40, "taper": "7:24", "expanding": False}, {"d": 28, "l": 50, "tolerance": "H7"}], bore_start_mm=0.0, bore_from="left"|"right", body_index=0, placement=None)`
-  * `outer` — ступени СЛЕВА НАПРАВО, сумма `L` = полная длина детали `L_total`. По ГОСТ 2.307 цепь незамкнутая: длину замыкающего участка вычисляй вычитанием `l_closing = L_total - (...)`. НЕ пиши `assert`, роняющий скрипт.
-  * `bore` — внутренняя расточка (если на разрезе деталь полая). На каждом участке `bore < outer`.
 - `cad.revolve_profile(outer_rz=[(r0, z0), (r1, z1), ...], bore_rz=[(rb0, zb0), ...], bore_runs=None, body_index=0, placement=None)`
-- `cad.keyway(axial_start_mm, length_mm, width_mm, depth_mm, angle_deg=0.0, end_type="closed", tolerance=None, roughness=None)` — НАРУЖНЫЙ шпоночный паз на валу.
-- `cad.internal_keyway(width_mm, bore_height_mm=None, depth_mm=None, axial_start_mm=0.0, length_mm=None, angle_deg=0.0, tolerance=None)` — ВНУТРЕННИЙ шпоночный паз в отверстии ступицы (`bore_height_mm = d + t2`).
+- `cad.keyway(axial_start_mm, length_mm, width_mm, depth_mm, angle_deg=0.0, end_type="closed", tolerance=None, roughness=None)` — наружный шпоночный паз.
+- `cad.internal_keyway(width_mm, bore_height_mm=None, depth_mm=None, axial_start_mm=0.0, length_mm=None, angle_deg=0.0, tolerance=None)` — внутренний шпоночный паз (`bore_height_mm = d + t2`).
 - `cad.woodruff_keyway(axial_center_mm, width_mm, depth_mm, cutter_radius_mm=None, cutter_diameter_mm=None, angle_deg=0.0, tolerance=None)` — сегментный шпоночный паз.
-- `cad.gear_teeth(module_mm, teeth, width_mm=None, axial_start_mm=0.0, pitch_diameter_mm=None, tip_diameter_mm=None)` — зубья цилиндрического зубчатого колеса.
+- `cad.gear_teeth(module_mm, teeth, width_mm=None, axial_start_mm=0.0, pitch_diameter_mm=None, tip_diameter_mm=None)` — зубья цилиндрического колеса.
 - `cad.splines(count, inner_diameter_mm, outer_diameter_mm, width_mm, axial_start_mm, length_mm, internal=False)` — прямобочные шлицы (`D-z×d×D×b`).
-- `cad.flats(axial_start_mm, length_mm, across_flats_mm=None, flat_distance_mm=None, count=2, start_angle_deg=0.0)` — лыски/шестигранник на теле вращения.
-- `cad.groove(axial_z_mm, width_mm, depth_mm=None, root_diameter_mm=None, internal=False, tolerance=None, roughness=None)` — кольцевая проточка/канавка (наружная или внутренняя). Выносные канавки выхода шлифовального круга/резьбы ГОСТ 10549/8820 (`Г(5:1)`, `Д(5:1)`, `Е(4:1)`) ставь СТРОГО у уступа ступени или конца резьбы (`z = z_shoulder`) с малой глубиной (`0.2..1.5 мм`, `root_diameter_mm` чуть меньше диаметра ступени) — НИКОГДА не режь глубокие канавки в середине шейки!
-- `cad.face_groove(outer_diameter_mm, inner_diameter_mm, depth_mm, from_face="zmin"|"zmax")` — кольцевая торцевая выточка.
-- `cad.cross_hole(diameter_mm, axial_z_mm, count=1, angle_deg=0.0, spacing_deg=None, through=True, depth_mm=None, single_wall=False, counterbore_diameter_mm=None, counterbore_depth_mm=None, inner_counterbore_diameter_mm=None, inner_counterbore_depth_mm=None, tolerance=None)` — радиальные отверстия (в т.ч. `N отв. Ø...` на поперечном сечении по цилиндрической стенке — НИКОГДА не используй `bolt_circle` вместо `cross_hole` для радиальных отверстий!).
-- `cad.bolt_circle(count, pcd_mm, hole_diameter_mm, through=True, depth_mm=None, start_angle_deg=0.0, spacing_deg=None, from_face="zmax"|"zmin", entry_offset_mm=0.0, thread=None, pitch_mm=None, inclination_deg=None, radial_direction="outward"|"inward", tolerance=None)` — ТОЛЬКО осевые отверстия параллельно Z по окружности центров `pcd_mm` и наклонные каналы. Если фланец/торец переходит в более толстый или длинный вал/корпус, для глухих осевых отверстий ОБЯЗАТЕЛЬНО задавай `through=False, depth_mm=...` (не оставляй `through=True`, чтобы не просверлить весь вал насквозь!).
+- `cad.flats(axial_start_mm, length_mm, across_flats_mm=None, flat_distance_mm=None, count=2, start_angle_deg=0.0)` — лыски/шестигранник.
+- `cad.groove(axial_z_mm, width_mm, depth_mm=None, root_diameter_mm=None, internal=False, tolerance=None, roughness=None)` — кольцевая проточка/канавка.
+- `cad.face_groove(outer_diameter_mm, inner_diameter_mm, depth_mm, from_face="zmin"|"zmax")` — торцевая выточка.
+- `cad.cross_hole(diameter_mm, axial_z_mm, count=1, angle_deg=0.0, spacing_deg=None, through=True, depth_mm=None, single_wall=False, counterbore_diameter_mm=None, counterbore_depth_mm=None, inner_counterbore_diameter_mm=None, inner_counterbore_depth_mm=None, tolerance=None)` — радиальные отверстия в стенке цилиндра.
+- `cad.bolt_circle(count, pcd_mm, hole_diameter_mm, through=True, depth_mm=None, start_angle_deg=0.0, spacing_deg=None, from_face="zmax"|"zmin", entry_offset_mm=0.0, thread=None, pitch_mm=None, inclination_deg=None, radial_direction="outward"|"inward", tolerance=None)` — осевые отверстия параллельно Z по окружности центров `pcd_mm`.
 - `cad.thread(spec, diameter_mm, length_mm, axial_start_mm=0.0, pitch_mm=None, internal=False, tolerance=None)`
 
-3) ПЛИТЫ, ЛИСТОВЫЕ ДЕТАЛИ, ЛОКАЛЬНЫЕ ОПЕРАЦИИ И ПРАВИЛО ПОРЯДКА:
+3) ПЛИТЫ, ЛИСТОВЫЕ ДЕТАЛИ, ЛОКАЛЬНЫЕ ОПЕРАЦИИ И ПОРЯДОК:
 - `cad.extrude_box(width_mm, height_mm, depth_mm, corner_radius_mm=None, centered=False, body_index=0, placement=None)`
 - `cad.extrude_cylinder(diameter_mm, depth_mm, bore_diameter_mm=None, body_index=0, placement=None)`
 - `cad.extrude_polygon(sides, depth_mm, across_flats_mm=None, circumdiameter_mm=None, bore_diameter_mm=None, body_index=0, placement=None)`
 - `cad.extrude_sketch(contour=[(x0,y0), ...], depth_mm=..., body_index=0, placement=None)`
-- `cad.sheet_metal_bend(flanges_mm=[...], turns=[1, -1, ...], radius_mm=..., thickness_mm=..., width_mm=..., bend_angles_deg=None)` — гнутая листовая деталь (`len(turns) == len(flanges_mm) - 1`, `1` / `-1` — направление гиба).
-- Формат `placement` для `revolve_steps`/`extrude_*`: `{"position_mm": [x, y, z], "axis": [ax, ay, az], "angle_deg": deg}`. Для элементов не вдоль Z удобнее и надёжнее использовать CSG-методы из раздела 1 (`cad.cylinder`, `cad.cone`, `cad.box`, `cad.prism`, `cad.revolve`).
+- `cad.sheet_metal_bend(flanges_mm=[...], turns=[1, -1, ...], radius_mm=..., thickness_mm=..., width_mm=..., bend_angles_deg=None)`
 - `cad.hole(diameter_mm, center_x_mm=0, center_y_mm=0, through=True, depth_mm=None, from_face="zmax", thread=None, on_plane=None, placement=None, body_index=0)`
 - `cad.chamfer(size_mm, at_z_mm=..., diameter_mm=...)` / `cad.fillet(radius_mm, at_z_mm=..., diameter_mm=...)`
 - `cad.shell(thickness_mm, body_index=0)` / `cad.boolean(operation="fuse"|"cut"|"common", target_body=0, tool_body=1)`
-- **ВАЖНОЕ ПРАВИЛО ПОРЯДКА И СИГНАТУР**:
-  * НИКОГДА не передавай `roughness=` в геометрические методы (`revolve_steps`, `woodruff_keyway`, `keyway`, `hole`, `cylinder`, `box` и др.) — шероховатость передаётся ТОЛЬКО через `cad.add_roughness(value=..., target=...)` или `cad.set_part(default_roughness=...)`.
-  * `cad.add_tolerance(target, tolerance, nominal_mm=None)` требует оба позиционных/именованных аргумента `target` и `tolerance`.
-  * Если ты объединяешь несколько примитивов на `body_index=0` (авто-fuse через второй `extrude_*`/`revolve_*` или CSG `op="add"`), локальные операции (`hole`, `groove`, `keyway`, `chamfer`, `fillet`) НЕЛЬЗЯ вызывать ПОСЛЕ объединения тел — ядро применяет их до булевых операций и отклонит скрипт. Объявляй фаски/канавки ДО булевых `add` (или в CSG делай торцевые фаски через `cad.cone`, а вырезы и отверстия — через `op="cut"`).
-  * Не используй имена переменных с ведущим подчёркиванием (`_i`, `_tmp`) — песочница запрещает приватные имена.
+- **ПОРЯДОК ОПЕРАЦИЙ**: если на `body_index=0` объединяется несколько примитивов (`op="add"` / повторный `extrude_*`), локальные операции (`hole`, `groove`, `keyway`, `chamfer`, `fillet`) нельзя вызывать ПОСЛЕ булева объединения — в CSG делай отверстия и вырезы через `op="cut"` (`cad.cylinder(..., op="cut")`, `cad.box(..., op="cut")`, `cad.prism(..., op="cut")`, `cad.revolve(..., op="cut")`).
 
-4) ИНЖЕНЕРНЫЕ ДАННЫЕ (ПЕРЕНОСИ ТОЛЬКО ТО, ЧТО РЕАЛЬНО НАПИСАНО НА ЛИСТЕ — НИЧЕГО НЕ ВЫДУМЫВАЙ):
+4) ИНЖЕНЕРНЫЕ ДАННЫЕ (переноси только реально указанные на листе):
 - `cad.add_tolerance(target="Ø60", tolerance="h6", nominal_mm=60.0)`
-- `cad.add_roughness(value="Ra 1,6", target="шейка Ø_шейки")` / `cad.add_roughness("Ra 6,3", default=True)`
-- `cad.add_datum(symbol="А", target="шейка Ø_шейки")`
-- `cad.add_gdt(symbol="↗", value_mm=0.02, datum="А", target="конус")`
+- `cad.add_roughness(value="Ra 1,6", target="поверхность")` / `cad.add_roughness("Ra 6,3", default=True)`
+- `cad.add_datum(symbol="А", target="поверхность")`
+- `cad.add_gdt(symbol="↗", value_mm=0.02, datum="А", target="поверхность")`
 - `cad.add_hardness(text="HRC ...", target="шейка")`
 - `cad.set_technical_requirements(["1. ...", "2. ..."])`"""
 
-_SYNTHESIS_PROMPT = """Ты — главный инженер-конструктор CAD. Построй точную 3D-копию детали с чертежа через FreeCAD API `cad` и перенеси реально указанные на чертеже допуски, шероховатости, базы, биения, твёрдость и технические требования.
+_SYNTHESIS_PROMPT = """Ты — ведущий инженер-конструктор CAD. Построй точную, узнаваемую 3D-модель детали с чертежа в номинальных миллиметрах 1:1 через FreeCAD API `cad` и перенеси реально указанные на чертеже допуски, шероховатости, базы, биения и технические требования.
 
 {digitization_hint}
 
-ПРАВИЛА ИНЖЕНЕРА:
-1. Внимательно изучи обзорный чертёж на изображении И выписки размеров всех зон ниже. Помни: выписка зон сделана быстрым чтением без рассуждения и может ошибаться в классификации (`OUTER`/`BORE`/`CROSS`) или пропустить элемент — ВСЕГДА сверяй с исходным чертежом на изображении!
-2. ВСЕГДА строй деталь в номинальных миллиметрах 1:1 по написанным на чертеже цифрам (НИКОГДА не умножай и не дели числа на масштаб штампа 2:1 / 5:1 / 1:2: если на чертеже написано `Ø54` и `Ø56`, то диаметры в коде строго `54.0` и `56.0`, а НЕ `5.4`/`5.6`! Обязательно сверяй пропорцию `Ø_max / L_total` визуально по листу).
-3. ДЛЯ ТЕЛ ВРАЩЕНИЯ СТРОГО РАЗДЕЛЯЙ НАРУЖНЫЙ ПРОФИЛЬ (`outer`), ВНУТРЕННЮЮ РАСТОЧКУ (`bore`) И ПОПЕРЕЧНЫЕ ОТВЕРСТИЯ ПО ГОСТ 2.305:
-   - НИКОГДА не ставь внутренний диаметр расточки (стрелки внутри незаштрихованного канала, посадки отверстия заглавными буквами `H7`/`H8`, внутренний конус, внутреннюю резьбу) в `outer`! Они принадлежат ТОЛЬКО `bore`!
-   - ПРАВИЛО ТОРЦЕВОГО ДИАМЕТРА (ГОСТ 2.305): когда у одного торца разреза полой детали стоят ДВА концентричных размера `Ø`, проверь заштрихованную стенку! Если заштрихованная стенка доходит до самого торца по большему `Ø_out` (часто с посадкой вала `h6/js6` или соседней наружной резьбой `M...`), то `Ø_out` — это наружная ступень `outer` ВПЛОТЬ до торца (`z = 0` или `z = L_total`), а меньший концентричный `Ø_in` (и внутренняя резьба `M...`) внутри незаштрихованной полости принадлежит СТРОГО `bore` (а внутренние проточки внутри расточки — `cad.groove(..., internal=True)`). НИКОГДА не уменьшай `outer` у торца до диаметра внутренней расточки!
-   - ПРАВИЛО РАДИАЛЬНЫХ ОТВЕРСТИЙ И ЦЕКОВОК: строй КАЖДОЕ поперечное отверстие строго через `cad.cross_hole(...)` (для цепочки от правого торца `axial_z_mm = L_total - dist_from_right`), а НЕ как ступени `outer`!
-   - Самый большой наружный диаметр/фланец (`Ø_фланца`) из вертикальных размеров у торца ОБЯЗАТЕЛЬНО должен быть в `outer`!
-4. ОБЪЕДИНЯЙ ВСЕ МЕСТНЫЕ РАЗРЕЗЫ, СЕЧЕНИЯ, ЗУБЬЯ, ШЛИЦЫ И ВЫНОСНЫЕ ЭЛЕМЕНТЫ НА ОДНО ТЕЛО:
-   - Дополнительные разрезы/сечения (`Б-Б`, `В-В`, `Г-Г`), вид с торца и выносные элементы (`А`, `Б`) показывают элементы ТОЙ ЖЕ детали — переноси ВСЕ их ступени, канавки (наружные и внутренние), наружные (`cad.keyway`) и внутренние (`cad.internal_keyway`) шпоночные пазы, сегментные шпонки (`cad.woodruff_keyway`), шлицы (`cad.splines`), зубья (`cad.gear_teeth`), поперечные отверстия с цековками, осевые отверстия (`from_face="zmin"` для левого торца, `"zmax"` для правого) и наклонные каналы.
-   - ПРАВИЛО ОКРУЖНОСТИ ЦЕНТРОВ (`PCD`) И ГЛУБИНЫ ОСЕВЫХ ОТВЕРСТИЙ: если группа осевых отверстий (`N отв. Ø...` или `N отв. M...`) привязана к делительному диаметру `Ø_pcd` и параллельна оси Z — строй через `cad.bolt_circle(count=N, pcd_mm=Ø_pcd, hole_diameter_mm=..., from_face=...)`. Если отверстия глухие (или входят в торец фланца, за которым идёт длинный вал/корпус), ОБЯЗАТЕЛЬНО указывай `through=False, depth_mm=...` по глубине на разрезе! Если группа отверстий на сечении радиальная (сверлится сбоку в цилиндрическую стенку) — используй ТОЛЬКО `cad.cross_hole(..., count=N)`, а не `bolt_circle`.
-   - ПРАВИЛО ВЫНОСНЫХ ПРОТОЧЕК ГОСТ 10549 / 8820 И ЗАПРЕТ ЛИШНИХ ЭЛЕМЕНТОВ: выносные элементы канавок выхода круга или сбега резьбы (`Г(5:1)`, `Д(5:1)`, `Е(4:1)`, `В(...)`) — это мелкие канавки (глубина `0.2..1.5 мм`) строго у уступа ступени или конца резьбы (`z = z_shoulder`), а НЕ глубокие вырезы посреди шейки; `root_diameter_mm` обязан быть строго меньше диаметра этой ступени и соответствовать указанному на выносном элементе. НИКОГДА не выдумывай лишние канавки, отверстия, шпонки или ступени ради числа из текстовой выписки (PCD, сбег, опечатка OCR), если на самом контуре чертежа такого элемента нет!
-5. ПРАВИЛО НЕЗАМКНУТОЙ ЦЕПИ И ПАРАЛЛЕЛЬНЫХ БАЗОВЫХ РАЗМЕРОВ (ГОСТ 2.307):
-   - ПАРАЛЛЕЛЬНЫЕ размеры, отложенные от одного торца друг внутри друга (например `24,5` внутри `40,5` внутри общей длины `L_total`) — это КООРДИНАТЫ от одной базы, а НЕ последовательные длины ступеней! НИКОГДА не складывай параллельные размеры от одной базы! Вычитай вложенные базы (`40.5 - 24.5`, `L_total - 40.5`).
-   - Размерная цепь всегда незамкнута: незаразмеренный замыкающий участок выражай алгебраически `l_closing = L_total - (sum_left + sum_right)`, чтобы сумма длин `outer` и сквозной `bore` ТОЧНО равнялась единственной общей длине `L_total`, и НЕ пиши `assert`, который роняет скрипт! Диаметр расточки `bore` на каждом участке ОБЯЗАТЕЛЬНО строго меньше `outer` на том же участке!
-6. ПРАВИЛО ЛИТЫХ / ФЛАНЦЕВЫХ КОРПУСОВ, КРОНШТЕЙНОВ И ОДНОГО ВИДА ПО ГОСТ 2.307:
-   - Если это ЛИТОЙ, ФЛАНЦЕВЫЙ или ПРИЗМАТИЧЕСКИЙ КОРПУС (несколько ортогональных видов с разными габаритами по X/Y/Z, патрубки/уши/фланцы по разным осям, рёбра, чугун `СЧ...`) — НИКОГДА не сжимай деталь в одну трубку `revolve_steps`! Строй реальный 3D-корпус универсальными CSG-примитивами (`cad.cylinder`, `cad.cone`, `cad.box`, `cad.prism`, `cad.revolve`) с `op="add"` (каждая деталь с `op="add"` обязана пересекать/перекрывать основное тело, чтобы в результате было ОДНО монолитное тело `Solids=1`, без висящих в воздухе кусков!) и вырезами каналов/отверстий `op="cut"` в нужных осях X/Y/Z, проверяя, чтобы габариты `X × Y × Z` и объём соответствовали видам и массе в штампе!
-   - Если на чертеже плоская деталь/планка в ОДНОМ виде, НО указана толщина `s...` (`s3`, `s2,5`) — строй её через `cad.extrude_sketch(..., depth_mm=...)` + `cad.hole(...)` (или `cad.prism`).
-   - Если на листе ровно ОДИН плоский вид не-тела-вращения БЕЗ `s...`, БЕЗ глубины и БЕЗ второго вида/разреза — либо честно откажись `cad.refuse("UNDERDETERMINED_SINGLE_VIEW: на листе один вид без толщины/глубины")`, либо (если строишь предварительный 3D-черновик) задекларируй ТОЛЬКО действительно отсутствующие/угаданные размеры через `cad.note_assumption(parameter=..., assumed_mm=..., reason=...)` (НИКОГДА не выдумывай толщину/глубину молча и не записывай в `note_assumption` размеры, которые есть на чертеже).
-7. ИНЖЕНЕРНЫЕ ДАННЫЕ (PMI) — СТРОГО БЕЗ ВЫДУМОК:
-   - Переноси ТОЛЬКО те допуски, шероховатости, базы, биения, твёрдость и пункты ТТ, которые РЕАЛЬНО написаны на чертеже. Лучше пропустить, чем придумать! Ничего не добавляй «по аналогии» (не выдумывай `HB`, `HRC`, посадки `H8/h11` или биения, если их нет на листе).
-8. ЗАПРЕЩЕНО делать `import FreeCAD`, `import Part` и любые импорты кроме `math` — объект `cad` УЖЕ создан!
-9. Верни ОДИН готовый исполняемый блок ```python ... ``` (ТОЛЬКО валидный Python-код с вызовами `cad.*`).
+МЕТОДИКА ПОСТРОЕНИЯ (СНАЧАЛА ОБЪЁМНАЯ СТРУКТУРА ПО ВСЕМ ВИДАМ, ЗАТЕМ ДЕТАЛИЗАЦИЯ):
+1. **Сверяйся с изображением чертежа как с первоисточником**: выписка зон ниже помогает читать мелкий шрифт, но может ошибаться или что-то пропустить — форму, взаимное расположение видов, разрезов (`А-А`, `Б-Б`) и габариты по всем трём осям `X × Y × Z` проверяй непосредственно по картинке. Строй строго 1:1 в миллиметрах (не умножай и не дели на масштаб штампа `1:2` / `2:1`).
+2. **Выбери конструктивную стратегию под реальный класс детали**:
+   - **Корпусные, литые, фланцевые, коробчатые детали и кронштейны** (корпус редуктора, крышка, опора, клапан, кронштейн — несколько видов и разрезов, литьё `СЧ`/`ВЧ`/алюминий/сталь):
+     * Строй **единую связную объёмную конструкцию (`Solids=1`)** через CSG (`cad.box`, `cad.prism`, `cad.cylinder`, `cad.cone`, `cad.revolve`) в глобальных координатах `X × Y × Z`:
+       1) опорная плита/лапы основания;
+       2) наружные стенки/обечайка корпуса, соединяющие основание с верхним/боковым фланцем разъёма;
+       3) верхний/боковой фланец разъёма;
+       4) вырез внутренней полости/масляной ванны (`op="cut"`);
+       5) внутренние поперечные перегородки, опоры подшипников с полукруглыми/круглыми приливами и посадочными расточками, наружные бобышки, патрубки и рёбра жёсткости;
+       6) все группы крепежных, ступенчатых, штифтовых и боковых отверстий (`op="cut"` с запасом +1..2 мм по глубине, чтобы не оставлять плёнки).
+     * НИКОГДА не оставляй опоры подшипников или боковые патрубки висеть в воздухе на голой плите без связующих стенок корпуса! Каждое `op="add"` тело должно перекрываться с основным корпусом на 0.5–2 мм, чтобы получился один монолитный solid.
+   - **Тела вращения** (валы, шпиндели, втулки, круглые фланцы, зубчатые колёса):
+     * Строй через `cad.revolve_steps` / `cad.revolve_profile` (ось `+Z`, от `z=0` слева направо), строго разделяя наружный контур `outer` и внутреннюю расточку `bore` (`r_bore < r_outer` на каждом `z`, наружный `Ø` заштрихованной стенки доводи до торца, максимальный наружный `Ø`/фланец обязательно в `outer`).
+     * По ГОСТ 2.307 параллельные координаты от одной базы вычитай (не складывай!), незаразмеренное замыкающее звено выражай `l_closing = L_total - sum_known` без хрупких `assert`.
+     * Переноси элементы со всех местных сечений и выносных видов: шпоночные пазы (`keyway`/`internal_keyway`/`woodruff_keyway`), шлицы (`splines`), зубья (`gear_teeth`), радиальные отверстия (`cross_hole`), осевые отверстия (`bolt_circle` с фактической глубиной `through=False, depth_mm=...` для глухих отверстий во фланце), мелкие канавки выхода у уступов (`groove` глубиной 0.2..1.5 мм).
+   - **Плоские плиты/планки, листовой металл и сварные узлы**:
+     * Пластина с толщиной `s...` → `cad.prism` / `cad.extrude_sketch` + отверстия/пазы; гнутый лист → `cad.sheet_metal_bend`; сварной узел → связный набор плит/косынок/труб по всем видам с перекрытием в стыках.
+     * Если на листе ровно ОДИН плоский вид не-тела-вращения без толщины `s...` и без второго вида/разреза — либо честно откажись `cad.refuse("UNDERDETERMINED_SINGLE_VIEW: ...")`, либо задекларируй ТОЛЬКО действительно отсутствующие размеры через `cad.note_assumption(...)`.
+3. **Инженерные данные (PMI)**: переноси только реально указанные на листе допуски, шероховатости, базы, биения, твёрдость и пункты ТТ — ничего не выдумывай.
+4. **Импорты**: разрешён только `math` (не импортируй `FreeCAD`/`Part` — объект `cad` уже создан). Можно писать свои вспомогательные функции `def ...` для контуров и массивов отверстий.
+5. Верни ОДИН готовый исполняемый блок ```python ... ```.
 
 {cheatsheet}
 
@@ -156,13 +150,12 @@ _REPAIR_PROMPT = """Предыдущий скрипт `CadBuilder` не ском
 {code}
 ```
 
-НАПОМИНАНИЕ API (НЕ импортируй FreeCAD/Part — используй ТОЛЬКО объект `cad` и `math`):
+НАПОМИНАНИЕ API (НЕ импортируй FreeCAD/Part — используй объект `cad`, `math`, функции `def ...` и циклы):
 {cheatsheet}
 
 ПРАВИЛА ИСПРАВЛЕНИЯ:
-- НЕ удаляй конструктивные элементы детали ради компиляции! Исправь координаты, направление или размеры проблемного элемента, либо замени локальную операцию на CSG-эквивалент (`cad.cylinder(..., op="cut")` / `cad.box(..., op="cut")` / `cad.prism(..., op="cut")`).
-- Если произошёл `AssertionError` по сумме длин или `Bore total axial end ... exceeds outer total length` — по ГОСТ 2.307 одно из звеньев цепи является замыкающим: проверь выписку размеров выше и вычисли длину незаразмеренного участка через вычитание `l_closing = L_total - sum_known_steps`, чтобы сумма ступеней `outer` (и сквозной расточки `bore`) ТОЧНО равнялась `L_total`. Удали хрупкие `assert`, если они ломают выполнение до вызова `cad.*`.
-- Исправь причину ошибки (неверные аргументы, порядок операций после объединения тел, незамкнутый/самопересекающийся эскиз, отверстие/паз выходит за пределы тела, диаметр расточки >= наружного, `axial_start_mm + length_mm > L_total`), сохранив ВСЮ геометрию детали.
+- НЕ удаляй конструктивные элементы детали (стенки, полости, фланцы, перегородки, отверстия) ради компиляции! Исправь именно причину ошибки (координаты, перекрытие, направление, аргументы, порядок операций или замыкающее звено `l_closing = L_total - sum_known`).
+- Если ошибка связана с локальной операцией после булева объединения — замени её на CSG-эквивалент (`cad.cylinder(..., op="cut")`, `cad.box(..., op="cut")`, `cad.prism(..., op="cut")`, `cad.revolve(..., op="cut")`).
 Верни ПОЛНЫЙ исправленный код в одном блоке ```python ... ```."""
 
 _AUDIT_PROMPT = """Ты — инженер-контролёр CAD.
@@ -182,9 +175,11 @@ _AUDIT_PROMPT = """Ты — инженер-контролёр CAD.
 {code}
 ```
 
-Сверь форму и ВСЕ ТРИ ортогональных габарита (`X`, `Y`, `Z`) со вторым видом или разрезом (`А-А`, вид слева, вид сверху) — убедись, что глубина/ширина по третьей оси взята именно из бокового вида или разреза, а НЕ скопирована с наружного диаметра! Также проверь максимальный наружный диаметр/фланец, длину, внутреннюю полость/расточку (и внутренний конус, если он есть!), патрубки/уши/рёбра, отсутствие лишних канавок/отверстий (включая сквозные осевые отверстия через весь вал вместо глухих во фланце!), шпоночные пазы и резьбы слева и справа.
-- Отвечай `VERIFIED` если главная форма, максимальные габариты по всем трём осям (`X`, `Y`, `Z`), внутренняя полость и ключевые элементы совпадают с чертежом слева (НЕ добавляй лишние ступени, канавки или отверстия ради шумных надписей, PCD или выносных сбегов, которых нет на контуре!).
-- Если есть реальные геометрические расхождения (неверный габарит, пропущен фланец/бурт, несвязные плавающие куски, лишние глубокие канавки посреди шейки, сквозные отверстия на всю длину вала, перепутан внутренний и наружный профиль или пропущены реальные элементы) — выдай ПОЛНЫЙ исправленный скрипт в блоке ```python ... ```."""
+Сравни исходный чертёж СЛЕВА с 3 проекциями СПРАВА:
+1. Совпадает ли главная 3D-форма и все три габарита (`X`, `Y`, `Z`) со всеми видами и разрезами? У корпусных/литых деталей на месте ли стенки корпуса, внутренняя полость, фланцы разъёма, опоры подшипников, бобышки/патрубки и связность в 1 монолитное тело (`Solids=1`)?
+2. У тел вращения разделены ли `outer` и `bore`, присутствует ли максимальный наружный диаметр, верны ли глубины отверстий и положения пазов/канавок/резьб?
+3. Если видишь в списке предупреждений выше шум OCR (например, делительный диаметр PCD, масштаб штампа, выносной сбег) и по чертежу СЛЕВА реального геометрического расхождения нет — НЕ добавляй выдуманные элементы и отвечай `VERIFIED`.
+4. Если есть реальные геометрические расхождения или пропуски конструктивных элементов — выдай ПОЛНЫЙ исправленный скрипт в одном блоке ```python ... ```."""
 
 
 @dataclass
@@ -224,10 +219,54 @@ class SheetReading:
     notes: list[str]
     is_scheme: bool
     vlm_model_name: str
+    incomplete_reading: bool = False
 
 
 def _envelope_penalty(disc_list: list[str]) -> int:
     return sum(1 for d_line in disc_list if "КРИТИЧНО" in d_line)
+
+
+def _is_verified_audit_reply(reply: str) -> bool:
+    """Return True when the visual auditor confirmed VERIFIED without emitting a new script."""
+    txt = (reply or "").strip()
+    if not txt:
+        return False
+    if txt.upper().startswith("VERIFIED"):
+        return True
+    if "```" in txt and ("cad." in txt or "Part." in txt or "result =" in txt):
+        return False
+    non_empty = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    if not non_empty:
+        return False
+    edge_lines = (non_empty[0], non_empty[-1])
+    return any(re.search(r"\bVERIFIED\b", ln, flags=re.IGNORECASE) for ln in edge_lines)
+
+
+def _sanitize_vlm_readout(text: str) -> str:
+    """Collapse pathological repetition loops (e.g. repeated tolerance lines) in VLM readouts."""
+    if not text:
+        return ""
+    lines = text.splitlines()
+    out: list[str] = []
+    recent: list[str] = []
+    repeat_streak = 0
+    for raw_line in lines:
+        norm = re.sub(r"\s+", " ", raw_line).strip()
+        if not norm:
+            if out and out[-1] != "":
+                out.append("")
+            continue
+        if len(norm) <= 48 and recent.count(norm) >= 2:
+            repeat_streak += 1
+            if repeat_streak >= 6:
+                break
+            continue
+        repeat_streak = 0
+        out.append(raw_line)
+        recent.append(norm)
+        if len(recent) > 6:
+            recent.pop(0)
+    return "\n".join(out).strip()
 
 
 def compute_hard_discrepancies(
@@ -239,6 +278,8 @@ def compute_hard_discrepancies(
     merged_notes: str,
     soft_warnings: list[str] | tuple[str, ...] = (),
     drop_list: list[str] | tuple[str, ...] = (),
+    incomplete_reading: bool = False,
+    bolt_circle_pcds: list[float] | tuple[float, ...] = (),
 ) -> list[str]:
     """Compare compiled B-Rep measurements against read drawing labels and stamp mass."""
     from app.ai.cad_views.labels import parse_label
@@ -246,22 +287,37 @@ def compute_hard_discrepancies(
     disc: list[str] = []
     cov_m = cov_dict.get("missing") or []
     b_max_d = max(b_sum.get("diameters_mm") or [0.0])
-    b_max_b = max(b_sum.get("bounds_mm") or [0.0])
+    bounds = [
+        float(v)
+        for v in (b_sum.get("bounds_mm") or [])
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    ]
+    b_max_b = max(bounds or [0.0])
     notes_low = (merged_notes or "").lower()
+    archetype = str((part_info or {}).get("archetype") or "").strip().lower()
+    is_axisymmetric_bbox = (
+        len(bounds) == 3
+        and b_max_d > 0.0
+        and sum(1 for v in bounds if abs(v - b_max_d) <= max(1.5, 0.04 * b_max_d)) >= 2
+    )
+    is_rotational = archetype == "rotation" or (
+        archetype not in ("prismatic", "plate", "weldment", "sheet_metal", "assembly")
+        and is_axisymmetric_bbox
+    )
+    pcd_vals = [float(p) for p in bolt_circle_pcds if isinstance(p, (int, float)) and p > 0]
+
     is_sheet_metal_unfolded = (
-        (part_info or {}).get("archetype") == "sheet_metal"
-        or "развёртк" in notes_low
-        or "развертк" in notes_low
+        archetype == "sheet_metal" or "развёртк" in notes_low or "развертк" in notes_low
     )
-    unfolded_cap = (
-        sum(float(v) for v in (b_sum.get("bounds_mm") or [0.0]) if isinstance(v, (int, float)))
-        * 1.15
-    )
+    unfolded_cap = sum(bounds or [0.0]) * 1.15
     m_big_d = [
         lab.value
         for t in cov_m
         for lab in (parse_label(t),)
-        if lab.kind == "diameter" and lab.value and lab.value > b_max_d * 1.05
+        if lab.kind == "diameter"
+        and lab.value
+        and lab.value > b_max_d * 1.05
+        and not any(abs(lab.value - p) <= max(1.0, 0.02 * p) for p in pcd_vals)
     ]
     m_big_l = [
         lab.value
@@ -305,23 +361,38 @@ def compute_hard_discrepancies(
             radius_lug_spans.append(round(link_len + 2.0 * r, 2))
 
     sheet_spans = [*linear_vals, *diam_vals, *radius_lug_spans]
+    sparse_ocr = incomplete_reading or len(linear_vals) < 5
+
     if m_big_d:
-        disc.append(
-            f"- КРИТИЧНО (РАСХОЖДЕНИЕ ДИАМЕТРА): на чертеже прочитан диаметр Ø{max(m_big_d):g}, "
-            f"но максимальный диаметр построенного тела всего Ø{b_max_d:g} — обязательно добавь наружный бурт/фланец!"
-        )
+        max_miss_d = max(m_big_d)
+        if is_rotational and not incomplete_reading:
+            disc.append(
+                f"- КРИТИЧНО (РАСХОЖДЕНИЕ ДИАМЕТРА): на чертеже прочитан диаметр Ø{max_miss_d:g}, "
+                f"но максимальный диаметр построенного тела всего Ø{b_max_d:g} — проверь и при "
+                "необходимости добавь наружный бурт/фланец!"
+            )
+        else:
+            disc.append(
+                f"- ВНИМАНИЕ (ПРОВЕРЬ ДИАМЕТР НА ЧЕРТЕЖЕ): в выписке встретился Ø{max_miss_d:g} "
+                f"(макс. цилиндрический диаметр на B-Rep Ø{b_max_d:g}) — если это делительная "
+                "окружность отверстий (PCD), дуга/скругление или ошибка OCR, НЕ добавляй лишний фланец."
+            )
     if m_big_l:
+        lvl = "ВНИМАНИЕ" if sparse_ocr else "КРИТИЧНО"
         disc.append(
-            f"- КРИТИЧНО (РАСХОЖДЕНИЕ ДЛИНЫ/ГАБАРИТА): на чертеже прочитан размер {max(m_big_l):g} мм, "
-            f"но максимальный габарит построенного тела всего {b_max_b:g} мм — исправь замыкающее звено размерной цепи!"
+            f"- {lvl} (РАСХОЖДЕНИЕ ДЛИНЫ/ГАБАРИТА): на чертеже прочитан размер {max(m_big_l):g} мм, "
+            f"но максимальный габарит построенного тела всего {b_max_b:g} мм — сверь замыкающее звено размерной цепи!"
         )
     if sheet_spans and b_max_b > max(sheet_spans) * 1.06:
+        lvl = "ВНИМАНИЕ" if sparse_ocr else "КРИТИЧНО"
         disc.append(
-            f"- КРИТИЧНО (ПРЕВЫШЕНИЕ ПОЛНОЙ ДЛИНЫ ДЕТАЛИ): построенный габарит {b_max_b:g} мм "
-            f"БОЛЬШЕ максимального размера на всём чертеже ({max(sheet_spans):g} мм) — параллельные размеры "
-            f"от одной базы были ошибочно сложены вместо вычитания! Полная длина обязана равняться общему габариту чертежа."
+            f"- {lvl} (ПРЕВЫШЕНИЕ ПОЛНОЙ ДЛИНЫ ДЕТАЛИ): построенный габарит {b_max_b:g} мм "
+            f"БОЛЬШЕ максимального размера в выписке ({max(sheet_spans):g} мм) — проверь по чертежу, "
+            "не были ли параллельные размеры от одной базы ошибочно сложены вместо вычитания."
         )
     linear_spans: set[float] = {round(v, 2) for v in linear_vals}
+    for v in chain_links:
+        linear_spans.add(round(2.0 * v, 2))
     for i in range(len(chain_links)):
         for j in range(i + 1, len(chain_links)):
             linear_spans.add(round(chain_links[i] + chain_links[j], 2))
@@ -332,7 +403,10 @@ def compute_hard_discrepancies(
     for i in range(len(top_links)):
         for j in range(i + 1, len(top_links)):
             for k in range(j + 1, len(top_links)):
-                linear_spans.add(round(top_links[i] + top_links[j] + top_links[k], 2))
+                s3 = round(top_links[i] + top_links[j] + top_links[k], 2)
+                linear_spans.add(s3)
+                for m in range(k + 1, len(top_links)):
+                    linear_spans.add(round(s3 + top_links[m], 2))
 
     plausible_spans: set[float] = set()
     if len(linear_vals) + len(diam_vals) >= 2:
@@ -343,15 +417,16 @@ def compute_hard_discrepancies(
             for d in diam_vals:
                 plausible_spans.add(round(link_len + 0.5 * d, 2))
                 plausible_spans.add(round(link_len + d, 2))
+        for i in range(len(top_links)):
+            for j in range(i + 1, len(top_links)):
+                pair_sum = top_links[i] + top_links[j]
+                for d in diam_vals[:12]:
+                    plausible_spans.add(round(pair_sum + 0.5 * d, 2))
 
-    bounds = [
-        float(v)
-        for v in (b_sum.get("bounds_mm") or [])
-        if isinstance(v, (int, float)) and not isinstance(v, bool)
-    ]
     bounds_str = " × ".join(f"{v:g}" for v in bounds)
     if plausible_spans:
         seen_unconfirmed_ax: set[float] = set()
+        ax_lvl = "ВНИМАНИЕ" if sparse_ocr else "КРИТИЧНО"
         for b_ax in bounds:
             if b_ax <= 1.5:
                 continue
@@ -362,7 +437,7 @@ def compute_hard_discrepancies(
                     continue
                 seen_unconfirmed_ax.add(ax_key)
                 disc.append(
-                    f"- КРИТИЧНО (ГАБАРИТ ОСИ НЕ ПОДТВЕРЖДЁН РАЗМЕРАМИ ЛИСТА): габарит построенного тела "
+                    f"- {ax_lvl} (ГАБАРИТ ОСИ НЕ ПОДТВЕРЖДЁН РАЗМЕРАМИ ЛИСТА): габарит построенного тела "
                     f"{b_ax:g} мм (из {bounds_str} мм) не совпадает ни с одним прочитанным размером чертежа "
                     f"или их суммой/разностью — сверь глубину/толщину/длину по второму виду или разрезу!"
                 )
@@ -394,14 +469,17 @@ def compute_hard_discrepancies(
         and (built_vol < 0.25 * expected_vol or built_vol > 3.8 * expected_vol)
     ):
         est_mass = mass_kg * (built_vol / expected_vol)
+        extreme_mass_gap = mass_kg >= 0.05 and (
+            built_vol < 0.125 * expected_vol or built_vol > 8.0 * expected_vol
+        )
+        mass_lvl = "КРИТИЧНО" if extreme_mass_gap else "ВНИМАНИЕ"
         disc.append(
-            f"- КРИТИЧНО (НЕСООТВЕТСТВИЕ МАССЫ И ОБЪЁМА ДЕТАЛИ): по штампу масса "
+            f"- {mass_lvl} (СВЕРЬ МАССУ И ОБЪЁМ ПО ШТАМПУ): по штампу масса "
             f"{mass_kg:g} кг ({mat_label}, ожидаемый объём ~{expected_vol:.0f} мм³), "
             f"а построенное тело имеет объём {built_vol:.0f} мм³ (оценка массы ~{est_mass:.3f} кг) — "
-            f"пропущен корпус/фланец/бобышка или деталь ошибочно сведена к тонкой трубке!"
+            f"проверь, не пропущены ли стенки/фланец/бобышка (и убедись, что масса в штампе не спутана с масштабом)."
         )
     n_solids = int(b_sum.get("solid_count") or b_sum.get("body_count") or 1)
-    archetype = str((part_info or {}).get("archetype") or "").strip().lower()
     if n_solids > 1 and archetype != "assembly":
         disc.append(
             f"- КРИТИЧНО (НЕСВЯЗНЫЕ ПЛАВАЮЩИЕ ТЕЛА В ПРОСТРАНСТВЕ): построенная модель распалась на "
@@ -453,8 +531,10 @@ def _estimate_expected_volume_mm3(
     ):
         mass_kg = float(raw_mass)
     if mass_kg is None and notes_text:
+        # Match mass strictly without crossing into adjacent stamp cells (e.g. "Масштаб 2:1")
+        # and never grab ratio numerators like "2:1" / "1:2".
         m = re.search(
-            r"(?:масса|mass)[^\d]{0,16}(\d+(?:[.,]\d+)?)\s*(?:кг|kg)?",
+            r"(?:масса|mass)[ \t:=-]{1,12}(\d+(?:[.,]\d+)?)(?![ \t]*[:/][ \t]*\d)\s*(?:кг|kg)?\b",
             notes_text,
             flags=re.IGNORECASE,
         )
@@ -595,7 +675,8 @@ def _analyze_sheet_regions_and_geometry(arr: Any, pil_full: Any) -> dict[str, An
             + (
                 "\nПодсказка по форме: обнаружено несколько крупных видов с невысокой осевой "
                 "симметрией — проверь, не является ли деталь составным/литым/фланцевым корпусом "
-                "(используй составные extrude_sketch/extrude_box/extrude_cylinder + placement, а не одну тонкую трубку)."
+                "(строй связную CSG-конструкцию в единый solid: основание + наружные стенки + "
+                "вырез внутренней полости + фланцы разъёма + перегородки/опоры/бобышки + отверстия)."
                 if len(top_views) >= 2 and max_sym < 0.48
                 else ""
             )
@@ -603,10 +684,14 @@ def _analyze_sheet_regions_and_geometry(arr: Any, pil_full: Any) -> dict[str, An
     return {"zones": zones, "regions": regions, "geometry_hint": hint}
 
 
-def _encode_pil_png(image: Any, max_side: int) -> str:
+def _encode_pil_png(image: Any, max_side: int, *, max_pixels: int = 2_350_000) -> str:
     img = image.copy()
     if max(img.size) > max_side:
         img.thumbnail((max_side, max_side))
+    w, h = img.size
+    if max_pixels > 0 and w * h > max_pixels:
+        scale = math.sqrt(max_pixels / float(w * h))
+        img.thumbnail((max(1, int(w * scale)), max(1, int(h * scale))))
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("ascii")
@@ -845,6 +930,54 @@ def _resolve_cad_model_profile(router: Any | None = None) -> CadModelProfile:
     )
 
 
+def _extract_response_meta(resp: Any) -> tuple[str, str]:
+    """Extract (finish_reason, thinking_text) from an OpenAI-compatible or Ollama AIResponse."""
+    raw = getattr(resp, "raw", None)
+    if not isinstance(raw, dict):
+        return "", ""
+    choices = raw.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        ch = choices[0]
+        fr = str(ch.get("finish_reason") or "").strip().lower()
+        msg = ch.get("message") if isinstance(ch.get("message"), dict) else {}
+        th = str(msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+        return fr, th
+    fr = str(raw.get("done_reason") or "").strip().lower()
+    msg = raw.get("message") if isinstance(raw.get("message"), dict) else {}
+    th = str(msg.get("thinking") or "").strip()
+    return fr, th
+
+
+def _has_unclosed_code_fence(text: str) -> bool:
+    if not text:
+        return False
+    return text.count("```") % 2 == 1
+
+
+def _stitch_code_continuation(base_text: str, chunk: str) -> str:
+    """Append a continuation chunk to an interrupted fenced code block without duplicating fences."""
+    tail = chunk or ""
+    stripped = tail.lstrip()
+    if stripped.startswith("```"):
+        nl = stripped.find("\n")
+        tail = stripped[nl + 1 :] if nl >= 0 else ""
+    if not tail:
+        return base_text
+    # Deduplicate overlapping last line if the model echoed it at the start of continuation.
+    base_lines = base_text.splitlines()
+    tail_lines = tail.splitlines()
+    if base_lines and tail_lines:
+        last_b = base_lines[-1]
+        first_t = tail_lines[0]
+        if last_b.strip() and first_t.strip() == last_b.strip():
+            tail = "\n" + "\n".join(tail_lines[1:])
+        elif last_b.strip() and first_t.startswith(last_b) and len(last_b.strip()) >= 8:
+            tail = first_t[len(last_b) :] + (
+                "\n" + "\n".join(tail_lines[1:]) if len(tail_lines) > 1 else ""
+            )
+    return base_text + tail
+
+
 async def _ask_vlm_free(
     prompt: str,
     image_b64: str,
@@ -856,6 +989,8 @@ async def _ask_vlm_free(
     timeout_s: float = 180.0,
     thinking: bool | None = False,
     thinking_level: str | None = None,
+    expect_code: bool = False,
+    meta_out: dict[str, Any] | None = None,
 ) -> str:
     """Call the routed vision model WITHOUT strict json_schema grammar (Hermes-style)."""
     from app.ai.schemas import AIRequest, ChatMessage
@@ -870,10 +1005,12 @@ async def _ask_vlm_free(
             eff_level = profile.default_thinking_level
 
     eff_max_tokens = int(max_tokens)
-    num_ctx = 12288
+    target_ctx = max(16384, eff_max_tokens + 8192)
     if profile.max_context_tokens is not None:
         eff_max_tokens = min(eff_max_tokens, max(1024, profile.max_context_tokens // 2))
-        num_ctx = min(num_ctx, profile.max_context_tokens)
+        num_ctx = min(target_ctx, profile.max_context_tokens)
+    else:
+        num_ctx = target_ctx
 
     eff_timeout_s = max(float(timeout_s), 600.0 if eff_thinking else 300.0)
     inf_params: dict[str, Any] = {"num_ctx": num_ctx}
@@ -895,7 +1032,69 @@ async def _ask_vlm_free(
     )
     async with asyncio.timeout(eff_timeout_s):
         resp = await router.run(req)
-    return (resp.text or "").strip()
+    acc_text = (resp.text or "").strip()
+    finish_reason, thinking_text = _extract_response_meta(resp)
+    continuations = 0
+
+    if (
+        expect_code
+        and acc_text
+        and (finish_reason == "length" or _has_unclosed_code_fence(acc_text))
+    ):
+        for _cont_idx in range(2):
+            if finish_reason != "length" and not _has_unclosed_code_fence(acc_text):
+                break
+            cont_max_tokens = 8192
+            if profile.max_context_tokens is not None:
+                cont_max_tokens = min(cont_max_tokens, max(1024, profile.max_context_tokens // 4))
+            cont_req = AIRequest(
+                task=profile.read_task,
+                messages=[
+                    ChatMessage(role="user", content=prompt),
+                    ChatMessage(role="assistant", content=acc_text),
+                    ChatMessage(
+                        role="user",
+                        content=(
+                            "Твой предыдущий ответ оборвался по лимиту токенов. "
+                            "Продолжи Python-код СТРОГО с оборванного символа/строки без повторения "
+                            "уже написанного начала и закрой блок ```."
+                        ),
+                    ),
+                ],
+                images=[],
+                confidential=confidential,
+                allow_cloud=profile.allow_cloud,
+                preferred_model=profile.model_key,
+                thinking=False,
+                thinking_level=None,
+                max_output_tokens=cont_max_tokens,
+                inference_params=inf_params,
+                metadata={},
+            )
+            try:
+                async with asyncio.timeout(max(120.0, float(timeout_s))):
+                    cont_resp = await router.run(cont_req)
+            except Exception as cont_exc:  # noqa: BLE001
+                logger.warning("cad_vlm_continuation_failed", error=str(cont_exc)[:180])
+                break
+            chunk = cont_resp.text or ""
+            if not chunk.strip():
+                break
+            acc_text = _stitch_code_continuation(acc_text, chunk)
+            finish_reason, _ = _extract_response_meta(cont_resp)
+            continuations += 1
+            logger.info(
+                "cad_vlm_code_continued",
+                continuation=continuations,
+                total_chars=len(acc_text),
+                finish_reason=finish_reason,
+            )
+
+    if meta_out is not None:
+        meta_out["thinking"] = thinking_text
+        meta_out["finish_reason"] = finish_reason
+        meta_out["continuations"] = continuations
+    return acc_text.strip()
 
 
 async def _compile_with_isolation(
@@ -1046,15 +1245,17 @@ async def read_drawing_sheet(
     rotated_90_cw = pil_full.transpose(Image.Transpose.ROTATE_270)
     rot_txt = ""
     try:
-        rot_txt = await _ask_vlm_free(
-            _ROTATED_READ_PROMPT,
-            _encode_pil_png(rotated_90_cw, 1800),
-            router=router,
-            confidential=confidential,
-            max_tokens=3072,
-            temperature=0.1,
-            timeout_s=140.0,
-            thinking=False,
+        rot_txt = _sanitize_vlm_readout(
+            await _ask_vlm_free(
+                _ROTATED_READ_PROMPT,
+                _encode_pil_png(rotated_90_cw, 1600),
+                router=router,
+                confidential=confidential,
+                max_tokens=3072,
+                temperature=0.1,
+                timeout_s=140.0,
+                thinking=False,
+            )
         )
         await _log(
             read_stage,
@@ -1099,15 +1300,17 @@ async def read_drawing_sheet(
                 "исходный скан был повёрнут на 90° по часовой — автоматически выровнен по штампу"
             )
         try:
-            vert_after_rot = await _ask_vlm_free(
-                _ROTATED_READ_PROMPT,
-                _encode_pil_png(pil_full.transpose(Image.Transpose.ROTATE_270), 1800),
-                router=router,
-                confidential=confidential,
-                max_tokens=3072,
-                temperature=0.1,
-                timeout_s=120.0,
-                thinking=False,
+            vert_after_rot = _sanitize_vlm_readout(
+                await _ask_vlm_free(
+                    _ROTATED_READ_PROMPT,
+                    _encode_pil_png(pil_full.transpose(Image.Transpose.ROTATE_270), 1600),
+                    router=router,
+                    confidential=confidential,
+                    max_tokens=3072,
+                    temperature=0.1,
+                    timeout_s=120.0,
+                    thinking=False,
+                )
             )
             if vert_after_rot:
                 zone_texts.append(
@@ -1133,15 +1336,17 @@ async def read_drawing_sheet(
 
     for z_title, z_img in zones:
         try:
-            txt = await _ask_vlm_free(
-                _ZONE_READ_PROMPT,
-                _encode_pil_png(z_img, 2048),
-                router=router,
-                confidential=confidential,
-                max_tokens=4096,
-                temperature=0.1,
-                timeout_s=150.0,
-                thinking=False,
+            txt = _sanitize_vlm_readout(
+                await _ask_vlm_free(
+                    _ZONE_READ_PROMPT,
+                    _encode_pil_png(z_img, 1800),
+                    router=router,
+                    confidential=confidential,
+                    max_tokens=4096,
+                    temperature=0.1,
+                    timeout_s=150.0,
+                    thinking=False,
+                )
             )
             await _log(
                 read_stage,
@@ -1164,6 +1369,49 @@ async def read_drawing_sheet(
                 upright_vlm_texts.append(txt)
         except Exception as exc:  # noqa: BLE001
             logger.warning("cad_api_zone_read_failed", zone=z_title, error=str(exc)[:200])
+
+    # Fallback full-sheet upright read if all high-res zone crops failed (e.g. transient OOM).
+    fallback_upright_ok = False
+    if not upright_vlm_texts:
+        try:
+            fb_txt = _sanitize_vlm_readout(
+                await _ask_vlm_free(
+                    _ZONE_READ_PROMPT,
+                    _encode_pil_png(pil_full, 1540),
+                    router=router,
+                    confidential=confidential,
+                    max_tokens=4096,
+                    temperature=0.1,
+                    timeout_s=150.0,
+                    thinking=False,
+                )
+            )
+            if fb_txt:
+                fallback_upright_ok = True
+                zone_texts.append(f"=== ВЕСЬ ЛИСТ (резервное чтение) ===\n{fb_txt}")
+                vlm_texts.append(fb_txt)
+                upright_vlm_texts.append(fb_txt)
+                await _log(
+                    read_stage,
+                    "running",
+                    "Выполнено резервное чтение всего листа в прямой ориентации",
+                    {
+                        "_model_output": {
+                            "kind": read_stage,
+                            "model": model_name,
+                            "prompt": f"[ВЕСЬ ЛИСТ — резерв]\n{_ZONE_READ_PROMPT}",
+                            "answer": fb_txt,
+                            "thinking": "",
+                            "parsed": True,
+                        }
+                    },
+                )
+        except Exception as fb_exc:  # noqa: BLE001
+            logger.warning("cad_api_fallback_upright_read_failed", error=str(fb_exc)[:200])
+
+    incomplete_reading = (not upright_vlm_texts) or (
+        len(zones) >= 2 and not fallback_upright_ok and len(upright_vlm_texts) * 2 < len(zones)
+    )
 
     merged_notes = "\n\n".join(zone_texts).strip()
     if seed_passport and isinstance(seed_passport, dict):
@@ -1188,8 +1436,9 @@ async def read_drawing_sheet(
         extracted_labels = merged_labels[:160]
     else:
         extracted_labels = _collect_vlm_labels(vlm_texts)
+    scheme_source = "\n\n".join(upright_vlm_texts) if upright_vlm_texts else all_read_text
     is_scheme_decl = bool(
-        re.search(r"(?im)^\s*(?:[-*]\s*)?SHEET_KIND\s*:\s*scheme\b", all_read_text)
+        re.search(r"(?im)^\s*(?:[-*]\s*)?SHEET_KIND\s*:\s*scheme\b", scheme_source)
     )
     all_read_low = all_read_text.lower()
     has_mech_diams = any(
@@ -1203,10 +1452,14 @@ async def read_drawing_sheet(
             read_stage,
             "completed",
             f"Прочитано зон: {len(vlm_texts)}, извлечено размерных обозначений: {len(extracted_labels)}",
-            {"zones": len(vlm_texts), "labels_count": len(extracted_labels)},
+            {
+                "zones": len(vlm_texts),
+                "labels_count": len(extracted_labels),
+                "incomplete_reading": incomplete_reading,
+            },
         )
 
-    overview_b64 = _encode_pil_png(pil_full, 2048)
+    overview_b64 = _encode_pil_png(pil_full, 1800)
     return SheetReading(
         arr=arr,
         pil_full=pil_full,
@@ -1217,6 +1470,7 @@ async def read_drawing_sheet(
         notes=notes,
         is_scheme=is_scheme,
         vlm_model_name=model_name,
+        incomplete_reading=incomplete_reading,
     )
 
 
@@ -1302,7 +1556,8 @@ async def run_cad_api_pipeline(
     turns = 1
     use_thinking = _cad_thinking_enabled()
     model_profile = _resolve_cad_model_profile(router)
-    synth_max_tokens = 16384 if use_thinking else 6144
+    synth_max_tokens = 24576 if use_thinking else 8192
+    synth_meta: dict[str, Any] = {}
     raw_reply = await _ask_vlm_free(
         synth_prompt,
         overview_b64,
@@ -1312,6 +1567,8 @@ async def run_cad_api_pipeline(
         temperature=0.1,
         timeout_s=300.0,
         thinking=use_thinking,
+        expect_code=True,
+        meta_out=synth_meta,
     )
     code = extract_python_code(raw_reply)
     await _log(
@@ -1327,7 +1584,7 @@ async def run_cad_api_pipeline(
                 "model": vlm_model_name,
                 "prompt": synth_prompt,
                 "answer": raw_reply,
-                "thinking": "",
+                "thinking": synth_meta.get("thinking", ""),
                 "parsed": bool(code.strip()),
             },
         },
@@ -1439,9 +1696,8 @@ async def run_cad_api_pipeline(
                     cheatsheet=_CAD_API_CHEATSHEET,
                 )
                 repair_temp = min(0.45, 0.15 + 0.15 * attempt)
-                repair_max_tokens = (
-                    (8192 if model_profile.supports_low_effort else 12288) if use_thinking else 6144
-                )
+                repair_max_tokens = 20480 if use_thinking else 8192
+                repair_meta: dict[str, Any] = {}
                 repaired_reply = await _ask_vlm_free(
                     repair_prompt,
                     overview_b64,
@@ -1454,6 +1710,8 @@ async def run_cad_api_pipeline(
                     thinking_level="low"
                     if (use_thinking and model_profile.supports_low_effort)
                     else None,
+                    expect_code=True,
+                    meta_out=repair_meta,
                 )
                 repaired_code = extract_python_code(repaired_reply)
                 await _log(
@@ -1467,7 +1725,7 @@ async def run_cad_api_pipeline(
                             "model": vlm_model_name,
                             "prompt": repair_prompt,
                             "answer": repaired_reply,
-                            "thinking": "",
+                            "thinking": repair_meta.get("thinking", ""),
                             "parsed": bool(repaired_code.strip()),
                         },
                     },
@@ -1522,6 +1780,11 @@ async def run_cad_api_pipeline(
         b_res: CadApiBuildResult,
         drop_list: list[str],
     ) -> list[str]:
+        pcds = [
+            float(bc["pcd_mm"])
+            for bc in ((b_res.compatibility_spec or {}).get("bolt_circles") or [])
+            if isinstance(bc, dict) and isinstance(bc.get("pcd_mm"), (int, float))
+        ]
         return compute_hard_discrepancies(
             b_sum,
             cov_dict,
@@ -1530,6 +1793,8 @@ async def run_cad_api_pipeline(
             merged_notes=merged_notes,
             soft_warnings=b_res.soft_warnings,
             drop_list=drop_list,
+            incomplete_reading=reading.incomplete_reading,
+            bolt_circle_pcds=pcds,
         )
 
     # Stage 4: Closed-loop visual orthographic self-audit (up to 2 refinement rounds)
@@ -1590,7 +1855,8 @@ async def run_cad_api_pipeline(
                     envelope_warning=envelope_warning,
                     code=code[:8000],
                 )
-                audit_max_tokens = 12288 if use_thinking else 6144
+                audit_max_tokens = 24576 if use_thinking else 8192
+                audit_meta: dict[str, Any] = {}
                 audit_reply = await _ask_vlm_free(
                     audit_prompt,
                     audit_b64,
@@ -1600,6 +1866,8 @@ async def run_cad_api_pipeline(
                     temperature=0.1,
                     timeout_s=240.0,
                     thinking=use_thinking,
+                    expect_code=True,
+                    meta_out=audit_meta,
                 )
                 await _log(
                     "cad_api.audit",
@@ -1612,15 +1880,12 @@ async def run_cad_api_pipeline(
                             "model": vlm_model_name,
                             "prompt": audit_prompt,
                             "answer": audit_reply,
-                            "thinking": "",
+                            "thinking": audit_meta.get("thinking", ""),
                             "parsed": bool(audit_reply.strip()),
                         },
                     },
                 )
-                if (
-                    audit_reply.strip().upper().startswith("VERIFIED")
-                    and not critical_discrepancies
-                ):
+                if _is_verified_audit_reply(audit_reply) and not critical_discrepancies:
                     notes.append("визуальная сверка проекций FreeCAD: VERIFIED")
                     break
                 rev_code = extract_python_code(audit_reply)

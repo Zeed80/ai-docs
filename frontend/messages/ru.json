@@ -1104,7 +1104,11 @@
       "views_notes": "Как читался лист",
       "views_source_sheet": "Исходный чертёж",
       "views_retry_flat_2d": "Оцифровать как плоский 2D-чертёж",
-      "views_retry_flat_2d_busy": "Запуск 2D-векторизации…"
+      "views_retry_flat_2d_busy": "Запуск 2D-векторизации…",
+      "views_retry_cad_api": "Построить через CAD API (FreeCAD)",
+      "views_retry_cad_api_busy": "Запуск CAD API…",
+      "views_retry_cad_native": "Построить через FreeCAD Python (нативный)",
+      "views_retry_cad_native_busy": "Запуск FreeCAD Python…"
     },
     "workflow": {
       "loading": "Загрузка воркфлоу…",

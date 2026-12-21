@@ -379,13 +379,28 @@ class CadBuilder:
         }
 
     def _alloc_aux_body(self) -> int:
-        while self._next_aux_body in self._used_base_bodies and self._next_aux_body < 63:
+        while self._next_aux_body in self._used_base_bodies and self._next_aux_body < 511:
             self._next_aux_body += 1
-        if self._next_aux_body > 63:
-            raise CadApiScriptError("Exceeded maximum 63 multi-primitive bodies")
+        if self._next_aux_body > 511:
+            raise CadApiScriptError("Exceeded maximum 511 multi-primitive bodies")
         idx = self._next_aux_body
         self._next_aux_body += 1
         return idx
+
+    def _record_geom_pmi(
+        self,
+        kind: str,
+        *,
+        label: str | None = None,
+        roughness: str | None = None,
+        tolerance: str | None = None,
+        nominal_mm: float | None = None,
+    ) -> None:
+        target = (label or kind).strip()
+        if roughness:
+            self.add_roughness(str(roughness), target=target)
+        if tolerance:
+            self.add_tolerance(target, str(tolerance), nominal_mm=nominal_mm)
 
     def _claim_base_body(self, body_index: int, *, boolean_op: str = "fuse") -> tuple[int, bool]:
         """Claim ``body_index`` for a base feature; auto-fuse/cut via aux body if already used."""
@@ -1012,10 +1027,14 @@ class CadBuilder:
         body_index: int = 0,
         placement: dict[str, Any] | None = None,
         boolean_op: str = "fuse",
+        roughness: str | None = None,
+        tolerance: str | None = None,
+        label: str | None = None,
     ) -> None:
         w = _f(width_mm, "width_mm", positive=True)
         h = _f(height_mm, "height_mm", positive=True)
         d = _f(depth_mm, "depth_mm", positive=True)
+        self._record_geom_pmi("extrude_box", label=label, roughness=roughness, tolerance=tolerance)
         if centered and corner_radius_mm is None:
             pts = [
                 (-w / 2.0, -h / 2.0),
@@ -1061,6 +1080,9 @@ class CadBuilder:
         angle_deg: float = 0.0,
         centered: bool = False,
         body_index: int = 0,
+        roughness: str | None = None,
+        tolerance: str | None = None,
+        label: str | None = None,
     ) -> None:
         """Boolean-subtract a box from body_index at any 3D position/orientation."""
         self.extrude_box(
@@ -1075,6 +1097,9 @@ class CadBuilder:
                 "angle_deg": float(angle_deg),
             },
             boolean_op="cut",
+            roughness=roughness,
+            tolerance=tolerance,
+            label=label,
         )
 
     def cut_cylinder(
@@ -1085,10 +1110,16 @@ class CadBuilder:
         axis: list[float] | tuple[float, float, float] = (0.0, 0.0, 1.0),
         angle_deg: float = 0.0,
         body_index: int = 0,
+        roughness: str | None = None,
+        tolerance: str | None = None,
+        label: str | None = None,
     ) -> None:
         """Boolean-subtract a cylinder from body_index at any 3D position/orientation."""
         d = _f(diameter_mm, "diameter_mm", positive=True)
         depth = _f(depth_mm, "depth_mm", positive=True)
+        self._record_geom_pmi(
+            f"Ø{d:g}", label=label, roughness=roughness, tolerance=tolerance, nominal_mm=d
+        )
         eff_body, _is_aux = self._claim_base_body(body_index, boolean_op="cut")
         params: dict[str, Any] = {
             "profile_points": [
@@ -1112,9 +1143,15 @@ class CadBuilder:
         bore_diameter_mm: float | None = None,
         body_index: int = 0,
         placement: dict[str, Any] | None = None,
+        roughness: str | None = None,
+        tolerance: str | None = None,
+        label: str | None = None,
     ) -> None:
         d = _f(diameter_mm, "diameter_mm", positive=True)
         depth = _f(depth_mm, "depth_mm", positive=True)
+        self._record_geom_pmi(
+            f"Ø{d:g}", label=label, roughness=roughness, tolerance=tolerance, nominal_mm=d
+        )
         bore = None
         if bore_diameter_mm is not None and float(bore_diameter_mm) > 0:
             bd = _f(bore_diameter_mm, "bore_diameter_mm", positive=True)
@@ -1138,11 +1175,17 @@ class CadBuilder:
         rotation_deg: float = 0.0,
         body_index: int = 0,
         placement: dict[str, Any] | None = None,
+        roughness: str | None = None,
+        tolerance: str | None = None,
+        label: str | None = None,
     ) -> None:
         n = int(sides)
         if n < 3 or n > 64:
             raise CadApiScriptError(f"sides must be 3..64, got {n}")
         depth = _f(depth_mm, "depth_mm", positive=True)
+        self._record_geom_pmi(
+            "extrude_polygon", label=label, roughness=roughness, tolerance=tolerance
+        )
         if across_flats_mm is not None:
             s = _f(across_flats_mm, "across_flats_mm", positive=True)
             radius = (s / 2.0) / math.cos(math.pi / n)
@@ -1179,9 +1222,15 @@ class CadBuilder:
         placement: dict[str, Any] | None = None,
         points: list[Any] | None = None,
         boolean_op: str = "fuse",
+        roughness: str | None = None,
+        tolerance: str | None = None,
+        label: str | None = None,
     ) -> int:
         raw_contour = contour if contour is not None else points
         depth = _f(depth_mm, "depth_mm", positive=True)
+        self._record_geom_pmi(
+            "extrude_sketch", label=label, roughness=roughness, tolerance=tolerance
+        )
         sketch_start, segments = _contour_to_sketch(raw_contour, start=start)
         params: dict[str, Any] = {
             "sketch_start": sketch_start,
@@ -1227,11 +1276,17 @@ class CadBuilder:
         op: str = "add",
         bore_diameter_mm: float | None = None,
         body_index: int = 0,
+        roughness: str | None = None,
+        tolerance: str | None = None,
+        label: str | None = None,
     ) -> None:
         """Add or cut a cylinder along any 3D direction in global mm coordinates."""
         bool_op = self._validate_csg_op(op)
         d = _f(diameter_mm, "diameter_mm", positive=True)
         h = _f(height_mm, "height_mm", positive=True)
+        self._record_geom_pmi(
+            f"Ø{d:g}", label=label, roughness=roughness, tolerance=tolerance, nominal_mm=d
+        )
         bx, by, bz = _vec3(base, "base")
         axis, angle = _axis_angle_from_z(direction)
         r = round(d / 2.0, 4)
@@ -1263,6 +1318,9 @@ class CadBuilder:
         direction: list[float] | tuple[float, float, float] = (0.0, 0.0, 1.0),
         op: str = "add",
         body_index: int = 0,
+        roughness: str | None = None,
+        tolerance: str | None = None,
+        label: str | None = None,
     ) -> None:
         """Add or cut a cone/frustum along any 3D direction in global mm coordinates."""
         bool_op = self._validate_csg_op(op)
@@ -1273,6 +1331,7 @@ class CadBuilder:
                 "cone requires non-negative diameter1_mm and diameter2_mm with at least one > 0"
             )
         h = _f(height_mm, "height_mm", positive=True)
+        self._record_geom_pmi("cone", label=label, roughness=roughness, tolerance=tolerance)
         bx, by, bz = _vec3(base, "base")
         axis, angle = _axis_angle_from_z(direction)
         params: dict[str, Any] = {
@@ -1300,12 +1359,16 @@ class CadBuilder:
         centered: bool = False,
         op: str = "add",
         body_index: int = 0,
+        roughness: str | None = None,
+        tolerance: str | None = None,
+        label: str | None = None,
     ) -> None:
         """Add or cut an axis-aligned box in global mm coordinates."""
         bool_op = self._validate_csg_op(op)
         sx = _f(size_x_mm, "size_x_mm", positive=True)
         sy = _f(size_y_mm, "size_y_mm", positive=True)
         sz = _f(size_z_mm, "size_z_mm", positive=True)
+        self._record_geom_pmi("box", label=label, roughness=roughness, tolerance=tolerance)
         bx, by, bz = _vec3(base, "base")
         if centered:
             pos = [round(bx - sx / 2.0, 6), round(by - sy / 2.0, 6), round(bz - sz / 2.0, 6)]
@@ -1334,9 +1397,13 @@ class CadBuilder:
         op: str = "add",
         bore_rz: list[Any] | None = None,
         body_index: int = 0,
+        roughness: str | None = None,
+        tolerance: str | None = None,
+        label: str | None = None,
     ) -> None:
         """Add or cut a revolved (r, z) profile along any 3D direction."""
         bool_op = self._validate_csg_op(op)
+        self._record_geom_pmi("revolve", label=label, roughness=roughness, tolerance=tolerance)
 
         def _conv_rz(raw_pts: list[Any], label: str) -> list[dict[str, float]]:
             out: list[dict[str, float]] = []
@@ -1409,11 +1476,15 @@ class CadBuilder:
         centered: bool = False,
         op: str = "add",
         body_index: int = 0,
+        roughness: str | None = None,
+        tolerance: str | None = None,
+        label: str | None = None,
     ) -> None:
         """Add or cut an extruded 2D polygon on plane XY (+Z), YZ (+X), or XZ (-Y)."""
         bool_op = self._validate_csg_op(op)
         d = _f(depth_mm, "depth_mm", positive=True)
         off = _f(offset_mm, "offset_mm")
+        self._record_geom_pmi("prism", label=label, roughness=roughness, tolerance=tolerance)
         sketch_start, segments = _contour_to_sketch(points)
         placement = _plane_frame_for_prism(plane, off, d, bool(centered))
         params: dict[str, Any] = {
@@ -1482,6 +1553,7 @@ class CadBuilder:
         radial_direction: str = "outward",
         tolerance: str | None = None,
         roughness: str | None = None,
+        label: str | None = None,
         body_index: int = 0,
     ) -> None:
         d = _f(diameter_mm, "diameter_mm", positive=True)
@@ -1493,9 +1565,9 @@ class CadBuilder:
             if eff_p and t_d - eff_p > 0.5:
                 pilot_d = round(t_d - eff_p, 3)
         if tolerance:
-            self.add_tolerance(f"hole Ø{d:g}", str(tolerance), nominal_mm=d)
+            self.add_tolerance(label or f"hole Ø{d:g}", str(tolerance), nominal_mm=d)
         if roughness:
-            self.add_roughness(str(roughness), target=f"hole Ø{d:g}")
+            self.add_roughness(str(roughness), target=label or f"hole Ø{d:g}")
         params: dict[str, Any] = {
             "diameter_mm": pilot_d,
             "through": bool(through),
@@ -3208,6 +3280,12 @@ def _safe_range(*args: Any) -> range:
     return r
 
 
+def _safe_pow(base: Any, exp: Any) -> Any:
+    if isinstance(exp, (int, float)) and abs(exp) > 12:
+        raise CadApiScriptError("Exponent exceeds safety limit")
+    return pow(base, exp)
+
+
 _SAFE_BUILTINS: dict[str, Any] = {
     "abs": abs,
     "min": min,
@@ -3225,6 +3303,8 @@ _SAFE_BUILTINS: dict[str, Any] = {
     "list": list,
     "tuple": tuple,
     "dict": dict,
+    "set": set,
+    "pow": _safe_pow,
     "sorted": sorted,
     "reversed": reversed,
     "isinstance": isinstance,
@@ -3292,15 +3372,46 @@ def extract_python_code(text: str) -> str:
     return cleaned
 
 
-class _SafeAstEvaluator:
-    """Deterministic AST walker allowing only arithmetic and CadBuilder calls."""
+class _ReturnSignal(Exception):
+    def __init__(self, value: Any) -> None:
+        super().__init__()
+        self.value = value
 
-    _MAX_STEPS = 30_000
+
+class _BreakSignal(Exception):
+    pass
+
+
+class _ContinueSignal(Exception):
+    pass
+
+
+class _BudgetExceededError(CadApiScriptError):
+    pass
+
+
+@dataclass
+class _UserFunction:
+    name: str
+    args: ast.arguments
+    body: list[ast.stmt]
+    defaults: tuple[Any, ...]
+    kw_defaults: tuple[Any, ...]
+    closure_env: dict[str, Any]
+
+
+class _SafeAstEvaluator:
+    """Deterministic AST walker allowing only arithmetic, safe helpers, and CadBuilder calls."""
+
+    _MAX_STEPS = 120_000
+    _MAX_CALL_DEPTH = 16
+    _MAX_WHILE_ITERS = 2048
 
     def __init__(self, builder: CadBuilder, *, soft_asserts: bool = False) -> None:
         self.builder = builder
         self.soft_asserts = bool(soft_asserts)
         self.steps = 0
+        self._call_depth = 0
         self.env: dict[str, Any] = {
             "cad": builder,
             "CadBuilder": self._construct_builder,
@@ -3315,7 +3426,7 @@ class _SafeAstEvaluator:
     def _tick(self) -> None:
         self.steps += 1
         if self.steps > self._MAX_STEPS:
-            raise CadApiScriptError("Script exceeded maximum evaluation step budget")
+            raise _BudgetExceededError("Script exceeded maximum evaluation step budget")
 
     def run(self, tree: ast.Module) -> None:
         for stmt in tree.body:
@@ -3325,8 +3436,8 @@ class _SafeAstEvaluator:
         if isinstance(target, ast.Name):
             if target.id == "_":
                 return
-            if target.id.startswith("_"):
-                raise CadApiScriptError(f"Assignment to private name {target.id!r} is forbidden")
+            if target.id.startswith("__"):
+                raise CadApiScriptError(f"Assignment to dunder name {target.id!r} is forbidden")
             self.env[target.id] = value
         elif isinstance(target, (ast.Tuple, ast.List)):
             seq = list(value)
@@ -3341,9 +3452,132 @@ class _SafeAstEvaluator:
         else:
             raise CadApiScriptError(f"Unsupported assignment target: {type(target).__name__}")
 
+    def _call_user_function(
+        self, fn: _UserFunction, args: list[Any], kwargs: dict[str, Any]
+    ) -> Any:
+        if self._call_depth >= self._MAX_CALL_DEPTH:
+            raise CadApiScriptError(
+                f"Function call depth exceeds limit {self._MAX_CALL_DEPTH} in '{fn.name}'"
+            )
+        pos_args = [a.arg for a in fn.args.posonlyargs] + [a.arg for a in fn.args.args]
+        kwonly_args = [a.arg for a in fn.args.kwonlyargs]
+        bound: dict[str, Any] = {}
+        n_pos = len(pos_args)
+        if len(args) > n_pos and fn.args.vararg is None:
+            raise CadApiScriptError(
+                f"{fn.name}() takes at most {n_pos} positional arguments ({len(args)} given)"
+            )
+        for name, val in zip(pos_args, args, strict=False):
+            bound[name] = val
+        if fn.args.vararg is not None:
+            bound[fn.args.vararg.arg] = tuple(args[n_pos:])
+
+        extra_kw: dict[str, Any] = {}
+        posonly_names = {a.arg for a in fn.args.posonlyargs}
+        for k, v in kwargs.items():
+            if k in bound:
+                raise CadApiScriptError(f"{fn.name}() got multiple values for argument '{k}'")
+            if (k in pos_args and k not in posonly_names) or k in kwonly_args:
+                bound[k] = v
+            elif fn.args.kwarg is not None:
+                extra_kw[k] = v
+            else:
+                raise CadApiScriptError(f"{fn.name}() got an unexpected keyword argument '{k}'")
+        if fn.args.kwarg is not None:
+            bound[fn.args.kwarg.arg] = extra_kw
+
+        if fn.defaults:
+            def_offset = n_pos - len(fn.defaults)
+            for idx, def_val in enumerate(fn.defaults):
+                name = pos_args[def_offset + idx]
+                if name not in bound:
+                    bound[name] = def_val
+        for name, def_val in zip(kwonly_args, fn.kw_defaults, strict=True):
+            if name not in bound and def_val is not None:
+                bound[name] = def_val
+
+        for name in [*pos_args, *kwonly_args]:
+            if name not in bound:
+                raise CadApiScriptError(f"{fn.name}() missing required argument '{name}'")
+
+        saved_env = self.env
+        self._call_depth += 1
+        try:
+            # Inherit live globals + closure so module-level constants and sibling helpers work.
+            self.env = {**saved_env, **fn.closure_env, **bound}
+            for sub in fn.body:
+                self._exec_stmt(sub)
+            return None
+        except _ReturnSignal as ret:
+            return ret.value
+        finally:
+            self._call_depth -= 1
+            self.env = saved_env
+
+    def _eval_comprehension(
+        self,
+        generators: list[ast.comprehension],
+        emit: Any,
+        *,
+        limit: int = 1024,
+    ) -> None:
+        if len(generators) > 3:
+            raise CadApiScriptError("Comprehensions with more than 3 clauses are not supported")
+        count = 0
+
+        def _walk(idx: int) -> None:
+            nonlocal count
+            gen = generators[idx]
+            items = list(self._eval_expr(gen.iter))
+            if len(items) > 512:
+                raise CadApiScriptError("Comprehension iterable exceeds 512 items")
+            for item in items:
+                self._tick()
+                self._assign_target(gen.target, item)
+                if not all(bool(self._eval_expr(cond)) for cond in gen.ifs):
+                    continue
+                if idx + 1 < len(generators):
+                    _walk(idx + 1)
+                else:
+                    count += 1
+                    if count > limit:
+                        raise CadApiScriptError(f"Comprehension exceeds {limit} items")
+                    emit()
+
+        saved = dict(self.env)
+        try:
+            _walk(0)
+        finally:
+            self.env = saved
+
     def _exec_stmt(self, stmt: ast.AST) -> None:
         self._tick()
         if isinstance(stmt, ast.Pass):
+            return
+        if isinstance(stmt, ast.Break):
+            raise _BreakSignal()
+        if isinstance(stmt, ast.Continue):
+            raise _ContinueSignal()
+        if isinstance(stmt, ast.Return):
+            val = self._eval_expr(stmt.value) if stmt.value is not None else None
+            raise _ReturnSignal(val)
+        if isinstance(stmt, ast.FunctionDef):
+            if stmt.name.startswith("__"):
+                raise CadApiScriptError(f"Defining dunder function {stmt.name!r} is forbidden")
+            if stmt.decorator_list:
+                raise CadApiScriptError("Function decorators are not supported")
+            defaults = tuple(self._eval_expr(d) for d in stmt.args.defaults)
+            kw_defaults = tuple(
+                self._eval_expr(d) if d is not None else None for d in stmt.args.kw_defaults
+            )
+            self.env[stmt.name] = _UserFunction(
+                name=stmt.name,
+                args=stmt.args,
+                body=stmt.body,
+                defaults=defaults,
+                kw_defaults=kw_defaults,
+                closure_env=dict(self.env),
+            )
             return
         if isinstance(stmt, ast.Expr):
             self._eval_expr(stmt.value)
@@ -3397,7 +3631,52 @@ class _SafeAstEvaluator:
                 raise CadApiScriptError(f"Loop length {len(iterable)} exceeds limit 512")
             for item in iterable:
                 self._assign_target(stmt.target, item)
+                try:
+                    for sub in stmt.body:
+                        self._exec_stmt(sub)
+                except _ContinueSignal:
+                    continue
+                except _BreakSignal:
+                    break
+            return
+        if isinstance(stmt, ast.While):
+            iters = 0
+            while bool(self._eval_expr(stmt.test)):
+                iters += 1
+                if iters > self._MAX_WHILE_ITERS:
+                    raise CadApiScriptError(
+                        f"While loop exceeded limit {self._MAX_WHILE_ITERS} iterations"
+                    )
+                try:
+                    for sub in stmt.body:
+                        self._exec_stmt(sub)
+                except _ContinueSignal:
+                    continue
+                except _BreakSignal:
+                    break
+            return
+        if isinstance(stmt, ast.Try):
+            try:
                 for sub in stmt.body:
+                    self._exec_stmt(sub)
+            except (_ReturnSignal, _BreakSignal, _ContinueSignal, _BudgetExceededError):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                handled = False
+                for handler in stmt.handlers:
+                    handled = True
+                    if handler.name:
+                        self.env[handler.name] = str(exc)
+                    for sub in handler.body:
+                        self._exec_stmt(sub)
+                    break
+                if not handled:
+                    raise
+            else:
+                for sub in stmt.orelse:
+                    self._exec_stmt(sub)
+            finally:
+                for sub in stmt.finalbody:
                     self._exec_stmt(sub)
             return
         if isinstance(stmt, ast.Assert):
@@ -3439,22 +3718,26 @@ class _SafeAstEvaluator:
                 if k is not None
             }
         if isinstance(node, (ast.ListComp, ast.GeneratorExp)):
-            if len(node.generators) != 1:
-                raise CadApiScriptError("Only single-generator comprehensions are supported")
-            gen = node.generators[0]
-            items = list(self._eval_expr(gen.iter))
-            if len(items) > 256:
-                raise CadApiScriptError("Comprehension exceeds 256 items")
-            out = []
-            saved = dict(self.env)
-            try:
-                for item in items:
-                    self._assign_target(gen.target, item)
-                    if all(bool(self._eval_expr(cond)) for cond in gen.ifs):
-                        out.append(self._eval_expr(node.elt))
-            finally:
-                self.env = saved
-            return out
+            out_list: list[Any] = []
+            self._eval_comprehension(
+                node.generators, lambda: out_list.append(self._eval_expr(node.elt))
+            )
+            return out_list
+        if isinstance(node, ast.SetComp):
+            out_set: set[Any] = set()
+            self._eval_comprehension(
+                node.generators, lambda: out_set.add(self._eval_expr(node.elt))
+            )
+            return out_set
+        if isinstance(node, ast.DictComp):
+            out_dict: dict[Any, Any] = {}
+            self._eval_comprehension(
+                node.generators,
+                lambda: out_dict.__setitem__(
+                    self._eval_expr(node.key), self._eval_expr(node.value)
+                ),
+            )
+            return out_dict
         if isinstance(node, ast.BinOp):
             op_fn = _BIN_OPS.get(type(node.op))
             if op_fn is None:
@@ -3512,7 +3795,7 @@ class _SafeAstEvaluator:
             if node.attr.startswith("_"):
                 raise CadApiScriptError(f"Access to private attribute '{node.attr}' is forbidden")
             obj = self._eval_expr(node.value)
-            if not isinstance(obj, (CadBuilder, _MathNamespace, list, dict, str)):
+            if not isinstance(obj, (CadBuilder, _MathNamespace, list, tuple, dict, set, str)):
                 raise CadApiScriptError(f"Attribute access on {type(obj).__name__} is not allowed")
             try:
                 return getattr(obj, node.attr)
@@ -3545,6 +3828,8 @@ class _SafeAstEvaluator:
             kwargs = {
                 kw.arg: self._eval_expr(kw.value) for kw in node.keywords if kw.arg is not None
             }
+            if isinstance(fn, _UserFunction):
+                return self._call_user_function(fn, args, kwargs)
             if (
                 fn in _SAFE_BUILTINS.values()
                 or fn in _SAFE_MATH.values()
@@ -3555,7 +3840,7 @@ class _SafeAstEvaluator:
                 except TypeError as exc:
                     raise CadApiScriptError(f"Invalid call arguments: {exc}") from exc
             bound_self = getattr(fn, "__self__", None)
-            if isinstance(bound_self, (CadBuilder, list, dict, str)):
+            if isinstance(bound_self, (CadBuilder, list, tuple, dict, set, str)):
                 try:
                     return fn(*args, **kwargs)
                 except TypeError as exc:

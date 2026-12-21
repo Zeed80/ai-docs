@@ -1248,14 +1248,16 @@ def default_nemochonk_vram_reserve_gb(
     """Free VRAM headroom (GiB) reserved for NemoChonk's GPU vision tower + activations.
 
     Project Maya loads the vision tower on demand (`2.5 GiB` on <=32.5 GiB cards).
-    Strata's `strata-nemochonk` keeps `1.68 GiB` resident on GPU plus an internal
-    allocator margin, so `2.5 GiB` on <=32.5 GiB cards leaves ~3.7 GiB free for
-    1540–2048 px vision activations while maximizing GPU hot-expert residency.
+    Strata's `strata-nemochonk` plans `--vram-gib = total - reserve` for trunk/experts/KV
+    and loads the `1.68 GiB` GPU vision tower plus `~0.4 GiB` DMTP-5 outside that budget.
+    On 24 GiB cards (RTX 3090), `4.0 GiB` reserve (`--vram-gib ~19.6`) keeps total
+    resident VRAM around `21.7 GiB`, leaving ~1.9-2.2 GiB free for vision `cudaMalloc`
+    activations instead of hitting OOM at `2.5 GiB` (`--vram-gib 21.5`).
     """
     if vision and str(vision_device or "gpu").strip().lower() != "cpu":
         vram = _vram_gb()
         if profile == "nemochonk_shape":
-            return 2.5 if (0 < vram <= 32.5) else 2.0
+            return 4.0 if (0 < vram <= 32.5) else 2.5
         return 2.5 if (0 < vram <= 32.5) else 1.8
     return 0.4
 

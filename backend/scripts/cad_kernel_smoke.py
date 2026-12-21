@@ -1688,12 +1688,143 @@ def main() -> int:
     _check_body_placement()
     _check_brep_base()
     _check_step_iou()
+    _check_many_boolean_housing()
 
     failed = [name for ok, name, _detail in _results if not ok]
     print(f"\n{len(_results) - len(failed)}/{len(_results)} passed")
     if failed:
         print("failed: " + ", ".join(failed))
     return 1 if failed else 0
+
+
+def _check_many_boolean_housing() -> None:
+    """Verify a >64-primitive CSG housing compiles quickly (<20s) into 1 valid solid."""
+    import time
+
+    feats: list[dict] = [
+        {
+            "kind": "extrude",
+            "body_index": 0,
+            "source_entity_ids": [],
+            "params": {
+                "width_mm": 220.0,
+                "height_mm": 140.0,
+                "depth_mm": 20.0,
+                "placement": {
+                    "position_mm": [0.0, 0.0, 0.0],
+                    "axis": [0.0, 0.0, 1.0],
+                    "angle_deg": 0.0,
+                },
+            },
+            "confidence": 0.95,
+        },
+        {
+            "kind": "extrude",
+            "body_index": 32,
+            "source_entity_ids": [],
+            "params": {
+                "width_mm": 180.0,
+                "height_mm": 100.0,
+                "depth_mm": 60.0,
+                "placement": {
+                    "position_mm": [20.0, 20.0, 18.0],
+                    "axis": [0.0, 0.0, 1.0],
+                    "angle_deg": 0.0,
+                },
+            },
+            "confidence": 0.95,
+        },
+        {
+            "kind": "boolean",
+            "body_index": 0,
+            "source_entity_ids": [],
+            "params": {"operation": "fuse", "target_body_index": 0, "tool_body_index": 32},
+            "confidence": 0.95,
+        },
+        {
+            "kind": "extrude",
+            "body_index": 33,
+            "source_entity_ids": [],
+            "params": {
+                "width_mm": 140.0,
+                "height_mm": 60.0,
+                "depth_mm": 65.0,
+                "placement": {
+                    "position_mm": [40.0, 40.0, 20.0],
+                    "axis": [0.0, 0.0, 1.0],
+                    "angle_deg": 0.0,
+                },
+            },
+            "confidence": 0.95,
+        },
+        {
+            "kind": "boolean",
+            "body_index": 0,
+            "source_entity_ids": [],
+            "params": {"operation": "cut", "target_body_index": 0, "tool_body_index": 33},
+            "confidence": 0.95,
+        },
+    ]
+    next_body = 34
+    for ix in range(8):
+        for iy in range(8):
+            cx = 15.0 + ix * 27.0
+            cy = 10.0 + iy * 17.0
+            if 35.0 <= cx <= 185.0 and 35.0 <= cy <= 105.0:
+                continue
+            feats.append(
+                {
+                    "kind": "revolve",
+                    "body_index": next_body,
+                    "source_entity_ids": [],
+                    "params": {
+                        "profile_points": [{"r": 3.0, "z": 0.0}, {"r": 3.0, "z": 24.0}],
+                        "placement": {
+                            "position_mm": [cx, cy, -2.0],
+                            "axis": [0.0, 0.0, 1.0],
+                            "angle_deg": 0.0,
+                        },
+                    },
+                    "confidence": 0.95,
+                }
+            )
+            feats.append(
+                {
+                    "kind": "boolean",
+                    "body_index": 0,
+                    "source_entity_ids": [],
+                    "params": {
+                        "operation": "cut",
+                        "target_body_index": 0,
+                        "tool_body_index": next_body,
+                    },
+                    "confidence": 0.95,
+                }
+            )
+            next_body += 1
+
+    t0 = time.perf_counter()
+    status, compiled = _post(
+        "/compile",
+        {
+            "candidate": _candidate(*feats),
+            "confirm_assumptions": True,
+            "metadata": {"source": "smoke_many_boolean"},
+        },
+    )
+    dt = time.perf_counter() - t0
+    report = _report_from_zip(compiled) if status == 200 and isinstance(compiled, bytes) else {}
+    ok = (
+        status == 200
+        and report.get("valid") is True
+        and int(report.get("solid_count") or 0) == 1
+        and dt < 20.0
+    )
+    check(
+        f"many-boolean CSG housing ({next_body - 32} ops) compiles fast (<20s)",
+        ok,
+        f"status={status} solids={report.get('solid_count')} dt={dt:.2f}s",
+    )
 
 
 def _check_brep_base() -> None:

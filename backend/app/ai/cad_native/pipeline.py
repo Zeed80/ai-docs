@@ -554,15 +554,18 @@ async def run_cad_native_pipeline(
     turns = 1
     use_thinking = _api._cad_thinking_enabled()
     model_profile = _api._resolve_cad_model_profile(router)
+    synth_meta: dict[str, Any] = {}
     raw_reply = await _api._ask_vlm_free(
         synth_prompt,
         overview_b64,
         router=router,
         confidential=confidential,
-        max_tokens=16384 if use_thinking else 6144,
+        max_tokens=24576 if use_thinking else 8192,
         temperature=0.1,
         timeout_s=300.0,
         thinking=use_thinking,
+        expect_code=True,
+        meta_out=synth_meta,
     )
     refusal = _extract_refusal(raw_reply)
     if refusal:
@@ -591,7 +594,7 @@ async def run_cad_native_pipeline(
                 "model": vlm_model_name,
                 "prompt": synth_prompt,
                 "answer": raw_reply,
-                "thinking": "",
+                "thinking": synth_meta.get("thinking", ""),
                 "parsed": bool(code.strip()),
             },
         },
@@ -678,9 +681,8 @@ async def run_cad_native_pipeline(
                     api_guide=NATIVE_API_GUIDE,
                 )
                 repair_temp = min(0.45, 0.15 + 0.1 * attempt)
-                repair_max_tokens = (
-                    (8192 if model_profile.supports_low_effort else 12288) if use_thinking else 6144
-                )
+                repair_max_tokens = 20480 if use_thinking else 8192
+                repair_meta: dict[str, Any] = {}
                 repaired_reply = await _api._ask_vlm_free(
                     repair_prompt,
                     overview_b64,
@@ -693,6 +695,8 @@ async def run_cad_native_pipeline(
                     thinking_level="low"
                     if (use_thinking and model_profile.supports_low_effort)
                     else None,
+                    expect_code=True,
+                    meta_out=repair_meta,
                 )
                 repaired_code = extract_python_code(repaired_reply)
                 await _log(
@@ -706,7 +710,7 @@ async def run_cad_native_pipeline(
                             "model": vlm_model_name,
                             "prompt": repair_prompt,
                             "answer": repaired_reply,
-                            "thinking": "",
+                            "thinking": repair_meta.get("thinking", ""),
                             "parsed": bool(repaired_code.strip()),
                         },
                     },
@@ -765,6 +769,7 @@ async def run_cad_native_pipeline(
             extracted_labels=extracted_labels,
             part_info=p_info,
             merged_notes=merged_notes,
+            incomplete_reading=reading.incomplete_reading,
         )
         score = (
             -_api._envelope_penalty(hard),
@@ -832,15 +837,18 @@ async def run_cad_native_pipeline(
                     envelope_warning=envelope_warning,
                     code=code[:10000],
                 )
+                audit_meta: dict[str, Any] = {}
                 audit_reply = await _api._ask_vlm_free(
                     audit_prompt,
                     audit_b64,
                     router=router,
                     confidential=confidential,
-                    max_tokens=12288 if use_thinking else 6144,
+                    max_tokens=24576 if use_thinking else 8192,
                     temperature=0.1,
                     timeout_s=240.0,
                     thinking=use_thinking,
+                    expect_code=True,
+                    meta_out=audit_meta,
                 )
                 await _log(
                     "cad_native.audit",
@@ -853,12 +861,12 @@ async def run_cad_native_pipeline(
                             "model": vlm_model_name,
                             "prompt": audit_prompt,
                             "answer": audit_reply,
-                            "thinking": "",
+                            "thinking": audit_meta.get("thinking", ""),
                             "parsed": bool(audit_reply.strip()),
                         },
                     },
                 )
-                if audit_reply.strip().upper().startswith("VERIFIED") and not critical_best:
+                if _api._is_verified_audit_reply(audit_reply) and not critical_best:
                     notes.append("визуальная сверка проекций FreeCAD (нативный): VERIFIED")
                     break
 

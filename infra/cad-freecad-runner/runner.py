@@ -33,7 +33,7 @@ HARNESS_PATH = Path(__file__).resolve().parent / "harness.py"
 ALLOWED_IMPORTS: frozenset[str] = frozenset({"FreeCAD", "Part", "math"})
 
 ALLOWED_APP_ATTRS: frozenset[str] = frozenset(
-    {"Axis", "BoundBox", "Matrix", "Placement", "Rotation", "Vector"}
+    {"Axis", "Base", "BoundBox", "Matrix", "Placement", "Rotation", "Vector"}
 )
 
 ALLOWED_PART_ATTRS: frozenset[str] = frozenset(
@@ -277,6 +277,9 @@ def _ast_gate(code: str) -> list[str]:
                     f"(разрешены только FreeCAD, Part, math)"
                 )
             elif root == "FreeCAD":
+                if mod not in ("FreeCAD", "FreeCAD.Base"):
+                    errors.append(f"Строка {lineno}: импорт из модуля '{mod}' запрещён в песочнице")
+                    continue
                 for alias in node.names:
                     if alias.name == "*" or alias.name not in ALLOWED_APP_ATTRS:
                         errors.append(

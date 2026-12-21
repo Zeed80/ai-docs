@@ -129,3 +129,55 @@ def test_vision_also_carries_the_json_requirement(capture) -> None:
     )
     asyncio.run(_provider().vision(request, "vendor/model"))
     assert capture["response_format"] == {"type": "json_object"}
+
+
+def test_vision_retries_with_downscaled_image_on_cuda_oom(monkeypatch: pytest.MonkeyPatch) -> None:
+    """400 image_failed CUDA OOM triggers automatic image downscale retry instead of failing."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (2048, 1600), color="white").save(buf, format="PNG")
+    big_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    sent_sizes: list[tuple[int, int]] = []
+
+    async def _post(self, url, **kw):
+        payload = kw.get("json") or {}
+        img_url = payload["messages"][-1]["content"][0]["image_url"]["url"]
+        raw = base64.b64decode(img_url.split(";base64,", 1)[1])
+        with Image.open(io.BytesIO(raw)) as im:
+            sent_sizes.append(im.size)
+        req = httpx.Request("POST", url)
+        if len(sent_sizes) == 1:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "image_failed CUDA: out of memory at cudaMalloc(&act, off)"
+                    }
+                },
+                request=req,
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "OK_RESIZED"}}]},
+            request=req,
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _post)
+    strata_prov = OpenAICompatibleProvider(
+        ProviderConfig(kind=ProviderKind.STRATA, base_url="http://strata:8080", is_local=True)
+    )
+    request = AIRequest(
+        task=AITask.CAD_SPEC_READ,
+        messages=[ChatMessage(role="user", content="Прочитай чертёж")],
+        images=[big_b64],
+    )
+    resp = asyncio.run(strata_prov.vision(request, "nemochonk"))
+    assert resp.text == "OK_RESIZED"
+    assert len(sent_sizes) == 2
+    assert sent_sizes[0] == (2048, 1600)
+    assert max(sent_sizes[1]) <= 1344

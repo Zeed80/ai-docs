@@ -1595,16 +1595,16 @@ def test_nemochonk_shape_reserves_vram_for_gpu_vision_and_respects_cpu_mode(monk
     runtime = {**strata_manager.DEFAULT_RUNTIME, "variant_overrides": {}}
     rec = strata_manager.recommended_variant_settings(vid)
     assert rec["vision_device"] == "gpu"
-    assert rec["vram_reserve_gb"] == 2.5
+    assert rec["vram_reserve_gb"] == 4.0
 
     eff = strata_manager.effective_variant_settings(vid, runtime)
     assert eff["vision_device"] == "gpu"
     assert eff["vision_device_choices"] == ["gpu", "cpu"]
-    assert eff["vram_reserve_gb"] == 2.5
+    assert eff["vram_reserve_gb"] == 4.0
 
     keys = strata_manager._config_keys(runtime, vid)
     assert keys["nemochonk_vision_device"] == "gpu"
-    assert keys["vram_reserve_mib"] == 2560
+    assert keys["vram_reserve_mib"] == 4096
     assert keys["ui_reserve_applied"] is None
     args = strata_manager._config_args(runtime, vid)
     assert args["--vram-reserve-mib"] is None
@@ -1637,7 +1637,11 @@ def test_nemochonk_shape_reserves_vram_for_gpu_vision_and_respects_cpu_mode(monk
             "ui_reserve_applied": 128,
         },
     )
-    assert strata_manager.effective_variant_settings(vid, runtime)["vram_reserve_gb"] == 2.5
+    assert strata_manager.effective_variant_settings(vid, runtime)["vram_reserve_gb"] == 4.0
+    assert (
+        strata_manager.default_nemochonk_vram_reserve_gb(True, "gpu", profile="nemochonk_shape")
+        == 4.0
+    )
     assert strata_manager.default_nemochonk_vram_reserve_gb(True, "gpu") == 2.5
 
 

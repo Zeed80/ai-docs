@@ -77,13 +77,13 @@ class Feature(BaseModel):
     # Ф2.1: independent body this feature belongs to. Default 0 — every
     # existing single-body candidate is one implicit group and compiles
     # exactly as before (see _build_shape).
-    body_index: int = Field(default=0, ge=0, le=63)
+    body_index: int = Field(default=0, ge=0, le=511)
 
 
 class Candidate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    features: list[Feature] = Field(min_length=1, max_length=500)
+    features: list[Feature] = Field(min_length=1, max_length=1200)
     score: float = Field(ge=0, le=1)
     label: str = Field(min_length=1, max_length=500)
     missing_data: list[str] = Field(default_factory=list, max_length=500)
@@ -119,7 +119,7 @@ app = FastAPI(title="Engineering CAD Kernel", version="1.0.0")
 # cached prefix is not a proof that a changed downstream tree is equivalent.
 # BREP text is detached from FreeCAD documents and bounded to avoid retaining
 # native Shape objects or growing process memory without limit.
-_BODY_CACHE_MAX_ENTRIES = 64
+_BODY_CACHE_MAX_ENTRIES = 128
 _body_cache: OrderedDict[
     str, tuple[str, list[str], list[dict[str, Any]], str]
 ] = OrderedDict()
@@ -130,7 +130,7 @@ _body_cache_lock = threading.RLock()
 # body cache above: the latter is an all-or-nothing optimization, while these
 # entries may only resume the longest exact chain prefix. Every cache hit is
 # reopened and matched against its stored topology signature before use.
-_OPERATION_CHECKPOINT_CACHE_MAX_ENTRIES = 256
+_OPERATION_CHECKPOINT_CACHE_MAX_ENTRIES = 512
 _operation_checkpoint_cache: OrderedDict[
     str, tuple[str, list[str], list[dict[str, Any]], str]
 ] = OrderedDict()
@@ -1527,12 +1527,22 @@ def _operation_localization(
             before.Volume - after.Volume
             if mode == "cut" else after.Volume - before.Volume
         ))
-        # Fast path for complex multi-hole solids (>60 faces): avoid O(F^2)
-        # BRepAlgoAPI_Common / coincident before.cut(after) booleans on every hole.
-        if mode == "cut" and expected_tool is not None and len(before.Faces) > 60:
+        # Fast path for complex multi-feature solids (>35 faces): avoid O(F^2)
+        # BRepAlgoAPI_Common / BRepAlgoAPI_Cut audit booleans on every CSG step.
+        if mode in ("cut", "add") and expected_tool is not None and len(before.Faces) > 35:
             tool_vol = float(expected_tool.Volume)
-            volume_ok = actual_volume > 1e-6 and (tool_vol <= 0 or actual_volume <= tool_vol * 1.02)
-            clipped_bounds = _intersect_bounds(_shape_bounds(expected_tool), _shape_bounds(before))
+            if mode == "cut":
+                volume_ok = actual_volume > 1e-6 and (
+                    tool_vol <= 0 or actual_volume <= tool_vol * 1.02
+                )
+                clipped_bounds = _intersect_bounds(
+                    _shape_bounds(expected_tool), _shape_bounds(before)
+                )
+            else:
+                volume_ok = actual_volume >= 0.0 and (
+                    tool_vol <= 0 or actual_volume <= tool_vol * 1.02
+                )
+                clipped_bounds = _shape_bounds(expected_tool)
             return {
                 "localization_kind": "brep_boolean_delta",
                 "localization_ok": volume_ok,
@@ -1821,6 +1831,7 @@ def _build_shape(
         operation_audit.extend(body_audit)
 
     # Apply multi-body boolean operations (fuse / cut / common) in feature order.
+    modified_boolean_targets: set[int] = set()
     for feature_index, feature in enumerate(request.candidate.features):
         if feature.kind != "boolean":
             continue
@@ -1856,7 +1867,7 @@ def _build_shape(
                 combined = target_shape.common(tool_shape)
         except Exception as exc:
             raise HTTPException(422, f"OpenCascade rejected boolean {op_name}: {exc}") from exc
-        if not combined.isNull() and combined.Volume > 1e-6:
+        if not combined.isNull() and combined.Volume > 1e-6 and not combined.isValid():
             combined = _clean_boolean_shape(combined)
             if not combined.isValid():
                 try:
@@ -1879,6 +1890,7 @@ def _build_shape(
                 )
         positioned_by_body[target_idx] = combined
         positioned_by_body.pop(tool_idx, None)
+        modified_boolean_targets.add(target_idx)
         operation_audit.append(
             {
                 "feature_index": feature_index,
@@ -1891,6 +1903,10 @@ def _build_shape(
                 ),
             }
         )
+
+    for mod_idx in modified_boolean_targets:
+        if mod_idx in positioned_by_body:
+            positioned_by_body[mod_idx] = _clean_boolean_shape(positioned_by_body[mod_idx])
 
     ordered_bodies = [(idx, positioned_by_body[idx]) for idx in sorted(positioned_by_body)]
     if body_shapes_out is not None:

@@ -40,8 +40,12 @@ ALLOWED_PART_ENUMS_ATTRS: frozenset[str] = frozenset(
     }
 )
 
-ALLOWED_APP_ATTRS: frozenset[str] = frozenset(
+ALLOWED_BASE_ATTRS: frozenset[str] = frozenset(
     {"Axis", "BoundBox", "Matrix", "Placement", "Rotation", "Vector"}
+)
+
+ALLOWED_APP_ATTRS: frozenset[str] = frozenset(
+    {"Axis", "Base", "BoundBox", "Matrix", "Placement", "Rotation", "Vector"}
 )
 
 ALLOWED_PART_ATTRS: frozenset[str] = frozenset(
@@ -135,12 +139,19 @@ ALLOWED_PART_ATTRS: frozenset[str] = frozenset(
 class _ReadOnlyModuleProxy:
     """Read-only proxy exposing only allowlisted module attributes."""
 
-    __slots__ = ("_allowed", "_name", "_target")
+    __slots__ = ("_allowed", "_name", "_overrides", "_target")
 
-    def __init__(self, name: str, target: Any, allowed: frozenset[str]) -> None:
+    def __init__(
+        self,
+        name: str,
+        target: Any,
+        allowed: frozenset[str],
+        overrides: dict[str, Any] | None = None,
+    ) -> None:
         object.__setattr__(self, "_name", name)
         object.__setattr__(self, "_target", target)
         object.__setattr__(self, "_allowed", allowed)
+        object.__setattr__(self, "_overrides", dict(overrides or {}))
 
     def __getattr__(self, name: str) -> Any:
         allowed = object.__getattribute__(self, "_allowed")
@@ -149,6 +160,9 @@ class _ReadOnlyModuleProxy:
             raise AttributeError(
                 f"Attribute '{name}' is not allowed on '{mod_name}' in CAD sandbox"
             )
+        overrides = object.__getattribute__(self, "_overrides")
+        if name in overrides:
+            return overrides[name]
         return getattr(object.__getattribute__(self, "_target"), name)
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -163,7 +177,8 @@ class _ReadOnlyModuleProxy:
         return sorted(object.__getattribute__(self, "_allowed"))
 
 
-_SAFE_APP = _ReadOnlyModuleProxy("FreeCAD", App, ALLOWED_APP_ATTRS)
+_SAFE_BASE = _ReadOnlyModuleProxy("FreeCAD.Base", App.Base, ALLOWED_BASE_ATTRS)
+_SAFE_APP = _ReadOnlyModuleProxy("FreeCAD", App, ALLOWED_APP_ATTRS, {"Base": _SAFE_BASE})
 _SAFE_PART = _ReadOnlyModuleProxy("Part", Part, ALLOWED_PART_ATTRS)
 _SAFE_PART_ENUMS = _ReadOnlyModuleProxy("PartEnums", PartEnums, ALLOWED_PART_ENUMS_ATTRS)
 
@@ -180,6 +195,8 @@ def _safe_import(
     root = name.split(".", 1)[0]
     if root not in ALLOWED_IMPORT_ROOTS:
         raise ImportError(f"Import of '{name}' is not allowed in CAD sandbox")
+    if name == "FreeCAD.Base":
+        return _SAFE_BASE if fromlist else _SAFE_APP
     if root == "FreeCAD":
         return _SAFE_APP
     if root == "Part":
@@ -416,6 +433,7 @@ def main() -> int:
         "__builtins__": _safe_builtins(),
         "App": _SAFE_APP,
         "FreeCAD": _SAFE_APP,
+        "Base": _SAFE_BASE,
         "Part": _SAFE_PART,
         "math": math,
         "Vector": Vector,

@@ -24,6 +24,7 @@ import {
 export type ViewsReading = {
   method?: "views" | "cad_api" | "cad_native";
   ok?: boolean;
+  degraded?: boolean;
   reason?: string;
   profile?: {
     kind?: "extrude" | "prismatic" | "cad_api" | "cad_native";
@@ -428,19 +429,30 @@ export function ViewsResultView({
     solid?.built && (solid.paths?.overlay || reading.reprojection?.overlay_available),
   );
   const canRetryFlat2d = Boolean(!solid?.built && gen?.source_image_paths?.length);
+  const canRetryAlt3d = Boolean(
+    gen?.source_image_paths?.length && (!solid?.built || reading.degraded),
+  );
 
-  const handleRetryMethod = async (targetMethod: "flat_svg" | "cad_api") => {
+  const handleRetryMethod = async (
+    targetMethod: "flat_svg" | "cad_api" | "cad_native",
+  ) => {
     if (!gen?.source_image_paths?.length || fallbackBusy) return;
     setFallbackBusy(true);
     setFallbackError(null);
     try {
       const prevParams = (gen.params ?? {}) as Record<string, unknown>;
+      const fallbackPrompt =
+        targetMethod === "cad_api"
+          ? "3D CAD API"
+          : targetMethod === "cad_native"
+            ? "3D FreeCAD Python"
+            : "2D-чертёж";
       const nextGen = await generate({
         operation: "vectorize",
         prompt:
           gen.prompt ||
           (prevParams.source_filename as string | undefined) ||
-          (targetMethod === "cad_api" ? "3D CAD API" : "2D-чертёж"),
+          fallbackPrompt,
         source_image_paths: gen.source_image_paths,
         params: {
           quality_mode: "exact_or_refuse",
@@ -472,6 +484,39 @@ export function ViewsResultView({
         generationId={generationId}
         onResolved={onChanged}
       />
+      {solid?.built && canRetryAlt3d ? (
+        <section className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/20 bg-amber-950/20 px-3 py-2 text-xs">
+          <div className="flex flex-wrap gap-2">
+            {reading.method !== "cad_api" ? (
+              <button
+                type="button"
+                disabled={fallbackBusy}
+                onClick={() => void handleRetryMethod("cad_api")}
+                className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                {fallbackBusy
+                  ? t("vector.views_retry_cad_api_busy")
+                  : t("vector.views_retry_cad_api")}
+              </button>
+            ) : null}
+            {reading.method !== "cad_native" ? (
+              <button
+                type="button"
+                disabled={fallbackBusy}
+                onClick={() => void handleRetryMethod("cad_native")}
+                className="rounded bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+              >
+                {fallbackBusy
+                  ? t("vector.views_retry_cad_native_busy")
+                  : t("vector.views_retry_cad_native")}
+              </button>
+            ) : null}
+          </div>
+          {fallbackError ? (
+            <p className="text-red-300">{fallbackError}</p>
+          ) : null}
+        </section>
+      ) : null}
       {!solid?.built ? (
         <section className="rounded border border-white/10 bg-zinc-950/60 p-3 text-xs">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -488,8 +533,20 @@ export function ViewsResultView({
                     className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
                   >
                     {fallbackBusy
-                      ? "Запуск CAD API…"
-                      : "Построить через CAD API (FreeCAD)"}
+                      ? t("vector.views_retry_cad_api_busy")
+                      : t("vector.views_retry_cad_api")}
+                  </button>
+                ) : null}
+                {reading.method !== "cad_native" ? (
+                  <button
+                    type="button"
+                    disabled={fallbackBusy}
+                    onClick={() => void handleRetryMethod("cad_native")}
+                    className="rounded bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                  >
+                    {fallbackBusy
+                      ? t("vector.views_retry_cad_native_busy")
+                      : t("vector.views_retry_cad_native")}
                   </button>
                 ) : null}
                 <button

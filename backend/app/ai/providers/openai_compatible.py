@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import base64
+import io
 import os
 import re
 import time
 from typing import Any
 
 import httpx
+import structlog
 
 from app.ai.providers.base import AIProvider
 from app.ai.schemas import (
@@ -18,7 +21,44 @@ from app.ai.schemas import (
 )
 from app.ai.thinking_params import apply_strata_recommended_sampling
 
+logger = structlog.get_logger(__name__)
 _VERSIONED_TAIL = re.compile(r"/(v\d+[a-z]*|openai)$")
+_VISION_OOM_MARKERS = ("image_failed", "cuda: out of memory", "cudamalloc", "out of memory")
+_VISION_OOM_RETRY_MAX_SIDES = (1344, 1008)
+
+
+def _is_vision_oom_error(exc: httpx.HTTPStatusError) -> bool:
+    if exc.response is None or exc.response.status_code not in (400, 500, 503):
+        return False
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _VISION_OOM_MARKERS)
+
+
+def _downscale_image_ref(image: str, max_side: int) -> str | None:
+    """Downscale an inline base64 or data-URI image to fit ``max_side``; return None if unchanged."""
+    if image.startswith(("http://", "https://", "file://")):
+        return None
+    raw_b64 = image
+    if image.startswith("data:"):
+        if ";base64," not in image:
+            return None
+        raw_b64 = image.split(";base64,", 1)[1]
+    try:
+        from PIL import Image
+
+        raw_bytes = base64.b64decode(raw_b64)
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            w, h = im.size
+            if max(w, h) <= max_side:
+                return None
+            resized = im.convert("RGB")
+            resized.thumbnail((max_side, max_side))
+            buf = io.BytesIO()
+            resized.save(buf, format="PNG")
+            encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+            return f"data:image/png;base64,{encoded}"
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def openai_endpoint(base_url: object, path: str) -> str:
@@ -367,25 +407,6 @@ class OpenAICompatibleProvider(AIProvider):
 
     async def vision(self, request: AIRequest, model: str) -> AIResponse:
         started = time.perf_counter()
-        content: list[dict[str, Any]] = []
-        for image in request.images:
-            # request.images carry raw base64 PNG (the Ollama convention, which is
-            # lenient). Strict OpenAI-compatible servers (vLLM, llama.cpp) require a
-            # real URL — reject raw base64 with "URL must be HTTP, data or file URL"
-            # — so wrap it in a data URI unless it already is one.
-            url = (
-                image
-                if image.startswith(("data:", "http://", "https://", "file://"))
-                else f"data:image/png;base64,{image}"
-            )
-            content.append({"type": "image_url", "image_url": {"url": url}})
-        # Вопрос к картинке брался ТОЛЬКО из `prompt`/`input_text`, а читатель
-        # чертежа задаёт его через `messages` — как и всё остальное в проекте.
-        # Для облачной модели это значило пустой текст: она получала лист без
-        # единого вопроса и отвечала вольным описанием, в разной раскладке и на
-        # разном языке. Снаружи выглядело как «умная модель не смогла даже тип
-        # детали определить» — при том что её ни о чём не спросили. Ollama-путь
-        # читает messages с самого начала, поэтому дефект жил только в облаке.
         system_text = ""
         user_parts: list[str] = []
         for message in request.messages:
@@ -394,45 +415,91 @@ class OpenAICompatibleProvider(AIProvider):
             elif message.role in ("user", "assistant"):
                 user_parts.append(message.content)
         question = "\n\n".join(user_parts) or request.prompt or request.input_text or ""
-        content.append({"type": "text", "text": question + _schema_hint(request)})
-        messages: list[dict[str, Any]] = []
-        if system_text:
-            messages.append({"role": "system", "content": system_text})
-        messages.append({"role": "user", "content": content})
-        payload = {
-            "model": model,
-            "messages": messages,
-            **_inference_params(
-                request, default_temperature=0.0, provider_kind=self.config.kind.value
-            ),
-            **_thinking_params(request, self.config.kind.value),
-            **_loop_params(request, self.config.kind.value, self.config.base_url),
-            **_response_format(request),
-        }
-        apply_strata_recommended_sampling(
-            payload,
-            provider=self.config.kind.value,
-            model=model,
-            explicit_temp="temperature" in ((request.metadata or {}).get("inference_params") or {}),
-            prefer_greedy=True,
-        )
+        question_with_hint = question + _schema_hint(request)
+
+        def _build_payload(images: list[str]) -> dict[str, Any]:
+            content: list[dict[str, Any]] = []
+            for image in images:
+                # request.images carry raw base64 PNG (the Ollama convention, which is
+                # lenient). Strict OpenAI-compatible servers (vLLM, llama.cpp) require a
+                # real URL — reject raw base64 with "URL must be HTTP, data or file URL"
+                # — so wrap it in a data URI unless it already is one.
+                url = (
+                    image
+                    if image.startswith(("data:", "http://", "https://", "file://"))
+                    else f"data:image/png;base64,{image}"
+                )
+                content.append({"type": "image_url", "image_url": {"url": url}})
+            content.append({"type": "text", "text": question_with_hint})
+            messages: list[dict[str, Any]] = []
+            if system_text:
+                messages.append({"role": "system", "content": system_text})
+            messages.append({"role": "user", "content": content})
+            built = {
+                "model": model,
+                "messages": messages,
+                **_inference_params(
+                    request, default_temperature=0.0, provider_kind=self.config.kind.value
+                ),
+                **_thinking_params(request, self.config.kind.value),
+                **_loop_params(request, self.config.kind.value, self.config.base_url),
+                **_response_format(request),
+            }
+            apply_strata_recommended_sampling(
+                built,
+                provider=self.config.kind.value,
+                model=model,
+                explicit_temp="temperature"
+                in ((request.metadata or {}).get("inference_params") or {}),
+                prefer_greedy=True,
+            )
+            return built
+
         from app.domain.work_budget_usage import (
             record_ollama_http_error,
             record_openai_compatible_body,
         )
 
+        cur_images = list(request.images)
+        retry_sides = list(_VISION_OOM_RETRY_MAX_SIDES)
         async with httpx.AsyncClient(timeout=self.config.timeout_seconds) as client:
-            response = await client.post(
-                openai_endpoint(self.config.base_url, "chat/completions"),
-                headers=self._headers(),
-                json=payload,
-            )
-            try:
-                _raise_for_status(response)
-            except Exception:
-                record_ollama_http_error()
-                raise
-            body = response.json()
+            while True:
+                payload = _build_payload(cur_images)
+                response = await client.post(
+                    openai_endpoint(self.config.base_url, "chat/completions"),
+                    headers=self._headers(),
+                    json=payload,
+                )
+                try:
+                    _raise_for_status(response)
+                    body = response.json()
+                    break
+                except httpx.HTTPStatusError as exc:
+                    if retry_sides and _is_vision_oom_error(exc):
+                        next_side = retry_sides.pop(0)
+                        resized_images: list[str] = []
+                        any_resized = False
+                        for img in cur_images:
+                            scaled = _downscale_image_ref(img, next_side)
+                            if scaled is not None:
+                                resized_images.append(scaled)
+                                any_resized = True
+                            else:
+                                resized_images.append(img)
+                        if any_resized:
+                            logger.warning(
+                                "vision_oom_downscale_retry",
+                                model=model,
+                                max_side=next_side,
+                                error=str(exc)[:180],
+                            )
+                            cur_images = resized_images
+                            continue
+                    record_ollama_http_error()
+                    raise
+                except Exception:
+                    record_ollama_http_error()
+                    raise
         record_openai_compatible_body(body)
         text = body.get("choices", [{}])[0].get("message", {}).get("content")
         return AIResponse(

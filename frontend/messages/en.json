@@ -1104,7 +1104,11 @@
       "views_notes": "How the sheet was read",
       "views_source_sheet": "Source sheet",
       "views_retry_flat_2d": "Digitize as flat 2D drawing",
-      "views_retry_flat_2d_busy": "Starting 2D vectorization…"
+      "views_retry_flat_2d_busy": "Starting 2D vectorization…",
+      "views_retry_cad_api": "Build with CAD API (FreeCAD)",
+      "views_retry_cad_api_busy": "Starting CAD API…",
+      "views_retry_cad_native": "Build with FreeCAD Python (native)",
+      "views_retry_cad_native_busy": "Starting FreeCAD Python…"
     },
     "workflow": {
       "loading": "Loading workflows…",
