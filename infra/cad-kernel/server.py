@@ -3357,6 +3357,13 @@ _VIEW_FRAMES: dict[str, tuple[tuple[float, float, float], float, float]] = {
     # Вид сверху на деталь (X3, сварной узел; план корпуса): наблюдатель на +Z.
     # `side` смотрит с −Z, то есть снизу — рёбра на основании в нём скрыты.
     "plan": ((0.0, 0.0, 1.0), 1.0, 1.0),
+    # World-axis orthographic views for X×Y×Z housings/plates/brackets:
+    # ortho_xz: front view looking along +Y (camera at -Y), u=+X, v=+Z
+    "ortho_xz": ((0.0, -1.0, 0.0), 1.0, 1.0),
+    # ortho_xy: top plan view looking down -Z (camera at +Z), u=+X, v=+Y
+    "ortho_xy": ((0.0, 0.0, 1.0), 1.0, 1.0),
+    # ortho_yz: right/end view looking along -X (camera at +X), u=+Y, v=+Z
+    "ortho_yz": ((1.0, 0.0, 0.0), 1.0, 1.0),
 }
 
 
@@ -3364,7 +3371,9 @@ class ProjectRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     candidate: Candidate
-    views: list[Literal["front", "side", "top", "bottom"]] = Field(min_length=1, max_length=4)
+    views: list[
+        Literal["front", "side", "top", "bottom", "plan", "ortho_xz", "ortho_xy", "ortho_yz"]
+    ] = Field(min_length=1, max_length=8)
     confirm_assumptions: bool = False
     # Curves the projector cannot express exactly (a projected ellipse, a spline
     # silhouette) are sampled; straight and circular edges stay exact.
@@ -3483,13 +3492,18 @@ def project_views(request: ProjectRequest) -> dict[str, Any]:
             view.Direction = App.Vector(*direction)
             if name in ("front", "bottom"):
                 view.XDirection = App.Vector(0.0, 0.0, 1.0)
+            elif name in ("ortho_xz", "ortho_xy", "plan"):
+                view.XDirection = App.Vector(1.0, 0.0, 0.0)
+            elif name == "ortho_yz":
+                view.XDirection = App.Vector(0.0, 1.0, 0.0)
             if "ScaleType" in view.PropertiesList:
                 view.ScaleType = "Custom"
             view.Scale = 1.0
             if hasattr(view, "HardHidden"):
                 view.HardHidden = True
             document.recompute()
-            entities = _techdraw_edges(view, request.curve_samples)
+            v_sign = -1.0 if name in ("ortho_xz", "ortho_xy", "ortho_yz") else 1.0
+            entities = _techdraw_edges(view, request.curve_samples, v_sign=v_sign)
             points: list[tuple[float, float]] = []
             for group in entities.values():
                 for item in group:
@@ -3747,7 +3761,9 @@ def _cut_face_outlines(
     return outlines
 
 
-def _techdraw_edges(view, samples: int) -> dict[str, list[dict[str, Any]]]:
+def _techdraw_edges(
+    view, samples: int, *, u_sign: float = 1.0, v_sign: float = 1.0
+) -> dict[str, list[dict[str, Any]]]:
     """Edges of a computed TechDraw view, in the view's own millimetres.
 
     Each visible edge carries its ``edge_index`` — the number a dimension
@@ -3756,10 +3772,6 @@ def _techdraw_edges(view, samples: int) -> dict[str, list[dict[str, Any]]]:
     dimensioning a derived sheet was impossible: the geometry came back, the
     handles did not.
     """
-
-    def uv(point: App.Vector) -> tuple[float, float]:
-        return (round(point.x, 6), round(point.y, 6))
-
     out: dict[str, list[dict[str, Any]]] = {"visible": [], "hidden": []}
     for key, getter in (("visible", "getVisibleEdges"), ("hidden", "getHiddenEdges")):
         if not hasattr(view, getter):
@@ -3769,7 +3781,7 @@ def _techdraw_edges(view, samples: int) -> dict[str, list[dict[str, Any]]]:
         except Exception:  # noqa: BLE001 — a view with no hidden set is normal
             continue
         for index, edge in enumerate(edges or []):
-            item = _project_edge(edge, 1.0, 1.0, samples)
+            item = _project_edge(edge, u_sign, v_sign, samples)
             if item is not None:
                 # Visible edges are TechDraw's Edge0..N in this order; hidden
                 # ones are not addressable as dimension references, so they are

@@ -1756,3 +1756,94 @@ def test_compute_hard_discrepancies_no_false_positive_pcd_on_prismatic_or_scale_
         incomplete_reading=True,
     )
     assert not any("КРИТИЧНО" in d for d in disc_inc)
+
+
+def test_csg_common_and_prism_span_xz_yz_xy() -> None:
+    """Verify op='common' and prism span=(lo, hi) produce exact axis spans."""
+    script = """
+cad.prism(points=[(0, 0), (100, 0), (100, 60), (0, 60)], plane="XZ", span=(10.0, 90.0), op="add")
+cad.prism(points=[(10, 0), (90, 0), (90, 60), (10, 60)], plane="YZ", span=(0.0, 100.0), op="common")
+cad.prism(points=[(20, 20), (80, 20), (80, 80), (20, 80)], plane="XY", span=(15.0, 65.0), op="cut")
+"""
+    res = execute_cad_api_script(script)
+    assert res.ok and res.candidate is not None
+    feats = res.candidate.features
+    # First prism: XZ span=(10, 90) -> depth=80, offset=90 (since XZ normal is -Y)
+    p0 = feats[0].params
+    assert p0["depth_mm"] == 80.0
+    assert p0["placement"]["position_mm"] == [0.0, 90.0, 0.0]
+    # Second prism: YZ span=(0, 100) -> depth=100, offset=0, followed by boolean common
+    p1 = feats[1].params
+    assert p1["depth_mm"] == 100.0
+    assert p1["placement"]["position_mm"] == [0.0, 0.0, 0.0]
+    booleans = [f for f in feats if f.kind == "boolean"]
+    assert [b.params["operation"] for b in booleans] == ["common", "cut"]
+
+
+def test_inspection_panel_arc_and_csg_bore_and_shaded_stl() -> None:
+    """Verify arc sampling, CSG has_bore detection, and 6-panel 3D shaded rendering."""
+    import struct
+
+    import numpy as np
+
+    from app.ai.cad_api_constructor.inspection import (
+        _sample_arc_points,
+        render_model_inspection_panel,
+        render_orthographic_audit_panel,
+        summarize_kernel_brep,
+    )
+
+    # Arc sampling through midpoint
+    arc = {
+        "type": "arc",
+        "center": [0.0, 0.0],
+        "radius": 10.0,
+        "points": [[10.0, 0.0], [-10.0, 0.0]],
+        "mid": [0.0, 10.0],
+    }
+    sampled = _sample_arc_points(arc)
+    assert sampled is not None and len(sampled) >= 9
+    assert any(pt[1] > 9.5 for pt in sampled)
+
+    # CSG cut marks has_bore=True in summarize_kernel_brep
+    res = execute_cad_api_script(
+        "cad.box(100, 80, 50, op='add')\ncad.box(60, 40, 40, base=(20, 20, 12), op='cut')\n"
+    )
+    assert res.candidate is not None
+    summary = summarize_kernel_brep(res.candidate, {"bounds_mm": {"x": 100, "y": 80, "z": 50}})
+    assert summary["has_bore"] is True
+
+    # Minimal 2-triangle binary STL for shaded rendering smoke check
+    hdr = b"test" + b"\x00" * 76
+    tri1 = struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 10, 0, 0, 10, 10, 0, 0)
+    tri2 = struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 10, 10, 0, 0, 10, 0, 0)
+    stl_bytes = hdr + struct.pack("<I", 2) + tri1 + tri2
+    views = {
+        "ortho_xz": {
+            "bounds_mm": {"u_min": 0, "u_max": 10, "v_min": 0, "v_max": 10},
+            "visible": [arc],
+            "hidden": [],
+        },
+        "ortho_xy": {
+            "bounds_mm": {"u_min": 0, "u_max": 10, "v_min": 0, "v_max": 10},
+            "visible": [],
+            "hidden": [],
+        },
+        "ortho_yz": {
+            "bounds_mm": {"u_min": 0, "u_max": 10, "v_min": 0, "v_max": 10},
+            "visible": [],
+            "hidden": [],
+        },
+    }
+    panel_png = render_model_inspection_panel(
+        views, summary, stl_bytes=stl_bytes, is_z_rotational=False
+    )
+    assert panel_png.startswith(b"\x89PNG")
+    overlay_png = render_orthographic_audit_panel(
+        np.full((100, 100), 255, dtype=np.uint8),
+        views,
+        summary,
+        stl_bytes=stl_bytes,
+        is_z_rotational=False,
+    )
+    assert overlay_png.startswith(b"\x89PNG")

@@ -16,6 +16,8 @@ from app.ai.cad_api_constructor.builder import extract_python_code
 from app.ai.cad_api_constructor.inspection import (
     evaluate_brep_dimension_coverage,
     evaluate_unified_kernel_coverage,
+    is_z_rotational_part,
+    render_model_inspection_panel,
     render_orthographic_audit_panel,
 )
 from app.ai.cad_ir.feature_tree import Feature3D, FeatureTreeCandidate, ParamProvenance
@@ -554,13 +556,16 @@ async def run_cad_native_pipeline(
     turns = 1
     use_thinking = _api._cad_thinking_enabled()
     model_profile = _api._resolve_cad_model_profile(router)
+    synth_images: str | list[str] = (
+        [overview_b64, *reading.zone_b64s[:3]] if reading.zone_b64s else overview_b64
+    )
     synth_meta: dict[str, Any] = {}
     raw_reply = await _api._ask_vlm_free(
         synth_prompt,
-        overview_b64,
+        synth_images,
         router=router,
         confidential=confidential,
-        max_tokens=24576 if use_thinking else 8192,
+        max_tokens=28672 if use_thinking else 8192,
         temperature=0.1,
         timeout_s=300.0,
         thinking=use_thinking,
@@ -751,9 +756,19 @@ async def run_cad_native_pipeline(
     coverage = {**coverage, "kernel_only": kernel_only_cov}
     projected_views = None
     overlay_png: bytes | None = None
+    model_panel_png: bytes | None = None
+    is_rot = is_z_rotational_part(candidate, brep_summary, part_info)
     try:
-        projected_views = await project_candidate(candidate, views=("front", "top", "side"))
-        overlay_png = render_orthographic_audit_panel(arr, projected_views, brep_summary)
+        projected_views = await project_candidate(
+            candidate, views=("front", "top", "side", "ortho_xz", "ortho_xy", "ortho_yz")
+        )
+        stl_bytes = getattr(artifacts, "stl", None)
+        model_panel_png = render_model_inspection_panel(
+            projected_views, brep_summary, stl_bytes=stl_bytes, is_z_rotational=is_rot
+        )
+        overlay_png = render_orthographic_audit_panel(
+            arr, projected_views, brep_summary, stl_bytes=stl_bytes, is_z_rotational=is_rot
+        )
     except Exception as proj_exc:  # noqa: BLE001
         logger.warning("cad_native_project_failed", error=str(proj_exc)[:200])
 
@@ -780,19 +795,9 @@ async def run_cad_native_pipeline(
         return hard, score
 
     best_hard, best_score = _score_state(brep_summary, coverage, kernel_report, part_info)
-    best_critical = [d for d in best_hard if "КРИТИЧНО" in d]
-    kernel_only_share = float((coverage.get("kernel_only") or {}).get("share") or 0.0)
 
-    # Stage 4: Closed-loop visual orthographic self-audit (up to 3 rounds), keeping best score
-    if enable_visual_audit and not best_critical and kernel_only_share >= 0.75:
-        notes.append("визуальная сверка пропущена: критичных расхождений нет, покрытие ядра >= 75%")
-        await _log(
-            "cad_native.audit",
-            "completed",
-            "Визуальная сверка пропущена (нет критичных расхождений, покрытие ядра >= 75%)",
-            {"skipped": True, "kernel_only_share": round(kernel_only_share, 4)},
-        )
-    elif enable_visual_audit and overlay_png and (deadline - time.monotonic()) < 120.0:
+    # Stage 4: Closed-loop visual 3D + orthographic self-audit (always run at least Round 1!)
+    if enable_visual_audit and overlay_png and (deadline - time.monotonic()) < 120.0:
         notes.append(
             "визуальная сверка пропущена по бюджету времени — сохранена валидная 3D-сборка"
         )
@@ -812,7 +817,11 @@ async def run_cad_native_pipeline(
                         "coverage_share": coverage.get("share"),
                     },
                 )
-                audit_b64 = base64.b64encode(overlay_png).decode("ascii")
+                audit_images: str | list[str] = (
+                    [overview_b64, base64.b64encode(model_panel_png).decode("ascii")]
+                    if model_panel_png
+                    else base64.b64encode(overlay_png).decode("ascii")
+                )
                 cov_found = len(coverage.get("explained") or [])
                 cov_miss = coverage.get("missing") or []
                 critical_best = [d for d in best_hard if "КРИТИЧНО" in d]
@@ -835,15 +844,15 @@ async def run_cad_native_pipeline(
                     cov_summary=f"{cov_found} из {cov_found + len(cov_miss)}",
                     missing=", ".join(cov_miss[:16]) or "нет",
                     envelope_warning=envelope_warning,
-                    code=code[:10000],
+                    code=code[:12000],
                 )
                 audit_meta: dict[str, Any] = {}
                 audit_reply = await _api._ask_vlm_free(
                     audit_prompt,
-                    audit_b64,
+                    audit_images,
                     router=router,
                     confidential=confidential,
-                    max_tokens=24576 if use_thinking else 8192,
+                    max_tokens=28672 if use_thinking else 8192,
                     temperature=0.1,
                     timeout_s=240.0,
                     thinking=use_thinking,
@@ -907,7 +916,17 @@ async def run_cad_native_pipeline(
                 )
                 rev_hard, rev_score = _score_state(rev_sum, rev_cov, rev_rep, rev_part)
 
-                if rev_score >= best_score:
+                rev_critical = [d for d in rev_hard if "КРИТИЧНО" in d]
+                old_solids = int(brep_summary.get("body_count") or 1)
+                rev_solids = int(rev_sum.get("body_count") or 1)
+                no_crit_reg = (
+                    _api._envelope_penalty(rev_hard) <= _api._envelope_penalty(best_hard)
+                    and len(rev_critical) <= len(critical_best)
+                    and rev_solids <= max(1, old_solids)
+                )
+                cov_ok = rev_score[2] >= (best_score[2] - 0.08)
+
+                if rev_score >= best_score or (no_crit_reg and cov_ok):
                     old_cov_share = best_score[2]
                     run_res = rev_run
                     candidate = rev_cand
@@ -923,12 +942,25 @@ async def run_cad_native_pipeline(
                     code = rev_code
                     best_hard = rev_hard
                     best_score = rev_score
+                    is_rot = is_z_rotational_part(candidate, brep_summary, part_info)
                     try:
                         projected_views = await project_candidate(
-                            candidate, views=("front", "top", "side")
+                            candidate,
+                            views=("front", "top", "side", "ortho_xz", "ortho_xy", "ortho_yz"),
+                        )
+                        rev_stl = getattr(artifacts, "stl", None)
+                        model_panel_png = render_model_inspection_panel(
+                            projected_views,
+                            brep_summary,
+                            stl_bytes=rev_stl,
+                            is_z_rotational=is_rot,
                         )
                         overlay_png = render_orthographic_audit_panel(
-                            arr, projected_views, brep_summary
+                            arr,
+                            projected_views,
+                            brep_summary,
+                            stl_bytes=rev_stl,
+                            is_z_rotational=is_rot,
                         )
                     except Exception:  # noqa: BLE001
                         pass
@@ -936,7 +968,7 @@ async def run_cad_native_pipeline(
                         f"уточнено после сверки проекций FreeCAD (раунд {audit_round}, "
                         f"покрытие {old_cov_share:.0%}→{rev_score[2]:.0%})"
                     )
-                    if not rev_hard:
+                    if not rev_hard and audit_round >= 2:
                         break
                 else:
                     notes.append(

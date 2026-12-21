@@ -303,6 +303,7 @@ def apply_strata_recommended_sampling(
     model: str | None,
     explicit_temp: bool = False,
     prefer_greedy: bool = False,
+    thinking_active: bool = False,
 ) -> None:
     """Apply Strata/Project Maya recommended sampling defaults to ``payload`` in-place."""
     apply_ling32_sampling_guards(
@@ -311,7 +312,9 @@ def apply_strata_recommended_sampling(
         model=model,
         explicit_temp=explicit_temp,
     )
-    if provider != "strata" or prefer_greedy or explicit_temp:
+    if provider != "strata" or prefer_greedy:
+        return
+    if explicit_temp and not thinking_active:
         return
     vid = _resolve_strata_variant_for_sampling(model)
     if not vid:
@@ -326,12 +329,11 @@ def apply_strata_recommended_sampling(
     if not isinstance(sampling, dict) or not sampling:
         return
     is_ling32 = bool(model and "ling-3.2-air" in model.lower())
-    is_maya = eff.get("engine") == "maya"
     user_temp_set = bool(eff.get("user_temperature_set"))
     for key in ("temperature", "top_p", "top_k", "min_p"):
         if key not in sampling or sampling[key] is None:
             continue
-        if key == "min_p" and (not is_maya or is_ling32 or float(sampling[key]) <= 0):
+        if key == "min_p" and (is_ling32 or float(sampling[key]) <= 0):
             continue
         if key == "top_k" and int(sampling[key]) <= 0:
             continue
@@ -342,6 +344,7 @@ def apply_strata_recommended_sampling(
             elif raw_temp is None or (
                 isinstance(raw_temp, (int, float)) and float(raw_temp) <= 0.25
             ):
-                payload["temperature"] = float(sampling[key])
+                if not explicit_temp or (thinking_active and not is_ling32):
+                    payload["temperature"] = float(sampling[key])
         else:
             payload.setdefault(key, sampling[key])

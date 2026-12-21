@@ -406,9 +406,9 @@ class CadBuilder:
         """Claim ``body_index`` for a base feature; auto-fuse/cut via aux body if already used."""
         target = int(body_index)
         if target not in self._used_base_bodies:
-            if boolean_op == "cut":
+            if boolean_op in ("cut", "common"):
                 raise CadApiScriptError(
-                    f"Вырез (cut) на body_index={target} до создания тела невозможен: "
+                    f"Операция ({boolean_op}) на body_index={target} до создания тела невозможна: "
                     "сначала создайте базовое тело через op='add' или revolve_steps/extrude_*"
                 )
             self._used_base_bodies.add(target)
@@ -1263,9 +1263,13 @@ class CadBuilder:
     @staticmethod
     def _validate_csg_op(op: str) -> str:
         val = str(op or "add").strip().lower()
-        if val not in ("add", "cut"):
-            raise CadApiScriptError(f"Parameter 'op' must be 'add' or 'cut', got {op!r}")
-        return "fuse" if val == "add" else "cut"
+        if val in ("add", "fuse"):
+            return "fuse"
+        if val == "cut":
+            return "cut"
+        if val in ("common", "intersect"):
+            return "common"
+        raise CadApiScriptError(f"Parameter 'op' must be 'add', 'cut', or 'common', got {op!r}")
 
     def cylinder(
         self,
@@ -1470,7 +1474,7 @@ class CadBuilder:
     def prism(
         self,
         points: list[Any],
-        depth_mm: float,
+        depth_mm: float | None = None,
         plane: str = "XY",
         offset_mm: float = 0.0,
         centered: bool = False,
@@ -1479,14 +1483,41 @@ class CadBuilder:
         roughness: str | None = None,
         tolerance: str | None = None,
         label: str | None = None,
+        span: list[float] | tuple[float, float] | None = None,
+        span_mm: list[float] | tuple[float, float] | None = None,
     ) -> None:
-        """Add or cut an extruded 2D polygon on plane XY (+Z), YZ (+X), or XZ (-Y)."""
+        """Add, cut, or intersect an extruded 2D polygon on plane XY (+Z), YZ (+X), or XZ (-Y).
+
+        When ``span=(lo, hi)`` (or ``span_mm=(lo, hi)``) is provided, the extrusion spans
+        strictly across ``[min(lo, hi), max(lo, hi)]`` along the plane's perpendicular axis
+        (``Z`` for ``XY``, ``X`` for ``YZ``, ``Y`` for ``XZ``), eliminating sign confusion.
+        """
         bool_op = self._validate_csg_op(op)
-        d = _f(depth_mm, "depth_mm", positive=True)
-        off = _f(offset_mm, "offset_mm")
+        eff_span = span if span is not None else span_mm
+        eff_centered = bool(centered)
+        if eff_span is not None:
+            if not isinstance(eff_span, (list, tuple)) or len(eff_span) != 2:
+                raise CadApiScriptError(
+                    f"prism 'span' must be a 2-tuple (min_mm, max_mm), got {eff_span!r}"
+                )
+            c0 = _f(eff_span[0], "span[0]")
+            c1 = _f(eff_span[1], "span[1]")
+            lo, hi = (c0, c1) if c0 <= c1 else (c1, c0)
+            d = hi - lo
+            if d <= 1e-6:
+                raise CadApiScriptError(f"prism 'span' must have positive length, got {eff_span!r}")
+            p_norm = str(plane or "XY").strip().upper()
+            # XZ plane extrudes along -Y, so starting at y=hi spans strictly [lo, hi].
+            off = hi if p_norm == "XZ" else lo
+            eff_centered = False
+        else:
+            if depth_mm is None:
+                raise CadApiScriptError("prism requires either 'depth_mm' or 'span=(lo, hi)'")
+            d = _f(depth_mm, "depth_mm", positive=True)
+            off = _f(offset_mm, "offset_mm")
         self._record_geom_pmi("prism", label=label, roughness=roughness, tolerance=tolerance)
         sketch_start, segments = _contour_to_sketch(points)
-        placement = _plane_frame_for_prism(plane, off, d, bool(centered))
+        placement = _plane_frame_for_prism(plane, off, d, eff_centered)
         params: dict[str, Any] = {
             "sketch_start": sketch_start,
             "sketch_profile": segments,

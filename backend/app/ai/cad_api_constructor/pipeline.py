@@ -24,6 +24,8 @@ from app.ai.cad_api_constructor.builder import (
 from app.ai.cad_api_constructor.inspection import (
     evaluate_brep_dimension_coverage,
     evaluate_unified_kernel_coverage,
+    is_z_rotational_part,
+    render_model_inspection_panel,
     render_orthographic_audit_panel,
     summarize_kernel_brep,
 )
@@ -43,7 +45,7 @@ _ROTATED_READ_PROMPT = """Ты — инженер-конструктор. Пер
 
 _ZONE_READ_PROMPT = """Ты — инженер-конструктор. Перед тобой фрагмент технического чертежа в высоком разрешении.
 Сделай ДОСЛОВНУЮ выписку всех видимых на фрагменте обозначений и размеров с привязкой к виду/разрезу и положению на контуре (внутри штриховки/полости или снаружи):
-1. Основная надпись (штамп): название детали, обозначение, материал, масштаб, масса, формат (только если штамп виден на фрагменте).
+1. Основная надпись (штамп): название детали, обозначение, материал, масса, масштаб, формат (только если штамп виден на фрагменте). ВАЖНО по ГОСТ 2.104: графы `Лит. | Масса | Масштаб` стоят рядом в правом нижнем углу — `Масштаб` ВСЕГДА содержит двоеточие (`1:1`, `1:2`, `2:1`, `1:4`, `4:1`), а `Масса` — число в килограммах (`50,0`, `2,45` и т.п.) СЛЕВА от масштаба. Никогда не путай их местами и не теряй двоеточие в `1:1`!
 2. Виды, разрезы, сечения, выносные элементы (например: «главный разрез», «вид слева», «Б-Б», «выносной элемент А»).
 3. Все диаметры `Ø...`, резьбы `M...`, конусы (`7:24`, `1:10`, `1:20`) и отверстия (`N отв. Ø...`): для каждого укажи текст дословно, вид/разрез, у какого элемента стоит и ориентировочную пометку (`OUTER` — снаружи стенки, `BORE` — внутри полости, `CROSS` — поперечное отверстие в стенке, или `?` при сомнении).
 4. Все линейные размеры (отдельно отметь общий габарит, если он виден), фаски (`c×45°`), радиусы (`R...` — внимательно проверяй десятичную запятую, например `R1,6` vs `R16`), канавки, шпоночные пазы (наружные или внутренние `d + t2`), шлицы (`D-z×d×D×b`), таблицы зубчатых колёс (`Модуль m`, `Число зубьев z`, `Делительный диаметр d`), углы.
@@ -59,16 +61,17 @@ _CAD_API_CHEATSHEET = """ДОСТУПНЫЙ API `cad` (Python + `math`, уже �
 - `cad.refuse(reason="...")` — ТОЛЬКО если это 2D-схема или на чертеже ровно ОДИН плоский вид без второго вида/разреза и без указанной толщины/глубины (3D принципиально неопределимо).
 
 1) УНИВЕРСАЛЬНЫЙ CSG В ГЛОБАЛЬНЫХ КООРДИНАТАХ (мм) — ДЛЯ КОРПУСОВ, ЛИТЫХ ДЕТАЛЕЙ, ФЛАНЦЕВ, КРОНШТЕЙНОВ, ПАТРУБКОВ ПО РАЗНЫМ ОСЯМ X/Y/Z:
-   Правило: первый вызов с `op="add"` создаёт тело `body_index=0`; все последующие `op="add"` (fuse) и `op="cut"` (вырез) исполняются СТРОГО В ПОРЯДКЕ ВЫЗОВА (вырез до создания тела запрещён). Сложные корпуса могут содержать десятки и сотни операций — не удаляй стенки, полости, фланцы и отверстия ради экономии примитивов!
-- `cad.box(size_x_mm, size_y_mm, size_z_mm, base=(0,0,0), centered=False, op="add"|"cut", body_index=0)` — параллелепипед (`centered=True`: `base` — центр по всем 3 осям; `centered=False`: минимальный угол; имена строго `size_x_mm/size_y_mm/size_z_mm`).
-- `cad.cylinder(diameter_mm, height_mm, base=(0,0,0), direction=(0,0,1), op="add"|"cut", bore_diameter_mm=None, body_index=0)` — цилиндр от точки `base` вдоль вектора `direction` (например `(1,0,0)` вдоль +X, `(0,1,0)` вдоль +Y, `(0,0,1)` вдоль +Z или наклонный вектор).
-- `cad.cone(diameter1_mm, diameter2_mm, height_mm, base=(0,0,0), direction=(0,0,1), op="add"|"cut", body_index=0)` — усечённый или полный конус от `base` вдоль `direction`.
-- `cad.revolve(profile_rz=[(r0,z0), (r1,z1), ...], base=(0,0,0), direction=(0,0,1), op="add"|"cut", bore_rz=None, body_index=0)` — тело вращения вдоль произвольной оси `direction` из `base`.
-- `cad.prism(points=[(u0,v0), ...], depth_mm=..., plane="XY"|"YZ"|"XZ", offset_mm=0.0, centered=False, op="add"|"cut", body_index=0)` — выдавливание 2D-контура:
-  * `plane="XY"` — контур `(x, y)`, выдавливание вдоль `+Z` от `z=offset_mm`;
-  * `plane="YZ"` — контур `(y, z)`, выдавливание вдоль `+X` от `x=offset_mm`;
-  * `plane="XZ"` — контур `(x, z)`, выдавливание вдоль `-Y` от `y=offset_mm`;
-  * `centered=True` центрирует выдавливание симметрично относительно `offset_mm`. Для дуг используй `cad.arc_points(cx, cy, r, start_deg, end_deg, steps=16)`.
+   Правило: первый вызов с `op="add"` создаёт тело `body_index=0`; все последующие `op="add"` (fuse), `op="cut"` (вырез) и `op="common"` (пересечение двух ортогональных профилей!) исполняются СТРОГО В ПОРЯДКЕ ВЫЗОВА (вырез или пересечение до создания тела запрещены). Сложные корпуса могут содержать десятки и сотни операций — не удаляй стенки, полости, фланцы и отверстия ради экономии примитивов!
+- `cad.box(size_x_mm, size_y_mm, size_z_mm, base=(0,0,0), centered=False, op="add"|"cut"|"common", body_index=0)` — параллелепипед (`centered=True`: `base` — центр по всем 3 осям; `centered=False`: минимальный угол; имена строго `size_x_mm/size_y_mm/size_z_mm`).
+- `cad.cylinder(diameter_mm, height_mm, base=(0,0,0), direction=(0,0,1), op="add"|"cut"|"common", bore_diameter_mm=None, body_index=0)` — цилиндр от точки `base` вдоль вектора `direction` (например `(1,0,0)` вдоль +X, `(0,1,0)` вдоль +Y, `(0,0,1)` вдоль +Z или наклонный вектор).
+- `cad.cone(diameter1_mm, diameter2_mm, height_mm, base=(0,0,0), direction=(0,0,1), op="add"|"cut"|"common", body_index=0)` — усечённый или полный конус от `base` вдоль `direction`.
+- `cad.revolve(profile_rz=[(r0,z0), (r1,z1), ...], base=(0,0,0), direction=(0,0,1), op="add"|"cut"|"common", bore_rz=None, body_index=0)` — тело вращения вдоль произвольной оси `direction` из `base`.
+- `cad.prism(points=[(u0,v0), ...], span=(lo, hi), plane="XY"|"YZ"|"XZ", op="add"|"cut"|"common", body_index=0)` (или `depth_mm=..., offset_mm=0.0, centered=False`) — выдавливание 2D-контура:
+  * **ПРЕДПОЧТИТЕЛЬНО задавай `span=(min_mm, max_mm)`** — это строго и без ошибок со знаком задаёт диапазон по перпендикулярной оси:
+    - `plane="XY", span=(z0, z1)` — контур `(x, y)` от `z=z0` до `z=z1`;
+    - `plane="YZ", span=(x0, x1)` — контур `(y, z)` от `x=x0` до `x=x1` (идеально для выдавливания ступенчатого поперечного сечения корпуса с вида с торца / Вида А!);
+    - `plane="XZ", span=(y0, y1)` — контур `(x, z)` от `y=y0` до `y=y1` (идеально для боковых стенок, рёбер жёсткости и пересечения `op="common"` с главным видом!).
+  * Для дуг и скруглённых углов используй `cad.arc_points(cx, cy, r, start_deg, end_deg, steps=16)`.
 - `cad.cut_cylinder(diameter_mm, depth_mm, position_mm=[x,y,z], axis="z"|"x"|"y")` — цилиндрический вырез (позиция строго `position_mm`).
 
 2) ТЕЛА ВРАЩЕНИЯ (валы, шпиндели, втулки, фланцы, зубчатые колёса; ось вращения +Z от z=0 слева направо):
@@ -113,14 +116,11 @@ _SYNTHESIS_PROMPT = """Ты — ведущий инженер-конструкт
 1. **Сверяйся с изображением чертежа как с первоисточником**: выписка зон ниже помогает читать мелкий шрифт, но может ошибаться или что-то пропустить — форму, взаимное расположение видов, разрезов (`А-А`, `Б-Б`) и габариты по всем трём осям `X × Y × Z` проверяй непосредственно по картинке. Строй строго 1:1 в миллиметрах (не умножай и не дели на масштаб штампа `1:2` / `2:1`).
 2. **Выбери конструктивную стратегию под реальный класс детали**:
    - **Корпусные, литые, фланцевые, коробчатые детали и кронштейны** (корпус редуктора, крышка, опора, клапан, кронштейн — несколько видов и разрезов, литьё `СЧ`/`ВЧ`/алюминий/сталь):
-     * Строй **единую связную объёмную конструкцию (`Solids=1`)** через CSG (`cad.box`, `cad.prism`, `cad.cylinder`, `cad.cone`, `cad.revolve`) в глобальных координатах `X × Y × Z`:
-       1) опорная плита/лапы основания;
-       2) наружные стенки/обечайка корпуса, соединяющие основание с верхним/боковым фланцем разъёма;
-       3) верхний/боковой фланец разъёма;
-       4) вырез внутренней полости/масляной ванны (`op="cut"`);
-       5) внутренние поперечные перегородки, опоры подшипников с полукруглыми/круглыми приливами и посадочными расточками, наружные бобышки, патрубки и рёбра жёсткости;
-       6) все группы крепежных, ступенчатых, штифтовых и боковых отверстий (`op="cut"` с запасом +1..2 мм по глубине, чтобы не оставлять плёнки).
-     * НИКОГДА не оставляй опоры подшипников или боковые патрубки висеть в воздухе на голой плите без связующих стенок корпуса! Каждое `op="add"` тело должно перекрываться с основным корпусом на 0.5–2 мм, чтобы получился один монолитный solid.
+     * Сначала проверь по всем видам **тип корпуса и положение плоскости разъёма**:
+       - В **разъёмных корпусах (например, нижняя часть корпуса редуктора / масляная ванна)** верхняя обработанная плоскость (`Z = H_total`) является **плоскостью разъёма**, проходящей прямо через оси посадочных мест подшипников! Поэтому посадочные расточки и наружные приливы подшипников — это **полуцилиндры (`180°` полукруглые постели, срезанные заподлицо по плоскости разъёма `Z = H_total`)**, а НЕ замкнутые `360°` кольца под глухой крышей! Внутренняя полость (масляная ванна) при этом **открыта вверх через плоскость разъёма** (вид сверху/в плане показывает широкий ободок фланца разъёма с резьбовыми/крепёжными отверстиями вокруг открытого окна ванны и полукруглых постелей).
+       - Внимательно читай **вид с торца (`Вид А` / вид слева)**: у литых корпусов ширина по `Y` ступенчатая (широкое основание с лапами внизу → более узкая замкнутая ванна корпуса в средней части → верхний фланец разъёма). Самый точный способ — выдавить точный ступенчатый контур вида с торца `plane="YZ", span=(x_start, x_end)` (или пересечь `op="common"` с контуром главного вида `plane="XZ"`), добавить скруглённую опорную плиту основания и верхний фланец разъёма (`plane="XY"`), снаружи боковых стенок прилить полукруглые бобышки подшипников + наклонные (`60°` и т.п.) и вертикальные рёбра жёсткости, на торцевой стенке — круглые приливы/бобышки смотрового и сливного отверстий, затем вырезать (`op="cut"`) внутреннюю полость ванны, полукруглые посадочные расточки (открытые вверх по `Z = H_total`!), все крепёжные отверстия основания с цековками/подрезками, отверстия по ободку фланца разъёма и торцевые отверстия!
+       - **ЗАПРЕЩЕНО** вырезать сквозные прямоугольные «окна» в наружных стенках закрытого корпуса/масляной ванны, если на чертеже нет явного каркасного проёма (штриховые или внутренние прямоугольники на торцевом виде — это стенки внутренней полости/приливы, а не дыры наружу!). НИКОГДА не оставляй опоры подшипников или патрубки висеть в воздухе без сплошных стенок корпуса! Каждое `op="add"` тело должно перекрываться с основным корпусом на 0.5–2 мм, чтобы получился один монолитный solid (`Solids=1`).
+       - Сверь расчётную массу (объём × плотность материала: чугун `7.2`, сталь `7.85`, алюминий `2.7` г/см³) с массой в штампе: пустой каркас без стенок сразу выдаёт слишком малый объём!
    - **Тела вращения** (валы, шпиндели, втулки, круглые фланцы, зубчатые колёса):
      * Строй через `cad.revolve_steps` / `cad.revolve_profile` (ось `+Z`, от `z=0` слева направо), строго разделяя наружный контур `outer` и внутреннюю расточку `bore` (`r_bore < r_outer` на каждом `z`, наружный `Ø` заштрихованной стенки доводи до торца, максимальный наружный `Ø`/фланец обязательно в `outer`).
      * По ГОСТ 2.307 параллельные координаты от одной базы вычитай (не складывай!), незаразмеренное замыкающее звено выражай `l_closing = L_total - sum_known` без хрупких `assert`.
@@ -158,12 +158,14 @@ _REPAIR_PROMPT = """Предыдущий скрипт `CadBuilder` не ском
 - Если ошибка связана с локальной операцией после булева объединения — замени её на CSG-эквивалент (`cad.cylinder(..., op="cut")`, `cad.box(..., op="cut")`, `cad.prism(..., op="cut")`, `cad.revolve(..., op="cut")`).
 Верни ПОЛНЫЙ исправленный код в одном блоке ```python ... ```."""
 
-_AUDIT_PROMPT = """Ты — инженер-контролёр CAD.
-СЛЕВА на картинке — исходный чертёж. СПРАВА — проекции 3D-модели, только что построенной в FreeCAD, и её реальные B-Rep замеры.
+_AUDIT_PROMPT = """Ты — главный инженер-контролёр CAD.
+Перед тобой ДВА изображения:
+- **Изображение 1** — исходный чертёж детали.
+- **Изображение 2** — 6-панельный отчёт построенной в FreeCAD 3D-модели: верхний ряд — **3 затенённых 3D-вида изометрии** (`ISO 1/2/3`), нижний ряд — **3 выровненные ортогональные проекции** (`FRONT`, `TOP PLAN`, `END / SIDE`) с видимыми и скрытыми контурами.
 
 ОТЧЁТ ЯДРА FREECAD:
 - Габариты X × Y × Z: {bounds}
-- Объём: {volume} мм³, тел: {bodies}, внутренняя полость/расточка: {bore}
+- Объём: {volume} мм³, тел: {bodies}, внутренняя полость/отверстия: {bore}
 - Цилиндрические диаметры на теле: {diameters}
 - Резьбы: {threads}
 - Совпадение надписей листа: {cov_summary}
@@ -175,11 +177,14 @@ _AUDIT_PROMPT = """Ты — инженер-контролёр CAD.
 {code}
 ```
 
-Сравни исходный чертёж СЛЕВА с 3 проекциями СПРАВА:
-1. Совпадает ли главная 3D-форма и все три габарита (`X`, `Y`, `Z`) со всеми видами и разрезами? У корпусных/литых деталей на месте ли стенки корпуса, внутренняя полость, фланцы разъёма, опоры подшипников, бобышки/патрубки и связность в 1 монолитное тело (`Solids=1`)?
-2. У тел вращения разделены ли `outer` и `bore`, присутствует ли максимальный наружный диаметр, верны ли глубины отверстий и положения пазов/канавок/резьб?
-3. Если видишь в списке предупреждений выше шум OCR (например, делительный диаметр PCD, масштаб штампа, выносной сбег) и по чертежу СЛЕВА реального геометрического расхождения нет — НЕ добавляй выдуманные элементы и отвечай `VERIFIED`.
-4. Если есть реальные геометрические расхождения или пропуски конструктивных элементов — выдай ПОЛНЫЙ исправленный скрипт в одном блоке ```python ... ```."""
+Строго проверь 3D-модель (Изображение 2) по всем 4 пунктам против исходного чертежа (Изображение 1):
+1. **3D-изометрия (`ISO 1/2/3`)**: похожа ли реальная объёмная деталь на чертёж? Для корпусов/ванн: сплошные ли наружные стенки (нет ли дырявого каркаса или выдуманных сквозных окон в торцах?), правильно ли оформлена плоскость разъёма (открытая вверх ванна и полукруглые `180°` постели подшипников на верхнем срезе, а НЕ замкнутые висящие кольца под глухой крышкой!), есть ли наружные наклонные/вертикальные рёбра жёсткости, торцевые бобышки и монолитность в 1 тело (`Solids=1`)?
+2. **Главный вид (`FRONT`)**: совпадает ли силуэт, высоты фланцев, полукруглые приливы подшипников, углы рёбер (`60°` и т.п.) и положение расточек?
+3. **Вид в плане (`TOP PLAN`)**: совпадает ли внешний скруглённый контур, ширина полок фланца разъёма вокруг открытой полости, сетка отверстий крепления основания и фланца?
+4. **Вид с торца / Вид А (`END / SIDE`)**: совпадает ли ступенчатый профиль ширины корпуса (верхний фланец → суженная стенка ванны → широкое основание), торцевая круглая бобышка с отверстиями и нижняя сливная бобышка? (Для тел вращения: разделены ли `outer`/`bore`, есть ли `Ø_max`, пазы, канавки, резьбы и верные глубины глухих отверстий?)
+
+- Отвечай ОДНИМ словом `VERIFIED` ТОЛЬКО если И 3D-изометрия, И все 3 ортогональные проекции визуально точно соответствуют чертежу без грубых упрощений (игнорируя лишь явный шум OCR вроде делительного диаметра PCD или масштаба штампа).
+- Если на 3D-изометрии или любой проекции есть реальные расхождения формы, пропуски стенок/рёбер/бобышек/отверстий или неверная топология — ОБЯЗАТЕЛЬНО выдай ПОЛНЫЙ исправленный Python-скрипт в одном блоке ```python ... ``` (можно использовать `cad.prism(..., plane="XY"|"YZ"|"XZ", span=(lo, hi), op="add"|"cut"|"common")`)."""
 
 
 @dataclass
@@ -220,6 +225,7 @@ class SheetReading:
     is_scheme: bool
     vlm_model_name: str
     incomplete_reading: bool = False
+    zone_b64s: list[str] = field(default_factory=list)
 
 
 def _envelope_penalty(disc_list: list[str]) -> int:
@@ -980,7 +986,7 @@ def _stitch_code_continuation(base_text: str, chunk: str) -> str:
 
 async def _ask_vlm_free(
     prompt: str,
-    image_b64: str,
+    image_b64: str | list[str],
     *,
     router: Any,
     confidential: bool = True,
@@ -994,6 +1000,11 @@ async def _ask_vlm_free(
 ) -> str:
     """Call the routed vision model WITHOUT strict json_schema grammar (Hermes-style)."""
     from app.ai.schemas import AIRequest, ChatMessage
+
+    if isinstance(image_b64, (list, tuple)):
+        images_list = [str(img) for img in image_b64 if str(img or "").strip()]
+    else:
+        images_list = [str(image_b64)] if str(image_b64 or "").strip() else []
 
     profile = _resolve_cad_model_profile(router)
     eff_thinking = None if (thinking and not profile.thinking_supported) else thinking
@@ -1014,24 +1025,52 @@ async def _ask_vlm_free(
 
     eff_timeout_s = max(float(timeout_s), 600.0 if eff_thinking else 300.0)
     inf_params: dict[str, Any] = {"num_ctx": num_ctx}
-    if profile.min_temperature is None or temperature >= profile.min_temperature:
-        inf_params["temperature"] = temperature
+    # For thinking calls on Strata (e.g. NemoChonk-Nano-95B-A7B), let the engine's
+    # model-card sampling (temperature=1.0, top_p=1.0, min_p=0.005) apply instead
+    # of forcing near-greedy temperature=0.1 that triggers circular reasoning loops.
+    if not (eff_thinking is True and profile.provider == "strata" and temperature <= 0.25):
+        if profile.min_temperature is None or temperature >= profile.min_temperature:
+            inf_params["temperature"] = temperature
+    if eff_thinking is True and profile.provider == "strata" and expect_code:
+        # Reserve at least half of eff_max_tokens for final Python code output so
+        # reasoning never exhausts the token budget and forces a truncated reply.
+        inf_params["reasoning_budget_tokens"] = max(4096, min(14336, eff_max_tokens // 2))
 
-    req = AIRequest(
-        task=profile.read_task,
-        messages=[ChatMessage(role="user", content=prompt)],
-        images=[image_b64],
-        confidential=confidential,
-        allow_cloud=profile.allow_cloud,
-        preferred_model=profile.model_key,
-        thinking=eff_thinking,
-        thinking_level=eff_level,
-        max_output_tokens=eff_max_tokens,
-        inference_params=inf_params,
-        metadata={},
-    )
-    async with asyncio.timeout(eff_timeout_s):
-        resp = await router.run(req)
+    def _make_req(imgs: list[str]) -> AIRequest:
+        return AIRequest(
+            task=profile.read_task,
+            messages=[ChatMessage(role="user", content=prompt)],
+            images=imgs,
+            confidential=confidential,
+            allow_cloud=profile.allow_cloud,
+            preferred_model=profile.model_key,
+            thinking=eff_thinking,
+            thinking_level=eff_level,
+            max_output_tokens=eff_max_tokens,
+            inference_params=inf_params,
+            metadata={},
+        )
+
+    try:
+        async with asyncio.timeout(eff_timeout_s):
+            resp = await router.run(_make_req(images_list))
+    except Exception as multi_exc:  # noqa: BLE001
+        err_low = str(multi_exc).lower()
+        is_img_oom = len(images_list) > 1 and (
+            "image_failed" in err_low
+            or "out of memory" in err_low
+            or "cudamalloc" in err_low
+            or "too many images" in err_low
+        )
+        if not is_img_oom:
+            raise
+        logger.warning(
+            "cad_vlm_multi_image_fallback_single",
+            image_count=len(images_list),
+            error=str(multi_exc)[:180],
+        )
+        async with asyncio.timeout(eff_timeout_s):
+            resp = await router.run(_make_req([images_list[0]]))
     acc_text = (resp.text or "").strip()
     finish_reason, thinking_text = _extract_response_meta(resp)
     continuations = 0
@@ -1321,11 +1360,25 @@ async def read_drawing_sheet(
         except Exception as exc:  # noqa: BLE001
             logger.warning("cad_api_post_rotate_read_failed", error=str(exc)[:200])
     elif rot_txt:
-        zone_texts.append(
-            f"=== ВЕРТИКАЛЬНЫЕ РАЗМЕРЫ ЛИСТА (прочитано с поворотом 90°) ===\n{rot_txt}"
-        )
-        vlm_texts.append(rot_txt)
-        rotated_vlm_texts.append(rot_txt)
+        # Strip control flags (SHEET_ROTATION_NEEDED / SHEET_KIND / UNDERDETERMINED_SINGLE_VIEW)
+        # from the rotated pass so sideways misclassifications on an already-upright sheet never
+        # pollute Stage-2 synthesis notes.
+        clean_rot_lines = [
+            ln
+            for ln in rot_txt.splitlines()
+            if not re.match(
+                r"^\s*(?:[-*•]\s*)?(?:SHEET_ROTATION_NEEDED|SHEET_KIND|UNDERDETERMINED_SINGLE_VIEW)\s*:",
+                ln,
+                flags=re.IGNORECASE,
+            )
+        ]
+        clean_rot = "\n".join(clean_rot_lines).strip()
+        if clean_rot:
+            zone_texts.append(
+                f"=== ВЕРТИКАЛЬНЫЕ РАЗМЕРЫ ЛИСТА (прочитано с поворотом 90°) ===\n{clean_rot}"
+            )
+            vlm_texts.append(clean_rot)
+            rotated_vlm_texts.append(clean_rot)
 
     sheet_analysis = _analyze_sheet_regions_and_geometry(arr, pil_full)
     zones = sheet_analysis["zones"]
@@ -1460,6 +1513,11 @@ async def read_drawing_sheet(
         )
 
     overview_b64 = _encode_pil_png(pil_full, 1800)
+    zone_b64s = [
+        _encode_pil_png(z_img, 1120, max_pixels=1_100_000)
+        for _z_title, z_img in zones[:3]
+        if len(zones) > 1
+    ]
     return SheetReading(
         arr=arr,
         pil_full=pil_full,
@@ -1471,6 +1529,7 @@ async def read_drawing_sheet(
         is_scheme=is_scheme,
         vlm_model_name=model_name,
         incomplete_reading=incomplete_reading,
+        zone_b64s=zone_b64s,
     )
 
 
@@ -1556,11 +1615,14 @@ async def run_cad_api_pipeline(
     turns = 1
     use_thinking = _cad_thinking_enabled()
     model_profile = _resolve_cad_model_profile(router)
-    synth_max_tokens = 24576 if use_thinking else 8192
+    synth_max_tokens = 28672 if use_thinking else 8192
+    synth_images: str | list[str] = (
+        [overview_b64, *reading.zone_b64s[:3]] if reading.zone_b64s else overview_b64
+    )
     synth_meta: dict[str, Any] = {}
     raw_reply = await _ask_vlm_free(
         synth_prompt,
-        overview_b64,
+        synth_images,
         router=router,
         confidential=confidential,
         max_tokens=synth_max_tokens,
@@ -1768,9 +1830,19 @@ async def run_cad_api_pipeline(
     )
     projected_views = None
     overlay_png: bytes | None = None
+    model_panel_png: bytes | None = None
+    is_rot = is_z_rotational_part(candidate, brep_summary, build_res.part_info)
     try:
-        projected_views = await project_candidate(candidate, views=("front", "top", "side"))
-        overlay_png = render_orthographic_audit_panel(arr, projected_views, brep_summary)
+        projected_views = await project_candidate(
+            candidate, views=("front", "top", "side", "ortho_xz", "ortho_xy", "ortho_yz")
+        )
+        stl_bytes = getattr(artifacts, "stl", None)
+        model_panel_png = render_model_inspection_panel(
+            projected_views, brep_summary, stl_bytes=stl_bytes, is_z_rotational=is_rot
+        )
+        overlay_png = render_orthographic_audit_panel(
+            arr, projected_views, brep_summary, stl_bytes=stl_bytes, is_z_rotational=is_rot
+        )
     except Exception as proj_exc:  # noqa: BLE001
         logger.warning("cad_api_project_failed", error=str(proj_exc)[:200])
 
@@ -1833,7 +1905,11 @@ async def run_cad_api_pipeline(
                         "coverage_share": coverage.get("share"),
                     },
                 )
-                audit_b64 = base64.b64encode(overlay_png).decode("ascii")
+                audit_images: str | list[str] = (
+                    [overview_b64, base64.b64encode(model_panel_png).decode("ascii")]
+                    if model_panel_png
+                    else base64.b64encode(overlay_png).decode("ascii")
+                )
                 cov_found = len(coverage.get("explained") or [])
                 cov_miss = coverage.get("missing") or []
                 envelope_warning = "\n".join(hard_discrepancies)
@@ -1853,13 +1929,13 @@ async def run_cad_api_pipeline(
                     cov_summary=f"{cov_found} из {cov_found + len(cov_miss)}",
                     missing=", ".join(cov_miss[:16]) or "нет",
                     envelope_warning=envelope_warning,
-                    code=code[:8000],
+                    code=code[:10000],
                 )
-                audit_max_tokens = 24576 if use_thinking else 8192
+                audit_max_tokens = 28672 if use_thinking else 8192
                 audit_meta: dict[str, Any] = {}
                 audit_reply = await _ask_vlm_free(
                     audit_prompt,
-                    audit_b64,
+                    audit_images,
                     router=router,
                     confidential=confidential,
                     max_tokens=audit_max_tokens,
@@ -1939,28 +2015,27 @@ async def run_cad_api_pipeline(
                             )
                             or 0.0
                         )
-                        old_score = (
-                            -_envelope_penalty(hard_discrepancies),
-                            -len(critical_discrepancies),
-                            -len(build_res.soft_warnings),
-                            round(old_kcov, 3),
-                            -len(kernel_report.get("warnings") or []) - len(dropped_reasons),
-                        )
                         rev_critical = [d for d in rev_hard if "КРИТИЧНО" in d]
-                        new_score = (
-                            -_envelope_penalty(rev_hard),
-                            -len(rev_critical),
-                            -len(rev_build.soft_warnings),
-                            round(rev_kcov, 3),
-                            -len(rev_rep.get("warnings") or []) - len(rev_dropped),
+                        old_solids = int(
+                            brep_summary.get("solid_count") or brep_summary.get("body_count") or 1
                         )
+                        rev_solids = int(
+                            rev_sum.get("solid_count") or rev_sum.get("body_count") or 1
+                        )
+                        no_critical_regression = (
+                            _envelope_penalty(rev_hard) <= _envelope_penalty(hard_discrepancies)
+                            and len(rev_critical) <= len(critical_discrepancies)
+                            and len(rev_build.soft_warnings) <= len(build_res.soft_warnings)
+                            and rev_solids <= max(1, old_solids)
+                        )
+                        kcov_acceptable = rev_kcov >= (old_kcov - 0.08)
                         excessive_bloat = (
                             not critical_discrepancies
                             and not rev_critical
-                            and len(rev_cand.features) > len(candidate.features) + 8
-                            and (rev_kcov - old_kcov) < 0.05
+                            and len(rev_cand.features) > len(candidate.features) + 120
+                            and (rev_kcov - old_kcov) < 0.02
                         )
-                        if new_score >= old_score and not excessive_bloat:
+                        if no_critical_regression and kcov_acceptable and not excessive_bloat:
                             build_res = rev_build
                             candidate = rev_cand
                             artifacts = rev_art
@@ -1970,12 +2045,34 @@ async def run_cad_api_pipeline(
                             brep_summary = rev_sum
                             dropped_reasons = list(rev_dropped)
                             accepted_revision = True
+                            is_rot = is_z_rotational_part(
+                                candidate, brep_summary, build_res.part_info
+                            )
                             try:
                                 projected_views = await project_candidate(
-                                    candidate, views=("front", "top", "side")
+                                    candidate,
+                                    views=(
+                                        "front",
+                                        "top",
+                                        "side",
+                                        "ortho_xz",
+                                        "ortho_xy",
+                                        "ortho_yz",
+                                    ),
+                                )
+                                rev_stl = getattr(artifacts, "stl", None)
+                                model_panel_png = render_model_inspection_panel(
+                                    projected_views,
+                                    brep_summary,
+                                    stl_bytes=rev_stl,
+                                    is_z_rotational=is_rot,
                                 )
                                 overlay_png = render_orthographic_audit_panel(
-                                    arr, projected_views, brep_summary
+                                    arr,
+                                    projected_views,
+                                    brep_summary,
+                                    stl_bytes=rev_stl,
+                                    is_z_rotational=is_rot,
                                 )
                             except Exception:  # noqa: BLE001
                                 pass
@@ -1983,7 +2080,7 @@ async def run_cad_api_pipeline(
                                 f"уточнено после сверки проекций FreeCAD (раунд {audit_round}, "
                                 f"покрытие ядра {old_kcov:.0%}→{rev_kcov:.0%})"
                             )
-                            if not rev_critical:
+                            if not rev_critical and audit_round >= 2:
                                 break
                 except Exception as rev_exc:  # noqa: BLE001
                     logger.info("cad_api_audit_revision_rejected", error=str(rev_exc)[:180])

@@ -265,10 +265,16 @@ def _inference_params(
     if provider_kind is None or provider_kind in _EXTRA_SAMPLING_KINDS:
         if "top_k" in params:
             result["top_k"] = params["top_k"]
-        # Strata shape engines (e.g. Ling-3.2-Air) reject min_p and penalty params
-        # with HTTP 400 ("samples with temperature, top_p, top_k and seed").
-        if "min_p" in params and provider_kind != "strata":
+        if "min_p" in params:
             result["min_p"] = params["min_p"]
+    if provider_kind == "strata":
+        raw_budget = params.get("reasoning_budget_tokens")
+        if (
+            isinstance(raw_budget, (int, float))
+            and not isinstance(raw_budget, bool)
+            and int(raw_budget) >= 0
+        ):
+            result["reasoning_budget_tokens"] = int(raw_budget)
     if "repeat_penalty" in params and provider_kind != "strata":
         result["frequency_penalty"] = (
             params["repeat_penalty"] - 1.0
@@ -336,6 +342,7 @@ class OpenAICompatibleProvider(AIProvider):
             model=model,
             explicit_temp="temperature" in ((request.metadata or {}).get("inference_params") or {}),
             prefer_greedy=False,
+            thinking_active=bool(request.thinking),
         )
 
         from app.domain.work_budget_usage import (
@@ -451,7 +458,8 @@ class OpenAICompatibleProvider(AIProvider):
                 model=model,
                 explicit_temp="temperature"
                 in ((request.metadata or {}).get("inference_params") or {}),
-                prefer_greedy=True,
+                prefer_greedy=not bool(request.thinking),
+                thinking_active=bool(request.thinking),
             )
             return built
 

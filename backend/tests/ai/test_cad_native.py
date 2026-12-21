@@ -869,7 +869,7 @@ async def test_cad_native_assumptions_populate_provenance_and_degrade_pipeline(
 
 
 @pytest.mark.asyncio
-async def test_cad_native_reuses_precomputed_reading_and_skips_audit_on_high_kcov(monkeypatch):
+async def test_cad_native_reuses_precomputed_reading_and_runs_round1_audit(monkeypatch):
     from types import SimpleNamespace
 
     import numpy as np
@@ -970,9 +970,9 @@ async def test_cad_native_reuses_precomputed_reading_and_skips_audit_on_high_kco
         precomputed_reading=reading,
     )
     assert res.ok is True
-    assert ask_calls["n"] == 1
+    # Stage-2 synthesis + mandatory Round-1 visual 3D audit (stops when code unchanged/VERIFIED)
+    assert ask_calls["n"] == 2
     assert any("повторно использованы прочитанные зоны Stage 1" in n for n in res.notes)
-    assert any("визуальная сверка пропущена" in n for n in res.notes)
 
 
 @pytest.mark.asyncio
