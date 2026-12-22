@@ -432,7 +432,7 @@ async def _call_openai_streaming(
                 if eff_loop is None:
                     eff_loop = bool(cap.loop_enabled)
                 if gpu_runtime.is_embedded_strata(base_url):
-                    if strata_manager.loop_configured():
+                    if gpu_runtime.strata_engine() != "seppia" and strata_manager.loop_configured():
                         payload["loop_passes"] = 2 if eff_loop else 1
                 elif eff_loop:
                     payload["loop_passes"] = 2

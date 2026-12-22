@@ -3168,10 +3168,10 @@ def _loaded_node_for(cap: ModelCapability, index: dict[tuple[str, str], str]) ->
             return index.get(("strata_key", cap.name))
         try:
             from app.ai import gpu_runtime
-            from app.ai.model_registry import is_maya_catalog_key
+            from app.ai.model_registry import strata_catalog_key_engine
 
             active_engine = gpu_runtime.strata_engine() or "strata"
-            if is_maya_catalog_key(cap.name) != (active_engine == "maya"):
+            if strata_catalog_key_engine(cap.name) != active_engine:
                 return None
         except Exception:  # noqa: BLE001
             pass

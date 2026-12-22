@@ -101,7 +101,10 @@ class StrataSourceResult:
 
 
 def source_revision(
-    server: dict[str, Any] | None, *, maya_server: dict[str, Any] | None = None
+    server: dict[str, Any] | None,
+    *,
+    maya_server: dict[str, Any] | None = None,
+    seppia_server: dict[str, Any] | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "version": (server or {}).get("version"),
@@ -111,6 +114,9 @@ def source_revision(
     if maya_server:
         payload["maya_version"] = maya_server.get("version")
         payload["maya_image_id"] = maya_server.get("image_id")
+    if seppia_server:
+        payload["seppia_version"] = seppia_server.get("version")
+        payload["seppia_image_id"] = seppia_server.get("image_id")
     return json.dumps(
         payload,
         sort_keys=True,
@@ -1173,21 +1179,21 @@ def parse_model_table(
             )
     if not families or not variants:
         raise StrataCatalogSourceError("В ответе Strata нет поддерживаемых приложением моделей")
-    # Preserve Project Maya families and variants across Strata MCP refreshes:
-    # Strata's MCP only knows upstream Strata families and must never retire Maya entries.
+    # Preserve Project Maya and Seppia families/variants across Strata MCP refreshes:
+    # Strata's MCP only knows upstream Strata families and must never retire Maya/Seppia entries.
     seen_family_ids = {f.id for f in families}
     seen_variant_ids = {v.id for v in variants}
     for source_fam in (*previous.families, *bundled.families):
-        if source_fam.engine == "maya" and source_fam.id not in seen_family_ids:
+        if source_fam.engine in ("maya", "seppia") and source_fam.id not in seen_family_ids:
             families.append(source_fam.model_copy(deep=True))
             seen_family_ids.add(source_fam.id)
-    maya_family_ids = {f.id for f in families if f.engine == "maya"}
+    non_strata_family_ids = {f.id for f in families if f.engine in ("maya", "seppia")}
     for source_var in (*previous.variants, *bundled.variants):
-        is_maya_var = source_var.engine == "maya" or (
-            source_var.engine is None and source_var.family in maya_family_ids
+        is_non_strata_var = source_var.engine in ("maya", "seppia") or (
+            source_var.engine is None and source_var.family in non_strata_family_ids
         )
         if (
-            is_maya_var
+            is_non_strata_var
             and source_var.id not in seen_variant_ids
             and source_var.family in seen_family_ids
         ):

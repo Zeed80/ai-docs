@@ -32,8 +32,8 @@ _SAFE_TAG = re.compile(r"^(?:[A-Za-z0-9][A-Za-z0-9._-]*)?$")
 _VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+){0,3}(?:[-+][0-9A-Za-z.-]+)?$")
 _CAPABILITY_FIELDS = set(ModelCapability.model_fields) - {"name", "provider", "provider_model"}
 
-EngineKind = Literal["strata", "maya"]
-FamilyKind = Literal["pack", "budget", "own", "mem_total", "shape", "maya", "unknown"]
+EngineKind = Literal["strata", "maya", "seppia"]
+FamilyKind = Literal["pack", "budget", "own", "mem_total", "shape", "maya", "seppia", "unknown"]
 RuntimeProfile = Literal[
     "flash_next_pack",
     "unsloth_budget",
@@ -54,10 +54,15 @@ RuntimeProfile = Literal[
     "maya_qwen4",
     "maya_qwen",
     "maya_nemochonk",
+    "seppia_qwen4",
+    "seppia_nemochonk",
+    "seppia_inkling2",
+    "seppia_qwen36",
+    "seppia_deepseek",
     "unknown",
 ]
 SetupPolicy = Literal["default", "disable_experimental_speed_projection", "unknown"]
-DiskLayout = Literal["strata_standard", "maya_shared", "unknown"]
+DiskLayout = Literal["strata_standard", "maya_shared", "seppia_shared", "unknown"]
 CatalogOrigin = Literal["official", "retired", "bundled"]
 
 
@@ -696,7 +701,7 @@ def merge_curated_bundled(
         curated = bundled_families.get(family.id)
         if curated and family.runtime_profile == "unknown" and curated.runtime_profile != "unknown":
             promoted.add(family.id)
-            if curated.engine == "maya":
+            if curated.engine in ("maya", "seppia"):
                 families.append(curated.model_copy(deep=True))
             else:
                 families.append(

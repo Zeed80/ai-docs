@@ -308,7 +308,7 @@ export type GpuOwner = "ollama" | "strata";
 export type StrataPhase =
   "not_created" | "stopped" | "installing" | "loading" | "ready" | "unloaded";
 
-export type StrataEngine = "strata" | "maya";
+export type StrataEngine = "strata" | "maya" | "seppia";
 
 export type StrataRamMode =
   | "auto"
@@ -319,7 +319,8 @@ export type StrataRamMode =
   | "own"
   | "mem_total"
   | "shape"
-  | "maya";
+  | "maya"
+  | "seppia";
 
 export interface StrataRecommendedSettings {
   context: number;
@@ -338,7 +339,7 @@ export interface StrataRecommendedSettings {
   thinking_level?: string | null;
   thinking_levels?: string[];
   thinking_budget?: number | null;
-  vision_device?: "gpu" | "cpu" | "auto" | null;
+  vision_device?: "gpu" | "cpu" | "auto" | "dynamic" | "resident" | null;
   vram_reserve_gb?: number | null;
   kv_type?: "f16" | "q8" | "q4" | string | null;
   drafting?: string | null;
@@ -395,7 +396,7 @@ export interface StrataQuant {
     thinking_level?: string | null;
     thinking_levels?: string[];
     thinking_budget?: number | null;
-    vision_device?: "gpu" | "cpu" | "auto" | null;
+    vision_device?: "gpu" | "cpu" | "auto" | "dynamic" | "resident" | null;
     vision_device_choices?: string[];
     vram_reserve_gb?: number | null;
     supports_vram_reserve?: boolean;
@@ -449,7 +450,8 @@ export interface StrataRelease {
   /** Newest version published as a ready Docker image in GHCR (may be older than `version`). */
   published_version?: string | null;
   /** How image_version is obtained: published image, or built from the release's engine package. */
-  install_method?: "pull" | "build";
+  install_method?: "pull" | "build" | "prebuilt";
+  prebuilt_asset?: string | null;
   flavor?: string;
 }
 
@@ -459,8 +461,8 @@ export interface StrataBuildJob {
   commit: string | null;
   image: string | null;
   then: "apply" | "create" | null;
-  /** pull: published image; build: signed feed package; source: CUDA source compile. */
-  method?: "pull" | "build" | "source";
+  /** pull: published image; build: signed feed package; source: CUDA source compile; prebuilt: verified release archive. */
+  method?: "pull" | "build" | "source" | "prebuilt";
   archs?: string | null;
   started_at: string | null;
   exit_code: number | null;
@@ -509,11 +511,33 @@ export interface MayaServerInfo extends StrataServerInfo {
   rebuild_needed?: boolean;
 }
 
+export interface SeppiaServerInfo {
+  installed?: boolean;
+  container_state?: string | null;
+  current: {
+    version: string | null;
+    commit: string | null;
+    build_method?: "prebuilt" | "source" | "pull" | "build" | null;
+    archs?: string | null;
+    image: string;
+    image_id: string;
+    created?: string | null;
+  } | null;
+  latest: StrataRelease;
+  update_available: boolean;
+  update_blocked?: string | null;
+  job: StrataBuildJob | null;
+  cuda_archs?: string;
+  default_archs?: string;
+  error?: string;
+}
+
 export interface StrataStatus {
   owner: GpuOwner | null;
   active_engine?: StrataEngine;
   server: StrataServerInfo;
   maya_server?: MayaServerInfo | null;
+  seppia_server?: SeppiaServerInfo | null;
   installer: StrataInstaller | null;
   container: string | null;
   docker_error: string | null;

@@ -140,6 +140,12 @@ refresh, 422 — невалидный каталог, 502 — локальный
   - Strata (основной движок и Qwen4 GGUF): по умолчанию включены `--prompt-cache-spread` (геометрические чекпоинты промпта при сжатии/откате истории, 0 доп. ОЗУ), 8 слотов кэша разговоров с порогом `--conversation-cache-min-tokens 2048`, а также `env_to_user: true`, `effort_position: "end"` и `anthropic_thinking: "on_request"` для стабильных KV-префиксов в Claude Code, OpenCode и AI Docs («Света»).
   - Qwen4-35B-A3B: контекст по умолчанию `131072` (до `512K` на `.strata`, до `1M` на Unsloth GGUF), `--kv int8`, `effort: "high"` (`off|low|high|xhigh`), MTP-драфтер `auto`, опциональный 2-step `Loop` (`qwen4_loop` + `loop_direct_t1`).
   - Project Maya: в entrypoint по умолчанию выставляются `MAYA_GLM_SLOTS=4`, `MAYA_GLM_PREFIX_CUT=1`, `MAYA_GLM_ROLE_STOP=1`, `MAYA_DS4_SLOT_KEEP=1`, `IK2_CHECKPOINTS=2048`, `IK2_SESSION_CACHE_GB=4`, `--kv-streaming on` для GLM, а хук `before_load` (ComfyUI) использует `/opt/maya/.venv/bin/python`.
+- **Движок Seppia (`sfumato-ai/seppia`)**:
+  - Bare-metal C++20/CUDA движок (0 Python в рантайме) добавлен третьим GPU-движком (`engine = "seppia"`) наравне со Strata и Project Maya в «Модели → Провайдеры».
+  - Установка с вкладки «Движки»: по умолчанию скачивается официальный prebuilt-бинарник (`cu134` для CUDA 13 / `cu128` для CUDA 12) с обязательной проверкой `SHA256SUMS.txt`; при включении чекбокса «Собрать из исходников» компилируется из GitHub-тега с BuildKit `ccache` (`id=seppia-src-ccache`) под заданный `CUDA arch` (`86` для RTX 3090).
+  - Разделяет с Strata и Project Maya том `strata_data` (`/data/Strata-data/models/`), дополнительный NVMe (`/mnt/scratch-nvme`) и LAN-порт `8090` (взаимоисключающе на GPU 0). Уже скачанные совместимые GGUF/mmproj веса (`Qwen4-35B-A3B`, `NemoChonk-Nano-95B-A7B`, `DeepSeek-V4.1-Flash`, `Inkling-2-Mini`, `Qwen3.6-35B-A3B`) автоматически определяются как установленные без повторного скачивания и защищены от случайного удаления.
+  - Выгрузка VRAM перед ComfyUI/LoRA и по простою (`idle_unload_s`) выполняется через `POST /admin/models/unload` (контейнер остаётся в памяти и автоматически подгружает модель при следующем запросе через `ModelRouter::acquire`).
+  - На RTX 3090 entrypoint принудительно передаёт `--vision` + `--vision-path`, когда включён Vision (профиль `3090` по умолчанию отключает vision), а для `Inkling-2-Mini` GGUF без внешнего `DFlash2` выставляет `--drafter none`.
 
 ## Проверки
 

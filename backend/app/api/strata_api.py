@@ -33,6 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai import gpu_runtime, model_runtime_store
 from app.ai.providers import (
     maya_lifecycle,
+    seppia_lifecycle,
     strata_catalog_source,
     strata_catalog_store,
     strata_lifecycle,
@@ -400,7 +401,11 @@ async def strata_status() -> dict:
 async def strata_refresh_catalog(db: AsyncSession = Depends(get_db)) -> dict:
     """Re-read the installed image and upstream catalog; never installs a release."""
     prev_family_ids = {f.id for f in strata_catalog_store.current_catalog().families}
-    for probe in (strata_lifecycle.latest_release, maya_lifecycle.latest_release):
+    for probe in (
+        strata_lifecycle.latest_release,
+        maya_lifecycle.latest_release,
+        seppia_lifecycle.latest_release,
+    ):
         try:
             await probe(force=True)
         except Exception:  # noqa: BLE001 — offline or rate-limited; local catalog still refreshes
@@ -808,6 +813,8 @@ async def strata_load(
         target_c = (
             await maya_lifecycle.find_container()
             if target_eng == "maya"
+            else await seppia_lifecycle.find_container()
+            if target_eng == "seppia"
             else await strata_manager._find_container()
         )
         target_running = bool(target_c and target_c.get("State") == "running")
@@ -817,6 +824,9 @@ async def strata_load(
         if target_eng == "maya":
             if target_c is None:
                 raise strata_manager.StrataError(maya_lifecycle.NOT_INSTALLED)
+        elif target_eng == "seppia":
+            if target_c is None:
+                raise strata_manager.StrataError(seppia_lifecycle.NOT_INSTALLED)
         else:
             current = await strata_lifecycle.server_version()
             strata_manager.check_version(vid, (current or {}).get("version"))
@@ -935,6 +945,7 @@ async def strata_install_stop() -> dict:
     try:
         await strata_lifecycle.stop_installer()
         await maya_lifecycle.stop_installer()
+        await seppia_lifecycle.stop_installer()
     except strata_manager.StrataError as exc:
         raise HTTPException(409, str(exc)) from exc
     strata_manager.invalidate_status_cache()
@@ -972,11 +983,18 @@ async def strata_config(
         context_changed = body.context != (recorded.get("context") or desired["context"])
         vision_changed = body.vision != recorded_vision
         loop_changed = supports_loop and want_loop != rec_loop
-        is_maya = strata_manager.variant_engine(vid) == "maya"
+        eng_vid = strata_manager.variant_engine(vid)
+        is_maya = eng_vid == "maya"
+        is_seppia = eng_vid == "seppia"
         # All Maya engines except maya_hy4 accept --max-context directly in args without a setup pass.
+        # Seppia applies context/vision/KV/drafter/sampling flags directly on restart without setup.
         maya_needs_setup = vision_changed or (fam_id == "maya_hy4" and context_changed)
         settings_changed = (
-            maya_needs_setup if is_maya else (context_changed or vision_changed or loop_changed)
+            False
+            if is_seppia
+            else (
+                maya_needs_setup if is_maya else (context_changed or vision_changed or loop_changed)
+            )
         )
         plan = strata_manager.ram_plan(vid, body.context)
         new_key = strata_manager.catalog_key(vid)
@@ -1350,4 +1368,83 @@ async def maya_server_uninstall(
         raise HTTPException(409, str(exc)) from exc
     strata_manager.invalidate_status_cache()
     logger.info("maya_uninstall", wipe_models=wipe_models, restored=restored, by=user.sub)
+    return {"ok": True, "restored": restored, **result, "status": await strata_manager.status()}
+
+
+# ── Seppia (sfumato-ai/seppia) lifecycle ────────────────────────────────────
+
+
+class SeppiaInstallIn(BaseModel):
+    from_source: bool = False
+    archs: str | None = None
+    force: bool = False
+
+
+@router.get("/seppia/update", dependencies=_admin)
+async def seppia_update_info(refresh: bool = False) -> dict:
+    if refresh:
+        await seppia_lifecycle.latest_release(force=True)
+    return await seppia_lifecycle.update_info()
+
+
+@router.post("/seppia/update", dependencies=_admin)
+async def seppia_update(body: SeppiaInstallIn | None = None) -> dict:
+    try:
+        result = await seppia_lifecycle.start_update(
+            from_source=bool(body.from_source) if body else False,
+            archs=body.archs if body else None,
+            force=bool(body.force) if body else False,
+        )
+    except strata_manager.StrataError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    strata_manager.invalidate_status_cache()
+    return {"ok": True, **result, "status": await strata_manager.status()}
+
+
+@router.post("/seppia/update/retry", dependencies=_admin)
+async def seppia_update_retry() -> dict:
+    await seppia_lifecycle.retry_apply()
+    strata_manager.invalidate_status_cache()
+    return {"ok": True, "status": await strata_manager.status()}
+
+
+@router.delete("/seppia/update/job", dependencies=_admin)
+async def seppia_update_dismiss() -> dict:
+    await seppia_lifecycle.dismiss_job()
+    strata_manager.invalidate_status_cache()
+    return {"ok": True, "status": await strata_manager.status()}
+
+
+@router.post("/seppia/server", dependencies=_admin)
+async def seppia_server_install(body: SeppiaInstallIn | None = None) -> dict:
+    try:
+        result = await seppia_lifecycle.install_server(
+            from_source=bool(body.from_source) if body else False,
+            archs=body.archs if body else None,
+        )
+    except strata_manager.StrataError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    strata_manager.invalidate_status_cache()
+    return {"ok": True, **result, "status": await strata_manager.status()}
+
+
+@router.delete("/seppia/server", dependencies=_admin)
+async def seppia_server_uninstall(
+    wipe_models: bool = False,
+    db: AsyncSession = Depends(get_db),
+    user: UserInfo = Depends(get_current_user),
+) -> dict:
+    restored: list[str] = []
+    try:
+        if (
+            gpu_runtime.current_owner() == gpu_runtime.STRATA
+            and gpu_runtime.strata_engine() == "seppia"
+        ):
+            await strata_manager.stop_strata()
+            restored = await _restore_slots(db, user) + await _restore_tasks(db)
+        result = await seppia_lifecycle.uninstall(wipe_models=wipe_models)
+    except strata_manager.StrataError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    strata_manager.invalidate_status_cache()
+    logger.info("seppia_uninstall", wipe_models=wipe_models, restored=restored, by=user.sub)
     return {"ok": True, "restored": restored, **result, "status": await strata_manager.status()}

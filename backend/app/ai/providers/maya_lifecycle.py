@@ -1050,13 +1050,16 @@ async def recreate_server(
 
 
 async def start_server() -> None:
+    from app.ai.providers import seppia_lifecycle
+
     c = await find_container()
     if c is None:
         raise StrataError(NOT_INSTALLED)
-    # Strata and Project Maya share the GPU and published LAN port (8090).
+    # Strata, Project Maya, and Seppia share the GPU and published LAN port (8090).
     sc = await strata_manager._find_container()
     if sc and sc.get("State") == "running":
         await strata_manager._container_action("stop", timeout=60)
+    await seppia_lifecycle.stop_server()
     async with strata_manager._docker() as client:
         r = await client.post(f"/containers/{c['Id']}/start", timeout=30.0)
         if r.status_code not in (204, 304):

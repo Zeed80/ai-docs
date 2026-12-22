@@ -5,7 +5,13 @@ import type {
   StrataSlotPlanItem,
   StrataStatus,
 } from "@/lib/models/types";
-import { btnPrimary, btnSecondary, ctxLabel, familyTitle } from "./shared";
+import {
+  btnPrimary,
+  btnSecondary,
+  ctxLabel,
+  engineDisplayName,
+  familyTitle,
+} from "./shared";
 
 export function StrataSwitchDialog({
   st,
@@ -34,7 +40,7 @@ export function StrataSwitchDialog({
   onConfirm: () => void;
   onCancel: () => void;
 }) {
-  const engineName = st.active_engine === "maya" ? "Project Maya" : "Strata";
+  const engineName = engineDisplayName(st.active_engine);
   const parallel = st.runtime.parallel;
 
   if (confirm === "strata") {

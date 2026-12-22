@@ -1,12 +1,12 @@
 "use client";
 
 /**
- * Видеокарта: Ollama ⇄ Strata / Project Maya.
+ * Видеокарта: Ollama ⇄ Strata / Project Maya / Seppia.
  *
  * Компактная панель с вкладками вместо длинной простыни:
  * - «Установленные» — быстрое переключение между скачанными моделями и их параметры;
- * - «Каталог» — сворачиваемые семейства Strata и Project Maya с поиском и фильтрами;
- * - «Движки» — установка, сборка, обновление и удаление Strata и Project Maya;
+ * - «Каталог» — сворачиваемые семейства Strata, Project Maya и Seppia с поиском и фильтрами;
+ * - «Движки» — установка, сборка, обновление и удаление Strata, Project Maya и Seppia;
  * - «Настройки и сеть» — простой, параллельность, запас ОЗУ и LAN-доступ.
  */
 
@@ -25,12 +25,17 @@ import {
   strataStopInstall,
   strataSwitch,
 } from "@/lib/models/api";
-import type { StrataSlotPlanItem, StrataStatus } from "@/lib/models/types";
+import type {
+  StrataEngine,
+  StrataSlotPlanItem,
+  StrataStatus,
+} from "@/lib/models/types";
 import {
   btnPrimary,
   btnSecondary,
   ctxLabel,
   EngineBadge,
+  engineDisplayName,
   errText,
   PHASE,
 } from "./strata/shared";
@@ -69,12 +74,12 @@ export function StrataPanel() {
     loop: boolean;
   } | null>(null);
   const [loadingElapsedS, setLoadingElapsedS] = useState(0);
-  const prevDownloadingRef = useRef<{ id: string; engine: "strata" | "maya" } | null>(
+  const prevDownloadingRef = useRef<{ id: string; engine: StrataEngine } | null>(
     null,
   );
   const [justDownloaded, setJustDownloaded] = useState<{
     id: string;
-    engine: "strata" | "maya";
+    engine: StrataEngine;
   } | null>(null);
 
   const load = useCallback(async () => {
@@ -92,7 +97,11 @@ export function StrataPanel() {
       );
       setTab((prev) => {
         if (prev) return prev;
-        if (s.phase === "not_created" && !s.maya_server?.installed)
+        if (
+          s.phase === "not_created" &&
+          !s.maya_server?.installed &&
+          !s.seppia_server?.installed
+        )
           return "engines";
         return s.quants.some((q) => q.installed) ? "installed" : "catalog";
       });
@@ -141,7 +150,9 @@ export function StrataPanel() {
     st?.server?.job?.stage === "building" ||
     st?.server?.job?.stage === "built" ||
     st?.maya_server?.job?.stage === "building" ||
-    st?.maya_server?.job?.stage === "built";
+    st?.maya_server?.job?.stage === "built" ||
+    st?.seppia_server?.job?.stage === "building" ||
+    st?.seppia_server?.job?.stage === "built";
 
   useVisibleInterval(() => void load(), active ? 5000 : 20000, {
     immediate: false,
@@ -220,10 +231,9 @@ export function StrataPanel() {
       setSt(r.status);
       setConfirm(null);
       if (confirm === "strata") {
-        const engLabel =
-          r.status.active_engine === "maya" || r.status.desired.engine === "maya"
-            ? "Project Maya"
-            : "Strata";
+        const engLabel = engineDisplayName(
+          r.status.active_engine ?? r.status.desired.engine,
+        );
         toast.ok(
           `Видеокарта отдана ${engLabel}`,
           `Перенесено слотов: ${r.moved.length}; выгружено из Ollama: ${r.ollama_unloaded.length}.`,
@@ -246,10 +256,9 @@ export function StrataPanel() {
     try {
       const r = await strataSwitch({ target: "strata", move_slots: [] });
       setSt(r.status);
-      const engLabel =
-        r.status.active_engine === "maya" || r.status.desired.engine === "maya"
-          ? "Project Maya"
-          : "Strata";
+      const engLabel = engineDisplayName(
+        r.status.active_engine ?? r.status.desired.engine,
+      );
       toast.ok(`Контейнер ${engLabel} запускается`);
     } catch (e) {
       toast.error("Не удалось запустить контейнер", errText(e));
@@ -295,7 +304,7 @@ export function StrataPanel() {
       <div id="strata-panel" className={card}>
         <div className={cardH}>
           <span className="text-sm font-medium text-slate-100">
-            Видеокарта: Ollama ⇄ Strata / Maya
+            Видеокарта: Ollama ⇄ Strata / Project Maya / Seppia
           </span>
         </div>
         <div className="p-4 text-sm text-slate-400">
@@ -310,19 +319,22 @@ export function StrataPanel() {
   const phase = PHASE[st.phase];
   const current = st.quants.find((q) => q.id === st.desired.id);
   const needsDownload = !!current && !current.installed;
-  const notCreated = st.phase === "not_created" && !st.maya_server?.installed;
+  const notCreated =
+    st.phase === "not_created" &&
+    !st.maya_server?.installed &&
+    !st.seppia_server?.installed;
   const installedCount = st.quants.filter((q) => q.installed).length;
   const hasEngineBadge =
     st.server?.update_available ||
     st.maya_server?.update_available ||
     st.maya_server?.rebuild_needed ||
+    st.seppia_server?.update_available ||
     !!st.server?.job ||
-    !!st.maya_server?.job;
+    !!st.maya_server?.job ||
+    !!st.seppia_server?.job;
   const activeTab: PanelTab = tab ?? "installed";
-  const activeEngineLabel =
-    st.active_engine === "maya" || st.desired.engine === "maya"
-      ? "Project Maya"
-      : "Strata";
+  const activeEngine = st.active_engine ?? st.desired.engine ?? "strata";
+  const activeEngineLabel = engineDisplayName(activeEngine);
 
   return (
     <div id="strata-panel" className={card}>
@@ -330,10 +342,10 @@ export function StrataPanel() {
       <div className={`${cardH} flex-wrap gap-2`}>
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm font-medium text-slate-100">
-            Видеокарта: Ollama ⇄ Strata / Project Maya
+            Видеокарта: Ollama ⇄ Strata / Project Maya / Seppia
           </span>
           <span className={`text-xs px-2 py-0.5 rounded ${phase.cls}`}>
-            {st.active_engine === "maya" ? "Maya" : "Strata"}: {phase.text}
+            {engineDisplayName(st.active_engine)}: {phase.text}
           </span>
           {st.desired.known && (
             <span className="text-xs text-slate-400 flex items-center gap-1.5">
@@ -378,18 +390,14 @@ export function StrataPanel() {
                     : "bg-slate-800 text-slate-300 hover:bg-slate-700"
                 } disabled:opacity-50`}
               >
-                {t === "ollama"
-                  ? "Ollama"
-                  : st.active_engine === "maya"
-                    ? "Project Maya"
-                    : "Strata"}
+                {t === "ollama" ? "Ollama" : engineDisplayName(st.active_engine)}
               </button>
             ))}
           </div>
           <span className="text-xs text-slate-400 min-w-0">
             {owner === "strata"
               ? "GPU отдана выбранной модели; ollama-cpu (векторизация) работает как обычно."
-              : "Strata / Maya выключены и не занимают VRAM и ОЗУ."}
+              : "Strata / Maya / Seppia выключены и не занимают VRAM и ОЗУ."}
           </span>
         </div>
 

@@ -83,6 +83,7 @@ def evict_llm_vram_before_prompt(json_data: Any) -> Any:
         if (
             body.get("strata_unloaded")
             or body.get("maya_unloaded")
+            or body.get("seppia_unloaded")
             or body.get("ollama_unloaded")
             or body.get("containers_stopped")
         ):

@@ -30,9 +30,20 @@ _AUTO: object = object()
 # Strata answers to ANY model name, so a slot left on another Strata family
 # would silently get this one; the guard refuses it with the reason instead.
 STRATA_MODEL_KEY = "gpu_runtime:strata_model"
-# Active Strata-family engine: "strata" (Niko1221/Strata) or "maya" (mw00/project-maya).
+# Active Strata-family engine: "strata" (Niko1221/Strata), "maya" (mw00/project-maya),
+# or "seppia" (sfumato-ai/seppia).
 STRATA_ENGINE_KEY = "gpu_runtime:strata_engine"
-STRATA_ENGINES = ("strata", "maya")
+STRATA_ENGINES = ("strata", "maya", "seppia")
+
+
+def engine_display_name(engine: str | None = None) -> str:
+    """Human-readable name for a Strata-family GPU engine."""
+    eff = engine if engine is not None else strata_engine()
+    if eff == "maya":
+        return "Project Maya"
+    if eff == "seppia":
+        return "Seppia"
+    return "Strata"
 
 
 class GpuRuntimeUnavailable(RuntimeError):
@@ -90,7 +101,7 @@ def set_strata_model(name: str) -> None:
 
 
 def strata_engine() -> str:
-    """Active Strata-family engine: ``"strata"`` or ``"maya"`` (defaults to ``"strata"``)."""
+    """Active Strata-family engine: ``"strata"``, ``"maya"``, or ``"seppia"`` (defaults to ``"strata"``)."""
     try:
         from app.utils.redis_client import get_sync_redis
 
@@ -133,13 +144,17 @@ def is_gpu_ollama(base_url: str | None) -> bool:
 
 
 def is_embedded_strata(base_url: str | None) -> bool:
-    """Is ``base_url`` the host-managed embedded Strata/Maya container?"""
+    """Is ``base_url`` the host-managed embedded Strata/Maya/Seppia container?"""
     if not base_url:
         return True
     from app.config import settings
 
     target = _norm(base_url)
-    embedded = {_norm(settings.strata_url), _norm(settings.maya_url)}
+    embedded = {
+        _norm(settings.strata_url),
+        _norm(settings.maya_url),
+        _norm(settings.seppia_url),
+    }
     embedded.discard("")
     return target in embedded
 
@@ -201,7 +216,7 @@ def check_call(
     owner = current_owner() if eff_device == 0 else current_owner(device_id=eff_device)
     if owner is None:
         return
-    eng_name = "Project Maya" if strata_engine() == "maya" else "Strata"
+    eng_name = engine_display_name()
     if provider == STRATA and owner != STRATA:
         raise GpuRuntimeUnavailable(
             f"{eng_name} выключена: видеокарта отдана Ollama. Включите {eng_name} в «Модели → "

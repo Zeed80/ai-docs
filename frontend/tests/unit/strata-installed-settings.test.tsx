@@ -903,4 +903,144 @@ describe("StrataSettingsTab & StrataInstalledTab per-model settings", () => {
       expect.objectContaining({ auto_update_engines: true }),
     );
   });
+
+  it("StrataInstalledTab renders and saves Seppia SealKV, drafter, vision mode, and parallel up to 64", async () => {
+    const seppiaQuant = makeQuant({
+      id: "seppia-qwen4-35b-a3b-UD-Q4_K_XL",
+      family: "seppia_qwen4",
+      engine: "seppia",
+      model: "UD-Q4_K_XL",
+      label: "Qwen4-35B-A3B · UD-Q4_K_XL",
+      supports_vision: true,
+      supports_loop: false,
+      ram_mode: "seppia",
+      context_choices: [32768, 131072, 262144, 1048576],
+      installed_settings: {
+        context: 131072,
+        vision: true,
+        loop: null,
+        sampling: { temperature: 1.0, top_p: 0.95 },
+        thinking_enabled: true,
+        thinking_level: "high",
+        thinking_levels: ["low", "medium", "high"],
+        thinking_budget: 0,
+        vision_device: "auto",
+        vision_device_choices: ["auto", "dynamic", "resident"],
+        vram_reserve_gb: 2,
+        supports_vram_reserve: true,
+        kv_type: "int8",
+        kv_type_choices: [
+          "int8",
+          "fp8",
+          "seal4",
+          "seal42",
+          "seal3",
+          "seal2",
+          "k8v4",
+          "tq4",
+          "tq3",
+          "bf16",
+        ],
+        supports_kv_type: true,
+        drafting: "mtp",
+        drafting_choices: ["auto", "mtp", "hybrid", "dflash2", "dspark", "suffix", "none"],
+        parallel: 4,
+        parallel_choices: [1, 2, 4, 8, 16, 32, 64],
+        parallel_max: 64,
+      },
+      recommended_settings: {
+        context: 131072,
+        vision: true,
+        loop: false,
+        vision_device: "auto",
+        vram_reserve_gb: 2,
+        kv_type: "int8",
+        drafting: "auto",
+        parallel: 4,
+      },
+    });
+    const st = makeStatus({
+      active_engine: "seppia",
+      desired: {
+        ...makeStatus().desired,
+        id: "seppia-qwen4-35b-a3b-UD-Q4_K_XL",
+        family: "seppia_qwen4",
+        engine: "seppia",
+        context: 131072,
+        vision: true,
+        loop: false,
+      },
+      families: [
+        {
+          family: "seppia_qwen4",
+          title: "Qwen4-35B-A3B (Seppia)",
+          about: "Bare-metal C++20/CUDA",
+          catalog_key: "strata_seppia_qwen4_35b_a3b",
+          engine: "seppia",
+          supports_vision: true,
+        },
+      ],
+      installed: ["seppia-qwen4-35b-a3b-UD-Q4_K_XL"],
+      quants: [seppiaQuant],
+    });
+    const configSpy = vi
+      .spyOn(modelsApi, "strataConfig")
+      .mockResolvedValue({ ok: true, restarted: true, moved: [], status: st });
+
+    render(
+      <StrataInstalledTab
+        st={st}
+        params={{ context: 131072, vision: true, loop: false }}
+        setParams={vi.fn()}
+        onStatus={vi.fn()}
+        onOpenCatalog={vi.fn()}
+      />,
+    );
+
+    expect(screen.getAllByText("Seppia").length).toBeGreaterThan(0);
+    expect(screen.getByText(/KV: INT8/)).toBeInTheDocument();
+    expect(screen.getByText(/драфтер: mtp/)).toBeInTheDocument();
+    expect(screen.getByText(/C\+\+20\/CUDA LRU VRAM → pinned RAM → NVMe/)).toBeInTheDocument();
+
+    expect(screen.getByLabelText("KV-кэш")).toHaveValue("int8");
+    expect(
+      screen.getByRole("option", { name: "SealKV 2-bit (макс. контекст до 1M)" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: "Hybrid (DFlash2 + MTP)" }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Режим Vision")).toHaveValue("auto");
+    expect(
+      screen.getByRole("option", { name: "dynamic (подгрузка в VRAM по запросу)" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: "resident (всегда в VRAM)" }),
+    ).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("KV-кэш"), {
+      target: { value: "seal2" },
+    });
+    fireEvent.change(screen.getByLabelText("Драфтинг (MTP)"), {
+      target: { value: "hybrid" },
+    });
+    fireEvent.change(screen.getByLabelText("Режим Vision"), {
+      target: { value: "dynamic" },
+    });
+    fireEvent.change(screen.getByLabelText("Параллельные агенты"), {
+      target: { value: "64" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить настройки" }));
+
+    await waitFor(() => expect(configSpy).toHaveBeenCalledTimes(1));
+    expect(configSpy).toHaveBeenCalledWith({
+      model: "seppia-qwen4-35b-a3b-UD-Q4_K_XL",
+      context: 131072,
+      vision: true,
+      loop: false,
+      vision_device: "dynamic",
+      kv_type: "seal2",
+      drafting: "hybrid",
+      parallel: 64,
+    });
+  });
 });

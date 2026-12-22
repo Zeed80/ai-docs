@@ -41,7 +41,9 @@ async def _notify_engine_release(engine: str, current_ver: str | None, latest_ve
     if prev == latest_ver:
         return
 
-    engine_label = "Project Maya" if engine == "maya" else "Strata"
+    engine_label = (
+        "Project Maya" if engine == "maya" else "Seppia" if engine == "seppia" else "Strata"
+    )
     title = f"Доступно обновление {engine_label}: {latest_ver}"
     body = (
         f"Текущая версия: {current_ver or 'неизвестна'} → новая: {latest_ver}. "
@@ -99,6 +101,7 @@ async def _notify_engine_release(engine: str, current_ver: str | None, latest_ve
 async def _sync_catalog_and_releases_async() -> dict:
     from app.ai.providers import (
         maya_lifecycle,
+        seppia_lifecycle,
         strata_catalog_source,
         strata_lifecycle,
         strata_manager,
@@ -117,12 +120,16 @@ async def _sync_catalog_and_releases_async() -> dict:
 
     s_ver_info: dict = {}
     m_ver_info: dict = {}
-    for eng, lc in (("strata", strata_lifecycle), ("maya", maya_lifecycle)):
+    for eng, lc in (
+        ("strata", strata_lifecycle),
+        ("maya", maya_lifecycle),
+        ("seppia", seppia_lifecycle),
+    ):
         try:
             sv = await lc.server_version()
             if eng == "strata":
                 s_ver_info = sv or {}
-            else:
+            elif eng == "maya":
                 m_ver_info = sv or {}
             latest = await lc.latest_release(force=True)
             cur_v = (sv or {}).get("version") or ((sv or {}).get("current") or {}).get("version")
@@ -159,7 +166,7 @@ def sync_catalog_and_releases() -> dict:
 
 
 async def _nightly_maintenance_async() -> dict:
-    from app.ai.providers import maya_lifecycle, strata_lifecycle, strata_manager
+    from app.ai.providers import maya_lifecycle, seppia_lifecycle, strata_lifecycle, strata_manager
 
     result: dict = {"stale_backups_removed": 0, "action": "none"}
     try:
@@ -172,13 +179,19 @@ async def _nightly_maintenance_async() -> dict:
         return result
 
     try:
-        if (await strata_lifecycle.installer_variant()) or (
-            await maya_lifecycle.installer_variant()
+        if (
+            (await strata_lifecycle.installer_variant())
+            or (await maya_lifecycle.installer_variant())
+            or (await seppia_lifecycle.installer_variant())
         ):
             result["action"] = "skipped_installer_busy"
             return result
         infos: dict[str, dict] = {}
-        for eng, lc in (("strata", strata_lifecycle), ("maya", maya_lifecycle)):
+        for eng, lc in (
+            ("strata", strata_lifecycle),
+            ("maya", maya_lifecycle),
+            ("seppia", seppia_lifecycle),
+        ):
             await lc.latest_release(force=True)
             info = await lc.update_info()
             infos[eng] = info or {}
@@ -191,14 +204,21 @@ async def _nightly_maintenance_async() -> dict:
             ):
                 result["action"] = "skipped_engine_update_busy"
                 return result
-        # Skip unattended engine restart while Strata/Maya is actively running a server.
+        # Skip unattended engine restart while Strata/Maya/Seppia is actively running a server.
         s_state = await strata_manager._find_container()
         m_state = await maya_lifecycle.find_container()
-        any_running = (s_state and s_state.get("State") == "running") or (
-            m_state and m_state.get("State") == "running"
+        sp_state = await seppia_lifecycle.find_container()
+        any_running = (
+            (s_state and s_state.get("State") == "running")
+            or (m_state and m_state.get("State") == "running")
+            or (sp_state and sp_state.get("State") == "running")
         )
         if rt.get("auto_update_engines") and not any_running:
-            for eng, lc in (("strata", strata_lifecycle), ("maya", maya_lifecycle)):
+            for eng, lc in (
+                ("strata", strata_lifecycle),
+                ("maya", maya_lifecycle),
+                ("seppia", seppia_lifecycle),
+            ):
                 info = infos.get(eng) or {}
                 if info.get("update_available") and not info.get("dismissed"):
                     await lc.start_update()
@@ -224,7 +244,7 @@ def nightly_maintenance() -> dict:
 
 
 async def _run_update_all_queue_async() -> dict:
-    from app.ai.providers import maya_lifecycle, strata_lifecycle, strata_manager
+    from app.ai.providers import maya_lifecycle, seppia_lifecycle, strata_lifecycle, strata_manager
     from app.utils.redis_client import get_sync_redis
 
     r = get_sync_redis()
@@ -257,7 +277,13 @@ async def _run_update_all_queue_async() -> dict:
                 await strata_manager.update_installed_strata(vid)
                 # Poll until sidecar installer finishes (up to 45 min per model).
                 eng = strata_manager.variant_engine(vid)
-                lc = maya_lifecycle if eng == "maya" else strata_lifecycle
+                lc = (
+                    maya_lifecycle
+                    if eng == "maya"
+                    else seppia_lifecycle
+                    if eng == "seppia"
+                    else strata_lifecycle
+                )
                 cancelled = False
                 timed_out = True
                 for _ in range(540):

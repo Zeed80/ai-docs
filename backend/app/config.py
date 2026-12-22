@@ -233,6 +233,13 @@ class Settings(BaseSettings):
     # Mutually exclusive with Strata: shares the same published LAN port (8090 / STRATA_PUBLIC_URL).
     maya_host_port: int = 8090
     maya_cuda_archs: str = "86"
+    # Seppia (sfumato-ai/seppia): bare-metal C++20/CUDA engine mutually exclusive
+    # with Strata and Project Maya, sharing strata_data (/data/Strata-data/models)
+    # and LAN port 8090.
+    seppia_url: str = "http://seppia:8080"
+    seppia_service_name: str = "seppia"
+    seppia_host_port: int = 8090
+    seppia_cuda_archs: str = "86"
 
     # ComfyUI (image generation / editing — drawings studio). On-prem only.
     # Default targets the optional compose service; override: COMFYUI_URL=http://host:8188

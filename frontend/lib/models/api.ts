@@ -18,6 +18,7 @@ import type {
   RoutingChain,
   ModelCandidate,
   OAuthStart,
+  SeppiaServerInfo,
   Slot,
   SlotSmokeResult,
   StrataAccess,
@@ -367,7 +368,7 @@ export const strataConfig = async (body: {
   thinking_enabled?: boolean;
   thinking_level?: string;
   thinking_budget?: number;
-  vision_device?: "gpu" | "cpu" | "auto";
+  vision_device?: "gpu" | "cpu" | "auto" | "dynamic" | "resident";
   vram_reserve_gb?: number;
   kv_type?: "f16" | "q8" | "q4" | string;
   drafting?: string;
@@ -613,6 +614,68 @@ export const mayaUninstall = (wipeModels: boolean) =>
     freed_gb: number;
     status: StrataStatus;
   }>(`/api/local-models/strata/maya/server?wipe_models=${wipeModels}`, {
+    method: "DELETE",
+  });
+
+// ── Seppia (sfumato-ai/seppia) ───────────────────────────────────────────────
+
+export const seppiaCheckUpdate = () =>
+  request<SeppiaServerInfo>(
+    "/api/local-models/strata/seppia/update?refresh=true",
+  );
+
+export const seppiaInstallServer = (opts?: {
+  fromSource?: boolean;
+  archs?: string;
+}) =>
+  request<{ ok: boolean; status: StrataStatus }>(
+    "/api/local-models/strata/seppia/server",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        from_source: Boolean(opts?.fromSource),
+        ...(opts?.archs ? { archs: opts.archs } : {}),
+      }),
+    },
+  );
+
+export const seppiaUpdate = (opts?: {
+  fromSource?: boolean;
+  archs?: string;
+  force?: boolean;
+}) =>
+  request<{ ok: boolean; status: StrataStatus }>(
+    "/api/local-models/strata/seppia/update",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        from_source: Boolean(opts?.fromSource),
+        ...(opts?.archs ? { archs: opts.archs } : {}),
+        ...(opts?.force ? { force: true } : {}),
+      }),
+    },
+  );
+
+export const seppiaRetryApply = () =>
+  request<{ ok: boolean; status: StrataStatus }>(
+    "/api/local-models/strata/seppia/update/retry",
+    { method: "POST" },
+  );
+
+export const seppiaDismissJob = () =>
+  request<{ ok: boolean; status: StrataStatus }>(
+    "/api/local-models/strata/seppia/update/job",
+    { method: "DELETE" },
+  );
+
+export const seppiaUninstall = (wipeModels: boolean) =>
+  request<{
+    ok: boolean;
+    restored: string[];
+    removed_images: string[];
+    freed_gb: number;
+    status: StrataStatus;
+  }>(`/api/local-models/strata/seppia/server?wipe_models=${wipeModels}`, {
     method: "DELETE",
   });
 

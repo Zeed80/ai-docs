@@ -130,7 +130,7 @@ function ModelsPageInner() {
           <HelpTooltip
             compact
             title="Модели ИИ, Strata 125B+ и Dual AI"
-            description="Назначение локальных (Ollama, Strata/Maya, vLLM, llama.cpp) и облачных моделей по задачам и контроль видеопамяти."
+            description="Назначение локальных (Ollama, Strata/Maya/Seppia, vLLM, llama.cpp) и облачных моделей по задачам и контроль видеопамяти."
             bullets={[
               "Strata (125B+ MoE на GPU+ОЗУ) и GPU-Ollama делят видеокарту автоматически через GPU-lock.",
               "Конфиденциальные документы (OCR, счета, чертежи) локальны по умолчанию (Dual AI).",

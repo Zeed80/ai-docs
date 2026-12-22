@@ -432,6 +432,35 @@ _MAYA_CATALOG_KEYS_STATIC = frozenset(
     }
 )
 
+_SEPPIA_CATALOG_KEYS_STATIC = frozenset(
+    {
+        "strata_seppia_qwen4_35b_a3b",
+        "strata_seppia_nemochonk",
+        "strata_seppia_inkling2",
+        "strata_seppia_qwen36_35b_a3b",
+        "strata_seppia_deepseek_v4_1_flash",
+    }
+)
+
+
+def is_seppia_catalog_key(key: str | None) -> bool:
+    """Return True when ``key`` refers to a Seppia catalog family."""
+    if not key:
+        return False
+    if key.startswith("strata_seppia_") or key in _SEPPIA_CATALOG_KEYS_STATIC:
+        return True
+    try:
+        from app.ai.providers import strata_manager
+
+        for fam in strata_manager.FAMILIES.values():
+            if fam.get("catalog_key") == key:
+                return fam.get("engine") == "seppia" or str(
+                    fam.get("runtime_profile") or ""
+                ).startswith("seppia_")
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
 
 def is_maya_catalog_key(key: str | None) -> bool:
     """Return True when ``key`` refers to a Project Maya catalog family."""
@@ -444,10 +473,21 @@ def is_maya_catalog_key(key: str | None) -> bool:
 
         for fam in strata_manager.FAMILIES.values():
             if fam.get("catalog_key") == key:
-                return str(fam.get("runtime_profile") or "").startswith("maya_")
+                return fam.get("engine") == "maya" or str(
+                    fam.get("runtime_profile") or ""
+                ).startswith("maya_")
     except Exception:  # noqa: BLE001
         pass
     return False
+
+
+def strata_catalog_key_engine(key: str | None) -> str:
+    """Return the engine owning a Strata-family catalog key: ``"seppia"``, ``"maya"``, or ``"strata"``."""
+    if is_seppia_catalog_key(key):
+        return "seppia"
+    if is_maya_catalog_key(key):
+        return "maya"
+    return "strata"
 
 
 def _installed_strata_catalog_keys() -> set[str]:
@@ -517,8 +557,7 @@ def resolve_catalog_key(
         is_strata = cap.provider == ProviderKind.STRATA
         installed_score = 1 if (is_strata and k in installed_strata) else 0
         if is_strata:
-            want_maya = active_engine == "maya"
-            engine_score = 1 if (is_maya_catalog_key(k) == want_maya) else 0
+            engine_score = 1 if (strata_catalog_key_engine(k) == active_engine) else 0
         else:
             engine_score = 1
         curated_score = 1 if cap.capability_source != "discovered" else 0

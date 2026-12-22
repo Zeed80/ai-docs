@@ -328,6 +328,55 @@ def unload_maya(*, wait_busy_s: float = 15.0) -> bool:
             return False
 
 
+def unload_seppia(*, wait_busy_s: float = 15.0) -> bool:
+    """Ask a loaded Seppia server to unload weights (POST /admin/models/unload).
+
+    The container stays up and automatically reloads on the next inference request
+    via ModelRouter::acquire. On HTTP 409 (request in flight), polls up to
+    ``wait_busy_s``. Best-effort; returns False when nothing was unloaded.
+    """
+    seppia_url = (getattr(settings, "seppia_url", "") or "").strip()
+    if not seppia_url:
+        return False
+    base = seppia_url.rstrip("/").removesuffix("/v1")
+    headers = {"Content-Type": "application/json"}
+    api_key = _strata_api_key()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+        headers["X-Admin-Key"] = api_key
+    try:
+        health = json.loads(urllib.request.urlopen(f"{base}/health", timeout=2).read())
+        if health.get("ready") is False:
+            return False
+    except Exception as exc:  # noqa: BLE001 — not running or unreachable
+        logger.debug("gpu_seppia_unload_skipped", reason=str(exc)[:120])
+        return False
+
+    deadline = time.monotonic() + max(0.0, float(wait_busy_s))
+    while True:
+        try:
+            req = urllib.request.Request(f"{base}/admin/models/unload", data=b"{}", headers=headers)
+            urllib.request.urlopen(req, timeout=30).read()
+            logger.info("gpu_unloaded_seppia")
+            return True
+        except urllib.error.HTTPError as exc:
+            if exc.code == 409 and time.monotonic() + 1.0 <= deadline:
+                time.sleep(1.0)
+                try:
+                    health = json.loads(urllib.request.urlopen(f"{base}/health", timeout=2).read())
+                    if health.get("ready") is False:
+                        logger.info("gpu_unloaded_seppia")
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            logger.info("gpu_seppia_unload_skipped", reason=f"HTTP {exc.code}")
+            return False
+        except Exception as exc:  # noqa: BLE001
+            logger.info("gpu_seppia_unload_skipped", reason=str(exc)[:120])
+            return False
+
+
 def _docker_uds_path() -> str | None:
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return None
@@ -390,18 +439,21 @@ def unload_llm_servers(*, force_check: bool = False) -> dict[str, Any]:
             "ollama_unloaded": 0,
             "strata_unloaded": False,
             "maya_unloaded": False,
+            "seppia_unloaded": False,
             "containers_stopped": [],
             "debounced": True,
         }
     ollama_n = unload_ollama()
     strata_ok = unload_strata()
     maya_ok = unload_maya()
+    seppia_ok = unload_seppia()
     stopped = unload_container_llm_servers()
     _LAST_LLM_UNLOAD_MONO = time.monotonic()
     return {
         "ollama_unloaded": ollama_n,
         "strata_unloaded": strata_ok,
         "maya_unloaded": maya_ok,
+        "seppia_unloaded": seppia_ok,
         "containers_stopped": stopped,
     }
 

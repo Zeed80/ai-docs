@@ -45,6 +45,7 @@ export const RAM_MODE: Record<StrataRamMode, string> = {
   mem_total: "ОЗУ + VRAM совместно",
   shape: "официальный shape-движок",
   maya: "стриминг VRAM → RAM → NVMe",
+  seppia: "C++20/CUDA LRU VRAM → pinned RAM → NVMe",
 };
 
 export const ctxLabel = (n: number) =>
@@ -78,17 +79,24 @@ export const olderThan = (
   return false;
 };
 
+export function engineDisplayName(engine?: StrataEngine): string {
+  if (engine === "maya") return "Project Maya";
+  if (engine === "seppia") return "Seppia";
+  return "Strata";
+}
+
 export function EngineBadge({ engine }: { engine?: StrataEngine }) {
-  const isMaya = engine === "maya";
+  const cls =
+    engine === "seppia"
+      ? "bg-amber-900/60 text-amber-200 border border-amber-700/60"
+      : engine === "maya"
+        ? "bg-purple-900/60 text-purple-200 border border-purple-800/60"
+        : "bg-slate-800 text-slate-300 border border-slate-700";
+  const label =
+    engine === "seppia" ? "Seppia" : engine === "maya" ? "Maya" : "Strata";
   return (
-    <span
-      className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
-        isMaya
-          ? "bg-purple-900/60 text-purple-200 border border-purple-800/60"
-          : "bg-slate-800 text-slate-300 border border-slate-700"
-      }`}
-    >
-      {isMaya ? "Maya" : "Strata"}
+    <span className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${cls}`}>
+      {label}
     </span>
   );
 }

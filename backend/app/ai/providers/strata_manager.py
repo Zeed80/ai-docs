@@ -286,9 +286,11 @@ PARALLEL_CHOICES = (1, 2, 4, 8)
 INKLING_PARALLEL_CHOICES = (1, 2, 4, 8, 32, 64)
 QWEN4_STRATA_PARALLEL_CHOICES = (1, 2, 4, 8, 16, 32, 64)
 MAYA_PARALLEL_CHOICES = (1, 2, 4, 8)
+SEPPIA_PARALLEL_CHOICES = (1, 2, 4, 8, 16, 32, 64)
 STRATA_PARALLEL_MAX = 8
 INKLING_PARALLEL_MAX = 64
 MAYA_PARALLEL_MAX = 8
+SEPPIA_PARALLEL_MAX = 64
 SHAPE_RUNTIME_PROFILES = {
     "hy4_shape",
     "inkling_shape",
@@ -307,6 +309,13 @@ MAYA_RUNTIME_PROFILES = {
     "maya_nemochonk",
     "maya_pack",
 }
+SEPPIA_RUNTIME_PROFILES = {
+    "seppia_qwen4",
+    "seppia_nemochonk",
+    "seppia_inkling2",
+    "seppia_qwen36",
+    "seppia_deepseek",
+}
 _MAYA_SINGLE_SLOT_PROFILES = frozenset({"maya_ling", "maya_nemochonk", "maya_qwen"})
 _RUNTIME_CONTEXTS = {
     "hy4_shape": (8192, 32768, 65536, 131072),
@@ -323,6 +332,11 @@ _RUNTIME_CONTEXTS = {
     "maya_qwen": (32768, 65536, 131072, 262144),
     "maya_nemochonk": (8192, 32768, 65536, 131072, 262144, 524288, 1048576),
     "maya_pack": (32768, 65536, 131072),
+    "seppia_qwen4": (8192, 32768, 65536, 131072, 262144, 524288, 1048576),
+    "seppia_nemochonk": (8192, 32768, 65536, 131072, 262144, 524288, 1048576),
+    "seppia_inkling2": (8192, 32768, 65536, 131072, 262144, 524288, 1048576),
+    "seppia_qwen36": (8192, 32768, 65536, 131072, 262144),
+    "seppia_deepseek": (8192, 32768, 65536, 131072, 262144),
 }
 LOOP_ADAPTER_FILENAME = "Qwen4-35B-A3B-Loop.safetensors"
 QWEN4_GGUF_CONTEXTS = (8192, 32768, 65536, 131072, 262144, 524288, 1048576)
@@ -353,7 +367,7 @@ def _supports_generic_strata_cache(vid: str) -> bool:
         return _is_qwen4_gguf(vid)
     if profile == "hy4_shape" and (QUANTS.get(vid) or {}).get("format") == "gguf":
         return True
-    return profile not in (SHAPE_RUNTIME_PROFILES | MAYA_RUNTIME_PROFILES)
+    return profile not in (SHAPE_RUNTIME_PROFILES | MAYA_RUNTIME_PROFILES | SEPPIA_RUNTIME_PROFILES)
 
 
 def context_choices(vid: str) -> tuple[int, ...]:
@@ -407,6 +421,8 @@ def parallel_choices(vid: str) -> tuple[int, ...]:
         return (1,)
     if profile in MAYA_RUNTIME_PROFILES:
         return MAYA_PARALLEL_CHOICES
+    if profile in SEPPIA_RUNTIME_PROFILES:
+        return SEPPIA_PARALLEL_CHOICES
     return PARALLEL_CHOICES
 
 
@@ -565,8 +581,58 @@ INSTALL_DIR = "install"
 LEGACY_CONFIG_DIR = "config"
 MAYA_CONFIG_DIR = "maya/configs"
 MAYA_PACKS_DIR = "maya/packs"
+SEPPIA_CONFIG_DIR = "seppia/configs"
 CONTAINER_PRIMARY_STRATA_DATA = "/data/Strata-data"
 CONTAINER_PRIMARY_MAYA_PACKS = "/data/maya/packs"
+
+
+def seppia_weights_on_disk(model: str) -> dict | None:
+    """Resolve already-downloaded shared or standalone weights for a Seppia variant."""
+    if variant_engine(model) != "seppia":
+        return None
+    from app.ai.providers.seppia_models import resolve_seppia_weights_on_disk
+
+    extra_models = extra_strata_data_dir() / "models"
+    llamacpp_dir = Path(os.environ.get("LLAMACPP_MODELS_DIR", "/llamacpp-models"))
+    return resolve_seppia_weights_on_disk(
+        model,
+        primary_models=models_dir(),
+        extra_models=extra_models if extra_models.is_dir() else None,
+        llamacpp_models=llamacpp_dir if llamacpp_dir.is_dir() else None,
+    )
+
+
+def ensure_seppia_config(
+    model: str, *, context: int | None = None, vision: bool | None = None
+) -> Path | None:
+    """Materialize ``seppia-<tag>.json`` for a shared-weights Seppia variant if absent."""
+    if variant_engine(model) != "seppia" or model not in QUANTS:
+        return None
+    cfg_path = _config_path(model)
+    if cfg_path.is_file():
+        return cfg_path
+    found = seppia_weights_on_disk(model)
+    if not found:
+        return None
+    from app.ai.providers.seppia_models import seppia_variant_spec
+
+    q = QUANTS[model]
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "engine": "seppia",
+        "variant_id": model,
+        "setup_id": _setup_id(model),
+        "family": q["family"],
+        "model_name": served_name(model),
+        "context": int(context or q.get("default_context") or DEFAULT_CONTEXT),
+        "vision": bool(family_supports_vision(q["family"]) if vision is None else vision),
+        "model_path": found["model_path"],
+        "mmproj_path": found.get("mmproj_path"),
+        "drafter_path": found.get("drafter_path"),
+        "spec": seppia_variant_spec(model) or {},
+    }
+    _atomic_write(cfg_path, json.dumps(payload, indent=2))
+    return cfg_path
 
 
 def models_dir() -> Path:
@@ -709,6 +775,10 @@ def quant_storage_disk(
 
     extra_prefix = str(extra_mount_root()).rstrip("/") + "/"
     extra_prefixes = (extra_prefix, "/mnt/scratch-nvme/")
+    if variant_engine(model) == "seppia":
+        found_sp = seppia_weights_on_disk(model)
+        if found_sp:
+            return str(found_sp.get("storage") or "primary")
     is_inst = (
         (model in installed_set) if installed_set is not None else (model in installed_quants())
     )
@@ -752,8 +822,11 @@ def quant_storage_disk(
 
 
 def _config_path(model: str) -> Path:
-    if variant_engine(model) == "maya":
+    eng = variant_engine(model)
+    if eng == "maya":
         return data_dir() / MAYA_CONFIG_DIR / f"maya-{_tag(_setup_id(model))}.json"
+    if eng == "seppia":
+        return data_dir() / SEPPIA_CONFIG_DIR / f"seppia-{_tag(_setup_id(model))}.json"
     return data_dir() / INSTALL_DIR / f"strata-{_tag(_setup_id(model))}.json"
 
 
@@ -884,6 +957,20 @@ def _env_lines(
         )
         dr_ovr = str((ovr_map.get(vid) or {}).get("drafting") or "").strip().lower()
         lines.append(f"NEMOCHONK_MTP={'on' if dr_ovr == 'mtp' else 'off'}")
+    if variant_engine(vid) == "seppia":
+        from app.ai.providers.seppia_models import seppia_variant_spec
+
+        lines.append(f"VARIANT_ID={vid}")
+        lines.append(f"SERVED_NAME={served_name(vid)}")
+        spec_obj = dict(seppia_variant_spec(vid) or {})
+        found = seppia_weights_on_disk(vid)
+        if found:
+            spec_obj["model_path"] = found["model_path"]
+            if found.get("mmproj_path"):
+                spec_obj["mmproj_path"] = found["mmproj_path"]
+            if found.get("drafter_path"):
+                spec_obj["drafter_path"] = found["drafter_path"]
+        lines.append(f"SEPPIA_SPEC_JSON='{json.dumps(spec_obj, separators=(',', ':'))}'")
     return lines
 
 
@@ -900,6 +987,8 @@ def write_desired(
 ) -> None:
     vid = resolve_variant(family, model)
     check_vram_fit(vid, context, vision=vision)
+    if variant_engine(vid) == "seppia" and not install_only:
+        ensure_seppia_config(vid, context=context, vision=vision)
     lines = _env_lines(vid, context, vision, ram, loop=loop)
     if vid in installed_quants() and quant_storage_disk(vid) == "extra":
         lines.append(f"DATA_DIR={extra_strata_data_dir()}")
@@ -1032,6 +1121,11 @@ def ram_plan(
     if kind == "maya":
         # Project Maya streams cold experts from NVMe SSD across VRAM -> RAM -> NVMe.
         out["mode"] = "maya"
+        out["fits"] = ram + vram >= q["ram_gb"]
+        return out
+    if kind == "seppia":
+        # Seppia spills cold MoE experts via in-graph GPU LRU cache -> pinned host RAM -> NVMe.
+        out["mode"] = "seppia"
         out["fits"] = ram + vram >= q["ram_gb"]
         return out
     if kind == "budget":
@@ -1448,6 +1542,18 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
         vision_device = (
             cand_vdev if cand_vdev in vision_device_choices else vision_device_choices[0]
         )
+    elif engine == "seppia":
+        if "vision_device" in user_ovr and user_ovr["vision_device"] in (
+            "auto",
+            "dynamic",
+            "resident",
+        ):
+            vision_device = str(user_ovr["vision_device"])
+        else:
+            vision_device = "auto"
+        vision_device_choices = (
+            ["auto", "dynamic", "resident"] if family_supports_vision(fam_id) else []
+        )
     elif profile == "maya_qwen4":
         vision_device = "cpu"
         vision_device_choices = []
@@ -1459,7 +1565,7 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
     dyn_vram_res = q.get("supports_vram_reserve")
     if dyn_vram_res is None:
         dyn_vram_res = fam.get("supports_vram_reserve")
-    if profile in ("maya_ds4", "maya_mm3"):
+    if profile in ("maya_ds4", "maya_mm3") or engine == "seppia":
         supports_vram_reserve = True
     elif isinstance(dyn_vram_res, bool):
         supports_vram_reserve = dyn_vram_res
@@ -1536,6 +1642,23 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
     if profile == "maya_ds4":
         # DeepSeek-V4.1-Flash (maya-ds4) uses native compressed MLA FP4 KV cache (~1.1 KB/token).
         kv_type_choices = []
+    elif profile in ("seppia_qwen4", "seppia_qwen36", "seppia_nemochonk"):
+        kv_type_choices = ["int8", "fp8", "seal4", "seal42", "seal3", "seal2", "bf16"]
+    elif profile == "seppia_inkling2":
+        kv_type_choices = [
+            "k8v4",
+            "int8",
+            "fp8",
+            "seal4",
+            "seal42",
+            "seal3",
+            "seal2",
+            "tq4",
+            "tq3",
+            "bf16",
+        ]
+    elif profile == "seppia_deepseek":
+        kv_type_choices = ["fp8", "bf16"]
     elif profile == "maya_mm3":
         kv_type_choices = ["f16", "q8", "q4"]
     elif isinstance(dyn_kv, (list, tuple)) and dyn_kv:
@@ -1561,6 +1684,14 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
     if supports_kv_type:
         if "kv_type" in user_ovr and user_ovr["kv_type"] in kv_type_choices:
             kv_type = str(user_ovr["kv_type"])
+        elif engine == "seppia":
+            if profile == "seppia_inkling2":
+                kv_type = "k8v4"
+            elif profile == "seppia_deepseek":
+                kv_type = "fp8"
+            else:
+                ctx_now = int(cfg.get("context") or rec.get("context") or DEFAULT_CONTEXT)
+                kv_type = "seal2" if ctx_now >= 262144 else "int8"
         elif profile == "maya_mm3":
             raw_kv = (_parse_arg_value(str_args, "--kv-cache") or "").lower()
             if raw_kv == "fp4":
@@ -1582,6 +1713,12 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
     dyn_dr = q.get("drafting_choices") or fam.get("drafting_choices")
     if profile in ("maya_ds4", "maya_mm3"):
         drafting_choices = ["auto", "dspark", "lookup", "dspark+lookup", "off"]
+    elif profile in ("seppia_qwen4", "seppia_nemochonk", "seppia_qwen36"):
+        drafting_choices = ["auto", "mtp", "hybrid", "dflash2", "suffix", "none"]
+    elif profile == "seppia_inkling2":
+        drafting_choices = ["auto", "dspark", "dflash2", "hybrid", "suffix", "none"]
+    elif profile == "seppia_deepseek":
+        drafting_choices = ["auto", "dspark", "none"]
     elif isinstance(dyn_dr, (list, tuple)) and dyn_dr:
         drafting_choices = [str(x) for x in dyn_dr]
     elif profile in ("maya_nemochonk", "maya_ling"):
@@ -1626,6 +1763,14 @@ def effective_variant_settings(vid: str, runtime: dict | None = None) -> dict:
             drafting = "dspark"
         elif "drafting" in user_ovr and user_ovr["drafting"] in drafting_choices:
             drafting = str(user_ovr["drafting"])
+        elif engine == "seppia":
+            if profile == "seppia_inkling2" and q.get("format") == "gguf":
+                found_sp = seppia_weights_on_disk(vid)
+                drafting = "dflash2" if (found_sp and found_sp.get("drafter_path")) else "none"
+            elif profile == "seppia_inkling2":
+                drafting = "hybrid"
+            else:
+                drafting = "auto"
         elif profile in ("maya_ds4", "maya_mm3"):
             raw_ds = (_parse_arg_value(str_args, "--dspark") or "").lower()
             raw_lkp = _parse_arg_value(str_args, "--suffix-draft")
@@ -2464,6 +2609,7 @@ def _save_runtime(runtime: dict) -> None:
     body["config_args"] = _config_args(body, vid)
     by_tag: dict[str, dict] = {}
     maya_by_tag: dict[str, dict] = {}
+    seppia_by_tag: dict[str, dict] = {}
     for candidate_vid in QUANTS:
         if not variant_supported(candidate_vid):
             continue
@@ -2472,14 +2618,55 @@ def _save_runtime(runtime: dict) -> None:
             "config_keys": _config_keys(body, candidate_vid),
             "config_args": _config_args(body, candidate_vid),
         }
-        if variant_engine(candidate_vid) == "maya":
+        cand_eng = variant_engine(candidate_vid)
+        if cand_eng == "maya":
             maya_by_tag[tag] = entry
+        elif cand_eng == "seppia":
+            seppia_by_tag[tag] = entry
         else:
             by_tag[tag] = entry
     body["by_tag"] = by_tag
     body["maya_by_tag"] = maya_by_tag
+    body["seppia_by_tag"] = seppia_by_tag
     body["maya_config_keys"] = _maya_config_keys(body)
+    body["free_comfyui_before_load"] = bool(body.get("free_comfyui", True))
     _atomic_write(path, json.dumps(body, indent=1))
+
+
+def _seppia_config_keys(runtime: dict, vid: str | None = None) -> dict:
+    """Run-config keys consumed by ``seppia_lifecycle.SEPPIA_ENTRYPOINT_SCRIPT``."""
+    out: dict = {
+        "idle_unload_s": int(runtime["idle_unload_s"]) or None,
+    }
+    if vid and vid in QUANTS:
+        eff = effective_variant_settings(vid, runtime)
+        clean_sampling = {
+            k: v
+            for k, v in (eff.get("sampling") or {}).items()
+            if v is not None and not (k in ("top_k", "min_p") and float(v) <= 0)
+        }
+        if clean_sampling:
+            out["sampling"] = clean_sampling
+        out["reasoning_effort"] = (
+            (eff.get("thinking_level") or "high") if eff.get("thinking_enabled", True) else "none"
+        )
+        if eff.get("thinking_budget") is not None and int(eff["thinking_budget"]) > 0:
+            out["thinking_budget"] = int(eff["thinking_budget"])
+        if eff.get("kv_type"):
+            out["kv_type"] = str(eff["kv_type"])
+        if eff.get("drafting"):
+            out["drafter"] = str(eff["drafting"])
+        if eff.get("vision_device") in ("auto", "dynamic", "resident"):
+            out["vision_mode"] = str(eff["vision_device"])
+        if eff.get("vram_reserve_gb") is not None and float(eff["vram_reserve_gb"]) > 0:
+            out["vram_reserve_gb"] = float(eff["vram_reserve_gb"])
+        par = _parallel_for(vid, runtime)
+        if par > 0:
+            out["parallel"] = par
+        desired = read_desired()
+        if desired.get("known") and desired.get("id") == vid:
+            out["context"] = int(desired["context"])
+    return out
 
 
 def _maya_config_keys(runtime: dict, vid: str | None = None) -> dict:
@@ -2520,6 +2707,8 @@ def _config_keys(runtime: dict, vid: str | None = None) -> dict:
     engine = variant_engine(target)
     if engine == "maya":
         return _maya_config_keys(runtime, target)
+    if engine == "seppia":
+        return _seppia_config_keys(runtime, target)
     idle = int(runtime["idle_unload_s"])
     free_comfy = bool(runtime["free_comfyui"])
     parallel = _parallel_for(target, runtime)
@@ -2643,6 +2832,8 @@ def _config_args(runtime: dict, vid: str | None = None) -> dict:
         else {}
     )
     user_ovr = overrides_map.get(target) if isinstance(overrides_map.get(target), dict) else {}
+    if variant_engine(target) == "seppia":
+        return {}
     if variant_engine(target) == "maya":
         eff = effective_variant_settings(target, runtime)
         m_args: dict = {}
@@ -3045,7 +3236,9 @@ def installed_quants() -> list[str]:
     known = [
         model
         for model in QUANTS
-        if _config_path(model).is_file() or _legacy_config_path(model).is_file()
+        if _config_path(model).is_file()
+        or _legacy_config_path(model).is_file()
+        or (variant_engine(model) == "seppia" and seppia_weights_on_disk(model) is not None)
     ]
     return [*known, *(item["id"] for item in _orphan_installs(known))]
 
@@ -3102,6 +3295,9 @@ def _installed_referenced_names(installed: Iterable[str] | None = None) -> set[s
             "nemochonk_dmtp5",
             "tokenizer",
             "chat_template",
+            "model_path",
+            "mmproj_path",
+            "drafter_path",
         ):
             val = cfg.get(key)
             if isinstance(val, str) and "/" in val:
@@ -3829,6 +4025,11 @@ def _size_on_disk_gb(
         )
         total_bytes = sum(_tree_bytes(t) for t in targets)
         return round(total_bytes / 1e9, 1) if total_bytes > 0 else None
+    if variant_engine(model) == "seppia":
+        found_sp = seppia_weights_on_disk(model)
+        if found_sp and found_sp.get("size_gb"):
+            return float(found_sp["size_gb"])
+        return None
     if variant_engine(model) == "maya":
         parts = [
             _maya_dirs_size_gb(model, include_shared=include_shared),
@@ -4087,7 +4288,10 @@ async def health() -> dict | None:
 
 
 def _summarize_engine_telemetry(status_data: dict | None, metrics_data: dict | None) -> dict | None:
-    """Normalize live engine telemetry from /v1/status and /metrics into a compact dict."""
+    """Normalize live engine telemetry from /v1/status, /v1/stats, and /metrics into a compact dict."""
+    if isinstance(status_data, dict) and status_data.get("service") == "seppia":
+        clean = {k: v for k, v in status_data.items() if v is not None}
+        return clean or None
     if (status_data or {}).get("service") == "maya" or "maya_version" in (
         (metrics_data or {}).get("engine") or {}
     ):
@@ -4136,6 +4340,22 @@ async def _probe_engine_telemetry() -> dict | None:
 
     try:
         async with httpx.AsyncClient(timeout=0.6) as client:
+            if gpu_runtime.strata_engine() == "seppia":
+                stats_data = await _get_json(client, "/v1/stats")
+                if isinstance(stats_data, dict) and stats_data:
+                    return _summarize_engine_telemetry(
+                        {
+                            "service": "seppia",
+                            "model": stats_data.get("model_id") or stats_data.get("model"),
+                            "kv_used_tokens": stats_data.get("used_ctx_tokens"),
+                            "kv_max_tokens": stats_data.get("max_ctx_tokens"),
+                            "batch_size": stats_data.get("batch_size_current"),
+                            "decode_tok_s": stats_data.get("decode_tok_s"),
+                            "prefill_tok_s": stats_data.get("prefill_tok_s"),
+                        },
+                        None,
+                    )
+                return None
             status_data, metrics_data = await asyncio.gather(
                 _get_json(client, "/v1/status"),
                 _get_json(client, "/metrics"),
@@ -4166,6 +4386,12 @@ async def busy(*, quiet_s: float = 5.0) -> bool:
         pass
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
+            if gpu_runtime.strata_engine() == "seppia":
+                r = await client.get(f"{_base_url()}/health", headers=headers)
+                if r.status_code == 200:
+                    hd = r.json()
+                    return bool(int(hd.get("running") or 0) > 0 or int(hd.get("waiting") or 0) > 0)
+                return False
             r = await client.get(f"{_base_url()}/metrics", headers=headers)
         r.raise_for_status()
         data = r.json()
@@ -4242,6 +4468,17 @@ def _phase(
     if install_only:
         return "installing"
     if h is not None:
+        # Seppia's /health returns HTTP 200 with {"status": "ok"|"loading"|"draining", "ready": bool}
+        # and does not include a "loaded" key.
+        if "ready" in h and "loaded" not in h:
+            if h.get("ready") is True:
+                return "ready"
+            if h.get("unloaded") is True or str(h.get("model_state") or "").lower() in (
+                "unloaded",
+                "sleeping",
+            ):
+                return "unloaded"
+            return "loading"
         is_loaded = bool(h.get("loaded", True)) and not bool(h.get("unloaded", False))
         return "ready" if is_loaded else "unloaded"
     tail = "\n".join(logs[-15:]).lower()
@@ -4267,6 +4504,7 @@ def _collect_disk_and_quants_sync(
     *,
     desired: dict,
     maya_installed: bool,
+    seppia_installed: bool = False,
     active_dl_vid: str | None,
     strata_ver: str | None = None,
     maya_ver: str | None = None,
@@ -4312,7 +4550,20 @@ def _collect_disk_and_quants_sync(
         )
         family = families_dict[meta["family"]]
         available = bool(meta.get("available", True) and family.get("available", True))
-        engine_ready = maya_installed if eng == "maya" else True
+        engine_ready = (
+            maya_installed if eng == "maya" else seppia_installed if eng == "seppia" else True
+        )
+        seppia_pure_shared = (
+            eng == "seppia"
+            and is_installed
+            and not _config_path(vid).is_file()
+            and bool((seppia_weights_on_disk(vid) or {}).get("shared"))
+        )
+        eng_missing_msg = (
+            "Сначала установите движок Project Maya на вкладке «Движки»"
+            if eng == "maya"
+            else "Сначала установите движок Seppia на вкладке «Движки»"
+        )
         downloadable = (
             bool(meta.get("upstream_present", True)) and supported and available and engine_ready
         )
@@ -4424,13 +4675,13 @@ def _collect_disk_and_quants_sync(
                 ),
                 "downloadable": downloadable,
                 "loadable": is_installed and supported and engine_ready,
-                "deletable": is_installed and supported,
+                "deletable": is_installed and supported and not seppia_pure_shared,
                 "download_blocker": (
                     "Runtime profile не подтверждён"
                     if not supported
                     else "Модель более не публикуется Strata"
                     if not meta.get("upstream_present", True)
-                    else "Сначала установите движок Project Maya на вкладке «Движки»"
+                    else eng_missing_msg
                     if not engine_ready
                     else meta.get("unavailable_reason")
                     or family.get("unavailable_reason")
@@ -4441,7 +4692,7 @@ def _collect_disk_and_quants_sync(
                 "load_blocker": (
                     "Runtime profile не подтверждён"
                     if not supported
-                    else "Сначала установите движок Project Maya на вкладке «Движки»"
+                    else eng_missing_msg
                     if not engine_ready
                     else None
                     if is_installed
@@ -4450,6 +4701,8 @@ def _collect_disk_and_quants_sync(
                 "delete_blocker": (
                     "Runtime profile не подтверждён"
                     if not supported
+                    else "Использует общие веса установленной модели Strata / Project Maya"
+                    if seppia_pure_shared
                     else None
                     if is_installed
                     else "Модель ещё не скачана"
@@ -4560,19 +4813,24 @@ def _parse_loading_info(logs: list[str], active_engine: str) -> dict:
 
 
 async def _compute_status() -> dict:
-    from app.ai.providers import maya_lifecycle, strata_lifecycle
+    from app.ai.providers import maya_lifecycle, seppia_lifecycle, strata_lifecycle
     from app.ai.providers.strata_catalog_store import catalog_status
 
     desired = read_desired()
     active_engine = desired["engine"]
 
     container_coro = (
-        maya_lifecycle.find_container() if active_engine == "maya" else _find_container()
+        maya_lifecycle.find_container()
+        if active_engine == "maya"
+        else seppia_lifecycle.find_container()
+        if active_engine == "seppia"
+        else _find_container()
     )
-    container_res, server_res, maya_res, installer_res = await asyncio.gather(
+    container_res, server_res, maya_res, seppia_res, installer_res = await asyncio.gather(
         container_coro,
         strata_lifecycle.update_info(),
         maya_lifecycle.update_info(),
+        seppia_lifecycle.update_info(),
         strata_lifecycle.installer_status(),
         return_exceptions=True,
     )
@@ -4587,6 +4845,11 @@ async def _compute_status() -> dict:
         if isinstance(maya_res, BaseException)
         else maya_res
     )
+    seppia_server = (
+        {"installed": False, "error": str(seppia_res)[:200]}
+        if isinstance(seppia_res, BaseException)
+        else seppia_res
+    )
     if isinstance(installer_res, BaseException):
         installer = {"stage": "failed", "variant": None, "log_tail": [str(installer_res)[:200]]}
     else:
@@ -4594,22 +4857,40 @@ async def _compute_status() -> dict:
     if installer is None or (
         isinstance(installer, dict) and installer.get("stage") != "downloading"
     ):
-        try:
-            maya_installer = await maya_lifecycle.installer_status()
-        except Exception as exc:  # noqa: BLE001
-            maya_installer = {
-                "stage": "failed",
-                "variant": None,
-                "engine": "maya",
-                "log_tail": [str(exc)[:200]],
-            }
-        if installer is None or (
-            isinstance(maya_installer, dict) and maya_installer.get("stage") == "downloading"
-        ):
-            installer = maya_installer
+        for eng_name, lc_mod in (("maya", maya_lifecycle), ("seppia", seppia_lifecycle)):
+            try:
+                eng_installer = await lc_mod.installer_status()
+            except Exception as exc:  # noqa: BLE001
+                eng_installer = {
+                    "stage": "failed",
+                    "variant": None,
+                    "engine": eng_name,
+                    "log_tail": [str(exc)[:200]],
+                }
+            if installer is None or (
+                isinstance(eng_installer, dict) and eng_installer.get("stage") == "downloading"
+            ):
+                installer = eng_installer
+                if isinstance(installer, dict) and installer.get("stage") == "downloading":
+                    break
 
     state = container.get("State") if container else None
     h = await health() if state == "running" and not desired["install_only"] else None
+    if (
+        active_engine == "seppia"
+        and isinstance(h, dict)
+        and "ready" in h
+        and h.get("ready") is False
+    ):
+        try:
+            async with httpx.AsyncClient(timeout=1.0) as client:
+                mr = await client.get(f"{_base_url()}/v1/models")
+                if mr.status_code == 200:
+                    mdata = (mr.json() or {}).get("data") or []
+                    if mdata and isinstance(mdata[0], dict) and mdata[0].get("state"):
+                        h = {**h, "model_state": mdata[0]["state"]}
+        except Exception:  # noqa: BLE001
+            pass
     logs: list[str] = []
     # Running but not answering yet (setup, load) — or stopped while the GPU is
     # Strata's: the tail says why (live: "not enough VRAM for 2 slots").
@@ -4621,6 +4902,7 @@ async def _compute_status() -> dict:
             logs = []
 
     maya_installed = bool(maya_server.get("installed"))
+    seppia_installed = bool(seppia_server.get("installed"))
     active_dl_vid = (
         installer.get("variant")
         if isinstance(installer, dict) and installer.get("stage") in ("starting", "downloading")
@@ -4631,6 +4913,7 @@ async def _compute_status() -> dict:
         _collect_disk_and_quants_sync,
         desired=desired,
         maya_installed=maya_installed,
+        seppia_installed=seppia_installed,
         active_dl_vid=active_dl_vid,
         strata_ver=(server.get("version") or (server.get("current") or {}).get("version")),
         maya_ver=(maya_server.get("version") or (maya_server.get("current") or {}).get("version")),
@@ -4668,7 +4951,14 @@ async def _compute_status() -> dict:
         cfg_model_name = str(active_cfg.get("model_name") or "").strip().lower()
         if cfg_model_name:
             expected_served.add(cfg_model_name)
-    is_loaded_now = bool(h and h.get("loaded", True) and not h.get("unloaded", False))
+    is_loaded_now = bool(
+        h
+        and (
+            h.get("ready") is True
+            if ("ready" in h and "loaded" not in h)
+            else (h.get("loaded", True) and not h.get("unloaded", False))
+        )
+    )
     active_variant_id = (
         desired["id"]
         if desired["known"] and is_loaded_now and served_name_now in expected_served
@@ -4705,6 +4995,7 @@ async def _compute_status() -> dict:
         "active_engine": active_engine,
         "server": server,
         "maya_server": maya_server,
+        "seppia_server": seppia_server,
         "installer": installer,
         "container": state,
         "docker_error": docker_error,
@@ -4785,7 +5076,7 @@ def disk_need_gb(model: str) -> float:
     meta = QUANTS[model]
     profile = _runtime_profile(model)
     kind = FAMILIES[meta["family"]]["kind"]
-    if kind == "maya":
+    if kind in ("maya", "seppia"):
         return round(meta["download_gb"], 1)
     if profile in SHAPE_RUNTIME_PROFILES:
         # MCP download_gb already includes the native build/GGUF, drafter and
@@ -4854,8 +5145,8 @@ def check_quant_fits_disk(model: str, *, storage: str = "primary") -> None:
 
 
 async def start_strata() -> list[str]:
-    """Give the GPU to Strata or Project Maya: block GPU-Ollama, unload its models, start the active engine."""
-    from app.ai.providers import maya_lifecycle, strata_lifecycle
+    """Give the GPU to Strata, Project Maya, or Seppia: block GPU-Ollama, unload its models, start the active engine."""
+    from app.ai.providers import maya_lifecycle, seppia_lifecycle, strata_lifecycle
 
     desired = read_desired()
     if not desired["known"] or not desired["valid"]:
@@ -4867,6 +5158,8 @@ async def start_strata() -> list[str]:
     downloading = (
         await maya_lifecycle.installer_variant()
         if eng == "maya"
+        else await seppia_lifecycle.installer_variant()
+        if eng == "seppia"
         else await strata_lifecycle.installer_variant()
     )
     if downloading == desired["id"]:
@@ -4875,9 +5168,23 @@ async def start_strata() -> list[str]:
             "качать те же файлы вторым потоком."
         )
     check_quant_fits_disk(desired["id"])
-    container = await maya_lifecycle.find_container() if eng == "maya" else await _find_container()
+    container = (
+        await maya_lifecycle.find_container()
+        if eng == "maya"
+        else await seppia_lifecycle.find_container()
+        if eng == "seppia"
+        else await _find_container()
+    )
     if container is None:
-        raise StrataError(maya_lifecycle.NOT_INSTALLED if eng == "maya" else NOT_INSTALLED)
+        raise StrataError(
+            maya_lifecycle.NOT_INSTALLED
+            if eng == "maya"
+            else seppia_lifecycle.NOT_INSTALLED
+            if eng == "seppia"
+            else NOT_INSTALLED
+        )
+    if eng == "seppia":
+        ensure_seppia_config(desired["id"], context=desired["context"], vision=desired["vision"])
     if desired["install_only"]:
         if container.get("State") == "running":
             raise StrataError(
@@ -4898,14 +5205,22 @@ async def start_strata() -> list[str]:
         unloaded = await unload_all_ollama_models(exclude_pinned=False)
         apply_runtime_keys()
         _publish_served(desired["id"])
-        # Ensure the peer engine is stopped before starting the active one (shared GPU + port 8090).
+        # Ensure peer engines are stopped before starting the active one (shared GPU + port 8090).
         if eng == "maya":
             sc = await _find_container()
             if sc and sc.get("State") == "running":
                 await _container_action("stop", timeout=60)
+            await seppia_lifecycle.stop_server()
             await maya_lifecycle.start_server()
+        elif eng == "seppia":
+            sc = await _find_container()
+            if sc and sc.get("State") == "running":
+                await _container_action("stop", timeout=60)
+            await maya_lifecycle.stop_server()
+            await seppia_lifecycle.start_server()
         else:
             await maya_lifecycle.stop_server()
+            await seppia_lifecycle.stop_server()
             await strata_lifecycle.start_server()
     except Exception:
         gpu_runtime.set_owner(previous or gpu_runtime.OLLAMA)
@@ -5052,7 +5367,7 @@ def _unlink_backup_configs(model: str) -> None:
 
 async def delete_quant(model: str) -> float:
     """Remove one quant's files from the volume; returns the GB freed."""
-    from app.ai.providers import maya_lifecycle, strata_lifecycle
+    from app.ai.providers import maya_lifecycle, seppia_lifecycle, strata_lifecycle
 
     if model not in QUANTS:
         raise StrataError(f"Неизвестное квантование: {model}")
@@ -5065,12 +5380,46 @@ async def delete_quant(model: str) -> float:
     running_dl = (
         await maya_lifecycle.installer_variant()
         if eng == "maya"
+        else await seppia_lifecycle.installer_variant()
+        if eng == "seppia"
         else await strata_lifecycle.installer_variant()
     )
     if running_dl == model:
         raise StrataError(f"{model} сейчас скачивается. Остановите скачивание, затем удаляйте.")
     cfg = _installed_config(model)
     protected_refs = _installed_backend_ref_paths(exclude_model=model)
+    if eng == "seppia":
+        cfg_path = _config_path(model)
+        found = seppia_weights_on_disk(model)
+        if not cfg_path.is_file() and found and found.get("shared"):
+            raise StrataError(
+                f"{model} использует общие веса установленной модели Strata / Project Maya — "
+                "удалите основную модель или сначала создайте конфигурацию Seppia."
+            )
+        if not cfg_path.is_file() and not found:
+            raise StrataError(f"{model} не скачана — удалять нечего")
+        freed_bytes = 0
+        # Only delete weight files that are NOT shared/referenced by any other installed variant.
+        if found and not found.get("shared"):
+            for bp in found.get("backend_paths") or []:
+                if (
+                    bp.exists()
+                    and _is_safe_storage_path(bp)
+                    and not _is_path_protected_by_refs(bp, protected_refs)
+                ):
+                    freed_bytes += _tree_bytes(bp)
+                    if bp.is_dir():
+                        shutil.rmtree(bp)
+                    else:
+                        bp.unlink(missing_ok=True)
+            _prune_empty_model_dirs(found.get("backend_paths") or [])
+        if cfg_path.exists():
+            cfg_path.unlink(missing_ok=True)
+        _unlink_backup_configs(model)
+        invalidate_status_cache()
+        freed = round(freed_bytes / 1e9, 1)
+        logger.info("seppia_quant_deleted", model=model, freed_gb=freed)
+        return freed
     installer_model_dir = (
         (cfg.get("installer") or {}).get("model_dir") if isinstance(cfg, dict) else None
     )
@@ -5367,7 +5716,7 @@ async def install_strata(
     storage: str = "primary",
 ) -> str:
     """Download and set up a variant without serving it, beside a running server."""
-    from app.ai.providers import maya_lifecycle, strata_lifecycle
+    from app.ai.providers import maya_lifecycle, seppia_lifecycle, strata_lifecycle
 
     if storage not in ("primary", "extra"):
         raise StrataError(f"Неизвестный диск хранения: {storage}")
@@ -5385,8 +5734,10 @@ async def install_strata(
         raise StrataError(reason or f"{vid} недоступна в текущей конфигурации")
     if vid in installed_quants():
         raise StrataError(f"{vid} уже скачана")
-    running = (await strata_lifecycle.installer_variant()) or (
-        await maya_lifecycle.installer_variant()
+    running = (
+        (await strata_lifecycle.installer_variant())
+        or (await maya_lifecycle.installer_variant())
+        or (await seppia_lifecycle.installer_variant())
     )
     if running:
         raise StrataError(f"Уже скачивается {running}. Дождитесь окончания или остановите его.")
@@ -5411,6 +5762,19 @@ async def install_strata(
         invalidate_status_cache()
         logger.info(
             "maya_install_started", model=vid, storage=storage, context=context, vision=vision
+        )
+        return vid
+    if eng == "seppia":
+        seppia_c = await seppia_lifecycle.find_container()
+        if seppia_c is None:
+            raise StrataError(seppia_lifecycle.NOT_INSTALLED)
+        if not family_supports_vision(QUANTS[vid]["family"]):
+            vision = False
+        env_file = write_install_env(vid, context, vision, storage=storage, loop=loop)
+        await seppia_lifecycle.run_installer(vid, env_file)
+        invalidate_status_cache()
+        logger.info(
+            "seppia_install_started", model=vid, storage=storage, context=context, vision=vision
         )
         return vid
     container = await _find_container()
@@ -5442,7 +5806,7 @@ async def install_strata(
 
 async def update_installed_strata(vid: str) -> str:
     """Refresh model and MTP draft-layer files for an already installed variant."""
-    from app.ai.providers import maya_lifecycle, strata_lifecycle
+    from app.ai.providers import maya_lifecycle, seppia_lifecycle, strata_lifecycle
 
     if vid not in QUANTS:
         raise StrataError(f"Неизвестное квантование: {vid}")
@@ -5450,8 +5814,10 @@ async def update_installed_strata(vid: str) -> str:
         raise StrataError(f"Runtime profile {vid} не подтверждён — обновление запрещено")
     if vid not in installed_quants():
         raise StrataError(f"{vid} не установлена — сначала скачайте её из каталога")
-    running = (await strata_lifecycle.installer_variant()) or (
-        await maya_lifecycle.installer_variant()
+    running = (
+        (await strata_lifecycle.installer_variant())
+        or (await maya_lifecycle.installer_variant())
+        or (await seppia_lifecycle.installer_variant())
     )
     if running:
         raise StrataError(f"Уже скачивается {running}. Дождитесь окончания или остановите его.")
@@ -5487,6 +5853,8 @@ async def update_installed_strata(vid: str) -> str:
     )
     if eng == "maya":
         await maya_lifecycle.run_installer(vid, env_file)
+    elif eng == "seppia":
+        await seppia_lifecycle.run_installer(vid, env_file)
     else:
         await strata_lifecycle.run_installer(vid, env_file)
     invalidate_status_cache()
@@ -5522,10 +5890,13 @@ def current_engine_revision(
     *,
     strata_ver: str | None = None,
     maya_ver: str | None = None,
+    seppia_ver: str | None = None,
 ) -> str:
     eng = variant_engine(vid)
     if eng == "maya":
         return f"maya:{maya_ver or 'unknown'}"
+    if eng == "seppia":
+        return f"seppia:{seppia_ver or 'unknown'}"
     return f"strata:{strata_ver or 'unknown'}"
 
 
@@ -6121,51 +6492,66 @@ async def move_quant_disk(model: str, target_disk: str) -> dict:
 
 
 async def is_server_running(vid: str | None = None) -> bool:
-    """Return True when the active Strata or Project Maya serving container is running."""
-    from app.ai.providers import maya_lifecycle
+    """Return True when the active Strata, Project Maya, or Seppia serving container is running."""
+    from app.ai.providers import maya_lifecycle, seppia_lifecycle
 
     desired = read_desired()
     if desired.get("install_only"):
         return False
     eng = variant_engine(vid) if vid and vid in QUANTS else desired.get("engine", "strata")
     try:
-        c = await maya_lifecycle.find_container() if eng == "maya" else await _find_container()
+        c = (
+            await maya_lifecycle.find_container()
+            if eng == "maya"
+            else await seppia_lifecycle.find_container()
+            if eng == "seppia"
+            else await _find_container()
+        )
     except Exception:  # noqa: BLE001
         return False
     return bool(c and c.get("State") == "running")
 
 
 async def stop_strata() -> None:
-    """Give the GPU back to Ollama: stop both Strata and Project Maya containers."""
-    from app.ai.providers import maya_lifecycle
+    """Give the GPU back to Ollama: stop Strata, Project Maya, and Seppia containers."""
+    from app.ai.providers import maya_lifecycle, seppia_lifecycle
 
     c = await _find_container()
     if c and c.get("State") == "running":
         await _container_action("stop", timeout=60)
     await maya_lifecycle.stop_server()
+    await seppia_lifecycle.stop_server()
     gpu_runtime.set_owner(gpu_runtime.OLLAMA)
     invalidate_status_cache()
     logger.info("strata_stopped")
 
 
 async def restart_if_running() -> bool:
-    """Apply desired model/engine if GPU is currently owned by Strata/Maya (or a container runs)."""
-    from app.ai.providers import maya_lifecycle, strata_lifecycle
+    """Apply desired model/engine if GPU is currently owned by Strata/Maya/Seppia (or a container runs)."""
+    from app.ai.providers import maya_lifecycle, seppia_lifecycle, strata_lifecycle
 
     desired = read_desired()
     eng = desired["engine"]
     sc = await _find_container()
     mc = await maya_lifecycle.find_container()
+    spc = await seppia_lifecycle.find_container()
     strata_running = bool(sc and sc.get("State") == "running")
     maya_running = bool(mc and mc.get("State") == "running")
-    target_exists = (mc is not None) if eng == "maya" else (sc is not None)
+    seppia_running = bool(spc and spc.get("State") == "running")
+    target_exists = (
+        (mc is not None)
+        if eng == "maya"
+        else (spc is not None)
+        if eng == "seppia"
+        else (sc is not None)
+    )
     should_start_owned = (
         gpu_runtime.current_owner() == gpu_runtime.STRATA
         and desired["known"]
         and not desired["install_only"]
         and target_exists
     )
-    if not (strata_running or maya_running or should_start_owned):
+    if not (strata_running or maya_running or seppia_running or should_start_owned):
         return False
     if not desired["install_only"]:
         apply_runtime_keys()
@@ -6173,13 +6559,26 @@ async def restart_if_running() -> bool:
     if eng == "maya":
         if strata_running:
             await _container_action("stop", timeout=60)
+        if seppia_running:
+            await seppia_lifecycle.stop_server()
         if maya_running:
             await maya_lifecycle.restart_server()
         else:
             await maya_lifecycle.start_server()
+    elif eng == "seppia":
+        if strata_running:
+            await _container_action("stop", timeout=60)
+        if maya_running:
+            await maya_lifecycle.stop_server()
+        if seppia_running:
+            await seppia_lifecycle.restart_server()
+        else:
+            await seppia_lifecycle.start_server()
     else:
         if maya_running:
             await maya_lifecycle.stop_server()
+        if seppia_running:
+            await seppia_lifecycle.stop_server()
         if strata_running:
             await strata_lifecycle.restart_server()
         else:
@@ -6189,25 +6588,29 @@ async def restart_if_running() -> bool:
 
 
 async def reconcile_owner() -> str | None:
-    """At startup: the running container (Strata or Project Maya) is the truth about GPU ownership."""
-    from app.ai.providers import maya_lifecycle
+    """At startup: the running container (Strata, Project Maya, or Seppia) is the truth about GPU ownership."""
+    from app.ai.providers import maya_lifecycle, seppia_lifecycle
 
     try:
         sc = await _find_container()
         mc = await maya_lifecycle.find_container()
+        spc = await seppia_lifecycle.find_container()
     except Exception as exc:  # noqa: BLE001
         logger.warning("strata_reconcile_failed", error=str(exc)[:200])
         return None
     desired = read_desired()
     strata_serving = bool(sc and sc.get("State") == "running" and not desired["install_only"])
     maya_serving = bool(mc and mc.get("State") == "running" and not desired["install_only"])
-    serving = strata_serving or maya_serving
+    seppia_serving = bool(spc and spc.get("State") == "running" and not desired["install_only"])
+    serving = strata_serving or maya_serving or seppia_serving
     owner = gpu_runtime.STRATA if serving else gpu_runtime.OLLAMA
     if desired["known"]:
         _publish_served(desired["id"])
-    if maya_serving and not strata_serving:
+    if seppia_serving and not strata_serving and not maya_serving:
+        gpu_runtime.set_strata_engine("seppia")
+    elif maya_serving and not strata_serving and not seppia_serving:
         gpu_runtime.set_strata_engine("maya")
-    elif strata_serving and not maya_serving:
+    elif strata_serving and not maya_serving and not seppia_serving:
         gpu_runtime.set_strata_engine("strata")
     try:
         if gpu_runtime.current_owner() != owner:

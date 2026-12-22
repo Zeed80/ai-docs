@@ -11,7 +11,7 @@
 - **Backend**: FastAPI + SQLAlchemy + Alembic + Celery + Redis.
 - **Frontend**: Next.js (PWA, keyboard-first UX, `next-intl` RU по умолчанию), Vitest, Playwright.
 - **Хранилища**: PostgreSQL (+ RLS), Qdrant (векторы), MinIO (файлы).
-- **AI**: Ollama (локальный OCR/эмбеддинги), Strata (125B MoE на GPU+ОЗУ), vLLM/llama.cpp, опционально Claude API; ComfyUI + LoRA для студии чертежей.
+- **AI**: Ollama (локальный OCR/эмбеддинги), Strata / Project Maya / Seppia (bare-metal CUDA движки на GPU+ОЗУ), vLLM/llama.cpp, опционально Claude API; ComfyUI + LoRA для студии чертежей.
 - **Auth & Infra**: Authentik (SSO), Docker Compose, Traefik, Prometheus.
 - **Языки**: общение и документация — на **русском**; код, идентификаторы и комментарии в коде — на **английском**.
 - **i18n**: `next-intl` подключён, но переводы используются лишь в части разделов. В уже переведённых разделах (`app/email`, `components/studio`, `components/cad`) новые строки добавлять через `useTranslations`; в остальных — писать по-русски прямо в коде.
@@ -69,7 +69,7 @@ docker builder prune -f --filter until=168h
 - **Источник правды назначений**: `task_routing` (Redis + Postgres), не `ai_config.json`.
 - **Рассуждение (thinking)**: поля `agent_config.*_disable_thinking` хранят отрицание — работать с ними только через `thinking_enabled_for()` / `with_thinking_enabled_for()`.
 - **Ollama JSON-схемы**: поля со значениями по умолчанию Ollama считает необязательными — для структурного вывода, где поля критичны, использовать строгую схему без optional-умолчаний.
-- **Strata ↔ GPU-Ollama**: делят GPU RTX 3090 через переключение (`/api/local-models/strata/switch`, `gpu_runtime.check_call`) и выгрузку по простою (`gpu_lock.unload_llm_servers()`).
+- **Strata / Project Maya / Seppia ↔ GPU-Ollama**: делят GPU RTX 3090 (и LAN-порт 8090) через взаимоисключающее переключение (`/api/local-models/strata/switch`, `gpu_runtime.check_call`) и выгрузку по простою (`gpu_lock.unload_llm_servers()`). Разделяют том `strata_data` (`/data/Strata-data/models/`), чтобы не скачивать совместимые GGUF-веса повторно.
 - **Поиск по картинке в каталогах**: только сайдкар `infra/vl-embedding` (Qdrant `tool_catalog_visual`). Ollama `/api/embed` молча игнорирует `images`; при недоступности сайдкара подмена текстовым поиском запрещена.
 
 ## 4. Рабочие правила (из опыта и замечаний пользователя)

@@ -708,3 +708,71 @@ test("Project Maya card is shown on Engines tab and starts build", async ({
     .poll(() => calls)
     .toEqual(['POST /api/local-models/strata/maya/server {"archs":"86"}']);
 });
+
+test("Seppia card is shown on Engines tab, starts install, and filters Catalog", async ({
+  page,
+  context,
+}) => {
+  await setAuthCookie(context);
+  const base = status() as StrataStatus;
+  base.families.push({
+    family: "seppia_qwen4",
+    title: "Qwen4-35B-A3B (Seppia)",
+    about: "Bare-metal C++20/CUDA",
+    catalog_key: "strata_seppia_qwen4_35b_a3b",
+    engine: "seppia",
+    supports_vision: true,
+  });
+  base.quants.push({
+    ...base.quants[0],
+    id: "seppia-qwen4-35b-a3b-UD-Q4_K_XL",
+    family: "seppia_qwen4",
+    engine: "seppia",
+    model: "UD-Q4_K_XL",
+    label: "Seppia Qwen4 UD-Q4_K_XL",
+    installed: false,
+    ram_mode: "seppia",
+    catalog_key: "strata_seppia_qwen4_35b_a3b",
+    downloadable: true,
+    loadable: false,
+    deletable: false,
+  });
+  await setup(page, [], [], {
+    families: base.families,
+    quants: base.quants,
+    seppia_server: {
+      installed: false,
+      current: null,
+      latest: { version: "0.4.2", install_method: "prebuilt" },
+      update_available: false,
+      job: null,
+      cuda_archs: "86",
+    },
+  });
+  await page.route("**/api/local-models/strata/seppia/server", async (route) => {
+    calls.push(
+      `POST /api/local-models/strata/seppia/server ${route.request().postData() ?? ""}`.trim(),
+    );
+    await route.fulfill({
+      json: {
+        ok: true,
+        status: status({
+          families: base.families,
+          quants: base.quants,
+        }),
+      },
+    });
+  });
+  await page.goto("/settings/models?tab=overview");
+  await page.getByRole("tab", { name: "Движки" }).click();
+  await expect(page.getByText("Bare-metal C++20/CUDA (0 Python)", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "Установить Seppia" }).click();
+  await expect
+    .poll(() => calls)
+    .toEqual(['POST /api/local-models/strata/seppia/server {"from_source":false}']);
+
+  await page.getByRole("tab", { name: "Каталог" }).click();
+  await page.getByLabel("Фильтр по движку").selectOption("seppia");
+  await expect(page.getByText("Qwen4-35B-A3B (Seppia)")).toBeVisible();
+  await expect(page.getByText("Qwen3.8-Flash-Next")).toHaveCount(0);
+});

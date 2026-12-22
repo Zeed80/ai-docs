@@ -45,8 +45,11 @@ def _strata_default_url() -> str:
     try:
         from app.ai import gpu_runtime
 
-        if gpu_runtime.strata_engine() == "maya":
+        eng = gpu_runtime.strata_engine()
+        if eng == "maya":
             return settings.maya_url
+        if eng == "seppia":
+            return settings.seppia_url
     except Exception:  # noqa: BLE001
         pass
     return settings.strata_url
@@ -397,10 +400,10 @@ def _strata_engine_matches(catalog_key: str | None) -> bool:
         return True
     try:
         from app.ai import gpu_runtime
-        from app.ai.model_registry import is_maya_catalog_key
+        from app.ai.model_registry import strata_catalog_key_engine
 
         active_engine = gpu_runtime.strata_engine() or "strata"
-        return is_maya_catalog_key(catalog_key) == (active_engine == "maya")
+        return strata_catalog_key_engine(catalog_key) == active_engine
     except Exception:  # noqa: BLE001
         return True
 
@@ -495,7 +498,7 @@ def _embedded_strata_last_while_ollama_owns(
 
 
 def _maybe_rewrite_maya_url(chosen: ResolvedProvider) -> ResolvedProvider:
-    """When embedded Strata is running on the Maya engine, route to ``maya_url``."""
+    """When embedded Strata runs on Maya or Seppia, route to the active engine URL."""
     if chosen.kind != ProviderKind.STRATA:
         return chosen
     try:
@@ -505,13 +508,27 @@ def _maybe_rewrite_maya_url(chosen: ResolvedProvider) -> ResolvedProvider:
 
         raw_url = chosen.base_url.rstrip("/")
         has_v1 = raw_url.endswith("/v1")
-        if gpu_runtime.strata_engine() == "maya" and raw_url.removesuffix(
-            "/v1"
-        ) == settings.strata_url.rstrip("/").removesuffix("/v1"):
-            maya_base = settings.maya_url.rstrip("/").removesuffix("/v1")
-            return replace(chosen, base_url=f"{maya_base}/v1" if has_v1 else maya_base)
+        bare = raw_url.removesuffix("/v1")
+        embedded = {
+            settings.strata_url.rstrip("/").removesuffix("/v1"),
+            settings.maya_url.rstrip("/").removesuffix("/v1"),
+            settings.seppia_url.rstrip("/").removesuffix("/v1"),
+        }
+        embedded.discard("")
+        if bare in embedded:
+            eng = gpu_runtime.strata_engine()
+            target_url = (
+                settings.maya_url
+                if eng == "maya"
+                else settings.seppia_url
+                if eng == "seppia"
+                else settings.strata_url
+            )
+            target_base = target_url.rstrip("/").removesuffix("/v1")
+            if target_base and target_base != bare:
+                return replace(chosen, base_url=f"{target_base}/v1" if has_v1 else target_base)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("strata_maya_url_route_failed", error=str(exc)[:200])
+        logger.warning("strata_engine_url_route_failed", error=str(exc)[:200])
     return chosen
 
 

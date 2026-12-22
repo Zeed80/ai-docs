@@ -132,6 +132,8 @@ def _loop_params(request: AIRequest, provider_kind: str, base_url: str) -> dict[
     from app.ai.providers import strata_manager
 
     if gpu_runtime.is_embedded_strata(base_url):
+        if gpu_runtime.strata_engine() == "seppia":
+            return {}
         if not strata_manager.loop_configured():
             return {}
         return {"loop_passes": 2 if request.loop else 1}
@@ -274,7 +276,16 @@ def _inference_params(
             and not isinstance(raw_budget, bool)
             and int(raw_budget) >= 0
         ):
-            result["reasoning_budget_tokens"] = int(raw_budget)
+            try:
+                from app.ai import gpu_runtime
+
+                if gpu_runtime.strata_engine() == "seppia":
+                    if int(raw_budget) > 0:
+                        result["thinking_budget_tokens"] = int(raw_budget)
+                else:
+                    result["reasoning_budget_tokens"] = int(raw_budget)
+            except Exception:  # noqa: BLE001
+                result["reasoning_budget_tokens"] = int(raw_budget)
     if "repeat_penalty" in params and provider_kind != "strata":
         result["frequency_penalty"] = (
             params["repeat_penalty"] - 1.0

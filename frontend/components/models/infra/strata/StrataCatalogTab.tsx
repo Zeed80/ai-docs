@@ -21,6 +21,7 @@ import {
   ctxLabel,
   DiskBadge,
   EngineBadge,
+  engineDisplayName,
   errText,
   olderThan,
   QuantDelete,
@@ -209,6 +210,11 @@ export function StrataCatalogTab({
           `Project Maya ${nextStatus.maya_server.latest?.version ?? ""}`.trim(),
         );
       }
+      if (nextStatus.seppia_server?.update_available) {
+        engineUpdates.push(
+          `Seppia ${nextStatus.seppia_server.latest?.version ?? ""}`.trim(),
+        );
+      }
       if (result.added === 0 && result.updated === 0 && result.retired === 0) {
         const parts = [`${totalFamilies} семейств, ${totalVariants} вариантов`];
         if (engineUpdates.length > 0) {
@@ -358,6 +364,7 @@ export function StrataCatalogTab({
           <option value="all">Все движки</option>
           <option value="strata">Только Strata</option>
           <option value="maya">Только Project Maya</option>
+          <option value="seppia">Только Seppia</option>
         </select>
         <label className="flex items-center gap-1.5 text-slate-300">
           <input
@@ -380,11 +387,18 @@ export function StrataCatalogTab({
         <button
           type="button"
           className={`${btnSecondary} ml-auto`}
-          disabled={busy || (notCreated && !st.maya_server?.installed)}
+          disabled={
+            busy ||
+            (notCreated &&
+              !st.maya_server?.installed &&
+              !st.seppia_server?.installed)
+          }
           title={
-            notCreated && !st.maya_server?.installed
-              ? "Сначала установите Strata или Project Maya"
-              : "Обновить список моделей и технологий из установленных образов Strata и Project Maya"
+            notCreated &&
+            !st.maya_server?.installed &&
+            !st.seppia_server?.installed
+              ? "Сначала установите Strata, Project Maya или Seppia"
+              : "Обновить список моделей и технологий из установленных образов Strata, Project Maya и Seppia"
           }
           onClick={() => void refreshCatalog()}
         >
@@ -394,7 +408,7 @@ export function StrataCatalogTab({
 
       {st.catalog.stale && (
         <div className="text-xs text-amber-300">
-          Каталог Strata/Maya устарел относительно образа — нажмите «Обновить модели».
+          Каталог Strata/Maya/Seppia устарел относительно образа — нажмите «Обновить модели».
         </div>
       )}
       {st.catalog.last_error && (
@@ -402,7 +416,9 @@ export function StrataCatalogTab({
           Последняя ошибка каталога: {st.catalog.last_error}
         </div>
       )}
-      {(st.server?.update_available || st.maya_server?.update_available) && (
+      {(st.server?.update_available ||
+        st.maya_server?.update_available ||
+        st.seppia_server?.update_available) && (
         <div className="rounded border border-sky-800/70 bg-sky-950/30 px-2.5 py-1.5 text-xs text-sky-200">
           Доступна новая версия движка (
           {[
@@ -411,6 +427,9 @@ export function StrataCatalogTab({
               : null,
             st.maya_server?.update_available
               ? `Project Maya ${st.maya_server.latest?.version ?? ""}`.trim()
+              : null,
+            st.seppia_server?.update_available
+              ? `Seppia ${st.seppia_server.latest?.version ?? ""}`.trim()
               : null,
           ]
             .filter(Boolean)
@@ -502,9 +521,15 @@ export function StrataCatalogTab({
             const tooOld =
               q.engine === "maya"
                 ? olderThan(st.maya_server?.current?.version, q.min_version)
-                : olderThan(st.server?.current?.version, q.min_version);
+                : q.engine === "seppia"
+                  ? olderThan(st.seppia_server?.current?.version, q.min_version)
+                  : olderThan(st.server?.current?.version, q.min_version);
             const engineMissing =
-              q.engine === "maya" ? !st.maya_server?.installed : notCreated;
+              q.engine === "maya"
+                ? !st.maya_server?.installed
+                : q.engine === "seppia"
+                  ? !st.seppia_server?.installed
+                  : notCreated;
             const recHint = formatRecommendedHint(q.recommended_settings);
             return (
               <div
@@ -591,8 +616,7 @@ export function StrataCatalogTab({
                   )}
                   {tooOld && (
                     <div className="text-amber-300">
-                      нужна {q.engine === "maya" ? "Project Maya" : "Strata"}{" "}
-                      {q.min_version}+
+                      нужна {engineDisplayName(q.engine)} {q.min_version}+
                     </div>
                   )}
                   {q.fits_ram === false && (
@@ -641,9 +665,7 @@ export function StrataCatalogTab({
                       }
                       title={
                         engineMissing
-                          ? q.engine === "maya"
-                            ? "Сначала установите Project Maya на вкладке «Движки»"
-                            : "Сначала установите Strata на вкладке «Движки»"
+                          ? `Сначала установите ${engineDisplayName(q.engine)} на вкладке «Движки»`
                           : (q.download_blocker ??
                             (downloading
                               ? `Сейчас скачивается ${downloading}`

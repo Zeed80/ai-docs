@@ -107,6 +107,20 @@ VARIANT_IDS = {
         for model in ("Compact", "Balanced", "Ultra", "UD-IQ3_XXS", "UD-IQ4_XS", "UD-Q4_K_XL")
     },
     "ling-3.2-air-SQ-96",
+    *{
+        f"seppia-qwen4-35b-a3b-{model}"
+        for model in ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q8_K_XL", "NVFP4", "FP8")
+    },
+    "seppia-nemochonk-maya-l",
+    "seppia-nemochonk-maya-m",
+    "seppia-inkling-2-mini-UD-IQ4_XS",
+    "seppia-inkling-2-mini-UD-Q4_K_XL",
+    "seppia-inkling-2-mini-NVFP4",
+    "seppia-qwen36-UD-Q4_K_XL",
+    "seppia-qwen36-UD-IQ4_XS",
+    "seppia-qwen36-UD-IQ3_XXS",
+    "seppia-qwen36-FP8",
+    "seppia-deepseek-1214-maya-xs",
 }
 
 FAMILY_IDS = {
@@ -127,6 +141,11 @@ FAMILY_IDS = {
     "ling-3.2-air",
     "maya_hy4",
     "maya_ik2",
+    "seppia_qwen4",
+    "seppia_nemochonk",
+    "seppia_inkling2",
+    "seppia_qwen36",
+    "seppia_deepseek41",
 }
 
 EXPECTED_SIZES = {
@@ -343,6 +362,57 @@ EXPECTED_CAPABILITIES = {
         "thinking_level_default": "high",
         "vram_gb_estimate": 20.0,
     },
+    "seppia_qwen4": {
+        **_capability(
+            0.95,
+            0.95,
+            "Qwen4-35B-A3B via Seppia (C++20/CUDA). Supports SealKV, Native MTP, DFlash2+Suffix, XGrammar structured outputs, and Vision.",
+        ),
+        "max_context_tokens": 1048576,
+        "thinking_level_default": "high",
+        "vram_gb_estimate": 22.0,
+    },
+    "seppia_nemochonk": {
+        **_capability(
+            0.96,
+            0.72,
+            "NemoChonk-Nano-95B-A7B via Seppia (Hybrid Spilled MoE + Vision). Shares Maya GGUF weights.",
+        ),
+        "max_context_tokens": 1048576,
+        "thinking_level_default": "high",
+        "vram_gb_estimate": 22.0,
+    },
+    "seppia_inkling2": {
+        **_capability(
+            0.91,
+            0.9,
+            "Inkling-2-Mini via Seppia (C++20/CUDA, SealKV/k8v4, DSpark/DFlash2).",
+        ),
+        "max_context_tokens": 1048576,
+        "thinking_level_default": "high",
+        "vram_gb_estimate": 20.0,
+    },
+    "seppia_qwen36": {
+        **_capability(
+            0.92,
+            0.9,
+            "Qwen3.6-35B-A3B via Seppia (C++20/CUDA). Shares Strata GGUF weights.",
+        ),
+        "max_context_tokens": 262144,
+        "thinking_level_default": "high",
+        "vram_gb_estimate": 21.0,
+    },
+    "seppia_deepseek41": {
+        **_capability(
+            0.96,
+            0.55,
+            "DeepSeek-V4.1-Flash via Seppia (C++20/CUDA). Shares Maya GGUF weights.",
+        ),
+        "modalities": ["text", "tool_calling"],
+        "max_context_tokens": 262144,
+        "thinking_level_default": "low",
+        "vram_gb_estimate": 22.0,
+    },
 }
 
 
@@ -394,7 +464,7 @@ def test_bundled_snapshot_is_exact_and_legacy_compatible():
     assert catalog.source == "bundled"
     assert catalog.source_revision == "official-v0.2.20"
     assert {family.id for family in catalog.families} == FAMILY_IDS
-    assert len(catalog.variants) == 78
+    assert len(catalog.variants) == 94
     assert {variant.id for variant in catalog.variants} == VARIANT_IDS
     assert all(
         variant.id == variant.setup_id
@@ -485,7 +555,7 @@ def test_merge_adds_new_family_and_quant_without_mutating_previous():
     merged, counts = merge_catalogs(previous, incoming)
 
     assert counts == {"added": 2, "updated": 0, "retired": 0, "changed": True}
-    assert len(previous.families) == 17 and len(previous.variants) == 78
+    assert len(previous.families) == 22 and len(previous.variants) == 94
     assert set(family_map(merged)) == set(family_map(previous)) | {"newfam"}
     assert set(variant_map(merged)) == set(variant_map(previous)) | {"newfam-Q8_0"}
     assert merged.variants[-1].default_context == 65536
@@ -510,7 +580,7 @@ def test_bundled_upgrade_adds_history_and_promotes_without_retiring_existing():
     merged, counts = merge_curated_bundled(previous)
 
     assert counts["retired"] == 0 and counts["changed"] is True
-    assert len(merged.families) == 17 and len(merged.variants) == 78
+    assert len(merged.families) == 22 and len(merged.variants) == 94
     assert merged.source_revision == previous.source_revision
     promoted = next(family for family in merged.families if family.id == "gyro")
     assert promoted.runtime_profile == "gyro_gguf"
@@ -535,7 +605,7 @@ def test_merge_retires_missing_entries_and_reactivates_returned_ones():
 
     # One family and its three variants become tombstones; nothing is deleted.
     assert counts == {"added": 0, "updated": 0, "retired": 4, "changed": True}
-    assert len(retired.families) == 17 and len(retired.variants) == 78
+    assert len(retired.families) == 22 and len(retired.variants) == 94
     retired_family = next(family for family in retired.families if family.id == "swift")
     assert retired_family.origin == "retired" and not retired_family.upstream_present
     assert all(
@@ -547,7 +617,7 @@ def test_merge_retires_missing_entries_and_reactivates_returned_ones():
 
     repeated, repeated_counts = merge_catalogs(retired, incoming)
     assert repeated_counts == {"added": 0, "updated": 0, "retired": 0, "changed": False}
-    assert len(repeated.families) == 17 and len(repeated.variants) == 78
+    assert len(repeated.families) == 22 and len(repeated.variants) == 94
 
     reactivated, reactivated_counts = merge_catalogs(retired, _incoming(previous))
     assert reactivated_counts == {"added": 0, "updated": 4, "retired": 0, "changed": True}

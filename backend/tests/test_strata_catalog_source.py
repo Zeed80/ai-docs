@@ -45,15 +45,18 @@ def test_mcp_adapter_adds_official_variant_and_read_only_family():
         _mcp_payload(), previous=load_bundled_catalog(), revision="image:test"
     )
     strata_variants = {
-        variant.id for variant in result.catalog.variants if variant.engine != "maya"
+        variant.id
+        for variant in result.catalog.variants
+        if variant.engine not in ("maya", "seppia")
     }
     assert strata_variants == {
         "IQ2_XS",
         "IQ4_NL",
         "never-seen-before-Q4",
     }
-    # Project Maya variants are preserved across Strata MCP refreshes.
+    # Project Maya and Seppia variants are preserved across Strata MCP refreshes.
     assert "deepseek-v4.1-flash-maya-xs" in {v.id for v in result.catalog.variants}
+    assert "seppia-qwen4-35b-a3b-UD-Q4_K_XL" in {v.id for v in result.catalog.variants}
     new = next(variant for variant in result.catalog.variants if variant.id == "IQ4_NL")
     assert new.setup_id == "IQ4_NL"
     assert new.ram_gb == 100
@@ -231,7 +234,7 @@ def test_full_bundled_release_round_trips_through_mcp_adapter():
     result = source.parse_model_table(payload, previous=bundled, revision="official-v0.2.20-test")
 
     expected = {variant.id for variant in bundled.variants if variant.upstream_present}
-    assert len(result.catalog.families) == 17
+    assert len(result.catalog.families) == 22
     assert len(result.catalog.variants) == len(expected)
     assert {variant.id for variant in result.catalog.variants} == expected
     assert result.warnings == []
@@ -310,7 +313,7 @@ async def test_snapshot_registry_and_cache_survive_redis_flush(db_session, monke
     monkeypatch.setattr(store, "_redis_set_json", lambda key, value: cache.__setitem__(key, value))
     monkeypatch.setattr(store, "_MEMORY_CATALOG", None)
     catalog = await store.ensure_strata_catalog(db_session)
-    assert len(catalog.variants) == 78
+    assert len(catalog.variants) == 94
     assert "strata:catalog:v1" in cache
     cache.clear()
     monkeypatch.setattr(store, "_MEMORY_CATALOG", None)
@@ -336,7 +339,7 @@ async def test_snapshot_registry_and_cache_survive_redis_flush(db_session, monke
         .scalars()
         .all()
     )
-    assert len(entries) == 16
+    assert len(entries) == 21
     assert {entry.verification_status for entry in entries} == {"manual"}
 
 
@@ -354,7 +357,7 @@ async def test_existing_snapshot_receives_bundled_curated_upgrade(db_session, mo
 
     upgraded = await store.ensure_strata_catalog(db_session)
 
-    assert len(upgraded.families) == 17 and len(upgraded.variants) == 78
+    assert len(upgraded.families) == 22 and len(upgraded.variants) == 94
     assert next(f for f in upgraded.families if f.id == "deepseek41").engine == "maya"
     snapshots = (
         (await db_session.execute(__import__("sqlalchemy").select(StrataCatalogSnapshot)))

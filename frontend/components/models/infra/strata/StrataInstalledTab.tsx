@@ -20,6 +20,7 @@ import {
   ctxLabel,
   DiskBadge,
   EngineBadge,
+  engineDisplayName,
   errText,
   familyTitle,
   olderThan,
@@ -31,9 +32,12 @@ const DRAFTING_LABELS: Record<string, string> = {
   auto: "auto (рекомендуется)",
   on: "Включён",
   off: "Выключен",
+  none: "none (выключен)",
   mtp: "MTP (драфтер)",
+  hybrid: "Hybrid (DFlash2 + MTP)",
   dflash2: "DFlash 2 (блочный драфтер)",
   dspark: "DSpark (драфтер DeepSeek/MiniMax)",
+  suffix: "Suffix (повтор из контекста)",
   lookup: "Lookup (повтор из контекста)",
   "mtp+lookup": "MTP + Lookup (макс. скорость)",
   "dspark+lookup": "DSpark + Lookup (макс. скорость)",
@@ -41,8 +45,18 @@ const DRAFTING_LABELS: Record<string, string> = {
 
 const KV_TYPE_LABELS: Record<string, string> = {
   f16: "FP16 / BF16 (полная точность)",
+  bf16: "BF16 (полная точность)",
+  fp8: "FP8 (компактный KV-кэш)",
+  int8: "INT8 (сжатый 8-бит KV)",
   q8: "Q8 / INT8 (вдвое меньше VRAM на 128K–256K)",
   q4: "Q4 (минимум VRAM для длинного контекста)",
+  seal4: "SealKV 4-bit (сбалансированный)",
+  seal42: "SealKV 4.2-bit (высокая точность)",
+  seal3: "SealKV 3-bit (больше контекст)",
+  seal2: "SealKV 2-bit (макс. контекст до 1M)",
+  k8v4: "K8V4 (гибридный KV 8/4-бит)",
+  tq4: "TQ4 (сжатие 4-бит)",
+  tq3: "TQ3 (сжатие 3-бит)",
 };
 
 function draftingOptionLabel(mode: string, isStrataNemo: boolean): string {
@@ -66,6 +80,12 @@ const TELEMETRY_LABELS: Record<string, string> = {
   state: "Состояние",
   uptime_s: "Аптайм",
   kv_cap: "Лимит KV (K)",
+  model: "Модель",
+  kv_used_tokens: "KV занято (ток.)",
+  kv_max_tokens: "KV лимит (ток.)",
+  batch_size: "Батч",
+  decode_tok_s: "Decode (ток/с)",
+  prefill_tok_s: "Prefill (ток/с)",
 };
 
 function formatTelemetryValue(key: string, v: unknown): string {
@@ -322,7 +342,9 @@ export function StrataInstalledTab({
             const tooOld =
               q.engine === "maya"
                 ? olderThan(st.maya_server?.current?.version, q.min_version)
-                : olderThan(st.server?.current?.version, q.min_version);
+                : q.engine === "seppia"
+                  ? olderThan(st.seppia_server?.current?.version, q.min_version)
+                  : olderThan(st.server?.current?.version, q.min_version);
             const stateLabel = selected
               ? st.phase === "unloaded"
                 ? "выгружена по простою"
@@ -392,6 +414,12 @@ export function StrataInstalledTab({
                           ? ` · effort=${q.installed_settings.thinking_level}`
                           : ""}
                       {q.installed_settings?.loop && " · Loop"}
+                      {q.engine === "seppia" &&
+                        q.installed_settings?.kv_type &&
+                        ` · KV: ${q.installed_settings.kv_type.toUpperCase()}`}
+                      {q.engine === "seppia" &&
+                        q.installed_settings?.drafting &&
+                        ` · драфтер: ${q.installed_settings.drafting}`}
                       {typeof q.installed_settings?.parallel === "number" &&
                         q.installed_settings.parallel > 1 &&
                         ` · ${q.installed_settings.parallel} паралл.`}
@@ -401,8 +429,8 @@ export function StrataInstalledTab({
                     </div>
                     {tooOld && (
                       <div className="text-amber-300 mt-0.5">
-                        Нужна {q.engine === "maya" ? "Project Maya" : "Strata"}{" "}
-                        {q.min_version}+ — обновите на вкладке «Движки»
+                        Нужна {engineDisplayName(q.engine)} {q.min_version}+ —
+                        обновите на вкладке «Движки»
                       </div>
                     )}
                   </div>
@@ -555,6 +583,7 @@ function InstalledModelSettingsPanel({
   const isMayaNemo = q.family === "maya_nemochonk";
   const isStrataNemo = q.family === "nemochonk";
   const isMayaQwen4 = q.family === "maya_qwen4";
+  const isSeppia = q.engine === "seppia";
   const supportsLoop = Boolean(q.supports_loop || isQwen4);
   const inst = q.installed_settings;
   const rec = q.recommended_settings;
@@ -606,12 +635,21 @@ function InstalledModelSettingsPanel({
       : typeof rec?.thinking_budget === "number"
         ? rec.thinking_budget
         : 0;
-  const visionDeviceChoices = inst?.vision_device_choices ?? (isMayaNemo ? ["gpu", "cpu"] : []);
-  const baseVisionDevice: "gpu" | "cpu" | "auto" =
-    (inst?.vision_device as "gpu" | "cpu" | "auto" | undefined) ??
-    (rec?.vision_device as "gpu" | "cpu" | "auto" | undefined) ??
-    (isMayaQwen4 ? "cpu" : "gpu");
-  const supportsVramReserve = Boolean(inst?.supports_vram_reserve || isMayaNemo);
+  type VisionDeviceChoice = "gpu" | "cpu" | "auto" | "dynamic" | "resident";
+  const visionDeviceChoices =
+    inst?.vision_device_choices ??
+    (isMayaNemo
+      ? ["gpu", "cpu"]
+      : isSeppia && supportsVision
+        ? ["auto", "dynamic", "resident"]
+        : []);
+  const baseVisionDevice: VisionDeviceChoice =
+    (inst?.vision_device as VisionDeviceChoice | undefined) ??
+    (rec?.vision_device as VisionDeviceChoice | undefined) ??
+    (isMayaQwen4 ? "cpu" : isSeppia ? "auto" : "gpu");
+  const supportsVramReserve = Boolean(
+    inst?.supports_vram_reserve || isMayaNemo || isSeppia,
+  );
   const baseVramReserveGb =
     typeof inst?.vram_reserve_gb === "number"
       ? inst.vram_reserve_gb
@@ -620,14 +658,19 @@ function InstalledModelSettingsPanel({
         : isMayaNemo
           ? 2.5
           : 0;
-  const supportsKvType = Boolean(inst?.supports_kv_type || isMayaNemo);
+  const supportsKvType = Boolean(
+    inst?.supports_kv_type || isMayaNemo || isSeppia,
+  );
   const kvTypeChoices =
     inst?.kv_type_choices && inst.kv_type_choices.length > 0
       ? inst.kv_type_choices
       : supportsKvType
-        ? ["f16", "q8"]
+        ? isSeppia
+          ? ["int8", "fp8", "seal4", "seal42", "seal3", "seal2", "bf16"]
+          : ["f16", "q8"]
         : [];
-  const baseKvType: string = inst?.kv_type ?? rec?.kv_type ?? "f16";
+  const baseKvType: string =
+    inst?.kv_type ?? rec?.kv_type ?? (isSeppia ? "int8" : "f16");
   const draftingChoices = inst?.drafting_choices ?? [];
   const baseDrafting =
     inst?.drafting ?? rec?.drafting ?? (isMayaNemo || isStrataNemo ? "off" : "auto");
@@ -663,9 +706,8 @@ function InstalledModelSettingsPanel({
   const [minP, setMinP] = useState<number>(baseMinP);
   const [thinkingMode, setThinkingMode] = useState<string>(baseThinkingMode);
   const [thinkingBudget, setThinkingBudget] = useState<number>(baseThinkingBudget);
-  const [visionDevice, setVisionDevice] = useState<"gpu" | "cpu" | "auto">(
-    baseVisionDevice,
-  );
+  const [visionDevice, setVisionDevice] =
+    useState<VisionDeviceChoice>(baseVisionDevice);
   const [vramReserveGb, setVramReserveGb] = useState<number>(baseVramReserveGb);
   const [kvType, setKvType] = useState<string>(baseKvType);
   const [drafting, setDrafting] = useState<string>(baseDrafting);
@@ -1138,7 +1180,7 @@ function InstalledModelSettingsPanel({
               type="number"
               aria-label="Top-K"
               min={0}
-              max={q.engine === "maya" ? 256 : 64}
+              max={q.engine === "maya" || isSeppia ? 256 : 64}
               step={1}
               className={`${input} !w-20 !py-1 text-xs font-mono`}
               value={topK}
@@ -1228,13 +1270,13 @@ function InstalledModelSettingsPanel({
             {supportsVision && effectiveVision && !isLing32 && (
               visionDeviceChoices.length > 0 ? (
                 <label className="flex items-center gap-1.5 text-slate-300">
-                  Устройство Vision
+                  {isSeppia ? "Режим Vision" : "Устройство Vision"}
                   <select
-                    aria-label="Устройство Vision"
+                    aria-label={isSeppia ? "Режим Vision" : "Устройство Vision"}
                     className={`${select} !w-auto`}
                     value={visionDevice}
                     onChange={(e) => {
-                      const v = e.target.value as "gpu" | "cpu" | "auto";
+                      const v = e.target.value as VisionDeviceChoice;
                       setResetPending(false);
                       setVisionDevice(v);
                       if (isMayaNemo && v === "gpu" && vramReserveGb < 2.0) {
@@ -1249,7 +1291,21 @@ function InstalledModelSettingsPanel({
                       <option value="cpu">CPU (медленно, экономит VRAM)</option>
                     )}
                     {visionDeviceChoices.includes("auto") && (
-                      <option value="auto">auto</option>
+                      <option value="auto">
+                        {isSeppia
+                          ? "auto (по умолчанию)"
+                          : "auto"}
+                      </option>
+                    )}
+                    {visionDeviceChoices.includes("dynamic") && (
+                      <option value="dynamic">
+                        dynamic (подгрузка в VRAM по запросу)
+                      </option>
+                    )}
+                    {visionDeviceChoices.includes("resident") && (
+                      <option value="resident">
+                        resident (всегда в VRAM)
+                      </option>
                     )}
                   </select>
                 </label>
@@ -1354,6 +1410,14 @@ function InstalledModelSettingsPanel({
               Для NemoChonk в Strata доступны драфтер{" "}
               <code className="text-slate-200">DMTP-5 (+1 ГБ)</code> (при включении скачается автоматически при запуске) и{" "}
               <code className="text-slate-200">KV-кэш = Q8 / Q4</code> для длинного контекста.
+            </div>
+          )}
+          {isSeppia && (
+            <div className="text-[11px] text-slate-400">
+              Seppia поддерживает сжатый KV-кэш{" "}
+              <code className="text-slate-200">SealKV</code> (до 1M контекста),{" "}
+              <code className="text-slate-200">K8V4 / TQ4 / TQ3</code>, драфтеры{" "}
+              <code className="text-slate-200">DFlash2 / Hybrid / MTP / DSpark / Suffix</code> и до 64 параллельных слотов.
             </div>
           )}
         </div>
