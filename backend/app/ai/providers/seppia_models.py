@@ -10,6 +10,7 @@ re-download.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import struct
@@ -394,6 +395,54 @@ def _complete_gguf_shards(first: Path) -> list[Path] | None:
     return shards
 
 
+def _is_complete_safetensors_dir(target: Path) -> bool:
+    """Verify a HuggingFace or Mistral native Safetensors checkpoint directory.
+
+    Accepts either ``config.json`` (Transformers) or ``params.json`` (Mistral
+    native format such as ``mistralai/NemoChonk-Nano-95B-A7B-Preview``),
+    rejects directories with active ``.part`` files, and verifies every shard
+    referenced by ``*.safetensors.index.json`` when an index file is present.
+    """
+    if not target.is_dir():
+        return False
+    if not ((target / "config.json").is_file() or (target / "params.json").is_file()):
+        return False
+    if any(target.rglob("*.part")):
+        return False
+    index_files = [
+        idx
+        for idx in (
+            target / "model.safetensors.index.json",
+            target / "consolidated.safetensors.index.json",
+        )
+        if idx.is_file()
+    ]
+    if index_files:
+        for idx in index_files:
+            try:
+                data = json.loads(idx.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return False
+            wm = data.get("weight_map") if isinstance(data, dict) else None
+            if not isinstance(wm, dict) or not wm:
+                return False
+            shards = {str(v) for v in wm.values() if isinstance(v, str) and v}
+            if not shards:
+                return False
+            for shard_rel in shards:
+                shard_path = target / shard_rel
+                try:
+                    if not shard_path.is_file() or shard_path.stat().st_size <= 0:
+                        return False
+                except OSError:
+                    return False
+        return True
+    try:
+        return any(f.is_file() and f.stat().st_size > 0 for f in target.glob("*.safetensors"))
+    except OSError:
+        return False
+
+
 def _dir_total_bytes(path: Path) -> int:
     total = 0
     for root, _dirs, files in os.walk(path):
@@ -454,12 +503,7 @@ def resolve_seppia_weights_on_disk(
             continue
         if fmt == "safetensors":
             target = (root / rel_dir) if rel_dir else root
-            if (
-                target.is_dir()
-                and (target / "config.json").is_file()
-                and any(target.glob("*.safetensors"))
-                and not any(target.glob("*.part"))
-            ):
+            if _is_complete_safetensors_dir(target):
                 drafter = _find_first_rel(root, tuple(spec.get("drafter_rel") or ()))
                 return {
                     "storage": storage,

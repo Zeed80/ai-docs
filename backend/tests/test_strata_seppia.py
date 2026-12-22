@@ -410,3 +410,44 @@ async def test_seppia_start_server_stops_strata_and_maya(monkeypatch: pytest.Mon
     await seppia_lifecycle.start_server()
     assert stopped == ["strata:stop", "maya:stop"]
     assert started == ["/containers/seppia-1/start"]
+
+
+def test_mistral_params_json_safetensors_checkpoint_detected_only_when_all_index_shards_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    data_root = tmp_path / "strata-data"
+    nc_dir = data_root / "Strata-data" / "models" / "seppia" / "NemoChonk-Nano-95B-A7B-Preview"
+    nc_dir.mkdir(parents=True)
+    (nc_dir / "params.json").write_text('{"dim": 3072}', encoding="utf-8")
+    (nc_dir / "tekken.json").write_text("{}", encoding="utf-8")
+    (nc_dir / "consolidated.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "tok_embeddings.weight": "consolidated-00001-of-00002.safetensors",
+                    "output.weight": "consolidated-00002-of-00002.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (nc_dir / "consolidated-00001-of-00002.safetensors").write_bytes(b"ST" + b"\x00" * 512)
+
+    monkeypatch.setattr(strata_manager, "data_dir", lambda: data_root)
+    monkeypatch.setattr(strata_manager, "extra_root", lambda: tmp_path / "no-extra")
+
+    # Missing shard 2 -> NOT installed yet.
+    assert "seppia-nemochonk-MXFP4" not in strata_manager.installed_quants()
+
+    # Shard 2 still downloading (.part) -> NOT installed yet.
+    part = nc_dir / "consolidated-00002-of-00002.safetensors.part"
+    part.write_bytes(b"partial")
+    assert "seppia-nemochonk-MXFP4" not in strata_manager.installed_quants()
+
+    # Complete shard 2 without config.json (Mistral params.json format) -> installed!
+    part.unlink()
+    (nc_dir / "consolidated-00002-of-00002.safetensors").write_bytes(b"ST" + b"\x00" * 512)
+    assert "seppia-nemochonk-MXFP4" in strata_manager.installed_quants()
+    found = strata_manager.seppia_weights_on_disk("seppia-nemochonk-MXFP4")
+    assert found is not None
+    assert found["model_path"] == "/data/Strata-data/models/seppia/NemoChonk-Nano-95B-A7B-Preview"

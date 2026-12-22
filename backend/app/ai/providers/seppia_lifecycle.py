@@ -380,7 +380,15 @@ def _download_repo_subset(repo: str, patterns: list[str], target_dir: pathlib.Pa
         rf = str(s.get("rfilename") or "")
         if not rf:
             continue
-        if not patterns or any(fnmatch.fnmatch(rf, p) or fnmatch.fnmatch(os.path.basename(rf), p) for p in patterns):
+        if not patterns:
+            if (
+                rf == ".gitattributes"
+                or rf.startswith(("imgs/", "images/", "assets/", "docs/", "original/", "gguf/"))
+                or rf.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".pdf"))
+            ):
+                continue
+            selected.append(s)
+        elif any(fnmatch.fnmatch(rf, p) or fnmatch.fnmatch(os.path.basename(rf), p) for p in patterns):
             selected.append(s)
     if not selected:
         raise RuntimeError(f"No files in {repo} matched patterns {patterns}")
@@ -412,7 +420,26 @@ def _exists_complete(p_str: str) -> bool:
     if p.is_file():
         return p.stat().st_size > 0 and not p.with_name(p.name + ".part").exists()
     if p.is_dir():
-        return (p / "config.json").is_file() and any(p.glob("*.safetensors")) and not any(p.glob("*.part"))
+        if not ((p / "config.json").is_file() or (p / "params.json").is_file()):
+            return False
+        if any(p.rglob("*.part")):
+            return False
+        idxs = [
+            idx
+            for idx in (p / "model.safetensors.index.json", p / "consolidated.safetensors.index.json")
+            if idx.is_file()
+        ]
+        if idxs:
+            for idx in idxs:
+                try:
+                    wm = (json.loads(idx.read_text(encoding="utf-8")) or {}).get("weight_map") or {}
+                except Exception:
+                    return False
+                shards = {str(v) for v in wm.values() if isinstance(v, str) and v}
+                if not shards or any(not (p / s).is_file() or (p / s).stat().st_size <= 0 for s in shards):
+                    return False
+            return True
+        return any(f.is_file() and f.stat().st_size > 0 for f in p.glob("*.safetensors"))
     return False
 
 if install_only or refresh_files or not _exists_complete(model_path_str):
@@ -1553,6 +1580,11 @@ async def installer_status() -> dict | None:
         raw_logs = []
     tail_limit = 14 if stage == "downloading" else 30
     logs = raw_logs[-tail_limit:]
+    if stage == "failed" and state.get("ExitCode") == 0:
+        logs = [
+            *logs,
+            "[seppia] ERROR: installer exited 0, but downloaded model files failed completeness verification on disk",
+        ]
     parsed = _parse_seppia_installer_log(raw_logs)
 
     size_gb = _measure_target_files_gb(parsed["target_files"])
