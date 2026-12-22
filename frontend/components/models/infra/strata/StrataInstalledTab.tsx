@@ -106,6 +106,7 @@ export function StrataInstalledTab({
   setParams,
   onStatus,
   onOpenCatalog,
+  onSwitchToStrata,
   focusModelId,
 }: {
   st: StrataStatus;
@@ -113,6 +114,7 @@ export function StrataInstalledTab({
   setParams?: (p: { context: number; vision: boolean; loop: boolean }) => void;
   onStatus: (s: StrataStatus) => void;
   onOpenCatalog: () => void;
+  onSwitchToStrata?: () => void;
   focusModelId?: string | null;
 }) {
   const toast = useToast();
@@ -168,7 +170,7 @@ export function StrataInstalledTab({
           ? r.setup_pass
             ? "Сервер перенастраивается и загружает модель (несколько минут)"
             : "Модель загружается (1–3 мин)"
-          : "Загрузится при следующем включении") +
+          : "Модель выбрана — нажмите «Включить на GPU», чтобы запустить движок") +
           (r.moved.length ? `; слотов перешло: ${r.moved.length}` : ""),
       );
     } catch (e) {
@@ -456,6 +458,20 @@ export function StrataInstalledTab({
                     >
                       Обновить файлы
                     </button>
+                    {selected &&
+                      st.owner !== "strata" &&
+                      !st.down_while_owner &&
+                      onSwitchToStrata && (
+                        <button
+                          type="button"
+                          className={btnPrimary}
+                          disabled={busy || tooOld}
+                          aria-label={`Включить ${engineDisplayName(q.engine)} для ${q.id}`}
+                          onClick={onSwitchToStrata}
+                        >
+                          Включить на GPU
+                        </button>
+                      )}
                     {(!selected || st.down_while_owner) && q.loadable && (
                       <button
                         type="button"

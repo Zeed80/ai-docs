@@ -54,6 +54,20 @@ const formatEta = (sec: number) => {
   return rem ? `${h} ч ${rem} мин` : `${h} ч`;
 };
 
+const CRASH_LINE_RE = /\[error\]|\berror:|\bruntimeerror\b|check failed|\bfatal\b/i;
+
+function extractCrashDetail(lines: string[]): string | null {
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]?.trim();
+    if (line && CRASH_LINE_RE.test(line)) return line;
+  }
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]?.trim();
+    if (line) return line;
+  }
+  return null;
+}
+
 type PanelTab = "installed" | "catalog" | "engines" | "settings";
 
 export function StrataPanel() {
@@ -407,22 +421,32 @@ export function StrataPanel() {
             Не удалось обновить статус; показаны последние данные: {loadError}
           </div>
         )}
-        {st.down_while_owner && (
-          <div className="text-xs text-red-200 bg-red-950/40 border border-red-900 rounded p-2.5 flex flex-wrap items-center justify-between gap-2">
-            <span>
-              Видеокарта отдана {activeEngineLabel}, но контейнер не работает.
-              Включите его снова или верните видеокарту Ollama.
-            </span>
-            <button
-              type="button"
-              className={btnPrimary}
-              disabled={busy}
-              onClick={() => void restartStoppedOwner()}
-            >
-              Включить {activeEngineLabel}
-            </button>
-          </div>
-        )}
+        {st.down_while_owner && (() => {
+          const crashDetail = extractCrashDetail(st.log_tail);
+          return (
+            <div className="text-xs text-red-200 bg-red-950/40 border border-red-900 rounded p-2.5 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Видеокарта отдана {activeEngineLabel}, но контейнер не работает.
+                  Включите его снова или верните видеокарту Ollama.
+                </span>
+                <button
+                  type="button"
+                  className={btnPrimary}
+                  disabled={busy}
+                  onClick={() => void restartStoppedOwner()}
+                >
+                  Включить {activeEngineLabel}
+                </button>
+              </div>
+              {crashDetail && (
+                <div className="font-mono text-[11px] text-red-300 bg-red-950/60 border border-red-900/70 rounded px-2 py-1 break-all">
+                  {crashDetail}
+                </div>
+              )}
+            </div>
+          );
+        })()}
         {st.docker_error && (
           <div className="text-xs text-red-300">
             Docker недоступен: {st.docker_error}
@@ -682,6 +706,7 @@ export function StrataPanel() {
             setParams={setParams}
             onStatus={setSt}
             onOpenCatalog={() => setTab("catalog")}
+            onSwitchToStrata={() => void openConfirm("strata")}
             focusModelId={focusModel}
           />
         )}

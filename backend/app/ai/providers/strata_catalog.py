@@ -699,6 +699,11 @@ def merge_curated_bundled(
     families = []
     for family in old.families:
         curated = bundled_families.get(family.id)
+        if family.engine == "seppia":
+            if curated is not None:
+                families.append(curated.model_copy(deep=True))
+            # Omit removed Seppia families from incoming so merge_catalogs marks them retired.
+            continue
         if curated and family.runtime_profile == "unknown" and curated.runtime_profile != "unknown":
             promoted.add(family.id)
             if curated.engine in ("maya", "seppia"):
@@ -733,6 +738,21 @@ def merge_curated_bundled(
 
     variants = []
     for variant in old.variants:
+        old_fam = old_families.get(variant.family)
+        is_seppia_var = variant.engine == "seppia" or (
+            old_fam is not None and old_fam.engine == "seppia"
+        )
+        if is_seppia_var:
+            curated = bundled_variants.get(variant.setup_id)
+            if (
+                curated is not None
+                and curated.id == variant.id
+                and curated.family == variant.family
+                and curated.model == variant.model
+            ):
+                variants.append(curated.model_copy(deep=True))
+            # Omit removed/superseded Seppia variants so merge_catalogs marks them retired.
+            continue
         curated = bundled_variants.get(variant.setup_id) or bundled_by_pair.get(
             (variant.family, variant.model)
         )

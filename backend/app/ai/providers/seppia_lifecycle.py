@@ -501,6 +501,27 @@ model_path = str(cfg.get("model_path") or "").strip()
 if not model_path:
     print("[seppia] ERROR: missing model_path in config", file=sys.stderr, flush=True)
     sys.exit(1)
+model_p = pathlib.Path(model_path)
+if not model_p.exists():
+    print(f"[seppia] ERROR: model files not found at {model_path}", file=sys.stderr, flush=True)
+    sys.exit(1)
+if model_p.is_dir():
+    jinja_p = model_p / "chat_template.jinja"
+    tok_cfg_p = model_p / "tokenizer_config.json"
+    if not jinja_p.is_file() and tok_cfg_p.is_file():
+        try:
+            tok_cfg = json.loads(tok_cfg_p.read_text(encoding="utf-8"))
+            tmpl = tok_cfg.get("chat_template") if isinstance(tok_cfg, dict) else None
+            if isinstance(tmpl, str) and "**{" in tmpl:
+                sanitized = tmpl.replace(
+                    '{%- set schema.d = dict(schema.d, **{k: v}) -%}',
+                    '{%- set _ = schema.d.update({k: v}) -%}',
+                )
+                if "**{" not in sanitized:
+                    jinja_p.write_text(sanitized, encoding="utf-8")
+                    print(f"[seppia] wrote llama-jinja compatible {jinja_p}", flush=True)
+        except Exception:
+            pass
 
 port = str(os.environ.get("PORT") or "8080")
 api_key = (os.environ.get("API_KEY") or "").strip()

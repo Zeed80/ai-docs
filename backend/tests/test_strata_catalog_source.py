@@ -313,7 +313,7 @@ async def test_snapshot_registry_and_cache_survive_redis_flush(db_session, monke
     monkeypatch.setattr(store, "_redis_set_json", lambda key, value: cache.__setitem__(key, value))
     monkeypatch.setattr(store, "_MEMORY_CATALOG", None)
     catalog = await store.ensure_strata_catalog(db_session)
-    assert len(catalog.variants) == 94
+    assert len(catalog.variants) == 95
     assert "strata:catalog:v1" in cache
     cache.clear()
     monkeypatch.setattr(store, "_MEMORY_CATALOG", None)
@@ -357,7 +357,7 @@ async def test_existing_snapshot_receives_bundled_curated_upgrade(db_session, mo
 
     upgraded = await store.ensure_strata_catalog(db_session)
 
-    assert len(upgraded.families) == 22 and len(upgraded.variants) == 94
+    assert len(upgraded.families) == 22 and len(upgraded.variants) == 95
     assert next(f for f in upgraded.families if f.id == "deepseek41").engine == "maya"
     snapshots = (
         (await db_session.execute(__import__("sqlalchemy").select(StrataCatalogSnapshot)))

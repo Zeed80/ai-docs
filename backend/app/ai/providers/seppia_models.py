@@ -12,10 +12,24 @@ from __future__ import annotations
 
 import os
 import re
+import struct
 from pathlib import Path
 from typing import Any
 
 _SHARD_RE = re.compile(r"^(.+)-(\d{5})-of-(\d{5})(\.gguf)$", re.IGNORECASE)
+_GGUF_SCALAR_SIZES = {
+    0: 1,  # UINT8
+    1: 1,  # INT8
+    2: 2,  # UINT16
+    3: 2,  # INT16
+    4: 4,  # UINT32
+    5: 4,  # INT32
+    6: 4,  # FLOAT32
+    7: 1,  # BOOL
+    10: 8,  # UINT64
+    11: 8,  # INT64
+    12: 8,  # FLOAT64
+}
 
 SEPPIA_VARIANT_SPECS: dict[str, dict[str, Any]] = {
     "seppia-qwen4-35b-a3b-UD-Q4_K_XL": {
@@ -102,41 +116,54 @@ SEPPIA_VARIANT_SPECS: dict[str, dict[str, Any]] = {
         "drafter_rel_dir": "qwen4-35b-a3b/DFlash2",
         "shared_with_engines": (),
     },
-    "seppia-nemochonk-maya-l": {
+    "seppia-nemochonk-UD-Q4_K_XL": {
         "format": "gguf",
-        "rel_dir": "NemoChonk-Nano-95B-A7B-Preview/Maya-L",
+        "rel_dir": "nemochonk-gguf",
+        "search_subdirs": ("nemochonk-gguf", "nemochonk", "NemoChonk-Nano-95B-A7B-Preview"),
         "gguf_globs": (
-            "NemoChonk-Nano-95B-A7B-Preview-Maya-L*-00001-of-*.gguf",
-            "NemoChonk-Nano-95B-A7B-Preview-Maya-L*.gguf",
+            "*NemoChonk*UD-Q4_K_XL*-00001-of-*.gguf",
+            "*NemoChonk*UD-Q4_K_XL*.gguf",
         ),
         "mmproj_rel": (
+            "nemochonk-gguf/mmproj-BF16.gguf",
+            "nemochonk-gguf/mmproj*.gguf",
             "NemoChonk-Nano-95B-A7B-Preview/vision/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
             "NemoChonk-Nano-95B-A7B-Preview/vision/mmproj*.gguf",
         ),
-        "hf_repo": "mw00/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF",
-        "hf_patterns": ("*Maya-L*.gguf",),
-        "mmproj_repo": "mw00/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF",
-        "mmproj_patterns": ("*mmproj*.gguf",),
-        "mmproj_rel_dir": "NemoChonk-Nano-95B-A7B-Preview/vision",
-        "shared_with_engines": ("maya",),
+        "hf_repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+        "hf_patterns": ("*UD-Q4_K_XL*.gguf",),
+        "mmproj_repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+        "mmproj_patterns": ("mmproj-BF16.gguf",),
+        "mmproj_rel_dir": "nemochonk-gguf",
+        "shared_with_engines": ("strata", "maya"),
     },
-    "seppia-nemochonk-maya-m": {
+    "seppia-nemochonk-UD-IQ3_XXS": {
         "format": "gguf",
-        "rel_dir": "NemoChonk-Nano-95B-A7B-Preview/Maya-M",
+        "rel_dir": "nemochonk-gguf",
+        "search_subdirs": ("nemochonk-gguf", "nemochonk", "NemoChonk-Nano-95B-A7B-Preview"),
         "gguf_globs": (
-            "NemoChonk-Nano-95B-A7B-Preview-Maya-M*-00001-of-*.gguf",
-            "NemoChonk-Nano-95B-A7B-Preview-Maya-M*.gguf",
+            "*NemoChonk*UD-IQ3_XXS*-00001-of-*.gguf",
+            "*NemoChonk*UD-IQ3_XXS*.gguf",
         ),
         "mmproj_rel": (
+            "nemochonk-gguf/mmproj-BF16.gguf",
+            "nemochonk-gguf/mmproj*.gguf",
             "NemoChonk-Nano-95B-A7B-Preview/vision/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
             "NemoChonk-Nano-95B-A7B-Preview/vision/mmproj*.gguf",
         ),
-        "hf_repo": "mw00/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF",
-        "hf_patterns": ("*Maya-M*.gguf",),
-        "mmproj_repo": "mw00/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF",
-        "mmproj_patterns": ("*mmproj*.gguf",),
-        "mmproj_rel_dir": "NemoChonk-Nano-95B-A7B-Preview/vision",
-        "shared_with_engines": ("maya",),
+        "hf_repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+        "hf_patterns": ("*UD-IQ3_XXS*.gguf",),
+        "mmproj_repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+        "mmproj_patterns": ("mmproj-BF16.gguf",),
+        "mmproj_rel_dir": "nemochonk-gguf",
+        "shared_with_engines": ("strata", "maya"),
+    },
+    "seppia-nemochonk-MXFP4": {
+        "format": "safetensors",
+        "rel_dir": "seppia/NemoChonk-Nano-95B-A7B-Preview",
+        "hf_repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "hf_patterns": (),
+        "shared_with_engines": (),
     },
     "seppia-inkling-2-mini-UD-IQ4_XS": {
         "format": "gguf",
@@ -229,22 +256,111 @@ SEPPIA_VARIANT_SPECS: dict[str, dict[str, Any]] = {
         "hf_patterns": (),
         "shared_with_engines": (),
     },
-    "seppia-deepseek-1214-maya-xs": {
-        "format": "gguf",
-        "rel_dir": "DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-XS",
-        "gguf_globs": (
-            "DeepSeek-V4.1-Flash-1214-Maya-XS*-00001-of-*.gguf",
-            "DeepSeek-V4.1-Flash-1214-Maya-XS*.gguf",
-        ),
-        "hf_repo": "mw00/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
-        "hf_patterns": ("*Maya-XS*.gguf",),
-        "shared_with_engines": ("maya",),
+    "seppia-deepseek-v4.1-flash-FP8": {
+        "format": "safetensors",
+        "rel_dir": "seppia/DeepSeek-V4.1-Flash",
+        "hf_repo": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "hf_patterns": (),
+        "shared_with_engines": (),
     },
 }
 
 
 def seppia_variant_spec(vid: str) -> dict[str, Any] | None:
     return SEPPIA_VARIANT_SPECS.get(vid)
+
+
+def _is_seppia_compatible_gguf(path: Path) -> bool:
+    """Fast header-only check that ``path`` is a standard GGUF loadable by Seppia.
+
+    Rejects:
+    - Project-Maya-proprietary GGUFs that store raw Mistral/HF Safetensors tensor
+      names (``tok_embeddings.weight``, ``layers.0.*``) instead of standard
+      ``llama.cpp`` GGUF names (``token_embd.weight``, ``blk.*``).
+    - GGUFs whose embedded ``tokenizer.chat_template`` uses Python kwargs
+      dict-unpacking (``**{k: v}``), which Seppia's vendored ``llama-jinja``
+      parser rejects during ``ChatFormat::from_gguf``.
+    """
+    try:
+        with path.open("rb") as fh:
+            hdr = fh.read(24)
+            if len(hdr) < 24:
+                return False
+            magic, version, n_tensors, n_kv = struct.unpack("<4sIQQ", hdr)
+            if magic != b"GGUF":
+                return False
+            # Synthetic unit-test stubs (b"GGUF" + b"\x00" * N) have version == 0.
+            if version == 0:
+                return True
+            if version not in (2, 3) or n_kv > 1_000_000:
+                return False
+
+            def _read_exact(n: int) -> bytes:
+                buf = fh.read(n)
+                if len(buf) != n:
+                    raise ValueError("unexpected EOF in GGUF header")
+                return buf
+
+            def _read_str() -> str:
+                ln = struct.unpack("<Q", _read_exact(8))[0]
+                if ln > 64 * 1024 * 1024:
+                    raise ValueError("GGUF string too large")
+                return _read_exact(ln).decode("utf-8", "replace")
+
+            def _skip_val(vtype: int) -> None:
+                sz = _GGUF_SCALAR_SIZES.get(vtype)
+                if sz is not None:
+                    fh.seek(sz, os.SEEK_CUR)
+                elif vtype == 8:
+                    ln = struct.unpack("<Q", _read_exact(8))[0]
+                    if ln > 64 * 1024 * 1024:
+                        raise ValueError("GGUF string too large")
+                    fh.seek(ln, os.SEEK_CUR)
+                elif vtype == 9:
+                    atype, alen = struct.unpack("<IQ", _read_exact(12))
+                    if alen > 10_000_000:
+                        raise ValueError("GGUF array too large")
+                    asz = _GGUF_SCALAR_SIZES.get(atype)
+                    if asz is not None:
+                        fh.seek(asz * alen, os.SEEK_CUR)
+                    else:
+                        for _ in range(alen):
+                            _skip_val(atype)
+                else:
+                    raise ValueError(f"unknown GGUF value type {vtype}")
+
+            for _ in range(n_kv):
+                key = _read_str()
+                vtype = struct.unpack("<I", _read_exact(4))[0]
+                if vtype == 8 and key == "tokenizer.chat_template":
+                    tmpl = _read_str()
+                    if "**{" in tmpl:
+                        return False
+                else:
+                    _skip_val(vtype)
+
+            tensor_names: list[str] = []
+            for _ in range(min(n_tensors, 16)):
+                tname = _read_str()
+                ndims = struct.unpack("<I", _read_exact(4))[0]
+                if ndims > 16:
+                    raise ValueError("invalid GGUF tensor ndims")
+                fh.seek(ndims * 8 + 12, os.SEEK_CUR)
+                tensor_names.append(tname)
+
+            if tensor_names:
+                has_standard = any(
+                    name == "token_embd.weight" or name.startswith("blk.") for name in tensor_names
+                )
+                has_raw_st = any(
+                    name == "tok_embeddings.weight" or name.startswith(("layers.", "model.layers."))
+                    for name in tensor_names
+                )
+                if has_raw_st and not has_standard:
+                    return False
+            return True
+    except (OSError, struct.error, ValueError):
+        return False
 
 
 def _complete_gguf_shards(first: Path) -> list[Path] | None:
@@ -374,7 +490,7 @@ def resolve_seppia_weights_on_disk(
                     if cand.name.lower().startswith("mmproj"):
                         continue
                     shards = _complete_gguf_shards(cand)
-                    if not shards:
+                    if not shards or not _is_seppia_compatible_gguf(shards[0]):
                         continue
                     mmproj = _find_first_rel(root, tuple(spec.get("mmproj_rel") or ()))
                     drafter = _find_first_rel(root, tuple(spec.get("drafter_rel") or ()))

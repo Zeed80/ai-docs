@@ -605,27 +605,51 @@ def seppia_weights_on_disk(model: str) -> dict | None:
 def ensure_seppia_config(
     model: str, *, context: int | None = None, vision: bool | None = None
 ) -> Path | None:
-    """Materialize ``seppia-<tag>.json`` for a shared-weights Seppia variant if absent."""
+    """Materialize or refresh ``seppia-<tag>.json`` for an on-disk Seppia variant."""
     if variant_engine(model) != "seppia" or model not in QUANTS:
         return None
     cfg_path = _config_path(model)
+    existing: dict = {}
     if cfg_path.is_file():
-        return cfg_path
+        try:
+            existing = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing = {}
     found = seppia_weights_on_disk(model)
     if not found:
+        if cfg_path.is_file():
+            mp = str(existing.get("model_path") or "").strip()
+            bp = _container_to_backend_path(mp) if mp else None
+            if bp is not None and bp.exists():
+                return cfg_path
         return None
     from app.ai.providers.seppia_models import seppia_variant_spec
 
     q = QUANTS[model]
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    eff_context = int(
+        context
+        if context is not None
+        else (existing.get("context") or q.get("default_context") or DEFAULT_CONTEXT)
+    )
+    eff_vision = bool(
+        vision
+        if vision is not None
+        else (
+            existing["vision"]
+            if isinstance(existing.get("vision"), bool)
+            else family_supports_vision(q["family"])
+        )
+    )
     payload = {
+        **existing,
         "engine": "seppia",
         "variant_id": model,
         "setup_id": _setup_id(model),
         "family": q["family"],
         "model_name": served_name(model),
-        "context": int(context or q.get("default_context") or DEFAULT_CONTEXT),
-        "vision": bool(family_supports_vision(q["family"]) if vision is None else vision),
+        "context": eff_context,
+        "vision": eff_vision,
         "model_path": found["model_path"],
         "mmproj_path": found.get("mmproj_path"),
         "drafter_path": found.get("drafter_path"),
@@ -3236,9 +3260,11 @@ def installed_quants() -> list[str]:
     known = [
         model
         for model in QUANTS
-        if _config_path(model).is_file()
-        or _legacy_config_path(model).is_file()
-        or (variant_engine(model) == "seppia" and seppia_weights_on_disk(model) is not None)
+        if (
+            seppia_weights_on_disk(model) is not None
+            if variant_engine(model) == "seppia"
+            else (_config_path(model).is_file() or _legacy_config_path(model).is_file())
+        )
     ]
     return [*known, *(item["id"] for item in _orphan_installs(known))]
 

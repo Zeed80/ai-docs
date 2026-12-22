@@ -1179,21 +1179,38 @@ def parse_model_table(
             )
     if not families or not variants:
         raise StrataCatalogSourceError("В ответе Strata нет поддерживаемых приложением моделей")
-    # Preserve Project Maya and Seppia families/variants across Strata MCP refreshes:
+    # Preserve Project Maya and curated Seppia families/variants across Strata MCP refreshes:
     # Strata's MCP only knows upstream Strata families and must never retire Maya/Seppia entries.
+    # For Seppia (curated from bundled), bundled is authoritative so retired Seppia variants stay retired.
     seen_family_ids = {f.id for f in families}
     seen_variant_ids = {v.id for v in variants}
-    for source_fam in (*previous.families, *bundled.families):
-        if source_fam.engine in ("maya", "seppia") and source_fam.id not in seen_family_ids:
+    for source_fam in (*bundled.families, *previous.families):
+        if source_fam.engine == "seppia":
+            if source_fam in bundled.families and source_fam.id not in seen_family_ids:
+                families.append(source_fam.model_copy(deep=True))
+                seen_family_ids.add(source_fam.id)
+        elif source_fam.engine == "maya" and source_fam.id not in seen_family_ids:
             families.append(source_fam.model_copy(deep=True))
             seen_family_ids.add(source_fam.id)
-    non_strata_family_ids = {f.id for f in families if f.engine in ("maya", "seppia")}
-    for source_var in (*previous.variants, *bundled.variants):
-        is_non_strata_var = source_var.engine in ("maya", "seppia") or (
-            source_var.engine is None and source_var.family in non_strata_family_ids
+    maya_family_ids = {f.id for f in families if f.engine == "maya"}
+    seppia_family_ids = {f.id for f in families if f.engine == "seppia"}
+    for source_var in bundled.variants:
+        is_seppia_var = source_var.engine == "seppia" or (
+            source_var.engine is None and source_var.family in seppia_family_ids
         )
         if (
-            is_non_strata_var
+            is_seppia_var
+            and source_var.id not in seen_variant_ids
+            and source_var.family in seen_family_ids
+        ):
+            variants.append(source_var.model_copy(deep=True))
+            seen_variant_ids.add(source_var.id)
+    for source_var in (*previous.variants, *bundled.variants):
+        is_maya_var = source_var.engine == "maya" or (
+            source_var.engine is None and source_var.family in maya_family_ids
+        )
+        if (
+            is_maya_var
             and source_var.id not in seen_variant_ids
             and source_var.family in seen_family_ids
         ):

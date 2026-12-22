@@ -1043,4 +1043,62 @@ describe("StrataSettingsTab & StrataInstalledTab per-model settings", () => {
       parallel: 64,
     });
   });
+
+  it("shows direct GPU activation button on selected model when GPU is owned by Ollama", () => {
+    const onSwitchToStrata = vi.fn();
+    const st = makeStatus({
+      owner: "ollama",
+      active_engine: "seppia",
+      container: "exited",
+      phase: "stopped",
+      down_while_owner: false,
+      active_variant_id: null,
+      desired: {
+        ...makeStatus().desired,
+        id: "seppia-qwen4-35b-a3b-UD-Q4_K_XL",
+        family: "seppia_qwen4",
+        model: "UD-Q4_K_XL",
+        engine: "seppia",
+      },
+      families: [
+        {
+          family: "seppia_qwen4",
+          title: "Qwen4-35B-A3B (Seppia)",
+          about: "Bare-metal C++20/CUDA",
+          catalog_key: "strata_seppia_qwen4_35b_a3b",
+          engine: "seppia",
+          supports_vision: true,
+        },
+      ],
+      installed: ["seppia-qwen4-35b-a3b-UD-Q4_K_XL"],
+      quants: [
+        makeQuant({
+          id: "seppia-qwen4-35b-a3b-UD-Q4_K_XL",
+          family: "seppia_qwen4",
+          engine: "seppia",
+          model: "UD-Q4_K_XL",
+          installed: true,
+          loadable: true,
+        }),
+      ],
+    });
+
+    render(
+      <StrataInstalledTab
+        st={st}
+        params={{ context: 131072, vision: true, loop: false }}
+        setParams={vi.fn()}
+        onStatus={vi.fn()}
+        onOpenCatalog={vi.fn()}
+        onSwitchToStrata={onSwitchToStrata}
+      />,
+    );
+
+    const btn = screen.getByRole("button", {
+      name: "Включить Seppia для seppia-qwen4-35b-a3b-UD-Q4_K_XL",
+    });
+    expect(btn).toBeInTheDocument();
+    fireEvent.click(btn);
+    expect(onSwitchToStrata).toHaveBeenCalledTimes(1);
+  });
 });

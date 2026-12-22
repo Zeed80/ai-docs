@@ -634,7 +634,7 @@
     {
       "id": "seppia_nemochonk",
       "title": "NemoChonk-Nano-95B-A7B (Seppia)",
-      "about": "Mistral 5 / NemoChonk-Nano-95B-A7B через Seppia (Hybrid Spilled MoE, MXFP4/GGUF, Vision, MTP). Использует общие GGUF-веса Project Maya без повторного скачивания.",
+      "about": "Mistral 5 / NemoChonk-Nano-95B-A7B через Seppia (Hybrid Spilled MoE, MXFP4 Safetensors или стандартный Unsloth GGUF, Vision, MTP). Использует общий mmproj Vision без повторного скачивания; проприетарные Maya-GGUF остаются в Project Maya.",
       "tag": "seppia-nemochonk-",
       "engine": "seppia",
       "kind": "seppia",
@@ -663,7 +663,7 @@
         "vram_gb_estimate": 22.0,
         "quality_score": 0.96,
         "speed_score": 0.72,
-        "notes": "NemoChonk-Nano-95B-A7B via Seppia (Hybrid Spilled MoE + Vision). Shares Maya GGUF weights."
+        "notes": "NemoChonk-Nano-95B-A7B via Seppia (Hybrid Spilled MoE + Vision). Uses standard Unsloth GGUF or official Mistral MXFP4 Safetensors (shares Vision mmproj)."
       }
     },
     {
@@ -739,7 +739,7 @@
     {
       "id": "seppia_deepseek41",
       "title": "DeepSeek-V4.1-Flash (Seppia)",
-      "about": "DeepSeek-V4.1-Flash (748B MoE) через Seppia (MLA FP8/BF16 KV, Engram, DSpark). Использует общие GGUF-веса Project Maya без повторного скачивания.",
+      "about": "DeepSeek-V4.1-Flash (748B MoE) через Seppia (MLA FP8/BF16 KV, Engram, DSpark, Safetensors FP8). Проприетарные Maya-GGUF остаются в Project Maya.",
       "tag": "seppia-deepseek-",
       "engine": "seppia",
       "kind": "seppia",
@@ -767,7 +767,7 @@
         "vram_gb_estimate": 22.0,
         "quality_score": 0.96,
         "speed_score": 0.55,
-        "notes": "DeepSeek-V4.1-Flash via Seppia (C++20/CUDA). Shares Maya GGUF weights."
+        "notes": "DeepSeek-V4.1-Flash via Seppia (C++20/CUDA, Safetensors FP8)."
       }
     }
   ],
@@ -2002,15 +2002,15 @@
       "origin": "bundled"
     },
     {
-      "id": "seppia-nemochonk-maya-l",
-      "setup_id": "seppia-nemochonk-maya-l",
+      "id": "seppia-nemochonk-UD-Q4_K_XL",
+      "setup_id": "seppia-nemochonk-UD-Q4_K_XL",
       "family": "seppia_nemochonk",
-      "model": "Maya-L-MXFP4",
-      "label": "Maya-L MXFP4 (GGUF) — общий вес с Project Maya, Vision + Spilled MoE",
+      "model": "UD-Q4_K_XL",
+      "label": "UD-Q4_K_XL (Unsloth GGUF) — стандартный GGUF, Vision + Spilled MoE",
       "model_group": "NemoChonk-Nano-95B-A7B",
-      "quant_source": "Maya GGUF (общий)",
-      "download_gb": 60.0,
-      "experts_gb": 54.0,
+      "quant_source": "Unsloth GGUF",
+      "download_gb": 56.5,
+      "experts_gb": 50.0,
       "ram_gb": 64,
       "default_context": 131072,
       "recommended_context": 131072,
@@ -2020,20 +2020,38 @@
       "origin": "bundled"
     },
     {
-      "id": "seppia-nemochonk-maya-m",
-      "setup_id": "seppia-nemochonk-maya-m",
+      "id": "seppia-nemochonk-UD-IQ3_XXS",
+      "setup_id": "seppia-nemochonk-UD-IQ3_XXS",
       "family": "seppia_nemochonk",
-      "model": "Maya-M",
-      "label": "Maya-M (GGUF) — общий вес с Project Maya, компактный Spilled MoE",
+      "model": "UD-IQ3_XXS",
+      "label": "UD-IQ3_XXS (Unsloth GGUF) — компактный стандартный GGUF, Vision + Spilled MoE",
       "model_group": "NemoChonk-Nano-95B-A7B",
-      "quant_source": "Maya GGUF (общий)",
-      "download_gb": 48.0,
-      "experts_gb": 42.0,
+      "quant_source": "Unsloth GGUF",
+      "download_gb": 37.5,
+      "experts_gb": 32.0,
       "ram_gb": 48,
       "default_context": 131072,
       "recommended_context": 131072,
       "engine": "seppia",
       "format": "gguf",
+      "upstream_present": true,
+      "origin": "bundled"
+    },
+    {
+      "id": "seppia-nemochonk-MXFP4",
+      "setup_id": "seppia-nemochonk-MXFP4",
+      "family": "seppia_nemochonk",
+      "model": "MXFP4",
+      "label": "MXFP4 (Official Mistral Safetensors) — нативный 4-bit + Vision",
+      "model_group": "NemoChonk-Nano-95B-A7B",
+      "quant_source": "Official Mistral MXFP4",
+      "download_gb": 54.0,
+      "experts_gb": 48.0,
+      "ram_gb": 64,
+      "default_context": 131072,
+      "recommended_context": 131072,
+      "engine": "seppia",
+      "format": "safetensors",
       "upstream_present": true,
       "origin": "bundled"
     },
@@ -2164,20 +2182,20 @@
       "origin": "bundled"
     },
     {
-      "id": "seppia-deepseek-1214-maya-xs",
-      "setup_id": "seppia-deepseek-1214-maya-xs",
+      "id": "seppia-deepseek-v4.1-flash-FP8",
+      "setup_id": "seppia-deepseek-v4.1-flash-FP8",
       "family": "seppia_deepseek41",
-      "model": "1214-Maya-XS",
-      "label": "1214 Maya-XS IQ1_S (GGUF) — общий вес с Project Maya (748B MoE)",
+      "model": "FP8",
+      "label": "FP8 (Official DeepSeek Safetensors) — 748B MoE + Engram",
       "model_group": "DeepSeek-V4.1-Flash",
-      "quant_source": "Maya GGUF (общий)",
-      "download_gb": 260.0,
-      "experts_gb": 250.0,
-      "ram_gb": 64,
+      "quant_source": "Official FP8",
+      "download_gb": 720.0,
+      "experts_gb": 680.0,
+      "ram_gb": 128,
       "default_context": 131072,
       "recommended_context": 131072,
       "engine": "seppia",
-      "format": "gguf",
+      "format": "safetensors",
       "upstream_present": true,
       "origin": "bundled"
     }

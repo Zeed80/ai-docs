@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import struct
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -12,10 +13,33 @@ from app.ai import gpu_lock, gpu_runtime, model_registry, provider_registry
 from app.ai.providers import (
     openai_compatible,
     seppia_lifecycle,
+    seppia_models,
     strata_catalog,
     strata_manager,
 )
 from app.ai.schemas import AIRequest, AITask, ChatMessage, ProviderKind
+
+
+def _write_gguf_v3(
+    path: Path,
+    *,
+    kvs: dict[str, str],
+    tensors: list[str],
+) -> None:
+    """Write a minimal valid GGUF v3 header with string KVs and tensor names."""
+    parts = [struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(kvs))]
+    for k, v in kvs.items():
+        kb = k.encode("utf-8")
+        vb = v.encode("utf-8")
+        parts.append(struct.pack("<Q", len(kb)) + kb)
+        parts.append(struct.pack("<I", 8))  # GGUF_TYPE_STRING
+        parts.append(struct.pack("<Q", len(vb)) + vb)
+    for tname in tensors:
+        tb = tname.encode("utf-8")
+        parts.append(struct.pack("<Q", len(tb)) + tb)
+        parts.append(struct.pack("<IQ", 1, 16))  # ndims=1, dim0=16
+        parts.append(struct.pack("<IQ", 0, 0))  # type=F32, offset=0
+    path.write_bytes(b"".join(parts))
 
 
 def test_bundled_catalog_contains_seppia_families_and_survives_merge():
@@ -42,8 +66,74 @@ def test_bundled_catalog_contains_seppia_families_and_survives_merge():
     upgraded_vars = {v.id for v in upgraded.variants if v.engine == "seppia"}
     assert "seppia_qwen4" in upgraded_fams
     assert "seppia-qwen4-35b-a3b-UD-Q4_K_XL" in upgraded_vars
-    assert "seppia-nemochonk-maya-l" in upgraded_vars
-    assert "seppia-deepseek-1214-maya-xs" in upgraded_vars
+    assert "seppia-nemochonk-UD-Q4_K_XL" in upgraded_vars
+    assert "seppia-deepseek-v4.1-flash-FP8" in upgraded_vars
+
+
+def test_merge_curated_bundled_retires_removed_seppia_maya_gguf_variants():
+    bundled = strata_catalog.load_bundled_catalog()
+    legacy_seppia = strata_catalog.StrataVariant(
+        id="seppia-nemochonk-maya-l",
+        setup_id="seppia-nemochonk-maya-l",
+        family="seppia_nemochonk",
+        model="Maya-L-MXFP4",
+        label="Legacy Maya GGUF",
+        download_gb=60.0,
+        experts_gb=54.0,
+        ram_gb=64,
+        engine="seppia",
+        format="gguf",
+        upstream_present=True,
+        origin="official",
+    )
+    previous = bundled.model_copy(
+        update={
+            "variants": [
+                *[v for v in bundled.variants if v.id != "seppia-nemochonk-UD-Q4_K_XL"],
+                legacy_seppia,
+            ]
+        }
+    )
+    upgraded, counts = strata_catalog.merge_curated_bundled(previous)
+    assert counts["changed"] is True
+    by_id = {v.id: v for v in upgraded.variants}
+    assert by_id["seppia-nemochonk-maya-l"].upstream_present is False
+    assert by_id["seppia-nemochonk-maya-l"].origin == "retired"
+    assert by_id["seppia-nemochonk-UD-Q4_K_XL"].upstream_present is True
+
+
+def test_gguf_compatibility_guard_rejects_maya_raw_safetensors_and_kwargs_template(
+    tmp_path: Path,
+):
+    good = tmp_path / "good.gguf"
+    _write_gguf_v3(
+        good,
+        kvs={
+            "general.architecture": "qwen4exp",
+            "tokenizer.chat_template": "{%- for m in messages -%}{{ m.content }}{%- endfor -%}",
+        },
+        tensors=["token_embd.weight", "blk.0.attn_q.weight"],
+    )
+    assert seppia_models._is_seppia_compatible_gguf(good) is True
+
+    maya_raw = tmp_path / "maya_nemochonk.gguf"
+    _write_gguf_v3(
+        maya_raw,
+        kvs={"general.architecture": "nemochonk"},
+        tensors=["norm.weight", "tok_embeddings.weight", "layers.0.attention.wq.weight"],
+    )
+    assert seppia_models._is_seppia_compatible_gguf(maya_raw) is False
+
+    bad_jinja = tmp_path / "deepseek_1214.gguf"
+    _write_gguf_v3(
+        bad_jinja,
+        kvs={
+            "general.architecture": "deepseek41",
+            "tokenizer.chat_template": "{%- set schema.d = dict(schema.d, **{k: v}) -%}",
+        },
+        tensors=["token_embd.weight", "blk.0.attn_norm.weight"],
+    )
+    assert seppia_models._is_seppia_compatible_gguf(bad_jinja) is False
 
 
 def test_shared_gguf_weights_detected_and_protected_from_accidental_delete(
@@ -59,36 +149,37 @@ def test_shared_gguf_weights_detected_and_protected_from_accidental_delete(
     (q4_dir / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf").write_bytes(b"GGUF" + b"\x00" * 1024)
     (q4_dir / "mmproj-BF16.gguf").write_bytes(b"GGUF" + b"\x00" * 512)
 
-    # 2. NemoChonk Maya-L split GGUF + vision mmproj (downloaded by Project Maya)
-    nc_dir = models / "NemoChonk-Nano-95B-A7B-Preview" / "Maya-L"
+    # 2. NemoChonk standard Unsloth GGUF + shared vision mmproj from Maya
+    nc_dir = models / "nemochonk-gguf"
     nc_vis = models / "NemoChonk-Nano-95B-A7B-Preview" / "vision"
     nc_dir.mkdir(parents=True)
     nc_vis.mkdir(parents=True)
-    (nc_dir / "NemoChonk-Nano-95B-A7B-Preview-Maya-L-MXFP4-00001-of-00002.gguf").write_bytes(
-        b"GGUF" + b"\x00" * 1024
+    _write_gguf_v3(
+        nc_dir / "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+        kvs={"general.architecture": "nemochonk"},
+        tensors=["token_embd.weight", "blk.0.attn_q.weight"],
     )
-    (nc_dir / "NemoChonk-Nano-95B-A7B-Preview-Maya-L-MXFP4-00002-of-00002.gguf").write_bytes(
+    (nc_dir / "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf").write_bytes(
         b"GGUF" + b"\x00" * 1024
     )
     (nc_vis / "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf").write_bytes(
         b"GGUF" + b"\x00" * 256
     )
 
-    # 3. DeepSeek Maya-XS 5-part GGUF (downloaded by Project Maya)
-    ds_dir = models / "DeepSeek-V4.1-Flash-1214-Maya-GGUF" / "Maya-XS"
-    ds_dir.mkdir(parents=True)
-    for idx in range(1, 6):
-        (ds_dir / f"DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-0000{idx}-of-00005.gguf").write_bytes(
-            b"GGUF" + b"\x00" * 1024
-        )
+    # 3. Stale seppia config without valid weights on disk must NOT mark variant installed
+    stale_cfg = data_root / "seppia" / "configs" / "seppia-seppia-qwen4-35b-a3b-ud-q8_k_xl.json"
+    stale_cfg.parent.mkdir(parents=True, exist_ok=True)
+    stale_cfg.write_text(
+        '{"model_path": "/data/Strata-data/models/missing.gguf"}', encoding="utf-8"
+    )
 
     monkeypatch.setattr(strata_manager, "data_dir", lambda: data_root)
     monkeypatch.setattr(strata_manager, "extra_root", lambda: tmp_path / "no-extra")
 
     installed = strata_manager.installed_quants()
     assert "seppia-qwen4-35b-a3b-UD-Q4_K_XL" in installed
-    assert "seppia-nemochonk-maya-l" in installed
-    assert "seppia-deepseek-1214-maya-xs" in installed
+    assert "seppia-nemochonk-UD-Q4_K_XL" in installed
+    assert "seppia-qwen4-35b-a3b-UD-Q8_K_XL" not in installed
 
     found_q4 = strata_manager.seppia_weights_on_disk("seppia-qwen4-35b-a3b-UD-Q4_K_XL")
     assert found_q4 is not None
@@ -132,8 +223,18 @@ async def test_delete_seppia_shared_config_preserves_shared_gguf(
     monkeypatch.setattr(strata_manager, "extra_root", lambda: tmp_path / "no-extra")
     monkeypatch.setattr(seppia_lifecycle, "installer_variant", AsyncMock(return_value=None))
 
-    cfg_path = strata_manager.ensure_seppia_config("seppia-qwen4-35b-a3b-UD-Q4_K_XL")
+    cfg_path = strata_manager.ensure_seppia_config(
+        "seppia-qwen4-35b-a3b-UD-Q4_K_XL", context=65536, vision=False
+    )
     assert cfg_path is not None and cfg_path.is_file()
+    assert json.loads(cfg_path.read_text(encoding="utf-8"))["context"] == 65536
+    # Calling ensure_seppia_config again refreshes context/vision on existing config.
+    strata_manager.ensure_seppia_config(
+        "seppia-qwen4-35b-a3b-UD-Q4_K_XL", context=131072, vision=True
+    )
+    refreshed = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert refreshed["context"] == 131072
+    assert refreshed["vision"] is True
 
     freed = await strata_manager.delete_quant("seppia-qwen4-35b-a3b-UD-Q4_K_XL")
     assert freed == 0.0
@@ -219,7 +320,7 @@ def test_seppia_settings_kv_and_drafter_choices():
     # Inkling-2 GGUF without DFlash2 sidecar defaults drafter to "none" (no BF16 embed for DSpark).
     assert eff_ik["drafting"] == "none"
 
-    eff_ds = strata_manager.effective_variant_settings("seppia-deepseek-1214-maya-xs")
+    eff_ds = strata_manager.effective_variant_settings("seppia-deepseek-v4.1-flash-FP8")
     assert eff_ds["kv_type_choices"] == ["fp8", "bf16"]
 
 

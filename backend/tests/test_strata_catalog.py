@@ -111,8 +111,9 @@ VARIANT_IDS = {
         f"seppia-qwen4-35b-a3b-{model}"
         for model in ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q8_K_XL", "NVFP4", "FP8")
     },
-    "seppia-nemochonk-maya-l",
-    "seppia-nemochonk-maya-m",
+    "seppia-nemochonk-UD-Q4_K_XL",
+    "seppia-nemochonk-UD-IQ3_XXS",
+    "seppia-nemochonk-MXFP4",
     "seppia-inkling-2-mini-UD-IQ4_XS",
     "seppia-inkling-2-mini-UD-Q4_K_XL",
     "seppia-inkling-2-mini-NVFP4",
@@ -120,7 +121,7 @@ VARIANT_IDS = {
     "seppia-qwen36-UD-IQ4_XS",
     "seppia-qwen36-UD-IQ3_XXS",
     "seppia-qwen36-FP8",
-    "seppia-deepseek-1214-maya-xs",
+    "seppia-deepseek-v4.1-flash-FP8",
 }
 
 FAMILY_IDS = {
@@ -376,7 +377,7 @@ EXPECTED_CAPABILITIES = {
         **_capability(
             0.96,
             0.72,
-            "NemoChonk-Nano-95B-A7B via Seppia (Hybrid Spilled MoE + Vision). Shares Maya GGUF weights.",
+            "NemoChonk-Nano-95B-A7B via Seppia (Hybrid Spilled MoE + Vision). Uses standard Unsloth GGUF or official Mistral MXFP4 Safetensors (shares Vision mmproj).",
         ),
         "max_context_tokens": 1048576,
         "thinking_level_default": "high",
@@ -406,7 +407,7 @@ EXPECTED_CAPABILITIES = {
         **_capability(
             0.96,
             0.55,
-            "DeepSeek-V4.1-Flash via Seppia (C++20/CUDA). Shares Maya GGUF weights.",
+            "DeepSeek-V4.1-Flash via Seppia (C++20/CUDA, Safetensors FP8).",
         ),
         "modalities": ["text", "tool_calling"],
         "max_context_tokens": 262144,
@@ -464,7 +465,7 @@ def test_bundled_snapshot_is_exact_and_legacy_compatible():
     assert catalog.source == "bundled"
     assert catalog.source_revision == "official-v0.2.20"
     assert {family.id for family in catalog.families} == FAMILY_IDS
-    assert len(catalog.variants) == 94
+    assert len(catalog.variants) == 95
     assert {variant.id for variant in catalog.variants} == VARIANT_IDS
     assert all(
         variant.id == variant.setup_id
@@ -555,7 +556,7 @@ def test_merge_adds_new_family_and_quant_without_mutating_previous():
     merged, counts = merge_catalogs(previous, incoming)
 
     assert counts == {"added": 2, "updated": 0, "retired": 0, "changed": True}
-    assert len(previous.families) == 22 and len(previous.variants) == 94
+    assert len(previous.families) == 22 and len(previous.variants) == 95
     assert set(family_map(merged)) == set(family_map(previous)) | {"newfam"}
     assert set(variant_map(merged)) == set(variant_map(previous)) | {"newfam-Q8_0"}
     assert merged.variants[-1].default_context == 65536
@@ -580,7 +581,7 @@ def test_bundled_upgrade_adds_history_and_promotes_without_retiring_existing():
     merged, counts = merge_curated_bundled(previous)
 
     assert counts["retired"] == 0 and counts["changed"] is True
-    assert len(merged.families) == 22 and len(merged.variants) == 94
+    assert len(merged.families) == 22 and len(merged.variants) == 95
     assert merged.source_revision == previous.source_revision
     promoted = next(family for family in merged.families if family.id == "gyro")
     assert promoted.runtime_profile == "gyro_gguf"
@@ -605,7 +606,7 @@ def test_merge_retires_missing_entries_and_reactivates_returned_ones():
 
     # One family and its three variants become tombstones; nothing is deleted.
     assert counts == {"added": 0, "updated": 0, "retired": 4, "changed": True}
-    assert len(retired.families) == 22 and len(retired.variants) == 94
+    assert len(retired.families) == 22 and len(retired.variants) == 95
     retired_family = next(family for family in retired.families if family.id == "swift")
     assert retired_family.origin == "retired" and not retired_family.upstream_present
     assert all(
@@ -617,7 +618,7 @@ def test_merge_retires_missing_entries_and_reactivates_returned_ones():
 
     repeated, repeated_counts = merge_catalogs(retired, incoming)
     assert repeated_counts == {"added": 0, "updated": 0, "retired": 0, "changed": False}
-    assert len(repeated.families) == 22 and len(repeated.variants) == 94
+    assert len(repeated.families) == 22 and len(repeated.variants) == 95
 
     reactivated, reactivated_counts = merge_catalogs(retired, _incoming(previous))
     assert reactivated_counts == {"added": 0, "updated": 4, "retired": 0, "changed": True}
