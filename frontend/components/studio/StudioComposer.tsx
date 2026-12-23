@@ -1014,11 +1014,13 @@ export default function StudioComposer({
                   min={spec.min !== undefined ? Number(spec.min) : undefined}
                   max={spec.max !== undefined ? Number(spec.max) : undefined}
                   step={
-                    type === "int" || type === "integer"
-                      ? 1
-                      : numeric
-                        ? 0.1
-                        : undefined
+                    spec.step !== undefined
+                      ? Number(spec.step)
+                      : type === "int" || type === "integer"
+                        ? 1
+                        : numeric
+                          ? "any"
+                          : undefined
                   }
                   onChange={(e) => setWorkflowParamValue(key, e.target.value)}
                   className="mt-1 w-full rounded bg-zinc-900 border border-white/10 p-2 text-sm text-zinc-200"

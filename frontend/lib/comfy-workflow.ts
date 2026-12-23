@@ -1,13 +1,15 @@
-/** Wire-safe ComfyUI workflow parsing and inject_map auto-detection.
+/** Wire-safe ComfyUI workflow parsing, inject_map auto-detection, and parameter discovery.
  *
  * Mirrors the backend invariants in `backend/app/ai/comfyui_client.py`:
  * - Never map any logical inject key onto a wired link `[node_id, slot]`.
  * - Recognize modern ComfyUI primitive literal nodes (`PrimitiveString`,
- *   `PrimitiveStringMultiline`, `PrimitiveInt`, `PrimitiveFloat`) and trace
- *   upstream through pass-through/switch/magic-prompt nodes to find editable
- *   literal widgets.
+ *   `PrimitiveStringMultiline`, `PrimitiveBoolean`, `PrimitiveInt`, `PrimitiveFloat`)
+ *   and trace upstream through pass-through/switch/magic-prompt nodes (including
+ *   resolving the active branch of static `ComfySwitchNode`s).
  * - Never treat dynamic compute nodes (`GetImageSize`) or prompt-processor
  *   nodes (`Ideogram46MagicPrompt`) as overwritable widgets.
+ * - Discover all editable literal node parameters so the Studio Import/Edit
+ *   dialogs can expose them into `params_schema` + `inject_map`.
  */
 
 export const INJECT_KEYS = [
@@ -16,12 +18,16 @@ export const INJECT_KEYS = [
   "image",
   "mask",
   "seed",
-  "width",
-  "height",
   "steps",
   "cfg",
-  "denoise",
   "guidance",
+  "denoise",
+  "lora_strength",
+  "sampler_name",
+  "scheduler",
+  "megapixels",
+  "width",
+  "height",
   "controlnet_image",
   "controlnet_strength",
 ] as const;
@@ -34,6 +40,24 @@ export type ComfyNode = {
 };
 export type InjectTarget = { node: string; input: string };
 export type InjectMap = Record<InjectKey, InjectTarget>;
+
+export interface DiscoveredParamCandidate {
+  key: string;
+  node: string;
+  node_class: string;
+  node_title: string;
+  input: string;
+  type: "int" | "float" | "bool" | "str";
+  default: unknown;
+  graph_value?: unknown;
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: string[];
+  label: string;
+  group: "standard" | "primitive" | "node" | "model";
+  recommended: boolean;
+}
 
 export const EMPTY_TARGET: InjectTarget = { node: "", input: "" };
 
@@ -80,6 +104,59 @@ const COMPUTE_DIMENSION_CLASSES = [
   "latentsize",
 ];
 
+const STANDARD_PARAM_LABELS: Record<string, string> = {
+  seed: "Seed (0 = случайный)",
+  steps: "Шаги",
+  cfg: "CFG",
+  guidance: "Guidance",
+  denoise: "Сила изменения (denoise)",
+  lora_strength: "Сила LoRA",
+  sampler_name: "Сэмплер",
+  scheduler: "Планировщик",
+  megapixels: "Мегапиксели",
+  width: "Ширина",
+  height: "Высота",
+  controlnet_strength: "Сила ControlNet",
+};
+
+const STANDARD_PARAM_BOUNDS: Record<
+  string,
+  { min?: number; max?: number; step?: number }
+> = {
+  steps: { min: 1, max: 100, step: 1 },
+  cfg: { min: 0, max: 20, step: 0.1 },
+  guidance: { min: 0, max: 20, step: 0.1 },
+  denoise: { min: 0, max: 1, step: 0.05 },
+  lora_strength: { min: 0, max: 2, step: 0.05 },
+  megapixels: { min: 0.25, max: 16, step: 0.25 },
+  width: { min: 256, max: 4096, step: 16 },
+  height: { min: 256, max: 4096, step: 16 },
+  controlnet_strength: { min: 0, max: 2, step: 0.05 },
+};
+
+const COMPOSER_MANAGED_KEYS = new Set([
+  "prompt",
+  "negative",
+  "image",
+  "mask",
+  "controlnet_image",
+]);
+
+const MODEL_INPUT_NAMES = new Set([
+  "ckpt_name",
+  "unet_name",
+  "clip_name",
+  "clip_name1",
+  "clip_name2",
+  "clip_name3",
+  "clip_name4",
+  "vae_name",
+  "lora_name",
+  "model_name",
+  "control_net_name",
+  "style_model_name",
+]);
+
 export function emptyInjectMap(): InjectMap {
   return Object.fromEntries(
     INJECT_KEYS.map((k) => [k, { ...EMPTY_TARGET }]),
@@ -96,6 +173,26 @@ export function lowerClass(n: ComfyNode | undefined): string {
 
 export function nodeTitle(n: ComfyNode | undefined): string {
   return String(n?._meta?.title || "");
+}
+
+export function formatNodeLabel(id: string, node: ComfyNode | undefined): string {
+  const cls = className(node) || "?";
+  const title = nodeTitle(node).trim();
+  if (title && title.toLowerCase() !== cls.toLowerCase()) {
+    return `#${id} · ${title} (${cls})`;
+  }
+  return `#${id} · ${cls}`;
+}
+
+export function formatInputPreview(name: string, value: unknown): string {
+  if (typeof value === "boolean") return `${name} (= ${value ? "true" : "false"})`;
+  if (typeof value === "number") return `${name} (= ${value})`;
+  if (typeof value === "string") {
+    const clean = value.replace(/\s+/g, " ").trim();
+    const short = clean.length > 26 ? `${clean.slice(0, 23)}…` : clean;
+    return `${name} (= "${short}")`;
+  }
+  return name;
 }
 
 export function inputKeys(node: ComfyNode | undefined): string[] {
@@ -182,9 +279,7 @@ export function textInputCandidates(node: ComfyNode): string[] {
 
 function firstLiteralInput(node: ComfyNode, candidates: string[]): string {
   const inputs = node.inputs || {};
-  return (
-    candidates.find((k) => k in inputs && !isLinkValue(inputs[k])) || ""
-  );
+  return candidates.find((k) => k in inputs && !isLinkValue(inputs[k])) || "";
 }
 
 function downstreamReachesTextEncode(
@@ -222,7 +317,7 @@ function downstreamReachesTextEncode(
 export function downstreamRoleScore(
   graph: Record<string, ComfyNode>,
   sourceId: string,
-  role: "positive" | "negative",
+  role: "positive" | "negative" | "mask",
 ): number {
   const queue: Array<{ id: string; depth: number }> = [
     { id: sourceId, depth: 0 },
@@ -301,7 +396,11 @@ function looksNegativeText(node: ComfyNode): boolean {
     .trim();
   const cls = lowerClass(node);
   const title = nodeTitle(node).toLowerCase();
-  if (/negative|negative_prompt|neg prompt|негатив/.test(`${cls} ${title} ${text}`)) {
+  if (
+    /negative|negative_prompt|neg prompt|негатив/.test(
+      `${cls} ${title} ${text}`,
+    )
+  ) {
     return true;
   }
   if (/negative|negprompt/.test(cls)) return true;
@@ -319,17 +418,56 @@ function textValue(node: ComfyNode): string {
 }
 
 function expectedKindForKey(key: InjectKey): "text" | "int" | "float" | null {
-  if (key === "prompt" || key === "negative") return "text";
-  if (key === "seed" || key === "width" || key === "height" || key === "steps") {
+  if (
+    key === "prompt" ||
+    key === "negative" ||
+    key === "sampler_name" ||
+    key === "scheduler"
+  ) {
+    return "text";
+  }
+  if (
+    key === "seed" ||
+    key === "width" ||
+    key === "height" ||
+    key === "steps"
+  ) {
     return "int";
   }
   if (
     key === "cfg" ||
     key === "denoise" ||
     key === "guidance" ||
+    key === "lora_strength" ||
+    key === "megapixels" ||
     key === "controlnet_strength"
   ) {
     return "float";
+  }
+  return null;
+}
+
+function resolveStaticSwitchBool(
+  graph: Record<string, ComfyNode>,
+  node: ComfyNode,
+): boolean | null {
+  const inputs = node.inputs || {};
+  for (const key of ["switch", "select", "boolean"]) {
+    if (!(key in inputs)) continue;
+    const val = inputs[key];
+    if (typeof val === "boolean") return val;
+    if (isLinkValue(val)) {
+      const src = graph[String(val[0])];
+      if (!src) continue;
+      const sCls = lowerClass(src);
+      const sVal = src.inputs?.value;
+      if (
+        typeof sVal === "boolean" &&
+        (sCls.includes("bool") || sCls.includes("primitive"))
+      ) {
+        return sVal;
+      }
+    }
   }
   return null;
 }
@@ -378,6 +516,33 @@ export function traceUpstreamLiteralTarget(
         cls === "float";
       if (isNumPrim && typeof inputs.value === "number") {
         leaves.set(`${cur.id}:value`, { node: cur.id, input: "value" });
+        continue;
+      }
+    }
+
+    if (
+      cls.includes("switch") &&
+      ("on_true" in inputs || "on_false" in inputs)
+    ) {
+      const staticCond = resolveStaticSwitchBool(graph, node);
+      if (staticCond !== null) {
+        const branchKey = staticCond ? "on_true" : "on_false";
+        const bval = inputs[branchKey];
+        if (isLinkValue(bval)) {
+          const nextId = String(bval[0]);
+          if (!visited.has(nextId)) {
+            queue.push({ id: nextId, depth: cur.depth + 1 });
+          }
+        } else if (
+          ((expectedKind === "int" || expectedKind === "float") &&
+            typeof bval === "number") ||
+          (expectedKind === "text" && typeof bval === "string")
+        ) {
+          leaves.set(`${cur.id}:${branchKey}`, {
+            node: cur.id,
+            input: branchKey,
+          });
+        }
         continue;
       }
     }
@@ -677,39 +842,115 @@ export function autodetectMap(graph: Record<string, ComfyNode>): InjectMap {
     );
   }
 
+  // Image & Mask (keep mask strictly distinct from primary image)
+  const loadImageNodes: Array<[string, ComfyNode]> = [];
   for (const [id, node] of entries) {
     const c = lowerClass(node);
-    if (
+    if (c.includes("loadimagemask") || c.includes("maskinput")) {
+      setLiteralOrTrace(map, graph, "mask", id, node, [
+        "image",
+        "mask",
+        "path",
+        "filename",
+      ]);
+    } else if (
       c.includes("loadimage") ||
       c.includes("imageinput") ||
       c.includes("image load")
     ) {
+      loadImageNodes.push([id, node]);
+    }
+  }
+  for (const [id, node] of loadImageNodes) {
+    const title = nodeTitle(node).toLowerCase();
+    if (title.includes("mask") || title.includes("маск")) {
+      setLiteralOrTrace(map, graph, "mask", id, node, ["image", "mask"]);
+    } else {
       setLiteralOrTrace(map, graph, "image", id, node, [
         "image",
         "path",
         "filename",
       ]);
     }
-    if (
-      c.includes("mask") ||
-      (c.includes("loadimage") &&
-        inputKeys(node).some((k) => k.toLowerCase().includes("mask")))
-    ) {
-      setLiteralOrTrace(map, graph, "mask", id, node, ["mask", "image"]);
+  }
+  if (!map.mask.node) {
+    for (const [id, node] of loadImageNodes) {
+      if (id === map.image.node) continue;
+      if (downstreamRoleScore(graph, id, "mask") > 0) {
+        setLiteralOrTrace(map, graph, "mask", id, node, ["image", "mask"]);
+        break;
+      }
     }
-    if (
-      c.includes("randomnoise") ||
-      c.includes("ksampler") ||
-      c.includes("sampler")
-    ) {
-      setLiteralOrTrace(map, graph, "seed", id, node, ["seed", "noise_seed"]);
+  }
+
+  // Seed (prioritize RandomNoise / KSampler over helper nodes)
+  const seedRanked = entries
+    .map(([id, node], idx) => {
+      const c = lowerClass(node);
+      const prio = c.includes("randomnoise")
+        ? 0
+        : c.includes("ksampler") || c.includes("samplercustom")
+          ? 1
+          : c.includes("sampler")
+            ? 2
+            : 99;
+      return { prio, idx, id, node };
+    })
+    .filter((x) => x.prio < 99)
+    .sort((a, b) => a.prio - b.prio || a.idx - b.idx);
+  for (const item of seedRanked) {
+    setLiteralOrTrace(map, graph, "seed", item.id, item.node, [
+      "noise_seed",
+      "seed",
+    ]);
+    if (map.seed.node) break;
+  }
+
+  // LoRA strength (prefer active model LoRA with strength_model != 0)
+  const loraRanked = entries
+    .map(([id, node], idx) => {
+      const c = lowerClass(node);
+      if (!c.includes("loraloader")) return null;
+      const val = node.inputs?.strength_model;
+      if (val === undefined || isLinkValue(val)) return null;
+      const nonzero = typeof val === "number" && val !== 0;
+      const modelOnly = c.includes("modelonly");
+      const prio = (nonzero ? 0 : 2) + (modelOnly ? 0 : 1);
+      return { prio, idx, id, node };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null)
+    .sort((a, b) => a.prio - b.prio || a.idx - b.idx);
+  if (loraRanked.length) {
+    setLiteralOrTrace(
+      map,
+      graph,
+      "lora_strength",
+      loraRanked[0].id,
+      loraRanked[0].node,
+      ["strength_model"],
+    );
+  }
+
+  // Sampler, Scheduler, Steps, CFG, Guidance, Denoise, Megapixels, Width/Height, ControlNet
+  for (const [id, node] of entries) {
+    const c = lowerClass(node);
+    if (c.includes("scheduler") || c.includes("ksampler") || c.includes("sampler")) {
+      setLiteralOrTrace(map, graph, "steps", id, node, ["steps"]);
+      setLiteralOrTrace(map, graph, "sampler_name", id, node, ["sampler_name"]);
+      setLiteralOrTrace(map, graph, "scheduler", id, node, ["scheduler"]);
+      setLiteralOrTrace(map, graph, "denoise", id, node, ["denoise"]);
     }
-    setLiteralOrTrace(map, graph, "width", id, node, ["width"]);
-    setLiteralOrTrace(map, graph, "height", id, node, ["height"]);
-    setLiteralOrTrace(map, graph, "steps", id, node, ["steps"]);
-    setLiteralOrTrace(map, graph, "cfg", id, node, ["cfg"]);
-    setLiteralOrTrace(map, graph, "denoise", id, node, ["denoise"]);
-    setLiteralOrTrace(map, graph, "guidance", id, node, ["guidance"]);
+    if (c.includes("ksampler") || c.includes("guider") || c.includes("cfgnorm")) {
+      setLiteralOrTrace(map, graph, "cfg", id, node, ["cfg"]);
+    }
+    if (c.includes("guidance") || c.includes("guider")) {
+      setLiteralOrTrace(map, graph, "guidance", id, node, ["guidance"]);
+    }
+    setLiteralOrTrace(map, graph, "megapixels", id, node, [
+      "megapixels",
+      "resolution.megapixels",
+      "resize_type.megapixels",
+    ]);
     if (c.includes("controlnet")) {
       setLiteralOrTrace(map, graph, "controlnet_image", id, node, [
         "image",
@@ -719,7 +960,27 @@ export function autodetectMap(graph: Record<string, ComfyNode>): InjectMap {
         "strength",
       ]);
     }
+    if (
+      c.includes("emptylatent") ||
+      c.includes("emptyflux") ||
+      c.includes("emptysd3") ||
+      c.includes("scheduler")
+    ) {
+      setLiteralOrTrace(map, graph, "width", id, node, ["width"]);
+      setLiteralOrTrace(map, graph, "height", id, node, ["height"]);
+    }
   }
+
+  // Generic fallback for custom nodes
+  for (const [id, node] of entries) {
+    setLiteralOrTrace(map, graph, "steps", id, node, ["steps"]);
+    setLiteralOrTrace(map, graph, "cfg", id, node, ["cfg"]);
+    setLiteralOrTrace(map, graph, "denoise", id, node, ["denoise"]);
+    setLiteralOrTrace(map, graph, "guidance", id, node, ["guidance"]);
+    setLiteralOrTrace(map, graph, "width", id, node, ["width"]);
+    setLiteralOrTrace(map, graph, "height", id, node, ["height"]);
+  }
+
   return map;
 }
 
@@ -731,8 +992,6 @@ export function repairInjectMap(
   const next: InjectMap = { ...map };
   for (const key of INJECT_KEYS) {
     next[key] = { ...map[key] };
-    // Never keep a target pointing at a wired link [node_id, slot]: trace
-    // upstream to a literal widget if possible, else clear/replace.
     const cur = next[key];
     if (cur.node && cur.input) {
       const val = graph[cur.node]?.inputs?.[cur.input];
@@ -770,19 +1029,8 @@ export function repairInjectMap(
     }
   }
 
-  for (const key of [
-    "image",
-    "mask",
-    "seed",
-    "width",
-    "height",
-    "steps",
-    "cfg",
-    "denoise",
-    "guidance",
-    "controlnet_image",
-    "controlnet_strength",
-  ] as const) {
+  for (const key of INJECT_KEYS) {
+    if (key === "prompt" || key === "negative") continue;
     if (!hasUsableLiteralInput(graph, next[key])) {
       next[key] = detected[key].node ? detected[key] : { ...EMPTY_TARGET };
     }
@@ -806,18 +1054,273 @@ export function injectMapFromWorkflow(raw: Record<string, unknown>): InjectMap {
   return map;
 }
 
+export function extraInjectTargetsFromWorkflow(
+  raw: Record<string, unknown>,
+): Record<string, InjectTarget | InjectTarget[]> {
+  const standardSet = new Set<string>(INJECT_KEYS);
+  const extras: Record<string, InjectTarget | InjectTarget[]> = {};
+  for (const [key, val] of Object.entries(raw || {})) {
+    if (standardSet.has(key)) continue;
+    if (Array.isArray(val)) {
+      const list = val
+        .filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
+        .map((x) => ({
+          node: String(x.node ?? ""),
+          input: String(x.input ?? ""),
+        }))
+        .filter((x) => x.node && x.input);
+      if (list.length) extras[key] = list.length > 1 ? list : list[0];
+    } else if (val && typeof val === "object") {
+      const rec = val as Record<string, unknown>;
+      if (rec.node && rec.input) {
+        extras[key] = { node: String(rec.node), input: String(rec.input) };
+      }
+    }
+  }
+  return extras;
+}
+
 export function compactInjectMap(
   map: InjectMap,
   graph: Record<string, ComfyNode>,
-): Record<string, InjectTarget> {
-  const injectMap: Record<string, InjectTarget> = {};
+  extraTargets?: Record<string, InjectTarget | InjectTarget[]>,
+  preservedMulti?: Record<string, InjectTarget[]>,
+): Record<string, InjectTarget | InjectTarget[]> {
+  const injectMap: Record<string, InjectTarget | InjectTarget[]> = {};
   for (const k of INJECT_KEYS) {
     const m = map[k];
     if (!m.node && !m.input) continue;
     if (!m.node || !m.input || !graph[m.node]) {
       throw new Error(`bad-map:${k}`);
     }
-    injectMap[k] = { node: m.node, input: m.input };
+    const multi = preservedMulti?.[k];
+    if (
+      multi &&
+      multi.length > 1 &&
+      multi[0]?.node === m.node &&
+      multi[0]?.input === m.input &&
+      multi.every((t) => graph[t.node])
+    ) {
+      injectMap[k] = multi;
+    } else {
+      injectMap[k] = { node: m.node, input: m.input };
+    }
+  }
+  if (extraTargets) {
+    for (const [k, tgt] of Object.entries(extraTargets)) {
+      if (k in injectMap) continue;
+      if (Array.isArray(tgt)) {
+        const valid = tgt.filter(
+          (t) =>
+            t.node &&
+            t.input &&
+            graph[t.node] &&
+            !isLinkValue(graph[t.node]?.inputs?.[t.input]),
+        );
+        if (valid.length) injectMap[k] = valid.length > 1 ? valid : valid[0];
+      } else if (
+        tgt.node &&
+        tgt.input &&
+        graph[tgt.node] &&
+        !isLinkValue(graph[tgt.node]?.inputs?.[tgt.input])
+      ) {
+        injectMap[k] = tgt;
+      }
+    }
   }
   return injectMap;
+}
+
+function sanitizeParamKey(nodeId: string, inputName: string): string {
+  const cn = nodeId.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "n";
+  const ci =
+    inputName
+      .replace(/[^a-zA-Z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .toLowerCase() || "val";
+  return `p_${cn}_${ci}`;
+}
+
+export function discoverWorkflowParametersLocal(
+  graph: Record<string, ComfyNode>,
+  map: InjectMap,
+  operation?: string,
+): DiscoveredParamCandidate[] {
+  const pairToKey = new Map<string, string>();
+  for (const k of INJECT_KEYS) {
+    const t = map[k];
+    if (t.node && t.input) {
+      const pair = `${t.node}:${t.input}`;
+      if (!pairToKey.has(pair)) pairToKey.set(pair, k);
+    }
+  }
+  const hasLoadImage = Object.values(graph).some((n) =>
+    lowerClass(n).includes("loadimage"),
+  );
+  const isT2i =
+    operation === "generate" || operation === "eskd" || !hasLoadImage;
+
+  const candidates: DiscoveredParamCandidate[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const [nid, node] of Object.entries(graph)) {
+    const cls = className(node);
+    const low = cls.toLowerCase();
+    const title = nodeTitle(node).trim();
+    const displayNode = title || cls;
+    const inputs = node.inputs || {};
+
+    for (const [inputName, literal] of Object.entries(inputs)) {
+      if (isLinkValue(literal)) continue;
+      if (
+        typeof literal !== "boolean" &&
+        typeof literal !== "number" &&
+        typeof literal !== "string"
+      ) {
+        continue;
+      }
+
+      const mappedKey = pairToKey.get(`${nid}:${inputName}`);
+      if (mappedKey && COMPOSER_MANAGED_KEYS.has(mappedKey)) continue;
+      if (
+        (low === "saveimage" ||
+          low === "previewimage" ||
+          low === "saveimageadvanced") &&
+        inputName === "filename_prefix"
+      ) {
+        continue;
+      }
+      if (low.includes("loadimage") && (inputName === "image" || inputName === "upload")) {
+        continue;
+      }
+      if (
+        isStringPrimitiveNode(node) &&
+        ["value", "string", "text", "prompt"].includes(inputName) &&
+        hasLiteralTextInput(node, graph, nid)
+      ) {
+        continue;
+      }
+
+      const isModel = MODEL_INPUT_NAMES.has(inputName);
+      const isPrimitive =
+        low.includes("primitiveboolean") ||
+        low.includes("primitiveint") ||
+        low.includes("primitivefloat") ||
+        low.includes("intconstant") ||
+        low.includes("floatconstant");
+      const isLoraStrength =
+        low.includes("loraloader") &&
+        (inputName === "strength_model" || inputName === "strength_clip");
+
+      let key: string;
+      let group: DiscoveredParamCandidate["group"];
+      if (mappedKey && !seenKeys.has(mappedKey)) {
+        key = mappedKey;
+        group = "standard";
+      } else {
+        key = sanitizeParamKey(nid, inputName);
+        if (seenKeys.has(key)) continue;
+        group = isModel ? "model" : isPrimitive ? "primitive" : "node";
+      }
+      seenKeys.add(key);
+
+      const type: DiscoveredParamCandidate["type"] =
+        typeof literal === "boolean"
+          ? "bool"
+          : typeof literal === "number"
+            ? Number.isInteger(literal) &&
+              ![
+                "cfg",
+                "guidance",
+                "denoise",
+                "lora_strength",
+                "megapixels",
+                "controlnet_strength",
+              ].includes(key)
+              ? "int"
+              : "float"
+            : "str";
+
+      const bounds = STANDARD_PARAM_BOUNDS[key] || {};
+      const label =
+        STANDARD_PARAM_LABELS[key] ||
+        (isPrimitive &&
+        title &&
+        !["primitiveboolean", "primitiveint", "primitivefloat"].includes(
+          title.toLowerCase(),
+        )
+          ? title
+          : isLoraStrength
+            ? `${displayNode} (${inputName === "strength_model" ? "модель" : "CLIP"})`
+            : `${displayNode}: ${inputName}`);
+
+      const recommended =
+        group === "standard"
+          ? key === "width" || key === "height"
+            ? isT2i
+            : true
+          : group === "primitive"
+            ? typeof literal === "boolean" || Boolean(title)
+            : isLoraStrength && typeof literal === "number" && literal !== 0;
+
+      candidates.push({
+        key,
+        node: nid,
+        node_class: cls,
+        node_title: displayNode,
+        input: inputName,
+        type,
+        default: key === "seed" ? 0 : literal,
+        graph_value: literal,
+        ...bounds,
+        label,
+        group,
+        recommended,
+      });
+    }
+  }
+
+  const order: Record<DiscoveredParamCandidate["group"], number> = {
+    standard: 0,
+    primitive: 1,
+    node: 2,
+    model: 3,
+  };
+  candidates.sort(
+    (a, b) =>
+      order[a.group] - order[b.group] ||
+      Number(b.recommended) - Number(a.recommended) ||
+      a.key.localeCompare(b.key),
+  );
+  return candidates;
+}
+
+export function buildParamsSchemaFromSelection(
+  candidates: DiscoveredParamCandidate[],
+  selectedKeys: Set<string>,
+  labelOverrides?: Record<string, string>,
+): {
+  paramsSchema: Record<string, Record<string, unknown>>;
+  extraTargets: Record<string, InjectTarget>;
+} {
+  const paramsSchema: Record<string, Record<string, unknown>> = {};
+  const extraTargets: Record<string, InjectTarget> = {};
+  const standardSet = new Set<string>(INJECT_KEYS);
+  for (const c of candidates) {
+    if (!selectedKeys.has(c.key)) continue;
+    const entry: Record<string, unknown> = {
+      type: c.type,
+      default: c.default,
+      label: (labelOverrides?.[c.key] ?? c.label).trim() || c.label,
+    };
+    if (c.min !== undefined) entry.min = c.min;
+    if (c.max !== undefined) entry.max = c.max;
+    if (c.step !== undefined) entry.step = c.step;
+    if (c.options && c.options.length > 0) entry.options = c.options;
+    paramsSchema[c.key] = entry;
+    if (!standardSet.has(c.key)) {
+      extraTargets[c.key] = { node: c.node, input: c.input };
+    }
+  }
+  return { paramsSchema, extraTargets };
 }

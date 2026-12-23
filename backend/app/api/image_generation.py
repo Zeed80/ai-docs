@@ -4952,17 +4952,20 @@ async def normalize_workflow(
     user: UserInfo = Depends(get_current_user),
 ) -> dict:
     """Convert raw pasted ComfyUI JSON (API or visual ``{nodes, links}``) to a
-    normalized API graph + wire-safe auto-detected ``inject_map`` using live
+    normalized API graph + wire-safe auto-detected ``inject_map`` + discovered
+    editable ``params_schema`` and node parameter ``candidates`` using live
     ComfyUI ``/object_info`` when available."""
     if not _can_manage_workflows(user):
         raise HTTPException(403, "Недостаточно прав для импорта воркфлоу")
     from app.ai.comfyui_client import (
         ComfyUIClient,
         autodetect_inject_map,
+        discover_workflow_parameters,
         normalize_visual_workflow,
     )
 
     raw_workflow = body.get("raw") if "raw" in body and isinstance(body.get("raw"), dict) else body
+    operation = str(body.get("operation") or "").strip() or None
     object_info: dict[str, Any] | None = None
     try:
         object_info = await ComfyUIClient.from_registry().object_info()
@@ -4972,9 +4975,18 @@ async def normalize_workflow(
     graph = normalize_visual_workflow(raw_workflow, object_info=object_info)
     if not graph:
         raise HTTPException(400, "Не удалось распознать граф ComfyUI в переданном JSON.")
+    detected_map = autodetect_inject_map(graph)
+    discovery = discover_workflow_parameters(
+        graph,
+        inject_map=detected_map,
+        object_info=object_info,
+        operation=operation,
+    )
     return {
         "graph": graph,
-        "inject_map": autodetect_inject_map(graph),
+        "inject_map": discovery["recommended_inject_map"],
+        "params_schema": discovery["recommended_params_schema"],
+        "candidates": discovery["candidates"],
         "used_object_info": object_info is not None,
     }
 
@@ -4987,13 +4999,27 @@ async def create_workflow(
 ) -> dict:
     if not _can_manage_workflows(user):
         raise HTTPException(403, "Недостаточно прав для создания воркфлоу")
-    from app.ai.comfyui_client import autodetect_inject_map, sanitize_inject_map
+    from app.ai.comfyui_client import (
+        autodetect_inject_map,
+        discover_workflow_parameters,
+        sanitize_inject_map,
+    )
 
     clean_map = (
         sanitize_inject_map(body.graph, body.inject_map)
         if body.inject_map
         else autodetect_inject_map(body.graph)
     )
+    params_schema = dict(body.params_schema or {})
+    if not params_schema and body.graph:
+        discovery = discover_workflow_parameters(
+            body.graph,
+            inject_map=clean_map,
+            operation=body.operation,
+        )
+        params_schema = discovery["recommended_params_schema"]
+        for k, tgt in discovery["recommended_inject_map"].items():
+            clean_map.setdefault(k, tgt)
     wf = ComfyWorkflow(
         key=body.key,
         title=body.title,
@@ -5002,7 +5028,7 @@ async def create_workflow(
         operation=body.operation,
         graph=body.graph,
         inject_map=clean_map,
-        params_schema=body.params_schema,
+        params_schema=params_schema,
         is_builtin=False,
         enabled=True,
         owner_sub=user.sub,

@@ -782,17 +782,22 @@ export async function deleteWorkflow(id: string): Promise<void> {
   await jsonOrThrow(res);
 }
 
+import type { DiscoveredParamCandidate } from "@/lib/comfy-workflow";
+
 export async function normalizeWorkflow(
   raw: Record<string, unknown>,
+  operation?: string,
 ): Promise<{
   graph: Record<string, unknown>;
   inject_map: Record<string, unknown>;
+  params_schema: Record<string, Record<string, unknown>>;
+  candidates: DiscoveredParamCandidate[];
   used_object_info: boolean;
 }> {
   const res = await mutFetch(`${BASE}/workflows/normalize`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ raw }),
+    body: JSON.stringify({ raw, ...(operation ? { operation } : {}) }),
   });
   return jsonOrThrow(res);
 }

@@ -708,3 +708,112 @@ async def test_wait_for_result_raises_transient_when_prompt_lost_from_queue(monk
 
     with pytest.raises(comfyui_client.ComfyUITransientError, match="потерял задачу"):
         await client.wait_for_result("lost-id", poll_interval=0.001)
+
+
+def test_static_comfy_switch_resolves_active_branch_steps_and_lora():
+    graph = {
+        "45": {
+            "class_type": "ImageScaleToTotalPixels",
+            "inputs": {"upscale_method": "lanczos", "megapixels": 1.0, "image": ["46", 0]},
+        },
+        "46": {"class_type": "LoadImage", "inputs": {"image": "input.png"}},
+        "120": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "123": {"class_type": "CLIPTextEncode", "inputs": {"text": "clean up", "clip": ["124", 0]}},
+        "125": {"class_type": "RandomNoise", "inputs": {"noise_seed": 12345}},
+        "127": {
+            "class_type": "FluxGuidance",
+            "inputs": {"guidance": 4.0, "conditioning": ["123", 0]},
+        },
+        "128": {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "lora_name": "turbo.safetensors",
+                "strength_model": 1.0,
+                "model": ["129", 0],
+            },
+        },
+        "131": {"class_type": "PrimitiveInt", "inputs": {"value": 8}},
+        "132": {"class_type": "PrimitiveInt", "inputs": {"value": 20}},
+        "133": {
+            "class_type": "ComfySwitchNode",
+            "inputs": {"switch": ["138", 0], "on_false": ["132", 0], "on_true": ["131", 0]},
+        },
+        "135": {"class_type": "GetImageSize", "inputs": {"image": ["45", 0]}},
+        "138": {
+            "class_type": "PrimitiveBoolean",
+            "inputs": {"value": False},
+            "_meta": {"title": "Turbo 8 steps"},
+        },
+        "118": {
+            "class_type": "Flux2Scheduler",
+            "inputs": {"steps": ["133", 0], "width": ["135", 0], "height": ["135", 1]},
+        },
+    }
+    detected = comfyui_client.autodetect_inject_map(graph)
+    assert detected["steps"] == {"node": "132", "input": "value"}
+    assert detected["lora_strength"] == {"node": "128", "input": "strength_model"}
+    assert detected["sampler_name"] == {"node": "120", "input": "sampler_name"}
+    assert detected["megapixels"] == {"node": "45", "input": "megapixels"}
+    assert detected["guidance"] == {"node": "127", "input": "guidance"}
+    assert "width" not in detected
+    assert "height" not in detected
+
+    # Flipping PrimitiveBoolean to True follows on_true (node 131, 8 steps).
+    graph["138"]["inputs"]["value"] = True
+    detected_turbo = comfyui_client.autodetect_inject_map(graph)
+    assert detected_turbo["steps"] == {"node": "131", "input": "value"}
+
+
+def test_discover_workflow_parameters_and_type_coercion_on_ideogram46():
+    template = _ideogram46_template()
+    template["10"] = {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}}
+    template["59"]["inputs"]["resolution"] = "resize"
+    template["59"]["inputs"]["resolution.megapixels"] = 4
+    template["61"] = {
+        "class_type": "Ideogram46Snapback",
+        "inputs": {
+            "change_threshold": 15,
+            "blur": 0,
+            "feather": 0,
+            "shade_match": True,
+            "image": ["14", 0],
+            "reference": ["55", 0],
+        },
+    }
+    template["6"]["_meta"] = {"title": "Magic prompt (rewrite the prompt into a caption)"}
+
+    discovery = comfyui_client.discover_workflow_parameters(
+        template,
+        operation="cleanup",
+        object_info={
+            "KSamplerSelect": {
+                "input": {
+                    "required": {"sampler_name": ["COMBO", {"options": ["euler", "dpmpp_2m"]}]}
+                }
+            }
+        },
+    )
+    schema = discovery["recommended_params_schema"]
+    rec_map = discovery["recommended_inject_map"]
+    assert rec_map["seed"] == {"node": "11", "input": "noise_seed"}
+    assert rec_map["steps"] == {"node": "15", "input": "steps"}
+    assert rec_map["sampler_name"] == {"node": "10", "input": "sampler_name"}
+    assert rec_map["megapixels"] == {"node": "59", "input": "resolution.megapixels"}
+    assert "p_6_value" in schema
+    assert schema["p_6_value"]["type"] == "bool"
+    assert schema["p_6_value"]["default"] is True
+    assert schema["sampler_name"]["options"] == ["euler", "dpmpp_2m"]
+    # Non-recommended node params are still present in candidates for 1-click selection.
+    cand_keys = {c["key"] for c in discovery["candidates"]}
+    assert "p_61_change_threshold" in cand_keys
+    assert "p_61_shade_match" in cand_keys
+
+    # Type coercion in build_workflow for stringified int/bool/float params.
+    built = build_workflow(
+        template,
+        {**rec_map, "p_61_change_threshold": {"node": "61", "input": "change_threshold"}},
+        {"steps": "16", "p_6_value": "false", "p_61_change_threshold": "20.0"},
+    )
+    assert built["15"]["inputs"]["steps"] == 16 and isinstance(built["15"]["inputs"]["steps"], int)
+    assert built["6"]["inputs"]["value"] is False
+    assert built["61"]["inputs"]["change_threshold"] == 20

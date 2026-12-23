@@ -24,12 +24,18 @@ import {
 } from "@/lib/studio-api";
 import {
   type ComfyNode,
+  type DiscoveredParamCandidate,
   INJECT_KEYS,
   type InjectMap,
   type InjectTarget,
   autodetectMap,
+  buildParamsSchemaFromSelection,
   compactInjectMap,
+  discoverWorkflowParametersLocal,
   emptyInjectMap,
+  extraInjectTargetsFromWorkflow,
+  formatInputPreview,
+  formatNodeLabel,
   injectMapFromWorkflow,
   isLinkValue,
   isVisualWorkflowJson,
@@ -90,9 +96,9 @@ function MappingFields({
         return (
           <div
             key={k}
-            className="grid grid-cols-[88px_1fr_1fr] gap-1.5 items-center"
+            className="grid grid-cols-[100px_1fr_1fr] gap-1.5 items-center"
           >
-            <span className="text-xs text-zinc-400">
+            <span className="text-xs text-zinc-400 truncate">
               {t.has(`inject_${k}`) ? t(`inject_${k}`) : k}
             </span>
             <select
@@ -104,12 +110,12 @@ function MappingFields({
                   [k]: { node: e.target.value, input: "" },
                 }))
               }
-              className="bg-zinc-800 rounded px-1.5 py-1 text-xs text-white disabled:opacity-40"
+              className="bg-zinc-800 rounded px-1.5 py-1 text-xs text-white disabled:opacity-40 min-w-0"
             >
               <option value="">{t("import_node_none")}</option>
               {nodeIds.map((id) => (
                 <option key={id} value={id}>
-                  {id} - {graph?.[id]?.class_type ?? "?"}
+                  {formatNodeLabel(id, graph?.[id])}
                 </option>
               ))}
             </select>
@@ -122,18 +128,133 @@ function MappingFields({
                   [k]: { ...m[k], input: e.target.value },
                 }))
               }
-              className="bg-zinc-800 rounded px-1.5 py-1 text-xs text-white disabled:opacity-40"
+              className="bg-zinc-800 rounded px-1.5 py-1 text-xs text-white disabled:opacity-40 min-w-0"
             >
               <option value="">{t("import_input_none")}</option>
               {inputs.map((inp) => (
                 <option key={inp} value={inp}>
-                  {inp}
+                  {formatInputPreview(inp, nodeInputs[inp])}
                 </option>
               ))}
             </select>
           </div>
         );
       })}
+    </div>
+  );
+}
+
+const PARAM_GROUPS: Array<DiscoveredParamCandidate["group"]> = [
+  "standard",
+  "primitive",
+  "node",
+  "model",
+];
+
+function DiscoveredParamsPicker({
+  candidates,
+  selectedKeys,
+  setSelectedKeys,
+}: {
+  candidates: DiscoveredParamCandidate[];
+  selectedKeys: Set<string>;
+  setSelectedKeys: Dispatch<SetStateAction<Set<string>>>;
+}) {
+  const t = useTranslations("studio.workflow");
+  if (!candidates.length) return null;
+
+  function toggle(key: string) {
+    setSelectedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <label className="text-xs text-zinc-400">
+          {t("params_discovered_label")} ({selectedKeys.size}/{candidates.length})
+        </label>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() =>
+              setSelectedKeys(
+                new Set(candidates.filter((c) => c.recommended).map((c) => c.key)),
+              )
+            }
+            className="text-[11px] text-sky-400 hover:text-sky-300"
+          >
+            {t("params_select_recommended")}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              setSelectedKeys(
+                new Set(
+                  candidates.filter((c) => c.group !== "model").map((c) => c.key),
+                ),
+              )
+            }
+            className="text-[11px] text-zinc-400 hover:text-zinc-200"
+          >
+            {t("params_select_all")}
+          </button>
+        </div>
+      </div>
+      <p className="text-[11px] text-zinc-400">{t("params_discovered_hint")}</p>
+      <div className="max-h-60 overflow-y-auto space-y-2 rounded border border-white/10 bg-zinc-950/70 p-2">
+        {PARAM_GROUPS.map((grp) => {
+          const items = candidates.filter((c) => c.group === grp);
+          if (!items.length) return null;
+          return (
+            <div key={grp} className="space-y-1">
+              <div className="text-[10px] uppercase tracking-wide text-zinc-500">
+                {t(`params_group_${grp}`)}
+              </div>
+              {items.map((c) => {
+                const checked = selectedKeys.has(c.key);
+                const meta =
+                  c.options && c.options.length > 0
+                    ? `COMBO [${c.options.length}]`
+                    : c.min !== undefined && c.max !== undefined
+                      ? `${c.type} (${c.min}..${c.max})`
+                      : c.type;
+                const valStr =
+                  typeof c.default === "boolean"
+                    ? c.default
+                      ? "true"
+                      : "false"
+                    : String(c.default ?? "");
+                return (
+                  <label
+                    key={c.key}
+                    className={`flex items-start gap-2 rounded px-1.5 py-1 text-xs cursor-pointer ${
+                      checked ? "bg-sky-500/10 text-zinc-100" : "text-zinc-400 hover:bg-white/5"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggle(c.key)}
+                      className="mt-0.5"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-medium">{c.label}</div>
+                      <div className="truncate text-[10px] text-zinc-500">
+                        #{c.node} · {c.node_class}.{c.input} = {valStr} · {meta}
+                      </div>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -455,6 +576,10 @@ function EditWorkflowDialog({
   const [map, setMap] = useState<InjectMap>(() =>
     injectMapFromWorkflow(workflow.inject_map || {}),
   );
+  const [extraTargets, setExtraTargets] = useState<
+    Record<string, InjectTarget | InjectTarget[]>
+  >(() => extraInjectTargetsFromWorkflow(workflow.inject_map || {}));
+  const [discovering, setDiscovering] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -481,6 +606,51 @@ function EditWorkflowDialog({
     if (graph) setMap(autodetectMap(graph));
   }
 
+  async function discoverParamsIntoEditor() {
+    if (!graph) return;
+    setDiscovering(true);
+    setErr(null);
+    try {
+      const res = await normalizeWorkflow(
+        graph as Record<string, unknown>,
+        operation,
+      );
+      const nextMap = repairInjectMap(
+        injectMapFromWorkflow(res.inject_map || {}),
+        graph,
+      );
+      setMap(nextMap);
+      setExtraTargets((prev) => ({
+        ...prev,
+        ...extraInjectTargetsFromWorkflow(res.inject_map || {}),
+      }));
+      let existing: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(paramsRaw || "{}");
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          existing = parsed as Record<string, unknown>;
+        }
+      } catch {
+        existing = {};
+      }
+      const merged = { ...(res.params_schema || {}), ...existing };
+      setParamsRaw(JSON.stringify(merged, null, 2));
+    } catch {
+      const localMap = autodetectMap(graph);
+      setMap(localMap);
+      const cands = discoverWorkflowParametersLocal(graph, localMap, operation);
+      const { paramsSchema, extraTargets: nextExtras } =
+        buildParamsSchemaFromSelection(
+          cands,
+          new Set(cands.filter((c) => c.recommended).map((c) => c.key)),
+        );
+      setExtraTargets((prev) => ({ ...prev, ...nextExtras }));
+      setParamsRaw(JSON.stringify(paramsSchema, null, 2));
+    } finally {
+      setDiscovering(false);
+    }
+  }
+
   async function save() {
     if (!graph) {
       setErr(graphErr || t("import_err_json"));
@@ -501,9 +671,13 @@ function EditWorkflowDialog({
       setErr(t("edit_err_params_json"));
       return;
     }
-    let injectMap: Record<string, InjectTarget>;
+    let injectMap: Record<string, InjectTarget | InjectTarget[]>;
     try {
-      injectMap = compactInjectMap(repairInjectMap(map, graph), graph);
+      injectMap = compactInjectMap(
+        repairInjectMap(map, graph),
+        graph,
+        extraTargets,
+      );
     } catch (e) {
       const key =
         String((e as Error).message || "").replace("bad-map:", "") || "?";
@@ -618,9 +792,19 @@ function EditWorkflowDialog({
           </div>
           <div className="space-y-3">
             <div>
-              <label className="text-xs text-zinc-400">
-                {t("edit_params_label")}
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-xs text-zinc-400">
+                  {t("edit_params_label")}
+                </label>
+                <button
+                  type="button"
+                  onClick={discoverParamsIntoEditor}
+                  disabled={!graph || discovering}
+                  className="text-xs text-sky-400 hover:text-sky-300 disabled:opacity-40"
+                >
+                  {t("edit_discover_params")}
+                </button>
+              </div>
               <textarea
                 value={paramsRaw}
                 onChange={(e) => setParamsRaw(e.target.value)}
@@ -690,13 +874,16 @@ function ImportDialog({
   const [title, setTitle] = useState("");
   const [operation, setOperation] = useState("edit");
   const [map, setMap] = useState<InjectMap>(() => emptyInjectMap());
+  const [candidates, setCandidates] = useState<DiscoveredParamCandidate[]>([]);
+  const [selectedParamKeys, setSelectedParamKeys] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [err, setErr] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [grabbing, setGrabbing] = useState(false);
   const [normalizing, setNormalizing] = useState(false);
+  const lastAnalyzedRef = useRef<string>("");
 
-  // Parse the pasted JSON into a node graph (memoised, no side effects):
-  // `nodes` is null until it's valid; `error` carries a translated reason.
   const { nodes: graph, error: parseErr } = useMemo<{
     nodes: Record<string, ComfyNode> | null;
     error: string | null;
@@ -704,9 +891,6 @@ function ImportDialog({
     if (!raw.trim()) return { nodes: null, error: null };
     try {
       const obj = JSON.parse(raw);
-      // ComfyUI's "Save (API format)" export can be either the bare node map
-      // ({id: {...}}), wrapped as {"prompt": {...}}, or the visual editor
-      // format ({nodes, links}). Accept all and normalize to prompt/API graph.
       const nodes = normalizeWorkflowJson(obj);
       const ok =
         nodes &&
@@ -720,33 +904,68 @@ function ImportDialog({
     }
   }, [raw, t]);
 
-  // If the user pastes a ComfyUI visual-editor JSON ({nodes, links}), ask the
-  // backend to resolve all node widget values via live ComfyUI /object_info.
+  // Whenever valid JSON is pasted or grabbed from ComfyUI (API or visual),
+  // immediately populate client-side inject_map + discovered parameters, then
+  // enrich asynchronously with live ComfyUI /object_info via /workflows/normalize.
   useEffect(() => {
-    if (!raw.trim()) return;
+    if (!raw.trim()) {
+      setCandidates([]);
+      setSelectedParamKeys(new Set());
+      lastAnalyzedRef.current = "";
+      return;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
     } catch {
       return;
     }
-    if (!isVisualWorkflowJson(parsed)) return;
+    const isVisual = isVisualWorkflowJson(parsed);
+    if (graph && !isVisual) {
+      const localMap = autodetectMap(graph);
+      setMap(localMap);
+      const localCands = discoverWorkflowParametersLocal(
+        graph,
+        localMap,
+        operation,
+      );
+      setCandidates(localCands);
+      setSelectedParamKeys(
+        new Set(localCands.filter((c) => c.recommended).map((c) => c.key)),
+      );
+    }
+
+    const sig = `${operation}::${raw}`;
+    if (lastAnalyzedRef.current === sig) return;
+    lastAnalyzedRef.current = sig;
+
     let cancelled = false;
     setNormalizing(true);
-    normalizeWorkflow(parsed as Record<string, unknown>)
+    normalizeWorkflow(parsed as Record<string, unknown>, operation)
       .then((res) => {
         if (cancelled) return;
         const normalizedGraph = res.graph as Record<string, ComfyNode>;
-        setRaw(JSON.stringify(normalizedGraph, null, 2));
+        if (isVisual) {
+          const pretty = JSON.stringify(normalizedGraph, null, 2);
+          lastAnalyzedRef.current = `${operation}::${pretty}`;
+          setRaw(pretty);
+        }
         setMap(
           repairInjectMap(
             injectMapFromWorkflow(res.inject_map || {}),
             normalizedGraph,
           ),
         );
+        const serverCands = Array.isArray(res.candidates) ? res.candidates : [];
+        if (serverCands.length) {
+          setCandidates(serverCands);
+          setSelectedParamKeys(
+            new Set(serverCands.filter((c) => c.recommended).map((c) => c.key)),
+          );
+        }
       })
       .catch(() => {
-        // Fallback: keep client-side normalization already computed in `graph`.
+        // Fallback: keep local detection already computed above.
       })
       .finally(() => {
         if (!cancelled) setNormalizing(false);
@@ -754,7 +973,7 @@ function ImportDialog({
     return () => {
       cancelled = true;
     };
-  }, [raw]);
+  }, [raw, graph, operation]);
 
   function grabFromCanvas() {
     const win = iframeRef.current?.contentWindow;
@@ -793,7 +1012,6 @@ function ImportDialog({
         return;
       }
       setRaw(JSON.stringify(exported, null, 2));
-      setMap(autodetectMap(exported));
     };
     const timer = window.setTimeout(() => {
       if (settled) return;
@@ -809,7 +1027,18 @@ function ImportDialog({
   }
 
   function runAutodetect() {
-    if (graph) setMap(autodetectMap(graph));
+    if (!graph) return;
+    const nextMap = autodetectMap(graph);
+    setMap(nextMap);
+    const localCands = discoverWorkflowParametersLocal(
+      graph,
+      nextMap,
+      operation,
+    );
+    setCandidates(localCands);
+    setSelectedParamKeys(
+      new Set(localCands.filter((c) => c.recommended).map((c) => c.key)),
+    );
   }
 
   const nodeIds = graph ? Object.keys(graph) : [];
@@ -823,9 +1052,17 @@ function ImportDialog({
       setErr(t("import_err_title"));
       return;
     }
-    let injectMap: Record<string, InjectTarget>;
+    const { paramsSchema, extraTargets } = buildParamsSchemaFromSelection(
+      candidates,
+      selectedParamKeys,
+    );
+    let injectMap: Record<string, InjectTarget | InjectTarget[]>;
     try {
-      injectMap = compactInjectMap(repairInjectMap(map, graph), graph);
+      injectMap = compactInjectMap(
+        repairInjectMap(map, graph),
+        graph,
+        extraTargets,
+      );
     } catch (e) {
       const key =
         String((e as Error).message || "").replace("bad-map:", "") || "?";
@@ -849,7 +1086,7 @@ function ImportDialog({
         category: categoryForOperation(operation),
         graph: graph as Record<string, unknown>,
         inject_map: injectMap,
-        params_schema: {},
+        params_schema: paramsSchema,
       });
       onCreated();
     } catch (e) {
@@ -861,7 +1098,7 @@ function ImportDialog({
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 p-4">
-      <div className="w-full max-w-lg rounded-lg border border-white/10 bg-zinc-900 p-4 space-y-3 my-4">
+      <div className="w-full max-w-4xl rounded-lg border border-white/10 bg-zinc-900 p-4 space-y-3 my-4">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-semibold text-zinc-100">
             {t("import_title")}
@@ -877,43 +1114,7 @@ function ImportDialog({
 
         <p className="text-[11px] text-zinc-400">{t("import_hint")}</p>
 
-        <div>
-          <div className="flex items-center justify-between mb-1 gap-2">
-            <label className="text-xs text-zinc-400">
-              {t("import_json_label")}
-            </label>
-            <button
-              type="button"
-              onClick={grabFromCanvas}
-              disabled={grabbing}
-              className="text-xs text-sky-400 hover:text-sky-300 disabled:opacity-40"
-            >
-              {grabbing
-                ? t("import_from_canvas_loading")
-                : t("import_from_canvas")}
-            </button>
-          </div>
-          <textarea
-            value={raw}
-            onChange={(e) => setRaw(e.target.value)}
-            rows={7}
-            placeholder={t("import_json_placeholder")}
-            className="w-full rounded bg-zinc-950 border border-white/10 p-2 text-xs font-mono text-zinc-200"
-          />
-          {normalizing && (
-            <p className="text-[11px] text-sky-400">
-              {t("import_normalizing")}
-            </p>
-          )}
-          {parseErr && <p className="text-[11px] text-red-400">{parseErr}</p>}
-          {graph && (
-            <p className="text-[11px] text-emerald-500">
-              {t("import_nodes_ok", { count: nodeIds.length })}
-            </p>
-          )}
-        </div>
-
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
           <div>
             <label className="text-xs text-zinc-400">
               {t("import_name_label")}
@@ -942,24 +1143,72 @@ function ImportDialog({
           </div>
         </div>
 
-        <div>
-          <div className="flex items-center justify-between mb-1">
-            <label className="text-xs text-zinc-400">
-              {t("import_map_label")}
-            </label>
-            <button
-              type="button"
-              onClick={runAutodetect}
-              disabled={!graph}
-              className="text-xs text-sky-400 hover:text-sky-300 disabled:opacity-40"
-            >
-              {t("import_autodetect")}
-            </button>
+        <div className="grid gap-3 lg:grid-cols-2">
+          <div className="space-y-3">
+            <div>
+              <div className="flex items-center justify-between mb-1 gap-2">
+                <label className="text-xs text-zinc-400">
+                  {t("import_json_label")}
+                </label>
+                <button
+                  type="button"
+                  onClick={grabFromCanvas}
+                  disabled={grabbing}
+                  className="text-xs text-sky-400 hover:text-sky-300 disabled:opacity-40"
+                >
+                  {grabbing
+                    ? t("import_from_canvas_loading")
+                    : t("import_from_canvas")}
+                </button>
+              </div>
+              <textarea
+                value={raw}
+                onChange={(e) => setRaw(e.target.value)}
+                rows={7}
+                placeholder={t("import_json_placeholder")}
+                className="w-full rounded bg-zinc-950 border border-white/10 p-2 text-xs font-mono text-zinc-200"
+              />
+              {normalizing && (
+                <p className="text-[11px] text-sky-400">
+                  {t("import_normalizing")}
+                </p>
+              )}
+              {parseErr && (
+                <p className="text-[11px] text-red-400">{parseErr}</p>
+              )}
+              {graph && (
+                <p className="text-[11px] text-emerald-500">
+                  {t("import_nodes_ok", { count: nodeIds.length })}
+                </p>
+              )}
+            </div>
+
+            <DiscoveredParamsPicker
+              candidates={candidates}
+              selectedKeys={selectedParamKeys}
+              setSelectedKeys={setSelectedParamKeys}
+            />
           </div>
-          <p className="text-[11px] text-zinc-400 mb-1.5">
-            {t("import_map_hint")}
-          </p>
-          <MappingFields graph={graph} map={map} setMap={setMap} />
+
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label className="text-xs text-zinc-400">
+                {t("import_map_label")}
+              </label>
+              <button
+                type="button"
+                onClick={runAutodetect}
+                disabled={!graph}
+                className="text-xs text-sky-400 hover:text-sky-300 disabled:opacity-40"
+              >
+                {t("import_autodetect")}
+              </button>
+            </div>
+            <p className="text-[11px] text-zinc-400 mb-1.5">
+              {t("import_map_hint")}
+            </p>
+            <MappingFields graph={graph} map={map} setMap={setMap} />
+          </div>
         </div>
 
         {err && <div className="text-xs text-red-400">{err}</div>}

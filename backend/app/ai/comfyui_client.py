@@ -340,6 +340,26 @@ def _set_text_value(node: Any, value: Any, preferred_input: str | None = None) -
     return input_name
 
 
+def _resolve_static_switch_bool(graph: dict[str, Any], switch_node: dict[str, Any]) -> bool | None:
+    """If a ComfySwitchNode's ``switch``/``select`` input resolves to a static
+    boolean literal (directly or via a ``PrimitiveBoolean`` node), return it."""
+    inputs = _node_inputs(switch_node)
+    for key in ("switch", "select", "boolean"):
+        if key not in inputs:
+            continue
+        val = inputs[key]
+        if isinstance(val, bool):
+            return val
+        if _is_link_value(val):
+            src = graph.get(str(val[0]))
+            if isinstance(src, dict):
+                s_cls = str(src.get("class_type") or "").lower()
+                s_val = _node_inputs(src).get("value")
+                if isinstance(s_val, bool) and ("bool" in s_cls or "primitive" in s_cls):
+                    return s_val
+    return None
+
+
 def _trace_upstream_literal_target(
     graph: dict[str, Any],
     node_id: str,
@@ -351,9 +371,10 @@ def _trace_upstream_literal_target(
     Returns ``(leaf_node_id, leaf_input_name)`` if the wire originates from a
     single editable primitive/text literal node (e.g. ``PrimitiveStringMultiline``
     behind ``PreviewAny -> ComfySwitchNode -> Ideogram46MagicPrompt``, or
-    ``PrimitiveInt`` feeding ``Flux2Scheduler.steps``). Returns ``None`` when the
-    wire comes from a dynamic compute node (such as ``GetImageSize``) or branches
-    across multiple distinct literal inputs.
+    ``PrimitiveInt`` feeding ``Flux2Scheduler.steps`` through a static
+    ``ComfySwitchNode``). Returns ``None`` when the wire comes from a dynamic
+    compute node (such as ``GetImageSize``) or branches across multiple distinct
+    literal inputs.
     """
     start_node = graph.get(node_id)
     start_val = _node_inputs(start_node).get(input_name)
@@ -397,6 +418,30 @@ def _trace_upstream_literal_target(
                 if isinstance(val, (int, float)) and not isinstance(val, bool):
                     leaves.add((cur_id, "value"))
                     continue
+        if expected_kind == "bool" and ("primitivebool" in cls or cls == "boolean"):
+            if isinstance(inputs.get("value"), bool):
+                leaves.add((cur_id, "value"))
+                continue
+
+        # Active-branch resolution for ComfySwitchNode: when the switch boolean
+        # is a static literal (e.g. PrimitiveBoolean=False), follow ONLY the
+        # active branch (`on_false` or `on_true`) instead of failing on 2 leaves.
+        if "switch" in cls and ("on_true" in inputs or "on_false" in inputs):
+            static_cond = _resolve_static_switch_bool(graph, node)
+            if static_cond is not None:
+                branch_key = "on_true" if static_cond else "on_false"
+                bval = inputs.get(branch_key)
+                if _is_link_value(bval):
+                    next_id = str(bval[0])
+                    if next_id not in visited:
+                        queue.append((next_id, depth + 1))
+                elif (
+                    expected_kind in ("int", "float")
+                    and isinstance(bval, (int, float))
+                    and not isinstance(bval, bool)
+                ) or (expected_kind == "text" and isinstance(bval, str)):
+                    leaves.add((cur_id, branch_key))
+                continue
 
         followed_any = False
         for k in keys_to_follow:
@@ -420,11 +465,11 @@ def _trace_upstream_literal_target(
 
 
 def _expected_kind_for_key(key: str) -> str | None:
-    if key in {"prompt", "negative"}:
+    if key in {"prompt", "negative", "sampler_name", "scheduler"}:
         return "text"
     if key in {"seed", "width", "height", "steps"}:
         return "int"
-    if key in {"cfg", "denoise", "guidance", "lora_strength", "controlnet_strength"}:
+    if key in {"cfg", "denoise", "guidance", "lora_strength", "controlnet_strength", "megapixels"}:
         return "float"
     return None
 
@@ -640,11 +685,11 @@ def sanitize_inject_map(
     return cleaned
 
 
-def autodetect_inject_map(graph: dict[str, Any]) -> dict[str, dict[str, str]]:
+def autodetect_inject_map(graph: dict[str, Any]) -> dict[str, Any]:
     """Best-effort detection of literal (non-wired) inject targets from a ComfyUI API graph."""
     if not isinstance(graph, dict):
         return {}
-    result: dict[str, dict[str, str]] = {}
+    result: dict[str, Any] = {}
 
     def _first_literal_input(node: dict[str, Any], candidates: tuple[str, ...]) -> str | None:
         inputs = _node_inputs(node)
@@ -653,25 +698,31 @@ def autodetect_inject_map(graph: dict[str, Any]) -> dict[str, dict[str, str]]:
                 return name
         return None
 
-    def _set_or_trace(
+    def _resolve_target(
         key: str, nid: str, node: dict[str, Any], candidates: tuple[str, ...]
-    ) -> None:
-        if key in result:
-            return
+    ) -> dict[str, str] | None:
         lit = _first_literal_input(node, candidates)
         if lit:
-            result[key] = {"node": nid, "input": lit}
-            return
+            return {"node": nid, "input": lit}
         expected_kind = _expected_kind_for_key(key)
         if not expected_kind:
-            return
+            return None
         inputs = _node_inputs(node)
         for name in candidates:
             if name in inputs and _is_link_value(inputs.get(name)):
                 traced = _trace_upstream_literal_target(graph, nid, name, expected_kind)
                 if traced:
-                    result[key] = {"node": traced[0], "input": traced[1]}
-                    return
+                    return {"node": traced[0], "input": traced[1]}
+        return None
+
+    def _set_or_trace(
+        key: str, nid: str, node: dict[str, Any], candidates: tuple[str, ...]
+    ) -> None:
+        if key in result:
+            return
+        found = _resolve_target(key, nid, node, candidates)
+        if found:
+            result[key] = found
 
     # 1. Text nodes (literal prompt / negative, including PrimitiveStringMultiline)
     text_candidates: list[tuple[str, dict[str, Any], int, int, int]] = []
@@ -718,31 +769,419 @@ def autodetect_inject_map(graph: dict[str, Any]) -> dict[str, dict[str, str]]:
             )[0]
             result["negative"] = {"node": best_neg[0], "input": neg_input}
 
-    # 2. Image, mask, seed, scheduler/sampler params
+    # 2. Image & Mask (keep mask strictly distinct from the primary source image)
+    load_image_nodes: list[tuple[str, dict[str, Any]]] = []
     for nid, node in graph.items():
         if not isinstance(node, dict):
             continue
         nid_str = str(nid)
         cls = str(node.get("class_type") or "").lower()
-        inputs = _node_inputs(node)
-        if "loadimage" in cls or "imageinput" in cls or "image load" in cls:
+        if "loadimagemask" in cls or "maskinput" in cls:
+            _set_or_trace("mask", nid_str, node, ("image", "mask", "path", "filename"))
+        elif "loadimage" in cls or "imageinput" in cls or "image load" in cls:
+            load_image_nodes.append((nid_str, node))
+
+    for nid_str, node in load_image_nodes:
+        title = _node_title(node).lower()
+        if "mask" in title or "маск" in title:
+            _set_or_trace("mask", nid_str, node, ("image", "mask"))
+        else:
             _set_or_trace("image", nid_str, node, ("image", "path", "filename"))
-        if "mask" in cls or any("mask" in k.lower() for k in inputs):
-            if "loadimage" in cls or "mask" in cls:
-                _set_or_trace("mask", nid_str, node, ("mask", "image"))
-        if "randomnoise" in cls or "ksampler" in cls or "sampler" in cls:
-            _set_or_trace("seed", nid_str, node, ("seed", "noise_seed"))
-        _set_or_trace("width", nid_str, node, ("width",))
-        _set_or_trace("height", nid_str, node, ("height",))
+    # Fallback if all LoadImage nodes were titled neutrally and mask is still unset:
+    # check if a second LoadImage feeds a downstream mask input.
+    primary_img_node = (result.get("image") or {}).get("node")
+    if "mask" not in result:
+        for nid_str, node in load_image_nodes:
+            if nid_str == primary_img_node:
+                continue
+            if _downstream_role_score(graph, nid_str, "mask") > 0:
+                _set_or_trace("mask", nid_str, node, ("image", "mask"))
+                break
+
+    # 3. Seed (prioritize diffusion RandomNoise / KSampler over helper/LLM nodes)
+    seed_ranked: list[tuple[int, int, str, dict[str, Any]]] = []
+    for idx, (nid, node) in enumerate(graph.items()):
+        if not isinstance(node, dict):
+            continue
+        nid_str = str(nid)
+        cls = str(node.get("class_type") or "").lower()
+        if "randomnoise" in cls:
+            seed_ranked.append((0, idx, nid_str, node))
+        elif "ksampler" in cls or "samplercustom" in cls:
+            seed_ranked.append((1, idx, nid_str, node))
+        elif "sampler" in cls:
+            seed_ranked.append((2, idx, nid_str, node))
+    for _prio, _idx, nid_str, node in sorted(seed_ranked):
+        _set_or_trace("seed", nid_str, node, ("noise_seed", "seed"))
+        if "seed" in result:
+            break
+
+    # 4. LoRA strength (prefer active model LoRA with strength_model != 0)
+    lora_ranked: list[tuple[int, int, str, dict[str, Any]]] = []
+    for idx, (nid, node) in enumerate(graph.items()):
+        if not isinstance(node, dict):
+            continue
+        cls = str(node.get("class_type") or "").lower()
+        if "loraloader" not in cls:
+            continue
+        val = _node_inputs(node).get("strength_model")
+        if _is_link_value(val) or val is None:
+            continue
+        is_nonzero = isinstance(val, (int, float)) and float(val) != 0.0
+        is_model_only = "modelonly" in cls
+        prio = (0 if is_nonzero else 2) + (0 if is_model_only else 1)
+        lora_ranked.append((prio, idx, str(nid), node))
+    if lora_ranked:
+        _prio, _idx, nid_str, node = sorted(lora_ranked)[0]
+        _set_or_trace("lora_strength", nid_str, node, ("strength_model",))
+
+    # 5. Sampler, Scheduler, Steps, CFG, Guidance, Denoise, Megapixels, Width/Height, ControlNet
+    width_targets: list[dict[str, str]] = []
+    height_targets: list[dict[str, str]] = []
+    for nid, node in graph.items():
+        if not isinstance(node, dict):
+            continue
+        nid_str = str(nid)
+        cls = str(node.get("class_type") or "").lower()
+        if "scheduler" in cls or "ksampler" in cls or "sampler" in cls:
+            _set_or_trace("steps", nid_str, node, ("steps",))
+            _set_or_trace("sampler_name", nid_str, node, ("sampler_name",))
+            _set_or_trace("scheduler", nid_str, node, ("scheduler",))
+            _set_or_trace("denoise", nid_str, node, ("denoise",))
+        if "ksampler" in cls or "guider" in cls or "cfgnorm" in cls:
+            _set_or_trace("cfg", nid_str, node, ("cfg",))
+        if "guidance" in cls or "guider" in cls:
+            _set_or_trace("guidance", nid_str, node, ("guidance",))
+        _set_or_trace(
+            "megapixels",
+            nid_str,
+            node,
+            ("megapixels", "resolution.megapixels", "resize_type.megapixels"),
+        )
+        if "controlnet" in cls:
+            _set_or_trace("controlnet_image", nid_str, node, ("image", "control_net_image"))
+            _set_or_trace("controlnet_strength", nid_str, node, ("strength",))
+        if "emptylatent" in cls or "emptyflux" in cls or "emptysd3" in cls or "scheduler" in cls:
+            wt = _resolve_target("width", nid_str, node, ("width",))
+            if wt and wt not in width_targets:
+                width_targets.append(wt)
+            ht = _resolve_target("height", nid_str, node, ("height",))
+            if ht and ht not in height_targets:
+                height_targets.append(ht)
+
+    # Generic fallback for steps/cfg/denoise/guidance on non-standard custom node names
+    for nid, node in graph.items():
+        if not isinstance(node, dict):
+            continue
+        nid_str = str(nid)
         _set_or_trace("steps", nid_str, node, ("steps",))
         _set_or_trace("cfg", nid_str, node, ("cfg",))
         _set_or_trace("denoise", nid_str, node, ("denoise",))
         _set_or_trace("guidance", nid_str, node, ("guidance",))
-        if "controlnet" in cls:
-            _set_or_trace("controlnet_image", nid_str, node, ("image", "control_net_image"))
-            _set_or_trace("controlnet_strength", nid_str, node, ("strength",))
+        if not width_targets:
+            wt = _resolve_target("width", nid_str, node, ("width",))
+            if wt:
+                width_targets.append(wt)
+        if not height_targets:
+            ht = _resolve_target("height", nid_str, node, ("height",))
+            if ht:
+                height_targets.append(ht)
+
+    if width_targets:
+        result["width"] = width_targets if len(width_targets) > 1 else width_targets[0]
+    if height_targets:
+        result["height"] = height_targets if len(height_targets) > 1 else height_targets[0]
 
     return sanitize_inject_map(graph, result)
+
+
+_STANDARD_PARAM_LABELS: dict[str, str] = {
+    "seed": "Seed (0 = случайный)",
+    "steps": "Шаги",
+    "cfg": "CFG",
+    "guidance": "Guidance",
+    "denoise": "Сила изменения (denoise)",
+    "lora_strength": "Сила LoRA",
+    "sampler_name": "Сэмплер",
+    "scheduler": "Планировщик",
+    "megapixels": "Мегапиксели",
+    "width": "Ширина",
+    "height": "Высота",
+    "controlnet_strength": "Сила ControlNet",
+}
+
+_STANDARD_PARAM_DEFAULTS: dict[str, dict[str, Any]] = {
+    "steps": {"min": 1, "max": 100, "step": 1},
+    "cfg": {"min": 0.0, "max": 20.0, "step": 0.1},
+    "guidance": {"min": 0.0, "max": 20.0, "step": 0.1},
+    "denoise": {"min": 0.0, "max": 1.0, "step": 0.05},
+    "lora_strength": {"min": 0.0, "max": 2.0, "step": 0.05},
+    "megapixels": {"min": 0.25, "max": 16.0, "step": 0.25},
+    "width": {"min": 256, "max": 4096, "step": 16},
+    "height": {"min": 256, "max": 4096, "step": 16},
+    "controlnet_strength": {"min": 0.0, "max": 2.0, "step": 0.05},
+}
+
+_COMPOSER_MANAGED_KEYS = {"prompt", "negative", "image", "mask", "controlnet_image"}
+
+
+def _sanitize_param_key(node_id: str, input_name: str) -> str:
+    import re
+
+    clean_node = re.sub(r"[^a-zA-Z0-9]+", "_", str(node_id)).strip("_") or "n"
+    clean_inp = re.sub(r"[^a-zA-Z0-9]+", "_", str(input_name)).strip("_").lower() or "val"
+    return f"p_{clean_node}_{clean_inp}"
+
+
+def _spec_from_object_info(
+    object_info: dict[str, Any] | None,
+    node_class: str,
+    input_name: str,
+    literal_value: Any,
+) -> dict[str, Any]:
+    """Infer Studio params_schema entry metadata (type, min, max, step, options)."""
+    from app.ai.comfyui_models import extract_combo_options
+
+    meta_out: dict[str, Any] = {}
+    raw_spec = None
+    if isinstance(object_info, dict) and node_class in object_info:
+        inp_def = (object_info[node_class] or {}).get("input") or {}
+        raw_spec = (inp_def.get("required") or {}).get(input_name) or (
+            inp_def.get("optional") or {}
+        ).get(input_name)
+
+    options = extract_combo_options(raw_spec) if raw_spec is not None else []
+    if options:
+        meta_out["type"] = "str"
+        if len(options) <= 200:
+            meta_out["options"] = options
+        return meta_out
+
+    if isinstance(raw_spec, (list, tuple)) and raw_spec:
+        kind = str(raw_spec[0]).upper()
+        cfg = raw_spec[1] if len(raw_spec) > 1 and isinstance(raw_spec[1], dict) else {}
+        if kind == "BOOLEAN":
+            meta_out["type"] = "bool"
+        elif kind == "INT":
+            meta_out["type"] = "int"
+        elif kind == "FLOAT":
+            meta_out["type"] = "float"
+        elif kind == "STRING":
+            meta_out["type"] = "str"
+        for k in ("min", "max", "step"):
+            v = cfg.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                # ComfyUI sometimes uses huge sentinel bounds like 18446744073709551615
+                if abs(float(v)) < 1e9:
+                    meta_out[k] = v
+        if meta_out.get("type"):
+            return meta_out
+
+    # Fallback from literal Python value in the graph
+    if isinstance(literal_value, bool):
+        meta_out["type"] = "bool"
+    elif isinstance(literal_value, int):
+        meta_out["type"] = "int"
+    elif isinstance(literal_value, float):
+        meta_out["type"] = "float"
+    else:
+        meta_out["type"] = "str"
+    return meta_out
+
+
+def discover_workflow_parameters(
+    graph: dict[str, Any],
+    inject_map: dict[str, Any] | None = None,
+    object_info: dict[str, Any] | None = None,
+    operation: str | None = None,
+) -> dict[str, Any]:
+    """Discover all editable literal parameters across a ComfyUI workflow graph.
+
+    Returns ``{candidates, recommended_params_schema, recommended_inject_map}``:
+    - ``candidates`` lists every editable widget input on every node (grouped as
+      ``standard``, ``primitive``, ``node``, or ``model``), enriched with
+      ``object_info`` types, ranges, and COMBO options.
+    - ``recommended_params_schema`` and ``recommended_inject_map`` contain a
+      ready-to-use default parameter set (standard generation params + top-level
+      ``PrimitiveBoolean``/``PrimitiveInt``/``PrimitiveFloat`` knobs + extra
+      LoRA strengths).
+    """
+    from app.ai.comfyui_models import MODEL_NODE_INPUTS
+
+    base_map = (
+        sanitize_inject_map(graph, inject_map) if inject_map else autodetect_inject_map(graph)
+    )
+    # Index (node_id, input_name) -> logical key from base_map
+    pair_to_key: dict[tuple[str, str], str] = {}
+    for key, tgt in base_map.items():
+        targets = tgt if isinstance(tgt, list) else [tgt]
+        for t in targets:
+            if isinstance(t, dict) and t.get("node") and t.get("input"):
+                pair_to_key.setdefault((str(t["node"]), str(t["input"])), key)
+
+    has_load_image = any(
+        isinstance(n, dict) and "loadimage" in str(n.get("class_type") or "").lower()
+        for n in (graph or {}).values()
+    )
+    is_t2i = operation in {"generate", "eskd"} or not has_load_image
+
+    model_input_pairs: set[tuple[str, str]] = {
+        (cls, inp_key) for cls, specs in MODEL_NODE_INPUTS.items() for inp_key, _cat in specs
+    }
+
+    candidates: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    for nid, node in (graph or {}).items():
+        if not isinstance(node, dict):
+            continue
+        nid_str = str(nid)
+        cls = str(node.get("class_type") or "")
+        low_cls = cls.lower()
+        title = _node_title(node)
+        oi_display = (
+            str((object_info or {}).get(cls, {}).get("display_name") or "")
+            if isinstance(object_info, dict)
+            else ""
+        )
+        display_node = title or oi_display or cls
+        inputs = _node_inputs(node)
+
+        for input_name, literal in inputs.items():
+            if _is_link_value(literal):
+                continue
+            if not isinstance(literal, (bool, int, float, str)):
+                continue
+
+            mapped_key = pair_to_key.get((nid_str, input_name))
+            # Skip inputs managed directly by Studio's prompt/image/mask controls.
+            if mapped_key in _COMPOSER_MANAGED_KEYS:
+                continue
+            # Skip non-tunable boilerplate outputs/uploads
+            if (
+                low_cls in {"saveimage", "previewimage", "saveimageadvanced"}
+                and input_name == "filename_prefix"
+            ):
+                continue
+            if "loadimage" in low_cls and input_name in {"image", "upload"}:
+                continue
+            if _is_string_primitive_node(node) and input_name in {
+                "value",
+                "string",
+                "text",
+                "prompt",
+            }:
+                # Primary prompt/negative string primitives are handled by prompt box.
+                if _has_literal_text_input(node, graph=graph, node_id=nid_str):
+                    continue
+
+            is_model_loader = (cls, input_name) in model_input_pairs
+            is_primitive = any(
+                tok in low_cls
+                for tok in (
+                    "primitiveboolean",
+                    "primitiveint",
+                    "primitivefloat",
+                    "intconstant",
+                    "floatconstant",
+                )
+            )
+            is_lora_strength = "loraloader" in low_cls and input_name in {
+                "strength_model",
+                "strength_clip",
+            }
+
+            if mapped_key and mapped_key not in seen_keys:
+                key = mapped_key
+                group = "standard"
+            else:
+                key = _sanitize_param_key(nid_str, input_name)
+                if key in seen_keys:
+                    continue
+                if is_model_loader:
+                    group = "model"
+                elif is_primitive:
+                    group = "primitive"
+                else:
+                    group = "node"
+
+            seen_keys.add(key)
+            spec = _spec_from_object_info(object_info, cls, input_name, literal)
+            if key in _STANDARD_PARAM_DEFAULTS:
+                for dk, dv in _STANDARD_PARAM_DEFAULTS[key].items():
+                    spec.setdefault(dk, dv)
+
+            default_val: Any = 0 if key == "seed" else literal
+            if key in _STANDARD_PARAM_LABELS:
+                label = _STANDARD_PARAM_LABELS[key]
+            elif (
+                is_primitive
+                and title
+                and title.lower() not in {"primitiveboolean", "primitiveint", "primitivefloat"}
+            ):
+                label = title
+            elif is_lora_strength:
+                suffix = "модель" if input_name == "strength_model" else "CLIP"
+                label = f"{display_node} ({suffix})"
+            else:
+                label = f"{display_node}: {input_name}"
+
+            recommended = False
+            if group == "standard":
+                if key in {"width", "height"}:
+                    recommended = is_t2i
+                else:
+                    recommended = True
+            elif group == "primitive":
+                # Expose top-level PrimitiveBoolean switches (e.g. Magic Prompt, Turbo mode)
+                # and titled PrimitiveInt/PrimitiveFloat knobs automatically.
+                recommended = isinstance(literal, bool) or bool(title)
+            elif is_lora_strength and isinstance(literal, (int, float)) and float(literal) != 0.0:
+                recommended = True
+
+            cand: dict[str, Any] = {
+                "key": key,
+                "node": nid_str,
+                "node_class": cls,
+                "node_title": display_node,
+                "input": input_name,
+                "type": spec["type"],
+                "default": default_val,
+                "graph_value": literal,
+                "label": label,
+                "group": group,
+                "recommended": recommended,
+            }
+            for opt_k in ("min", "max", "step", "options"):
+                if opt_k in spec:
+                    cand[opt_k] = spec[opt_k]
+            candidates.append(cand)
+
+    # Sort nicely: standard first, then primitive, then node, then model.
+    group_order = {"standard": 0, "primitive": 1, "node": 2, "model": 3}
+    candidates.sort(key=lambda c: (group_order.get(c["group"], 9), not c["recommended"], c["key"]))
+
+    rec_schema: dict[str, Any] = {}
+    rec_map: dict[str, Any] = copy.deepcopy(base_map)
+    for c in candidates:
+        if not c["recommended"]:
+            continue
+        entry: dict[str, Any] = {
+            "type": c["type"],
+            "default": c["default"],
+            "label": c["label"],
+        }
+        for opt_k in ("min", "max", "step", "options"):
+            if opt_k in c:
+                entry[opt_k] = c[opt_k]
+        rec_schema[c["key"]] = entry
+        rec_map.setdefault(c["key"], {"node": c["node"], "input": c["input"]})
+
+    return {
+        "candidates": candidates,
+        "recommended_params_schema": rec_schema,
+        "recommended_inject_map": sanitize_inject_map(graph, rec_map),
+    }
 
 
 def normalize_visual_workflow(
@@ -922,6 +1361,53 @@ def resolve_node(preferred_instance: str | None = None) -> provider_registry.Res
     return node
 
 
+def _coerce_injected_value(existing: Any, incoming: Any, key: str) -> Any:
+    """Coerce an injected scalar value to match the ComfyUI node input's type."""
+    if isinstance(existing, bool):
+        if isinstance(incoming, bool):
+            return incoming
+        if isinstance(incoming, str):
+            low = incoming.strip().lower()
+            if low in {"true", "1", "yes", "on"}:
+                return True
+            if low in {"false", "0", "no", "off", ""}:
+                return False
+        return bool(incoming)
+    if isinstance(existing, float):
+        if isinstance(incoming, (int, float)) and not isinstance(incoming, bool):
+            return float(incoming)
+        if isinstance(incoming, str):
+            try:
+                return float(incoming)
+            except ValueError:
+                return incoming
+    if isinstance(existing, int) and not isinstance(existing, bool):
+        if key in {
+            "cfg",
+            "denoise",
+            "guidance",
+            "lora_strength",
+            "controlnet_strength",
+            "megapixels",
+        }:
+            if isinstance(incoming, (int, float)) and not isinstance(incoming, bool):
+                return float(incoming)
+            if isinstance(incoming, str):
+                try:
+                    return float(incoming)
+                except ValueError:
+                    return incoming
+        else:
+            if isinstance(incoming, (int, float)) and not isinstance(incoming, bool):
+                return int(round(float(incoming)))
+            if isinstance(incoming, str):
+                try:
+                    return int(round(float(incoming)))
+                except ValueError:
+                    return incoming
+    return incoming
+
+
 def build_workflow(
     graph_template: dict[str, Any],
     inject_map: dict[str, Any],
@@ -959,7 +1445,8 @@ def build_workflow(
             if not node_id or not input_name or not isinstance(node, dict):
                 logger.warning("comfyui_inject_skip", key=key, node=node_id, input=input_name)
                 continue
-            if _is_link_value(_node_inputs(node).get(input_name)):
+            existing_val = _node_inputs(node).get(input_name)
+            if _is_link_value(existing_val):
                 logger.warning(
                     "comfyui_inject_skip_wired_input",
                     key=key,
@@ -983,7 +1470,9 @@ def build_workflow(
                 else:
                     explicit_negative_nodes.add(node_id)
                 continue
-            node.setdefault("inputs", {})[input_name] = values[key]
+            node.setdefault("inputs", {})[input_name] = _coerce_injected_value(
+                existing_val, values[key], key
+            )
 
     negative_node_ids = (
         _negative_text_node_ids(graph, effective_map) | explicit_negative_nodes

@@ -124,10 +124,16 @@ async def seed_builtin_workflows(db) -> None:
 
 
 async def repair_stored_workflow_inject_maps(db) -> int:
-    """Repair custom workflows whose stored inject_map targets wired graph links."""
+    """Repair custom workflows whose stored inject_map targets wired graph links
+    and backfill empty params_schema + newly supported standard keys."""
     from sqlalchemy import select
 
-    from app.ai.comfyui_client import sanitize_inject_map
+    from app.ai.comfyui_client import (
+        ComfyUIClient,
+        autodetect_inject_map,
+        discover_workflow_parameters,
+        sanitize_inject_map,
+    )
     from app.db.models import ComfyWorkflow
 
     rows = (
@@ -135,20 +141,59 @@ async def repair_stored_workflow_inject_maps(db) -> int:
         .scalars()
         .all()
     )
+    if not rows:
+        return 0
+
+    object_info = None
+    try:
+        object_info = await ComfyUIClient.from_registry().object_info()
+    except Exception:  # noqa: BLE001 — startup must stay non-blocking if ComfyUI offline
+        object_info = None
+
     repaired = 0
     for wf in rows:
         graph = wf.graph or {}
-        old_map = wf.inject_map or {}
-        if not graph or not old_map:
+        if not graph:
             continue
+        old_map = wf.inject_map or {}
+        old_schema = wf.params_schema or {}
+
         new_map = sanitize_inject_map(graph, old_map)
-        if new_map != old_map:
+        detected = autodetect_inject_map(graph)
+        # Fill in newly supported standard parameter keys if not already mapped.
+        for std_key in (
+            "steps",
+            "lora_strength",
+            "guidance",
+            "sampler_name",
+            "scheduler",
+            "megapixels",
+        ):
+            if std_key not in new_map and std_key in detected:
+                new_map[std_key] = detected[std_key]
+
+        new_schema = old_schema
+        if not old_schema:
+            discovery = discover_workflow_parameters(
+                graph,
+                inject_map=new_map,
+                object_info=object_info,
+                operation=wf.operation,
+            )
+            new_schema = discovery["recommended_params_schema"]
+            for k, tgt in discovery["recommended_inject_map"].items():
+                new_map.setdefault(k, tgt)
+
+        if new_map != old_map or new_schema != old_schema:
             wf.inject_map = new_map
+            if not old_schema and new_schema:
+                wf.params_schema = new_schema
             repaired += 1
             logger.info(
                 "comfyui_workflow_inject_map_repaired",
                 workflow_id=str(wf.id),
                 key=wf.key,
+                params_count=len(wf.params_schema or {}),
             )
     if repaired:
         await db.commit()

@@ -801,7 +801,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 values["mask"] = mask_name
             if controlnet_name:
                 values["controlnet_image"] = controlnet_name
-            for key in (
+            _standard_param_keys = {
                 "width",
                 "height",
                 "steps",
@@ -809,11 +809,22 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 "denoise",
                 "lora_strength",
                 "guidance",
-            ):
+                "controlnet_strength",
+                "sampler_name",
+                "scheduler",
+                "megapixels",
+            }
+            _reserved_inject_keys = {
+                "prompt",
+                "negative",
+                "image",
+                "mask",
+                "controlnet_image",
+                "seed",
+            }
+            for key in _standard_param_keys | (set(inject_map.keys()) - _reserved_inject_keys):
                 if params.get(key) is not None:
                     values[key] = params[key]
-            if params.get("controlnet_strength") is not None:
-                values["controlnet_strength"] = params["controlnet_strength"]
 
             _apply_quality_preset(values, params.get("quality"))
 

@@ -3,6 +3,9 @@ import { describe, expect, it } from "vitest";
 import {
   type ComfyNode,
   autodetectMap,
+  buildParamsSchemaFromSelection,
+  compactInjectMap,
+  discoverWorkflowParametersLocal,
   injectMapFromWorkflow,
   repairInjectMap,
 } from "@/lib/comfy-workflow";
@@ -108,5 +111,68 @@ describe("comfy-workflow wire-safe inject_map", () => {
     expect(map.steps).toEqual({ node: "133", input: "value" });
     expect(map.width).toEqual({ node: "", input: "" });
     expect(map.height).toEqual({ node: "", input: "" });
+  });
+
+  it("follows static ComfySwitchNode active branch and discovers standard + primitive + node params", () => {
+    const graph: Record<string, ComfyNode> = {
+      "45": {
+        class_type: "ImageScaleToTotalPixels",
+        inputs: { upscale_method: "lanczos", megapixels: 1, image: ["46", 0] },
+      },
+      "46": { class_type: "LoadImage", inputs: { image: "src.png" } },
+      "120": { class_type: "KSamplerSelect", inputs: { sampler_name: "euler" } },
+      "125": { class_type: "RandomNoise", inputs: { noise_seed: 42 } },
+      "127": { class_type: "FluxGuidance", inputs: { guidance: 4 } },
+      "128": {
+        class_type: "LoraLoaderModelOnly",
+        inputs: { lora_name: "turbo.safetensors", strength_model: 1 },
+      },
+      "131": { class_type: "PrimitiveInt", inputs: { value: 8 } },
+      "132": { class_type: "PrimitiveInt", inputs: { value: 20 } },
+      "133": {
+        class_type: "ComfySwitchNode",
+        inputs: {
+          switch: ["138", 0],
+          on_false: ["132", 0],
+          on_true: ["131", 0],
+        },
+      },
+      "138": {
+        class_type: "PrimitiveBoolean",
+        inputs: { value: false },
+        _meta: { title: "Turbo mode" },
+      },
+      "118": {
+        class_type: "Flux2Scheduler",
+        inputs: { steps: ["133", 0] },
+      },
+    };
+    const map = autodetectMap(graph);
+    expect(map.steps).toEqual({ node: "132", input: "value" });
+    expect(map.lora_strength).toEqual({ node: "128", input: "strength_model" });
+    expect(map.sampler_name).toEqual({ node: "120", input: "sampler_name" });
+    expect(map.megapixels).toEqual({ node: "45", input: "megapixels" });
+
+    const cands = discoverWorkflowParametersLocal(graph, map, "cleanup");
+    const recKeys = new Set(cands.filter((c) => c.recommended).map((c) => c.key));
+    expect(recKeys.has("steps")).toBe(true);
+    expect(recKeys.has("lora_strength")).toBe(true);
+    expect(recKeys.has("p_138_value")).toBe(true);
+
+    const { paramsSchema, extraTargets } = buildParamsSchemaFromSelection(
+      cands,
+      recKeys,
+    );
+    expect(paramsSchema.p_138_value).toMatchObject({
+      type: "bool",
+      default: false,
+      label: "Turbo mode",
+    });
+    const compacted = compactInjectMap(map, graph, extraTargets);
+    expect(compacted.p_138_value).toEqual({ node: "138", input: "value" });
+    expect(compacted.lora_strength).toEqual({
+      node: "128",
+      input: "strength_model",
+    });
   });
 });
