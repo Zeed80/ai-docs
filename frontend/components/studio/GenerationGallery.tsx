@@ -4,12 +4,13 @@ import { useTranslations } from "next-intl";
 
 import {
   downloadGenerationResult,
+  formatGenerationTitle,
   Generation,
   resultUrl,
 } from "@/lib/studio-api";
 
 function generationLabel(g: Generation): string {
-  return g.prompt?.trim() || g.operation;
+  return formatGenerationTitle(g);
 }
 
 const STATUS_COLOR: Record<string, string> = {
@@ -50,7 +51,7 @@ export default function GenerationGallery({
     );
   }
   return (
-    <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3 min-w-0 max-w-full">
       {items.map((g) => {
         const active = g.id === selectedId;
         const busy = g.status === "running" || g.status === "queued";
@@ -93,7 +94,7 @@ export default function GenerationGallery({
                   }}
                   title={t("detail.download")}
                   aria-label={t("detail.download")}
-                  className="w-7 h-7 sm:w-6 sm:h-6 rounded bg-black/60 text-sky-300 hover:bg-sky-500/40 text-xs"
+                  className="flex items-center justify-center w-8 h-8 sm:w-6 sm:h-6 rounded bg-black/65 text-sky-300 hover:bg-sky-500/40 text-xs"
                 >
                   ⬇
                 </button>
@@ -107,7 +108,7 @@ export default function GenerationGallery({
                   }}
                   title={t("detail.delete")}
                   aria-label={t("detail.delete")}
-                  className="w-7 h-7 sm:w-6 sm:h-6 rounded bg-black/60 text-red-300 hover:bg-red-500/40 text-xs"
+                  className="flex items-center justify-center w-8 h-8 sm:w-6 sm:h-6 rounded bg-black/65 text-red-300 hover:bg-red-500/40 text-xs"
                 >
                   ✕
                 </button>

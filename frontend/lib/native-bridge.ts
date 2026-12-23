@@ -531,6 +531,167 @@ export async function shareOut(opts: {
   }
 }
 
+export type SaveBlobOutcome = {
+  savedAs: string;
+  location: "gallery" | "downloads" | "documents" | "browser";
+};
+
+function sanitizeDownloadFilename(name: string): string {
+  const cleaned = name
+    .replace(/[\\/:*?"<>|]+/g, "_")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || "studio-result.png";
+}
+
+async function blobToDataUrl(blob: Blob): Promise<string> {
+  if (typeof FileReader !== "undefined") {
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (typeof reader.result === "string") resolve(reader.result);
+        else reject(new Error("Не удалось прочитать файл"));
+      };
+      reader.onerror = () =>
+        reject(reader.error || new Error("Не удалось прочитать файл"));
+      reader.readAsDataURL(blob);
+    });
+  }
+  const buf = new Uint8Array(await blob.arrayBuffer());
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < buf.length; i += chunk) {
+    binary += String.fromCharCode(...buf.subarray(i, i + chunk));
+  }
+  const mime = blob.type || "application/octet-stream";
+  return `data:${mime};base64,${btoa(binary)}`;
+}
+
+/**
+ * Save a Blob directly to the device:
+ * 1. Inside the Android Capacitor shell: uses `window.AidocsBlob.saveNamed`
+ *    (images → Gallery `Pictures/AI-DOCS`, other files → `Downloads`), falling
+ *    back to legacy `AidocsBlob.save` or `@capacitor/filesystem` `DOCUMENTS`.
+ * 2. In a normal browser: triggers an `<a download>` blob link.
+ */
+export async function saveBlobToDevice(
+  blob: Blob,
+  filename: string,
+): Promise<SaveBlobOutcome> {
+  const safeName = sanitizeDownloadFilename(filename);
+  const aidocsBlob =
+    typeof window !== "undefined" ? (window as any).AidocsBlob : undefined;
+
+  if (aidocsBlob && typeof aidocsBlob.saveNamed === "function") {
+    const dataUrl = await blobToDataUrl(blob);
+    const res = String(aidocsBlob.saveNamed(dataUrl, safeName) || "");
+    if (!res.startsWith("ERROR:")) {
+      return {
+        savedAs: safeName,
+        location: res === "GALLERY" ? "gallery" : "downloads",
+      };
+    }
+  } else if (aidocsBlob && typeof aidocsBlob.save === "function") {
+    const dataUrl = await blobToDataUrl(blob);
+    aidocsBlob.save(dataUrl);
+    return { savedAs: safeName, location: "downloads" };
+  }
+
+  if (isNative()) {
+    const fs = plugin("Filesystem");
+    if (fs?.writeFile) {
+      const dataUrl = await blobToDataUrl(blob);
+      const base64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
+      await fs.writeFile({
+        path: safeName,
+        data: base64,
+        directory: "DOCUMENTS",
+        recursive: true,
+      });
+      return { savedAs: safeName, location: "documents" };
+    }
+  }
+
+  const blobUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = blobUrl;
+  link.download = safeName;
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+  return { savedAs: safeName, location: "browser" };
+}
+
+/** True when the current device can open a native/system file share sheet. */
+export function canShareFiles(): boolean {
+  if (isNative()) return true;
+  return (
+    typeof navigator !== "undefined" &&
+    typeof (navigator as any).share === "function"
+  );
+}
+
+/**
+ * Share a Blob file via Android's native Share sheet (Capacitor Filesystem
+ * CACHE + Share plugin) or Web Share API Level 2 on mobile browsers.
+ */
+export async function shareBlobNative(
+  blob: Blob,
+  filename: string,
+  title?: string,
+): Promise<boolean> {
+  const safeName = sanitizeDownloadFilename(filename);
+  if (isNative()) {
+    const fs = plugin("Filesystem");
+    const share = plugin("Share");
+    if (fs?.writeFile && share?.share) {
+      try {
+        const dataUrl = await blobToDataUrl(blob);
+        const base64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
+        const written = await fs.writeFile({
+          path: safeName,
+          data: base64,
+          directory: "CACHE",
+        });
+        const uri = (written?.uri as string | undefined) || undefined;
+        await share.share({
+          title: title || safeName,
+          url: uri,
+          files: uri ? [uri] : undefined,
+        });
+        return true;
+      } catch (e) {
+        console.warn("native shareBlobNative failed", e);
+        return false;
+      }
+    }
+  }
+
+  if (
+    typeof navigator !== "undefined" &&
+    typeof (navigator as any).share === "function"
+  ) {
+    try {
+      const file = new File([blob], safeName, {
+        type: blob.type || "image/png",
+      });
+      const canShare = (navigator as any).canShare;
+      if (typeof canShare !== "function" || canShare({ files: [file] })) {
+        await (navigator as any).share({
+          title: title || safeName,
+          files: [file],
+        });
+        return true;
+      }
+    } catch {
+      /* user cancelled or unsupported */
+    }
+  }
+  return false;
+}
+
 // ── Push registration (self-hosted ntfy) ──────────────────────────────────────
 
 /**

@@ -246,6 +246,103 @@ def patch_disagreeing(
     return result, len(failing)
 
 
+_SEEDVR2_REQUIRED_NODES = (
+    "SeedVR2Preprocess",
+    "SeedVR2Conditioning",
+    "SeedVR2PostProcessing",
+    "ResizeImageMaskNode",
+    "VAEEncodeTiled",
+    "VAEDecodeTiled",
+)
+
+
+def has_seedvr2_support(object_info: dict | None) -> bool:
+    """True when the ComfyUI server exposes all SeedVR2 nodes and weights."""
+    if not isinstance(object_info, dict):
+        return False
+    if any(node not in object_info for node in _SEEDVR2_REQUIRED_NODES):
+        return False
+    from app.ai.comfyui_models import auto_resolve_models
+
+    _, missing = auto_resolve_models(workflow("in.png", 2), object_info)
+    return len(missing) == 0
+
+
+def build_seedvr2_upscale_workflow(
+    image_name: str,
+    scale: int,
+    object_info: dict | None = None,
+    *,
+    seed: int = 959948902156062,
+) -> dict:
+    """Build a SeedVR2 7B tiled upscale graph resolved against server models."""
+    graph = workflow(image_name, scale, seed=seed)
+    if isinstance(object_info, dict):
+        from app.ai.comfyui_models import auto_resolve_models
+
+        graph, _ = auto_resolve_models(graph, object_info)
+    return graph
+
+
+def ensure_seedvr2_vram(comfy_url: str) -> None:
+    """Unload competing LLM servers if ComfyUI reports less free VRAM than SeedVR2 needs."""
+    free = _vram_free(comfy_url.rstrip("/"))
+    if free is not None and free < _VRAM_NEEDED:
+        from app.ai import gpu_lock
+
+        gpu_lock.unload_llm_servers()
+
+
+def patch_disagreeing_rgb(
+    original_rgb: Any,
+    upscaled_rgb: Any,
+    *,
+    threshold: float = MIN_TILE_AGREEMENT,
+    max_patched_share: float = 0.02,
+) -> tuple[Any, int, dict[str, float]]:
+    """Color-preserving tile-agreement safeguard for SeedVR2 upscaling.
+
+    Evaluates grayscale tile correlation (identical to CAD digitization) and
+    replaces isolated disagreeing tiles (e.g. a mutated digit in a stamp) with
+    a Lanczos-resized crop from ``original_rgb``. Works for both RGB and
+    grayscale arrays and arbitrary (non-integer) target sizes.
+    """
+    import cv2
+    import numpy as np
+
+    orig = np.asarray(original_rgb, dtype=np.uint8)
+    result = np.array(upscaled_rgb, dtype=np.uint8, copy=True)
+    orig_gray = cv2.cvtColor(orig, cv2.COLOR_RGB2GRAY) if orig.ndim == 3 else orig
+    up_gray = cv2.cvtColor(result, cv2.COLOR_RGB2GRAY) if result.ndim == 3 else result
+
+    scores_list = tile_scores(orig_gray, up_gray)
+    if not scores_list:
+        return result, 0, {"worst_tile": 1.0, "tile_p1": 1.0, "tiles": 0.0}
+    values = [score for score, _x, _y in scores_list]
+    agr = {
+        "worst_tile": min(values),
+        "tile_p1": float(np.percentile(values, 1)),
+        "tiles": float(len(values)),
+    }
+    failing = [(x, y) for score, x, y in scores_list if score < threshold]
+    if not failing or len(failing) > max(2, int(max_patched_share * max(1, len(scores_list)))):
+        return result, 0, agr
+
+    orig_h, orig_w = orig.shape[:2]
+    up_h, up_w = result.shape[:2]
+    plain = cv2.resize(orig, (up_w, up_h), interpolation=cv2.INTER_LANCZOS4)
+    sx = up_w / float(max(orig_w, 1))
+    sy = up_h / float(max(orig_h, 1))
+    margin = _TILE_PX // 2
+    for x, y in failing:
+        x0 = max(0, round((x - margin) * sx))
+        y0 = max(0, round((y - margin) * sy))
+        x1 = min(up_w, round((x + _TILE_PX + margin) * sx))
+        y1 = min(up_h, round((y + _TILE_PX + margin) * sy))
+        result[y0:y1, x0:x1] = plain[y0:y1, x0:x1]
+    return result, len(failing), {**agr, "patched_tiles": float(len(failing))}
+
+
 def workflow(image_name: str, scale: int, seed: int = 959948902156062) -> dict:
     """Рабочий процесс оператора: Lanczos ×N → SeedVR2 7B int8, один шаг."""
     tiled = {"tile_size": 512, "overlap": 128, "temporal_size": 4096, "temporal_overlap": 8}

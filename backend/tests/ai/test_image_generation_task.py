@@ -251,3 +251,60 @@ def test_resolve_generation_seed_is_deterministic_for_cleanup_only():
     gen_seeds = {img_gen_task._resolve_generation_seed("generate", 0) for _ in range(5)}
     assert len(gen_seeds) >= 2
     assert img_gen_task._resolve_generation_seed("generate", 777) == 777
+
+
+def test_run_upscale_prefers_seedvr2_and_falls_back_to_esrgan(monkeypatch):
+    import asyncio
+
+    queued_graphs: list[dict] = []
+
+    class _FakeClient:
+        base_url = "http://fake-comfy:8188"
+
+        async def upload_image(self, data: bytes, name: str) -> str:
+            return name
+
+        async def queue_workflow(self, graph: dict) -> str:
+            queued_graphs.append(graph)
+            return "pid-1"
+
+        async def wait_for_result(self, prompt_id: str) -> list[dict]:
+            return [{"filename": "up.png"}]
+
+        async def fetch_image(self, out: dict) -> bytes:
+            return _png(400, 300)
+
+    monkeypatch.setattr("app.ai.cad_recognize.sheet_upscale.ensure_seedvr2_vram", lambda url: None)
+    monkeypatch.setattr(img_gen_task, "_write_progress", lambda *a, **kw: None)
+
+    seedvr2_info = {
+        "SeedVR2Preprocess": {"input": {"required": {"resized_images": ["IMAGE"]}}},
+        "SeedVR2Conditioning": {"input": {"required": {"model": ["MODEL"]}}},
+        "SeedVR2PostProcessing": {"input": {"required": {"images": ["IMAGE"]}}},
+        "ResizeImageMaskNode": {"input": {"required": {"input": ["IMAGE"]}}},
+        "VAEEncodeTiled": {"input": {"required": {"pixels": ["IMAGE"]}}},
+        "VAEDecodeTiled": {"input": {"required": {"samples": ["LATENT"]}}},
+        "UNETLoader": {
+            "input": {"required": {"unet_name": [["seedvr2_7b_int8_convrot.safetensors"]]}}
+        },
+        "VAELoader": {"input": {"required": {"vae_name": [["seedvr2_ema_vae_fp16.safetensors"]]}}},
+    }
+    out_seedvr2 = asyncio.run(
+        img_gen_task._run_upscale(
+            _FakeClient(), _png(200, 150), 2, seedvr2_info, "gen-1", operation="cleanup"
+        )
+    )
+    assert _png_size(out_seedvr2) == (400, 300)
+    assert any(n.get("class_type") == "SeedVR2Conditioning" for n in queued_graphs[-1].values())
+
+    # Without SeedVR2 nodes, falls back to UpscaleModelLoader (4x-UltraSharp).
+    esrgan_info = {
+        "UpscaleModelLoader": {"input": {"required": {"model_name": [["4x-UltraSharp.pth"]]}}}
+    }
+    out_esrgan = asyncio.run(
+        img_gen_task._run_upscale(
+            _FakeClient(), _png(200, 150), 2, esrgan_info, "gen-2", operation="generate"
+        )
+    )
+    assert _png_size(out_esrgan) == (400, 300)
+    assert any(n.get("class_type") == "UpscaleModelLoader" for n in queued_graphs[-1].values())

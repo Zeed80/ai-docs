@@ -96,7 +96,7 @@ function MappingFields({
         return (
           <div
             key={k}
-            className="grid grid-cols-[100px_1fr_1fr] gap-1.5 items-center"
+            className="grid grid-cols-1 sm:grid-cols-[100px_minmax(0,1fr)_minmax(0,1fr)] gap-1.5 items-center"
           >
             <span className="text-xs text-zinc-400 truncate">
               {t.has(`inject_${k}`) ? t(`inject_${k}`) : k}
@@ -110,7 +110,7 @@ function MappingFields({
                   [k]: { node: e.target.value, input: "" },
                 }))
               }
-              className="bg-zinc-800 rounded px-1.5 py-1 text-xs text-white disabled:opacity-40 min-w-0"
+              className="w-full max-w-full bg-zinc-800 rounded px-1.5 py-1 text-xs text-white disabled:opacity-40 min-w-0 truncate"
             >
               <option value="">{t("import_node_none")}</option>
               {nodeIds.map((id) => (
@@ -128,7 +128,7 @@ function MappingFields({
                   [k]: { ...m[k], input: e.target.value },
                 }))
               }
-              className="bg-zinc-800 rounded px-1.5 py-1 text-xs text-white disabled:opacity-40 min-w-0"
+              className="w-full max-w-full bg-zinc-800 rounded px-1.5 py-1 text-xs text-white disabled:opacity-40 min-w-0 truncate"
             >
               <option value="">{t("import_input_none")}</option>
               {inputs.map((inp) => (
@@ -357,43 +357,28 @@ export default function WorkflowPanel() {
   }
 
   return (
-    <div className="flex flex-col lg:flex-row h-full min-h-0">
+    <div className="flex flex-col-reverse lg:flex-row h-full min-h-0 min-w-0 max-w-full overflow-hidden">
       {/* Main area: the live ComfyUI node-graph editor fills all remaining
-          space — this is where nodes are actually visible/editable. The node
-          graph is a desktop tool, so on phones we hide the iframe and keep the
-          list/actions usable instead. */}
-      <div className="relative flex-1 min-h-[30vh] min-w-0 bg-black/20">
+          space on desktop; on phones we collapse it into a compact notice so
+          the workflow list gets full height. */}
+      <div className="relative shrink-0 lg:flex-1 lg:min-h-[30vh] min-w-0 bg-black/20">
         <iframe
           ref={iframeRef}
           src={COMFYUI_PROXY_URL}
           className="absolute inset-0 hidden h-full w-full border-0 lg:block"
           title="ComfyUI"
         />
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-6 text-center lg:hidden">
-          <svg
-            className="h-8 w-8 text-zinc-400"
-            fill="none"
-            stroke="currentColor"
-            viewBox="0 0 24 24"
-          >
-            <path
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              strokeWidth={1.6}
-              d="M4 6h16M4 12h16M4 18h10"
-            />
-          </svg>
-          <p className="text-xs text-zinc-400">
+        <div className="flex items-center gap-2 border-t border-white/10 px-3 py-2 text-left lg:hidden">
+          <p className="text-[11px] text-zinc-400">
             Визуальный редактор узлов доступен на компьютере. На телефоне можно
-            просматривать, включать и удалять воркфлоу из списка ниже.
+            просматривать, включать и удалять воркфлоу.
           </p>
         </div>
 
-        {/* Bottom drawer: selecting a workflow on the right opens its
-            compact details/actions here, sliding up from the bottom edge —
-            it never covers the whole canvas, so the node graph stays visible. */}
+        {/* Bottom drawer: selecting a workflow opens its compact details/actions
+            without covering the canvas (and above BottomNav on phones). */}
         <div
-          className={`absolute inset-x-0 bottom-0 border-t border-white/10 bg-zinc-950/95 backdrop-blur shadow-[0_-8px_24px_rgba(0,0,0,0.4)] transition-transform duration-200 ease-out ${
+          className={`fixed inset-x-0 bottom-[calc(3.75rem+env(safe-area-inset-bottom))] z-40 lg:absolute lg:bottom-0 lg:z-auto border-t border-white/10 bg-zinc-950/95 backdrop-blur shadow-[0_-8px_24px_rgba(0,0,0,0.4)] transition-transform duration-200 ease-out ${
             selected ? "translate-y-0" : "translate-y-full pointer-events-none"
           }`}
         >
@@ -489,8 +474,8 @@ export default function WorkflowPanel() {
       </div>
 
       {/* Right sidebar: compact workflow list, grouped by category. On phones
-          it drops below the (collapsed) editor as a short scrollable list. */}
-      <div className="w-full lg:w-60 shrink-0 border-t lg:border-t-0 lg:border-l border-white/10 max-h-56 lg:max-h-none overflow-y-auto p-2 space-y-3">
+          it takes the primary scrollable area above the compact notice. */}
+      <div className="flex-1 min-h-0 min-w-0 w-full lg:flex-none lg:w-60 shrink-0 lg:border-l border-white/10 overflow-y-auto p-2.5 lg:p-2 space-y-3">
         <button
           onClick={() => setShowImport(true)}
           className="w-full px-2 py-1.5 rounded bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 text-xs font-medium"

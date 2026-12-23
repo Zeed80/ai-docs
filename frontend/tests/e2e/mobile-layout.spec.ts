@@ -41,6 +41,7 @@ const PAGES = [
   "/warehouse",
   "/catalogs",
   "/drawings",
+  "/studio",
   "/procurement",
   "/payments",
   "/collections",

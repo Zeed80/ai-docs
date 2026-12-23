@@ -2,6 +2,11 @@
 
 import { getApiBaseUrl } from "@/lib/api-base";
 import { apiFetch, mutFetch } from "@/lib/auth";
+import {
+  saveBlobToDevice,
+  shareBlobNative,
+  type SaveBlobOutcome,
+} from "@/lib/native-bridge";
 import { unwrapList } from "@/lib/typed-api";
 
 const API = getApiBaseUrl();
@@ -864,12 +869,56 @@ function filenameFromContentDisposition(header: string | null): string | null {
   return bare?.[1] ?? null;
 }
 
-/** Authenticated download via fetch→Blob→objectURL so saving works reliably
- * across desktop browsers, PWAs, and WebViews without silent link failures. */
-export async function downloadStudioBlob(
+/** Clean human-readable label for a generation card/button/picker.
+ * Never dumps raw 2,600-character single-line Ideogram 4.6 JSON captions into
+ * compact mobile cards or buttons. */
+export function formatGenerationTitle(
+  g: Pick<Generation, "prompt" | "operation">,
+  opLabel?: string,
+): string {
+  const fallback = opLabel || g.operation;
+  const raw = (g.prompt || "").trim();
+  if (!raw) return fallback;
+  if (raw.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const ic = parsed.instruction_caption as Record<string, unknown> | undefined;
+      const hli =
+        typeof ic?.high_level_instruction === "string"
+          ? ic.high_level_instruction.trim()
+          : "";
+      if (hli) {
+        const addIdx = hli.indexOf("Additional user requirement:");
+        if (addIdx >= 0) {
+          const extra = hli.slice(addIdx + "Additional user requirement:".length).trim();
+          if (extra) return extra.length > 80 ? `${extra.slice(0, 79)}…` : extra;
+        }
+        const editPrefix =
+          "Edit the Russian technical drawing in image 1 strictly as requested:";
+        if (hli.startsWith(editPrefix)) {
+          const req = hli.slice(editPrefix.length).trim();
+          if (req) return req.length > 80 ? `${req.slice(0, 79)}…` : req;
+        }
+        return fallback;
+      }
+      const hld =
+        typeof parsed.high_level_description === "string"
+          ? parsed.high_level_description.trim()
+          : "";
+      if (hld) return hld.length > 80 ? `${hld.slice(0, 79)}…` : hld;
+      return fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  const single = raw.replace(/\s+/g, " ");
+  return single.length > 90 ? `${single.slice(0, 89)}…` : single;
+}
+
+async function fetchStudioBlob(
   url: string,
   fallbackFilename: string,
-): Promise<void> {
+): Promise<{ blob: Blob; filename: string }> {
   const res = await apiFetch(url);
   if (!res.ok) {
     let detail = `${res.status}`;
@@ -885,30 +934,56 @@ export async function downloadStudioBlob(
   const filename =
     filenameFromContentDisposition(res.headers.get("Content-Disposition")) ||
     fallbackFilename;
-  const blobUrl = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = blobUrl;
-  link.download = filename;
-  link.style.display = "none";
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  // Delay revoke so Chromium/Firefox/Safari finish reading the blob URL.
-  window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+  return { blob, filename };
 }
 
-export async function downloadGenerationResult(id: string): Promise<void> {
-  await downloadStudioBlob(resultUrl(id, false, true), `studio-${id}.png`);
+/** Authenticated download via fetch→Blob→native Gallery/Downloads or browser
+ * objectURL so saving works reliably across desktop browsers, PWAs, and Android
+ * Capacitor WebViews without silent link failures. */
+export async function downloadStudioBlob(
+  url: string,
+  fallbackFilename: string,
+): Promise<SaveBlobOutcome> {
+  const { blob, filename } = await fetchStudioBlob(url, fallbackFilename);
+  return saveBlobToDevice(blob, filename);
+}
+
+export async function downloadGenerationResult(
+  id: string,
+): Promise<SaveBlobOutcome> {
+  return downloadStudioBlob(resultUrl(id, false, true), `studio-${id}.png`);
 }
 
 export async function downloadGenerationSource(
   id: string,
   index = 0,
-): Promise<void> {
-  await downloadStudioBlob(
+): Promise<SaveBlobOutcome> {
+  return downloadStudioBlob(
     sourceUrl(id, index, "original", true),
     `studio-source-${id}-${index}.png`,
   );
+}
+
+export async function downloadGenerationArtifact(
+  id: string,
+  kind: ArtifactKind,
+  fallbackFilename?: string,
+): Promise<SaveBlobOutcome> {
+  return downloadStudioBlob(
+    artifactUrl(id, kind),
+    fallbackFilename || `studio-${id}.${kind}`,
+  );
+}
+
+export async function shareGenerationResult(
+  id: string,
+  title?: string,
+): Promise<boolean> {
+  const { blob, filename } = await fetchStudioBlob(
+    resultUrl(id, false, true),
+    `studio-${id}.png`,
+  );
+  return shareBlobNative(blob, filename, title);
 }
 
 export type ArtifactKind =

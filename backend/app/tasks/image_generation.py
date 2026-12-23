@@ -393,22 +393,109 @@ def _pick_upscale_model(object_info: dict) -> str | None:
 
 
 async def _run_upscale(
-    client, image_bytes: bytes, factor: int, object_info: dict, generation_id: str
+    client,
+    image_bytes: bytes,
+    factor: int,
+    object_info: dict,
+    generation_id: str,
+    *,
+    operation: str = "generate",
 ) -> bytes:
-    """Model-based high-quality upscale of the FINAL result — mode-agnostic
-    (runs on the produced image, so it works for generate/edit/cleanup/
-    inpaint/techdraw alike). The ESRGAN model upscales at its native factor
-    (usually 4x); a Lanczos ImageScale then hits the exact requested factor.
+    """Unified high-quality upscale of the FINAL result — mode-agnostic
+    (runs on the produced image for generate/edit/cleanup/inpaint/techdraw).
+
+    Prefers the same SeedVR2 7B tiled upscaler (+ RGB tile-agreement safeguard
+    on technical drawings) used in CAD digitization when SeedVR2 nodes and
+    weights are installed on ComfyUI; falls back to UpscaleModelLoader
+    (4x-UltraSharp / ESRGAN) on servers without SeedVR2.
     Best-effort: any failure keeps the un-upscaled result."""
+    import asyncio as _asyncio
+    import math as _math
+
+    import numpy as _np
     from PIL import Image as _PILImage
+    from PIL import ImageOps as _PILImageOps
+
+    from app.ai.cad_recognize.sheet_upscale import (
+        MAX_SIDE_PX,
+        build_seedvr2_upscale_workflow,
+        ensure_seedvr2_vram,
+        fill_hollow_strokes,
+        has_seedvr2_support,
+        patch_disagreeing_rgb,
+    )
+
+    src_img = _PILImageOps.exif_transpose(_PILImage.open(io.BytesIO(image_bytes))).convert("RGB")
+    w, h = src_img.size
+    effective_scale = min(float(factor), MAX_SIDE_PX / float(max(w, h, 1)))
+    if effective_scale <= 1.02:
+        logger.info(
+            "upscale_skipped_at_max_side",
+            generation_id=generation_id,
+            size=[w, h],
+            factor=factor,
+        )
+        return image_bytes
+
+    target_w = max(1, round(w * effective_scale))
+    target_h = max(1, round(h * effective_scale))
+
+    if has_seedvr2_support(object_info):
+        sr_multiplier = max(2, min(int(_math.ceil(effective_scale)), 4))
+        _write_progress(generation_id, None, None, node="SeedVR2")
+        if hasattr(client, "base_url") and client.base_url:
+            await _asyncio.to_thread(ensure_seedvr2_vram, client.base_url)
+
+        src_buf = io.BytesIO()
+        src_img.save(src_buf, format="PNG")
+        name = await client.upload_image(src_buf.getvalue(), f"upscale_{generation_id}.png")
+        graph = build_seedvr2_upscale_workflow(name, sr_multiplier, object_info)
+        prompt_id = await client.queue_workflow(graph)
+        progress_task = None
+        if hasattr(client, "stream_progress"):
+            progress_task = _asyncio.create_task(
+                client.stream_progress(
+                    prompt_id,
+                    lambda p: _write_progress(generation_id, p["value"], p["max"], "SeedVR2"),
+                )
+            )
+        try:
+            outputs = await client.wait_for_result(prompt_id)
+        finally:
+            if progress_task is not None:
+                progress_task.cancel()
+        raw_upscaled = await client.fetch_image(outputs[0])
+        up_img = _PILImage.open(io.BytesIO(raw_upscaled)).convert("RGB")
+        if sr_multiplier >= 5:
+            up_img = _PILImage.fromarray(fill_hollow_strokes(_np.asarray(up_img), sr_multiplier))
+        if up_img.size != (target_w, target_h):
+            up_img = up_img.resize((target_w, target_h), _PILImage.LANCZOS)
+
+        patched_tiles = 0
+        if operation in ("cleanup", "edit", "eskd"):
+            up_arr, patched_tiles, _agr = patch_disagreeing_rgb(
+                _np.asarray(src_img), _np.asarray(up_img)
+            )
+            up_img = _PILImage.fromarray(up_arr)
+
+        out_buf = io.BytesIO()
+        up_img.save(out_buf, format="PNG")
+        logger.info(
+            "upscaled",
+            generation_id=generation_id,
+            engine="seedvr2",
+            factor=factor,
+            sr_multiplier=sr_multiplier,
+            patched_tiles=patched_tiles,
+            from_size=[w, h],
+            to=[target_w, target_h],
+        )
+        return out_buf.getvalue()
 
     model_name = _pick_upscale_model(object_info)
     if not model_name:
         logger.warning("upscale_no_model", generation_id=generation_id)
         return image_bytes
-
-    w, h = _PILImage.open(io.BytesIO(image_bytes)).size
-    target_w, target_h = w * factor, h * factor
 
     _write_progress(generation_id, None, None, node="upscale")
     name = await client.upload_image(image_bytes, f"upscale_{generation_id}.png")
@@ -443,6 +530,7 @@ async def _run_upscale(
     logger.info(
         "upscaled",
         generation_id=generation_id,
+        engine="esrgan",
         model=model_name,
         factor=factor,
         from_size=[w, h],
@@ -1194,7 +1282,12 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
         if factor > 1:
             try:
                 result_bytes = await _run_upscale(
-                    client, result_bytes, min(factor, 4), object_info, generation_id
+                    client,
+                    result_bytes,
+                    min(factor, 4),
+                    object_info,
+                    generation_id,
+                    operation=operation,
                 )
             except Exception as exc:  # noqa: BLE001 — keep the base result
                 logger.warning("upscale_failed", generation_id=generation_id, error=str(exc)[:200])

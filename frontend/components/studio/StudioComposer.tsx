@@ -4,6 +4,7 @@ import { useTranslations } from "next-intl";
 import { useEffect, useRef, useState } from "react";
 
 import { isNative, pickImage } from "@/lib/native-bridge";
+import { fetchUpscaleSettings } from "@/lib/cad-upscale";
 import {
   DIGITIZATION_TYPE_OPTIONS,
   DigitizationType,
@@ -17,6 +18,7 @@ import {
   Workflow,
   createBlankSheet,
   duplicateWorkflow,
+  formatGenerationTitle,
   generate,
   listWorkflows,
   patchWorkflow,
@@ -93,7 +95,7 @@ const ESKD_STYLE_SUFFIX =
 const ESKD_STYLE_MARKER = "технический чертёж по ЕСКД";
 
 function generationLabel(g: Generation): string {
-  return g.prompt?.trim() || g.operation;
+  return formatGenerationTitle(g);
 }
 
 function readPrefs(): StudioComposerPrefs {
@@ -182,6 +184,15 @@ export default function StudioComposer({
   // should decide each time whether the latency/cost is worth it for this
   // particular scan, not have it silently on by default.
   const [vlmEnrich, setVlmEnrich] = useState(false);
+  // Unified SeedVR2 coarse-sheet upscale toggle (synced with CAD digitization settings).
+  const [vectorAutoUpscale, setVectorAutoUpscale] = useState<boolean | null>(
+    null,
+  );
+  useEffect(() => {
+    fetchUpscaleSettings()
+      .then((s) => setVectorAutoUpscale(s.enabled))
+      .catch(() => setVectorAutoUpscale(null));
+  }, []);
 
   // Traceability: attach the result to a document/case (optional).
   const [linkDocId, setLinkDocId] = useState(prefs.linkDocId ?? "");
@@ -645,6 +656,10 @@ export default function StudioComposer({
         (input.params as Record<string, unknown>).vlm_dimensions = true;
         (input.params as Record<string, unknown>).vlm_lines = true;
       }
+      if (hasSource && method === "views" && vectorAutoUpscale !== null) {
+        (input.params as Record<string, unknown>).auto_upscale =
+          vectorAutoUpscale;
+      }
       if (sourceFile) {
         input.source_image_paths = [await uploadSource(sourceFile, "source")];
       } else if (sourceGenerationId) {
@@ -908,7 +923,7 @@ export default function StudioComposer({
             setWorkflowId(next);
             setWorkflowByOperation((cur) => ({ ...cur, [activeOp]: next }));
           }}
-          className="w-full bg-zinc-800 rounded px-2 py-1.5 text-sm text-white"
+          className="w-full max-w-full min-w-0 truncate bg-zinc-800 rounded px-2 py-1.5 text-xs sm:text-sm text-white"
         >
           {withSentinel && <option value="">{t("eskd_vector_default")}</option>}
           {optsForOp.map((w) => (
@@ -1064,7 +1079,7 @@ export default function StudioComposer({
             );
             setSourcePickerOpen(true);
           }}
-          className="min-w-0 flex-1 rounded bg-white/10 px-3 py-1.5 text-left text-sm text-zinc-200 hover:bg-white/20 sm:flex-none"
+          className="min-w-0 max-w-full flex-1 truncate rounded bg-white/10 px-2.5 py-1.5 text-left text-xs sm:text-sm text-zinc-200 hover:bg-white/20 sm:flex-none"
           aria-label={t("generated_source_label")}
         >
           {sourceGenerationId
@@ -1155,7 +1170,7 @@ export default function StudioComposer({
                             </div>
                           )}
                         </div>
-                        <div className="px-1.5 py-1 text-[11px] text-zinc-300">
+                        <div className="px-1.5 py-1 text-[11px] text-zinc-300 truncate">
                           {generationLabel(g)}
                         </div>
                       </button>
@@ -1168,7 +1183,7 @@ export default function StudioComposer({
                 <button
                   type="button"
                   onClick={() => setSourcePickerOpen(false)}
-                  className="rounded bg-white/10 px-3 py-1.5 text-sm text-zinc-200 hover:bg-white/20"
+                  className="shrink-0 rounded bg-white/10 px-3 py-1.5 text-xs sm:text-sm text-zinc-200 hover:bg-white/20"
                 >
                   {t("generated_source_cancel")}
                 </button>
@@ -1179,7 +1194,7 @@ export default function StudioComposer({
                     previewGeneration &&
                     setGeneratedSource(previewGeneration.id)
                   }
-                  className="rounded bg-sky-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+                  className="min-w-0 max-w-[65%] truncate rounded bg-sky-600 px-3 py-1.5 text-xs sm:text-sm font-medium text-white hover:bg-sky-500 disabled:opacity-50"
                 >
                   {previewGeneration
                     ? `${t("generated_source_use")} ${generationLabel(previewGeneration)}`
@@ -1194,7 +1209,7 @@ export default function StudioComposer({
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3 sm:space-y-4 min-w-0 max-w-full">
       {/* Traceability: optional link to a document/case (shared by both modes) */}
       <details className="text-sm">
         <summary className="text-xs text-zinc-400 cursor-pointer">
@@ -1205,13 +1220,13 @@ export default function StudioComposer({
             value={linkDocId}
             onChange={(e) => setLinkDocId(e.target.value)}
             placeholder={t("link_doc_placeholder")}
-            className="w-full rounded bg-zinc-900 border border-white/10 p-2 text-sm text-zinc-200"
+            className="w-full min-w-0 rounded bg-zinc-900 border border-white/10 p-2 text-xs sm:text-sm text-zinc-200"
           />
           <input
             value={linkCaseId}
             onChange={(e) => setLinkCaseId(e.target.value)}
             placeholder={t("link_case_placeholder")}
-            className="w-full rounded bg-zinc-900 border border-white/10 p-2 text-sm text-zinc-200"
+            className="w-full min-w-0 rounded bg-zinc-900 border border-white/10 p-2 text-xs sm:text-sm text-zinc-200"
           />
         </div>
       </details>
@@ -1220,19 +1235,19 @@ export default function StudioComposer({
       <div className="grid grid-cols-3 gap-1 p-1 rounded bg-white/5">
         <button
           onClick={() => setMode("image")}
-          className={`px-3 py-1.5 rounded text-sm ${mode === "image" ? "bg-sky-600 text-white" : "text-zinc-300 hover:bg-white/10"}`}
+          className={`min-w-0 px-1.5 sm:px-3 py-1.5 rounded text-xs sm:text-sm font-medium truncate ${mode === "image" ? "bg-sky-600 text-white" : "text-zinc-300 hover:bg-white/10"}`}
         >
           {t("mode_image")}
         </button>
         <button
           onClick={() => setMode("tech")}
-          className={`px-3 py-1.5 rounded text-sm ${mode === "tech" ? "bg-emerald-600 text-white" : "text-zinc-300 hover:bg-white/10"}`}
+          className={`min-w-0 px-1.5 sm:px-3 py-1.5 rounded text-xs sm:text-sm font-medium truncate ${mode === "tech" ? "bg-emerald-600 text-white" : "text-zinc-300 hover:bg-white/10"}`}
         >
           {t("mode_techdraw")}
         </button>
         <button
           onClick={() => setMode("vector")}
-          className={`px-3 py-1.5 rounded text-sm ${mode === "vector" ? "bg-amber-600 text-white" : "text-zinc-300 hover:bg-white/10"}`}
+          className={`min-w-0 px-1.5 sm:px-3 py-1.5 rounded text-xs sm:text-sm font-medium truncate ${mode === "vector" ? "bg-amber-600 text-white" : "text-zinc-300 hover:bg-white/10"}`}
         >
           {t("mode_vector")}
         </button>
@@ -1273,7 +1288,7 @@ export default function StudioComposer({
               <select
                 value={sourceGenerationId}
                 onChange={(e) => setGeneratedSource(e.target.value)}
-                className="rounded bg-zinc-900 border border-white/10 px-2 py-1.5 text-sm text-zinc-200"
+                className="w-full max-w-full min-w-0 truncate rounded bg-zinc-900 border border-white/10 px-2 py-1.5 text-xs sm:text-sm text-zinc-200"
               >
                 <option value="">{t("generated_source_placeholder")}</option>
                 {generatedSources
@@ -1437,6 +1452,19 @@ export default function StudioComposer({
             </div>
           )}
 
+          {(sourceFile || sourceGenerationId) &&
+            vectorMethod === "views" &&
+            vectorAutoUpscale !== null && (
+              <label className="flex items-center gap-2 text-xs text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={vectorAutoUpscale}
+                  onChange={(e) => setVectorAutoUpscale(e.target.checked)}
+                />
+                {t("vector_upscale_seedvr2")}
+              </label>
+            )}
+
           <label className="flex items-center gap-2 text-xs text-zinc-400">
             <input
               type="checkbox"
@@ -1453,7 +1481,7 @@ export default function StudioComposer({
               busy ||
               (!sourceFile && !sourceGenerationId && !vectorDescription.trim())
             }
-            className="w-full px-4 py-2.5 rounded bg-amber-600 hover:bg-amber-500 text-white font-medium disabled:opacity-50"
+            className="w-full px-4 py-2 sm:py-2.5 rounded bg-amber-600 hover:bg-amber-500 text-sm text-white font-medium disabled:opacity-50"
           >
             {busy ? t("vector_submit_busy") : t("vector_submit")}
           </button>
@@ -1625,12 +1653,12 @@ export default function StudioComposer({
       {mode === "image" && (
         <>
           {/* Operation tabs */}
-          <div className="flex flex-wrap gap-1">
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-1">
             {OPERATIONS.map((o) => (
               <button
                 key={o.key}
                 onClick={() => setOperation(o.key)}
-                className={`px-3 py-1.5 rounded text-sm ${
+                className={`min-w-0 px-2.5 py-1.5 rounded text-xs sm:text-sm text-center truncate ${
                   operation === o.key
                     ? "bg-sky-600 text-white"
                     : "bg-white/5 text-zinc-300 hover:bg-white/10"
@@ -1658,7 +1686,7 @@ export default function StudioComposer({
                 {t("hd_label")}
               </label>
               <div>
-                <div className="flex items-center justify-between mb-1">
+                <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 mb-1">
                   <span className="text-xs text-zinc-400">
                     {t("perspective_label")}
                   </span>
@@ -1678,7 +1706,7 @@ export default function StudioComposer({
                       type="button"
                       key={val}
                       onClick={() => setPerspectiveFix(val)}
-                      className={`px-2 py-1.5 rounded text-xs ${
+                      className={`min-w-0 px-1.5 py-1 rounded text-[11px] sm:text-xs truncate ${
                         perspectiveFix === val
                           ? "bg-sky-600 text-white"
                           : "text-zinc-300 hover:bg-white/10"
@@ -1728,7 +1756,7 @@ export default function StudioComposer({
 
           {/* High-quality upscale (any mode) */}
           <div>
-            <div className="flex items-center justify-between mb-1">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 mb-1">
               <span className="text-xs text-zinc-400">
                 {t("upscale_label")}
               </span>
@@ -1741,7 +1769,7 @@ export default function StudioComposer({
                 <button
                   key={f}
                   onClick={() => setUpscale(f)}
-                  className={`px-2 py-1.5 rounded text-sm ${
+                  className={`min-w-0 px-1.5 py-1 rounded text-xs sm:text-sm ${
                     upscale === f
                       ? "bg-sky-600 text-white"
                       : "text-zinc-300 hover:bg-white/10"
@@ -1756,7 +1784,7 @@ export default function StudioComposer({
           {/* Post-processing (cleanup/edit) */}
           {(operation === "cleanup" || operation === "edit") && (
             <div>
-              <div className="flex items-center justify-between mb-1">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 mb-1">
                 <span className="text-xs text-zinc-400">
                   {t("postprocess_label")}
                 </span>
@@ -1764,7 +1792,7 @@ export default function StudioComposer({
                   {t("postprocess_hint")}
                 </span>
               </div>
-              <div className="grid grid-cols-5 gap-1 p-1 rounded bg-white/5">
+              <div className="grid grid-cols-3 sm:grid-cols-5 gap-1 p-1 rounded bg-white/5">
                 {(
                   [
                     ["auto", t("postprocess_auto")],
@@ -1777,7 +1805,7 @@ export default function StudioComposer({
                   <button
                     key={val}
                     onClick={() => setPostprocess(val)}
-                    className={`px-2 py-1.5 rounded text-xs ${
+                    className={`min-w-0 px-1.5 py-1 rounded text-[11px] sm:text-xs truncate ${
                       postprocess === val
                         ? "bg-sky-600 text-white"
                         : "text-zinc-300 hover:bg-white/10"
@@ -1793,8 +1821,8 @@ export default function StudioComposer({
           {/* Source image */}
           {op.needsSource && (
             <div>
-              <div className="flex flex-wrap gap-2 mb-2">
-                <label className="px-3 py-1.5 rounded bg-white/10 hover:bg-white/20 text-sm cursor-pointer">
+              <div className="flex flex-wrap gap-1.5 sm:gap-2 mb-2">
+                <label className="px-2.5 py-1.5 rounded bg-white/10 hover:bg-white/20 text-xs sm:text-sm cursor-pointer">
                   {t("pick_file")}
                   <input
                     type="file"
@@ -1810,13 +1838,13 @@ export default function StudioComposer({
                   <>
                     <button
                       onClick={pickFromCamera}
-                      className="px-3 py-1.5 rounded bg-white/10 hover:bg-white/20 text-sm"
+                      className="px-2.5 py-1.5 rounded bg-white/10 hover:bg-white/20 text-xs sm:text-sm"
                     >
                       {t("take_photo")}
                     </button>
                     <button
                       onClick={pickFromGallery}
-                      className="px-3 py-1.5 rounded bg-white/10 hover:bg-white/20 text-sm"
+                      className="px-2.5 py-1.5 rounded bg-white/10 hover:bg-white/20 text-xs sm:text-sm"
                     >
                       {t("from_gallery")}
                     </button>
@@ -1826,7 +1854,7 @@ export default function StudioComposer({
                 {(sourceFile || sourceGenerationId) && (
                   <button
                     onClick={clearSource}
-                    className="px-3 py-1.5 rounded bg-white/5 hover:bg-white/10 text-sm text-zinc-400"
+                    className="px-2.5 py-1.5 rounded bg-white/5 hover:bg-white/10 text-xs sm:text-sm text-zinc-400"
                   >
                     {t("remove_source")}
                   </button>
@@ -1835,7 +1863,7 @@ export default function StudioComposer({
               {sourcePreview && (
                 <div className="space-y-1">
                   {selectedGeneration && (
-                    <div className="text-[11px] text-zinc-400">
+                    <div className="text-[11px] text-zinc-400 truncate">
                       {generationLabel(selectedGeneration)}
                     </div>
                   )}
@@ -1972,7 +2000,7 @@ export default function StudioComposer({
           <button
             onClick={submit}
             disabled={busy}
-            className="w-full px-4 py-2.5 rounded bg-sky-600 hover:bg-sky-500 text-white font-medium disabled:opacity-50"
+            className="w-full px-4 py-2 sm:py-2.5 rounded bg-sky-600 hover:bg-sky-500 text-sm text-white font-medium disabled:opacity-50"
           >
             {busy ? t("submit_busy") : t("submit")}
           </button>

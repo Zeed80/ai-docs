@@ -160,9 +160,8 @@ function LossChart({ history }: { history: [number, number][] }) {
 
   return (
     <svg
-      width={w}
-      height={h}
-      className="block"
+      viewBox={`0 0 ${w} ${h}`}
+      className="block w-full max-w-[260px] h-14"
       role="img"
       aria-label="график loss"
     >
@@ -747,7 +746,7 @@ export default function LoraTrainingPanel() {
       : "оценка появится после первых шагов";
 
   return (
-    <div className="p-4 space-y-4">
+    <div className="p-3 sm:p-4 space-y-4 min-w-0 max-w-full overflow-x-hidden">
       {lightbox && (
         <LightboxView
           lb={lightbox}

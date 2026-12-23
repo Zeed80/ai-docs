@@ -104,7 +104,7 @@ class MainActivity : BridgeActivity() {
                         return
                     }
                     val dismissOverlayJs =
-                        "(function(){ var b = document.querySelector('.qr-scan-cancel, .qr-cancel'); if (b) { b.click(); return true; } return false; })();"
+                        "(function(){ var b = document.querySelector('[data-mobile-back], .qr-scan-cancel, .qr-cancel'); if (b) { b.click(); return true; } return false; })();"
                     webView.evaluateJavascript(dismissOverlayJs) { result ->
                         if (result == "true") return@evaluateJavascript
                         if (webView.canGoBack()) {
@@ -140,6 +140,10 @@ class MainActivity : BridgeActivity() {
     override fun load() {
         super.load()
         val b = bridge ?: return
+        b.webView.settings.apply {
+            useWideViewPort = true
+            loadWithOverviewMode = true
+        }
         wireDownloads(b.webView)
         val host = ServerConfigPlugin.savedUrl(this)
             ?.let { runCatching { URL(it).host }.getOrNull() }
@@ -221,30 +225,70 @@ class MainActivity : BridgeActivity() {
     inner class BlobDownloader {
         @JavascriptInterface
         fun save(dataUrl: String) {
-            try {
+            saveNamed(dataUrl, "")
+        }
+
+        @JavascriptInterface
+        fun saveNamed(dataUrl: String, requestedName: String): String {
+            return try {
                 val comma = dataUrl.indexOf(',')
-                if (comma < 0) return
+                if (comma < 0) return "ERROR:bad_data_url"
                 val meta = dataUrl.substring(5, comma) // "<mime>;base64"
                 val mime = meta.substringBefore(';').ifEmpty { "application/octet-stream" }
                 val bytes = Base64.decode(dataUrl.substring(comma + 1), Base64.DEFAULT)
                 val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "bin"
-                val name = "aidocs_${System.currentTimeMillis()}.$ext"
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, name)
-                        put(MediaStore.Downloads.MIME_TYPE, mime)
-                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                    }
-                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    uri?.let { contentResolver.openOutputStream(it)?.use { os -> os.write(bytes) } }
+                val sanitized = requestedName
+                    .replace(Regex("[^a-zA-Z0-9._\\-а-яА-ЯёЁ ]"), "_")
+                    .trim()
+                val name = if (sanitized.isNotEmpty()) {
+                    if (sanitized.contains('.')) sanitized else "$sanitized.$ext"
                 } else {
-                    val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    "aidocs_${System.currentTimeMillis()}.$ext"
+                }
+                val isImage = mime.startsWith("image/", ignoreCase = true)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    if (isImage) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                            put(MediaStore.Images.Media.MIME_TYPE, mime)
+                            put(
+                                MediaStore.Images.Media.RELATIVE_PATH,
+                                "${Environment.DIRECTORY_PICTURES}/AI-DOCS",
+                            )
+                        }
+                        val uri = contentResolver.insert(
+                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                            values,
+                        )
+                        uri?.let { contentResolver.openOutputStream(it)?.use { os -> os.write(bytes) } }
+                        toast("Сохранено в Галерею: $name")
+                        "GALLERY"
+                    } else {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, name)
+                            put(MediaStore.Downloads.MIME_TYPE, mime)
+                            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        }
+                        val uri = contentResolver.insert(
+                            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                            values,
+                        )
+                        uri?.let { contentResolver.openOutputStream(it)?.use { os -> os.write(bytes) } }
+                        toast("Сохранено в Загрузки: $name")
+                        "DOWNLOADS"
+                    }
+                } else {
+                    val dir = Environment.getExternalStoragePublicDirectory(
+                        if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_DOWNLOADS,
+                    )
                     dir.mkdirs()
                     java.io.File(dir, name).outputStream().use { it.write(bytes) }
+                    toast(if (isImage) "Сохранено в Галерею: $name" else "Сохранено в Загрузки: $name")
+                    if (isImage) "GALLERY" else "DOWNLOADS"
                 }
-                toast("Сохранено в Загрузки: $name")
             } catch (e: Exception) {
                 toast("Не удалось сохранить файл: ${e.message}")
+                "ERROR:${e.message}"
             }
         }
     }

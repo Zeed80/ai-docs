@@ -2,25 +2,29 @@
 
 import Link from "next/link";
 import { useTranslations } from "next-intl";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
+import { canShareFiles, isNative } from "@/lib/native-bridge";
 import {
   CadModelOutput,
   Generation,
   GenerateInput,
   Workflow,
   acceptGeneration,
-  artifactUrl,
   deleteGeneration,
+  downloadGenerationArtifact,
   downloadGenerationResult,
   downloadGenerationSource,
   duplicateWorkflow,
+  formatGenerationTitle,
   getCadModelOutputs,
   iterateGeneration,
   listWorkflows,
   patchWorkflow,
   promptHelp,
   resultUrl,
+  shareGenerationResult,
   sourceUrl,
 } from "@/lib/studio-api";
 import { tz } from "@/lib/user-time";
@@ -238,13 +242,40 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
   const [iterSeed, setIterSeed] = useState("0");
   const [busy, setBusy] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [viewerTarget, setViewerTarget] = useState<"result" | "source" | null>(
     null,
   );
-  const [viewerActualSize, setViewerActualSize] = useState(false);
+  const [viewerZoom, setViewerZoom] = useState(1);
+  const [viewerPan, setViewerPan] = useState<{ x: number; y: number }>({
+    x: 0,
+    y: 0,
+  });
+  const gestureRef = useRef<{
+    mode: "none" | "pan" | "pinch";
+    startX: number;
+    startY: number;
+    origPanX: number;
+    origPanY: number;
+    startDist: number;
+    origZoom: number;
+    lastTapAt: number;
+  }>({
+    mode: "none",
+    startX: 0,
+    startY: 0,
+    origPanX: 0,
+    origPanY: 0,
+    startDist: 0,
+    origZoom: 1,
+    lastTapAt: 0,
+  });
   const [helping, setHelping] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const hasSource = (gen.source_image_paths?.length ?? 0) > 0;
+  const nativeApp = isNative();
+  const shareSupported = canShareFiles();
 
   useEffect(() => {
     if (!viewerTarget) return;
@@ -255,19 +286,57 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [viewerTarget]);
 
-  async function handleDownload(target: "result" | "source") {
+  function openViewer(target: "result" | "source") {
+    setViewerZoom(1);
+    setViewerPan({ x: 0, y: 0 });
+    setViewerTarget(target);
+  }
+
+  function applyZoom(next: number) {
+    const clamped = Math.max(1, Math.min(5, Math.round(next * 100) / 100));
+    setViewerZoom(clamped);
+    if (clamped <= 1) setViewerPan({ x: 0, y: 0 });
+  }
+
+  async function handleDownload(target: "result" | "source" | "dxf") {
     setDownloading(true);
     setErr(null);
+    setSaveNotice(null);
     try {
-      if (target === "result") {
-        await downloadGenerationResult(gen.id);
-      } else {
-        await downloadGenerationSource(gen.id, 0);
-      }
+      const outcome =
+        target === "result"
+          ? await downloadGenerationResult(gen.id)
+          : target === "source"
+            ? await downloadGenerationSource(gen.id, 0)
+            : await downloadGenerationArtifact(
+                gen.id,
+                "dxf",
+                `studio-${gen.id}.dxf`,
+              );
+      const label =
+        outcome.location === "gallery"
+          ? t("detail.saved_gallery")
+          : outcome.location === "downloads"
+            ? t("detail.saved_downloads")
+            : t("detail.saved_file");
+      setSaveNotice(`${label}: ${outcome.savedAs}`);
+      window.setTimeout(() => setSaveNotice(null), 4000);
     } catch (e) {
       setErr(String((e as Error).message || e));
     } finally {
       setDownloading(false);
+    }
+  }
+
+  async function handleShare() {
+    setSharing(true);
+    setErr(null);
+    try {
+      await shareGenerationResult(gen.id, formatGenerationTitle(gen));
+    } catch (e) {
+      setErr(String((e as Error).message || e));
+    } finally {
+      setSharing(false);
     }
   }
 
@@ -648,7 +717,8 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
           </h3>
           <button
             onClick={onClose}
-            className="text-zinc-400 hover:text-white text-sm px-2 -mr-2"
+            data-mobile-back="true"
+            className="text-zinc-300 hover:text-white text-sm px-2.5 py-1 rounded bg-white/5"
           >
             ✕
           </button>
@@ -686,15 +756,16 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
   }
 
   return (
-    <div className="flex flex-col gap-3">
-      <div className="flex items-center justify-between">
-        <h3 className="text-sm font-medium text-zinc-200">
+    <div className="flex flex-col gap-3 min-w-0 max-w-full">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="min-w-0 truncate text-sm font-medium text-zinc-200">
           {gen.operation} · {t(`status.${gen.status}`)}
           {gen.accepted ? t("status.accepted_suffix") : ""}
         </h3>
         <button
           onClick={onClose}
-          className="text-zinc-400 hover:text-white text-sm px-2 -mr-2"
+          data-mobile-back={!viewerTarget ? "true" : undefined}
+          className="shrink-0 text-zinc-300 hover:text-white text-sm px-2.5 py-1 rounded bg-white/5"
         >
           ✕
         </button>
@@ -716,24 +787,12 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
           (tall) result image — important on mobile where the panel is an
           overlay. Delete is available for any generation (incl. failed). */}
       {(gen.has_result || canAct) && (
-        <div className="flex flex-wrap items-center gap-2">
-          {gen.has_result && !gen.accepted && (
-            <button
-              disabled={busy}
-              onClick={() => run(() => acceptGeneration(gen.id))}
-              className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-sm disabled:opacity-50"
-            >
-              {t("detail.accept")}
-            </button>
-          )}
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
           {gen.has_result && (
             <button
               type="button"
-              onClick={() => {
-                setViewerActualSize(false);
-                setViewerTarget("result");
-              }}
-              className="px-3 py-1.5 rounded bg-sky-600/80 hover:bg-sky-500 text-white text-sm"
+              onClick={() => openViewer("result")}
+              className="px-2.5 py-1.5 rounded bg-sky-600/85 hover:bg-sky-500 text-white text-xs sm:text-sm"
             >
               {t("detail.open")}
             </button>
@@ -743,19 +802,39 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
               type="button"
               disabled={downloading}
               onClick={() => void handleDownload("result")}
-              className="px-3 py-1.5 rounded bg-white/10 hover:bg-white/20 text-sm disabled:opacity-50"
+              className="px-2.5 py-1.5 rounded bg-emerald-600/85 hover:bg-emerald-500 text-white text-xs sm:text-sm disabled:opacity-50"
             >
               {downloading ? t("detail.downloading") : t("detail.download")}
             </button>
           )}
+          {gen.has_result && shareSupported && (
+            <button
+              type="button"
+              disabled={sharing}
+              onClick={() => void handleShare()}
+              className="px-2.5 py-1.5 rounded bg-white/10 hover:bg-white/20 text-zinc-100 text-xs sm:text-sm disabled:opacity-50"
+            >
+              {t("detail.share")}
+            </button>
+          )}
+          {gen.has_result && !gen.accepted && (
+            <button
+              disabled={busy}
+              onClick={() => run(() => acceptGeneration(gen.id))}
+              className="px-2.5 py-1.5 rounded bg-white/10 hover:bg-white/20 text-emerald-300 text-xs sm:text-sm disabled:opacity-50"
+            >
+              {t("detail.accept")}
+            </button>
+          )}
           {hasDxf && (
-            <a
-              href={artifactUrl(gen.id, "dxf")}
-              download={`studio-${gen.id}.dxf`}
-              className="px-3 py-1.5 rounded bg-white/10 hover:bg-white/20 text-sm"
+            <button
+              type="button"
+              disabled={downloading}
+              onClick={() => void handleDownload("dxf")}
+              className="px-2.5 py-1.5 rounded bg-white/10 hover:bg-white/20 text-xs sm:text-sm disabled:opacity-50"
             >
               {t("detail.download_dxf")}
-            </a>
+            </button>
           )}
           {canAct && (
             <button
@@ -772,6 +851,12 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
               {t("detail.delete")}
             </button>
           )}
+        </div>
+      )}
+
+      {saveNotice && (
+        <div className="rounded bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-1.5 text-xs text-emerald-300 break-words">
+          ✓ {saveNotice}
         </div>
       )}
 
@@ -853,10 +938,7 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
             </figcaption>
             <button
               type="button"
-              onClick={() => {
-                setViewerActualSize(false);
-                setViewerTarget("source");
-              }}
+              onClick={() => openViewer("source")}
               title={t("detail.click_to_zoom")}
               className="group relative block w-full cursor-zoom-in overflow-hidden rounded border border-white/10 bg-zinc-900 hover:border-sky-500/60"
             >
@@ -876,10 +958,7 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
             </figcaption>
             <button
               type="button"
-              onClick={() => {
-                setViewerActualSize(false);
-                setViewerTarget("result");
-              }}
+              onClick={() => openViewer("result")}
               title={t("detail.click_to_zoom")}
               className="group relative block w-full cursor-zoom-in overflow-hidden rounded border border-white/10 bg-zinc-900 hover:border-sky-500/60"
             >
@@ -894,18 +973,20 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
         )}
       </div>
 
-      {viewerTarget && (
-        <div
-          className="fixed inset-0 z-[70] flex flex-col bg-black/90 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setViewerTarget(null)}
-        >
+      {viewerTarget &&
+        typeof document !== "undefined" &&
+        createPortal(
           <div
-            className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-zinc-950/90 px-4 py-2.5"
+            className="fixed inset-0 z-[96] flex flex-col bg-black/95 backdrop-blur-sm"
+            role="dialog"
+            aria-modal="true"
+            onClick={() => setViewerTarget(null)}
+          >
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-zinc-950/95 px-3 pb-2 pt-[max(0.5rem,env(safe-area-inset-top))]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1">
               {gen.has_result && (
                 <button
                   type="button"
@@ -933,50 +1014,133 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
                 </button>
               )}
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1">
+              {([1, 2, 4] as const).map((z) => (
+                <button
+                  key={z}
+                  type="button"
+                  onClick={() => applyZoom(z)}
+                  className={`rounded px-2 py-1 text-xs ${
+                    Math.abs(viewerZoom - z) < 0.25
+                      ? "bg-white/25 text-white font-medium"
+                      : "bg-white/10 text-zinc-300 hover:bg-white/20"
+                  }`}
+                >
+                  {z === 1 ? t("detail.zoom_fit") : `${z}×`}
+                </button>
+              ))}
+              {!nativeApp && (
+                <a
+                  href={
+                    viewerTarget === "result"
+                      ? resultUrl(gen.id)
+                      : sourceUrl(gen.id, 0)
+                  }
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="hidden sm:inline-block rounded bg-white/10 px-2.5 py-1 text-xs text-zinc-200 hover:bg-white/20"
+                >
+                  {t("detail.open_new_tab")}
+                </a>
+              )}
               <button
                 type="button"
-                onClick={() => setViewerActualSize((cur) => !cur)}
-                className="rounded bg-white/10 px-2.5 py-1 text-xs text-zinc-200 hover:bg-white/20"
-              >
-                {viewerActualSize
-                  ? t("detail.zoom_fit")
-                  : t("detail.zoom_actual")}
-              </button>
-              <a
-                href={
-                  viewerTarget === "result"
-                    ? resultUrl(gen.id)
-                    : sourceUrl(gen.id, 0)
-                }
-                target="_blank"
-                rel="noopener noreferrer"
-                className="rounded bg-white/10 px-2.5 py-1 text-xs text-zinc-200 hover:bg-white/20"
-              >
-                {t("detail.open_new_tab")}
-              </a>
-              <button
-                type="button"
-                disabled={downloading}
-                onClick={() => void handleDownload(viewerTarget)}
-                className="rounded bg-emerald-600 px-3 py-1 text-xs text-white hover:bg-emerald-500 disabled:opacity-50"
-              >
-                {downloading ? t("detail.downloading") : t("detail.download")}
-              </button>
-              <button
-                type="button"
+                data-mobile-back="true"
                 onClick={() => setViewerTarget(null)}
                 aria-label="Close"
-                className="rounded px-2 py-1 text-sm text-zinc-300 hover:bg-white/10 hover:text-white"
+                className="ml-1 flex h-8 w-8 items-center justify-center rounded bg-white/10 text-sm text-zinc-200 hover:bg-white/20"
               >
                 ✕
               </button>
             </div>
           </div>
+
           <div
-            className="flex-1 overflow-auto p-4 flex items-center justify-center"
+            className={`relative flex-1 overflow-hidden flex items-center justify-center select-none ${
+              viewerZoom > 1 ? "touch-none cursor-grab" : "touch-pan-y"
+            }`}
             onClick={(e) => {
-              if (e.target === e.currentTarget) setViewerTarget(null);
+              e.stopPropagation();
+            }}
+            onDoubleClick={() => applyZoom(viewerZoom > 1 ? 1 : 2.5)}
+            onWheel={(e) => {
+              if (!e.ctrlKey && viewerZoom === 1) return;
+              e.preventDefault();
+              applyZoom(viewerZoom * (e.deltaY < 0 ? 1.15 : 0.87));
+            }}
+            onTouchStart={(e) => {
+              if (e.touches.length === 2) {
+                const dx = e.touches[0].clientX - e.touches[1].clientX;
+                const dy = e.touches[0].clientY - e.touches[1].clientY;
+                gestureRef.current.mode = "pinch";
+                gestureRef.current.startDist = Math.hypot(dx, dy) || 1;
+                gestureRef.current.origZoom = viewerZoom;
+              } else if (e.touches.length === 1) {
+                const now = Date.now();
+                if (now - gestureRef.current.lastTapAt < 280) {
+                  applyZoom(viewerZoom > 1 ? 1 : 2.5);
+                  gestureRef.current.lastTapAt = 0;
+                  gestureRef.current.mode = "none";
+                  return;
+                }
+                gestureRef.current.lastTapAt = now;
+                if (viewerZoom > 1) {
+                  gestureRef.current.mode = "pan";
+                  gestureRef.current.startX = e.touches[0].clientX;
+                  gestureRef.current.startY = e.touches[0].clientY;
+                  gestureRef.current.origPanX = viewerPan.x;
+                  gestureRef.current.origPanY = viewerPan.y;
+                }
+              }
+            }}
+            onTouchMove={(e) => {
+              if (gestureRef.current.mode === "pinch" && e.touches.length === 2) {
+                const dx = e.touches[0].clientX - e.touches[1].clientX;
+                const dy = e.touches[0].clientY - e.touches[1].clientY;
+                const dist = Math.hypot(dx, dy);
+                applyZoom(
+                  gestureRef.current.origZoom *
+                    (dist / gestureRef.current.startDist),
+                );
+              } else if (
+                gestureRef.current.mode === "pan" &&
+                e.touches.length === 1 &&
+                viewerZoom > 1
+              ) {
+                setViewerPan({
+                  x:
+                    gestureRef.current.origPanX +
+                    (e.touches[0].clientX - gestureRef.current.startX),
+                  y:
+                    gestureRef.current.origPanY +
+                    (e.touches[0].clientY - gestureRef.current.startY),
+                });
+              }
+            }}
+            onTouchEnd={() => {
+              gestureRef.current.mode = "none";
+            }}
+            onMouseDown={(e) => {
+              if (viewerZoom <= 1) return;
+              gestureRef.current.mode = "pan";
+              gestureRef.current.startX = e.clientX;
+              gestureRef.current.startY = e.clientY;
+              gestureRef.current.origPanX = viewerPan.x;
+              gestureRef.current.origPanY = viewerPan.y;
+            }}
+            onMouseMove={(e) => {
+              if (gestureRef.current.mode !== "pan" || viewerZoom <= 1) return;
+              setViewerPan({
+                x:
+                  gestureRef.current.origPanX +
+                  (e.clientX - gestureRef.current.startX),
+                y:
+                  gestureRef.current.origPanY +
+                  (e.clientY - gestureRef.current.startY),
+              });
+            }}
+            onMouseUp={() => {
+              gestureRef.current.mode = "none";
             }}
           >
             {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -991,18 +1155,60 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
                   ? t("gallery.result_alt")
                   : t("composer.source_alt")
               }
-              onClick={() => setViewerActualSize((cur) => !cur)}
-              className={
-                viewerActualSize
-                  ? "max-w-none cursor-zoom-out rounded border border-white/10 bg-zinc-900"
-                  : "max-h-[85vh] max-w-[95vw] cursor-zoom-in object-contain rounded border border-white/10 bg-zinc-900"
-              }
+              draggable={false}
+              style={{
+                transform: `translate3d(${viewerPan.x}px, ${viewerPan.y}px, 0) scale(${viewerZoom})`,
+                transformOrigin: "center center",
+              }}
+              className="max-h-full max-w-full object-contain rounded bg-zinc-900 transition-transform duration-75 will-change-transform"
             />
           </div>
-        </div>
-      )}
 
-      {gen.prompt && <p className="text-xs text-zinc-400">{gen.prompt}</p>}
+          <div
+            className="flex items-center justify-between gap-2 border-t border-white/10 bg-zinc-950/95 px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <span className="min-w-0 flex-1 text-[11px] text-zinc-400 truncate">
+              {saveNotice ? `✓ ${saveNotice}` : t("detail.zoom_hint")}
+            </span>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                disabled={downloading}
+                onClick={() => void handleDownload(viewerTarget)}
+                className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                {downloading ? t("detail.downloading") : t("detail.download")}
+              </button>
+              {shareSupported && viewerTarget === "result" && (
+                <button
+                  type="button"
+                  disabled={sharing}
+                  onClick={() => void handleShare()}
+                  className="rounded bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+                >
+                  {t("detail.share")}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>,
+          document.body,
+        )}
+
+      {gen.prompt &&
+        (gen.prompt.trim().startsWith("{") || gen.prompt.length > 160 ? (
+          <details className="rounded border border-white/10 bg-white/[0.02] p-2 text-xs text-zinc-400">
+            <summary className="cursor-pointer truncate text-zinc-300">
+              {formatGenerationTitle(gen)} · {t("detail.show_full_prompt")}
+            </summary>
+            <pre className="mt-1.5 max-h-44 overflow-y-auto whitespace-pre-wrap break-words rounded bg-black/30 p-2 font-mono text-[10px] text-zinc-300">
+              {gen.prompt}
+            </pre>
+          </details>
+        ) : (
+          <p className="text-xs text-zinc-400 break-words">{gen.prompt}</p>
+        ))}
 
       {err && <div className="text-xs text-red-400">{err}</div>}
 

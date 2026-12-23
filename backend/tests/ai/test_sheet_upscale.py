@@ -303,3 +303,35 @@ def test_an_upscale_that_thins_the_line_below_the_threshold_is_redone_once(monke
     assert len(calls) == 2 and calls[1] > calls[0], calls
     assert result.factor == calls[1]
     assert result.line_after_px >= 4.5
+
+
+def test_has_seedvr2_support_and_rgb_tile_patch():
+    full_info = {
+        "SeedVR2Preprocess": {"input": {"required": {"resized_images": ["IMAGE"]}}},
+        "SeedVR2Conditioning": {"input": {"required": {"model": ["MODEL"]}}},
+        "SeedVR2PostProcessing": {"input": {"required": {"images": ["IMAGE"]}}},
+        "ResizeImageMaskNode": {"input": {"required": {"input": ["IMAGE"]}}},
+        "VAEEncodeTiled": {"input": {"required": {"pixels": ["IMAGE"]}}},
+        "VAEDecodeTiled": {"input": {"required": {"samples": ["LATENT"]}}},
+        "UNETLoader": {
+            "input": {"required": {"unet_name": [["seedvr2_7b_int8_convrot.safetensors"]]}}
+        },
+        "VAELoader": {"input": {"required": {"vae_name": [["seedvr2_ema_vae_fp16.safetensors"]]}}},
+    }
+    assert sheet_upscale.has_seedvr2_support(full_info) is True
+    assert sheet_upscale.has_seedvr2_support({"UpscaleModelLoader": {}}) is False
+
+    # Color RGB sheet where one small label tile was mutated by SR:
+    # patch_disagreeing_rgb preserves RGB color and patches only the mutated tile.
+    gray = _sheet(2, size=(1400, 1000))
+    rgb = np.stack([gray, gray, gray], axis=-1)
+    rgb[10:20, 10:20] = (200, 40, 40)  # colored marker preserved
+    honest = np.asarray(Image.fromarray(rgb).resize((2800, 2000), Image.LANCZOS))
+    mutated = honest.copy()
+    # Mutate a single small label region (180..196, 120..136 in source -> x2 in upscaled).
+    mutated[240:272, 360:392] = 255
+    patched, count, _agr = sheet_upscale.patch_disagreeing_rgb(rgb, mutated)
+    assert count >= 1
+    assert patched.shape == mutated.shape
+    assert int(patched[25, 25, 0]) > 180 and int(patched[25, 25, 1]) < 60
+    assert float(patched[240:272, 360:392].min()) < 100.0
