@@ -221,3 +221,21 @@ def test_upload_orientation_normalization_and_source_media_detection():
     assert _detect_source_media_type_and_ext("a/b.jpg", norm_bytes) == ("image/jpeg", "jpg")
     assert _detect_source_media_type_and_ext("a/b.png", _png(10, 10)) == ("image/png", "png")
     assert _detect_source_media_type_and_ext("a/b.pdf", b"%PDF-1.7\n") == ("application/pdf", "pdf")
+
+
+def test_comfy_input_budget_preserves_full_resolution_for_ideogram_workflows():
+    ideogram_graph = {
+        "58": {"class_type": "ImageScaleToTotalPixels", "inputs": {"megapixels": 4.0}},
+        "59": {"class_type": "ReferenceMultiLatent", "inputs": {"resolution": "keep resolution"}},
+    }
+    max_side, max_pixels = img_gen_task._comfy_input_budget(ideogram_graph, {"megapixels": 4.0})
+    assert max_side >= 3200
+    assert max_pixels >= 4_500_000
+
+    # A 2048x1536 (3.15 MP) drawing must NOT be downscaled before ComfyUI.
+    src = _png(2048, 1536)
+    _, fit_size, resized = img_gen_task._fit_image_for_comfy(
+        src, max_side=max_side, max_pixels=max_pixels
+    )
+    assert resized is False
+    assert fit_size == (2048, 1536)

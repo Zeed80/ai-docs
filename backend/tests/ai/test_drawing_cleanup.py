@@ -163,3 +163,30 @@ def test_enhance_source_for_diffusion_applies_exif_orientation():
     out = enhance_source_for_diffusion(buf.getvalue())
     out_img = Image.open(io.BytesIO(out))
     assert out_img.size == (300, 200)
+
+
+def test_crisp_monochrome_finish_whitens_halos_and_preserves_thin_strokes():
+    from app.ai.drawing_cleanup import crisp_monochrome_finish
+
+    # Slightly off-white paper (240) with a 1px dark line (40).
+    arr = np.full((200, 300, 3), 240, dtype=np.uint8)
+    arr[100, 40:260] = 40
+    out = crisp_monochrome_finish(_png_bytes(Image.fromarray(arr)))
+    out_arr = np.asarray(Image.open(io.BytesIO(out)).convert("RGB"))
+    assert int(out_arr[10, 10, 0]) == 255  # background whitened to pure #FFFFFF
+    assert int(out_arr[100, 150, 0]) == 0  # 1px stroke sharpened to pure #000000
+
+
+def test_dewarp_declines_partial_crop_cutting_yellowed_blueprint_strokes():
+    from app.ai.drawing_cleanup import dewarp_sheet_with_transform
+
+    # Left half pale white (S<70), right half yellowed paper (S>70) — both halves
+    # contain strong drawing strokes. Dewarp must decline instead of chopping
+    # the right half off.
+    arr = np.full((600, 800, 3), (220, 185, 110), dtype=np.uint8)
+    arr[50:550, 50:420] = (240, 240, 240)  # pale half (~40% area)
+    import cv2
+
+    for y in range(100, 500, 40):
+        cv2.line(arr, (80, y), (720, y), (30, 20, 20), 3)
+    assert dewarp_sheet_with_transform(arr) is None

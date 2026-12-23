@@ -158,8 +158,10 @@ async def repair_stored_workflow_inject_maps(db) -> int:
         old_map = wf.inject_map or {}
         old_schema = wf.params_schema or {}
 
-        new_map = sanitize_inject_map(graph, old_map)
-        detected = autodetect_inject_map(graph)
+        new_graph = graph
+        graph_changed = False
+        new_map = sanitize_inject_map(new_graph, old_map)
+        detected = autodetect_inject_map(new_graph)
         # Fill in newly supported standard parameter keys if not already mapped.
         for std_key in (
             "steps",
@@ -172,10 +174,10 @@ async def repair_stored_workflow_inject_maps(db) -> int:
             if std_key not in new_map and std_key in detected:
                 new_map[std_key] = detected[std_key]
 
-        new_schema = old_schema
+        new_schema = dict(old_schema)
         if not old_schema:
             discovery = discover_workflow_parameters(
-                graph,
+                new_graph,
                 inject_map=new_map,
                 object_info=object_info,
                 operation=wf.operation,
@@ -184,15 +186,57 @@ async def repair_stored_workflow_inject_maps(db) -> int:
             for k, tgt in discovery["recommended_inject_map"].items():
                 new_map.setdefault(k, tgt)
 
-        if new_map != old_map or new_schema != old_schema:
+        # Upgrade Ideogram 4.6 custom workflows (32px-aligned scaling, exact
+        # Ideogram4Scheduler size, Magic Prompt off by default, clean JSON) and
+        # remove contradictory "Remove all dimensions..." clauses from custom
+        # cleanup/edit workflows that also ask to preserve text/frames.
+        from app.ai.ideogram_prompt import (
+            is_ideogram4_graph,
+            strip_contradictory_cleanup_clause,
+            upgrade_ideogram46_workflow_dict,
+        )
+
+        if is_ideogram4_graph(new_graph):
+            new_graph, new_map, new_schema, ideogram_changed = upgrade_ideogram46_workflow_dict(
+                new_graph, new_map, new_schema, operation=wf.operation
+            )
+            if ideogram_changed:
+                graph_changed = True
+                if wf.base_family != "ideogram4":
+                    wf.base_family = "ideogram4"
+        elif wf.operation in ("cleanup", "edit"):
+            import copy as _copy
+
+            candidate_graph = _copy.deepcopy(new_graph)
+            stripped_any = False
+            for node in candidate_graph.values():
+                if not isinstance(node, dict):
+                    continue
+                inputs = node.get("inputs")
+                if not isinstance(inputs, dict):
+                    continue
+                for key in ("text", "prompt", "value", "string"):
+                    val = inputs.get(key)
+                    if isinstance(val, str):
+                        cleaned, did_strip = strip_contradictory_cleanup_clause(val)
+                        if did_strip:
+                            inputs[key] = cleaned
+                            stripped_any = True
+            if stripped_any:
+                new_graph = candidate_graph
+                graph_changed = True
+
+        if graph_changed or new_map != old_map or new_schema != old_schema:
+            if graph_changed:
+                wf.graph = new_graph
             wf.inject_map = new_map
-            if not old_schema and new_schema:
-                wf.params_schema = new_schema
+            wf.params_schema = new_schema
             repaired += 1
             logger.info(
                 "comfyui_workflow_inject_map_repaired",
                 workflow_id=str(wf.id),
                 key=wf.key,
+                graph_changed=graph_changed,
                 params_count=len(wf.params_schema or {}),
             )
     if repaired:

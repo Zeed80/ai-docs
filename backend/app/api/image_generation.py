@@ -118,6 +118,7 @@ class PromptHelpRequest(BaseModel):
     description: str
     operation: str = "edit"
     source_document_id: uuid.UUID | None = None
+    workflow_id: uuid.UUID | None = None
 
 
 class TechDrawRequest(BaseModel):
@@ -5268,6 +5269,22 @@ _PROMPT_HELP_SYSTEM = (
 )
 
 
+_IDEOGRAM46_PROMPT_HELP_SYSTEM = (
+    "You are an Ideogram 4.6 JSON prompt engineer for Russian GOST/ESKD technical "
+    "drawings. Return ONLY a valid JSON object without markdown fences or prose.\n"
+    "For image editing/cleanup/inpaint (when editing image 1), output:\n"
+    '{"instruction_caption":{"high_level_instruction":"...","content_change_instructions":[{"type":"background_removal"|"general_edits","desc":"..."}],'
+    '"content_that_stay_the_same":[{"type":"layout_reference"|"text_reference","desc":"..."}],'
+    '"style_change_instructions":[{"type":"style_transfer","desc":"..."}],'
+    '"style_that_stay_the_same":[{"type":"style_reference","desc":"..."}]}}\n'
+    "Rules: never emit bbox or coordinates; state positions in words; lock 1:1 "
+    "geometry, proportions, dimensions, ESKD frame/title block, and verbatim "
+    "Russian Cyrillic lettering (no Latin transliteration or garbling) unless "
+    "the user explicitly asks to change or remove them. Write instructions in "
+    "precise English, keeping exact Russian Cyrillic strings quoted verbatim."
+)
+
+
 @router.post("/prompt-help")
 async def prompt_help(
     body: PromptHelpRequest,
@@ -5286,6 +5303,15 @@ async def prompt_help(
         if doc and getattr(doc, "summary", None):
             grounding = f"\nКонтекст приложенного изображения: {doc.summary[:600]}"
 
+    from app.ai.ideogram_prompt import ensure_ideogram46_caption, is_ideogram4_graph
+
+    ideogram_mode = False
+    if body.workflow_id:
+        wf = await db.get(ComfyWorkflow, body.workflow_id)
+        if wf and _can_read_workflow(wf, user) and is_ideogram4_graph(wf.graph or {}):
+            ideogram_mode = True
+    has_reference = body.operation in ("cleanup", "edit", "inpaint")
+
     user_msg = f"Операция: {body.operation}. Описание задачи: {body.description}{grounding}"
     try:
         from app.ai.router import AIRouter
@@ -5295,7 +5321,12 @@ async def prompt_help(
             AIRequest(
                 task=AITask.ENGINEERING_REASONING,
                 messages=[
-                    ChatMessage(role="system", content=_PROMPT_HELP_SYSTEM),
+                    ChatMessage(
+                        role="system",
+                        content=(
+                            _IDEOGRAM46_PROMPT_HELP_SYSTEM if ideogram_mode else _PROMPT_HELP_SYSTEM
+                        ),
+                    ),
                     ChatMessage(role="user", content=user_msg),
                 ],
                 confidential=True,
@@ -5303,6 +5334,14 @@ async def prompt_help(
             )
         )
         text = (resp.text or "").strip()
+        if ideogram_mode:
+            formatted = ensure_ideogram46_caption(
+                text or body.description,
+                body.operation,
+                has_reference=has_reference,
+                pretty=True,
+            )
+            return {"prompt": formatted, "negative_prompt": ""}
         parsed = _extract_json(text)
         if parsed:
             return {
@@ -5313,6 +5352,17 @@ async def prompt_help(
         return {"prompt": text or body.description, "negative_prompt": ""}
     except Exception as exc:  # noqa: BLE001
         logger.warning("prompt_help_failed", error=str(exc))
+        if ideogram_mode:
+            return {
+                "prompt": ensure_ideogram46_caption(
+                    body.description,
+                    body.operation,
+                    has_reference=has_reference,
+                    pretty=True,
+                ),
+                "negative_prompt": "",
+                "fallback": True,
+            }
         return {"prompt": body.description, "negative_prompt": "", "fallback": True}
 
 

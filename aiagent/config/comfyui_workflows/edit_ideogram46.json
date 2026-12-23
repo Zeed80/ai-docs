@@ -1,0 +1,206 @@
+{
+  "key": "edit_ideogram46",
+  "title": "Редактирование по инструкции (Ideogram 4.6, точный JSON)",
+  "description": "Точечная правка чертежа по инструкции на Ideogram 4.6 с сохранением неизменённых областей (Snapback) и строгой фиксацией геометрии и кириллицы. Обычный текст автоматически оборачивается в точный JSON Ideogram 4.6.",
+  "category": "edit",
+  "operation": "edit",
+  "base_family": "ideogram4",
+  "inject_map": {
+    "prompt": {"node": "5", "input": "value"},
+    "image": {"node": "55", "input": "image"},
+    "seed": {"node": "11", "input": "noise_seed"},
+    "steps": {"node": "15", "input": "steps"},
+    "sampler_name": {"node": "10", "input": "sampler_name"},
+    "megapixels": {"node": "58", "input": "megapixels"},
+    "magic_prompt": {"node": "6", "input": "value"},
+    "snapback_threshold": {"node": "61", "input": "change_threshold"}
+  },
+  "params_schema": {
+    "seed": {"type": "int", "default": 0, "min": 0, "label": "Seed (0 = случайный)"},
+    "steps": {"type": "int", "default": 16, "min": 1, "max": 60, "step": 1, "label": "Шаги"},
+    "megapixels": {"type": "float", "default": 4.0, "min": 0.5, "max": 8.0, "step": 0.25, "label": "Мегапиксели"},
+    "sampler_name": {
+      "type": "str",
+      "default": "euler",
+      "label": "Сэмплер",
+      "options": ["euler", "heun", "dpmpp_2m", "dpmpp_2m_sde", "uni_pc"]
+    },
+    "snapback_threshold": {
+      "type": "float",
+      "default": 12.0,
+      "min": 0.0,
+      "max": 60.0,
+      "step": 1.0,
+      "label": "Порог Snapback (0 = выкл, выше = сильнее сохранять исходник)"
+    },
+    "magic_prompt": {"type": "bool", "default": false, "label": "Magic prompt (автопереписывание VLM; выкл = точный JSON)"}
+  },
+  "graph": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "ideogram_4.6_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {"title": "Load Diffusion Model"}
+    },
+    "2": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+        "type": "ideogram4",
+        "device": "default"
+      },
+      "_meta": {"title": "Load CLIP (Ideogram 4)"}
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {"vae_name": "flux2-vae.safetensors"},
+      "_meta": {"title": "Load VAE"}
+    },
+    "4": {
+      "class_type": "LoraLoader",
+      "inputs": {
+        "model": ["1", 0],
+        "clip": ["2", 0],
+        "lora_name": "qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors",
+        "strength_model": 0,
+        "strength_clip": 1
+      },
+      "_meta": {"title": "Magic prompt LoRA (text encoder only)"}
+    },
+    "5": {
+      "class_type": "PrimitiveStringMultiline",
+      "inputs": {"value": ""},
+      "_meta": {"title": "Prompt (Ideogram 4.6 JSON)"}
+    },
+    "6": {
+      "class_type": "PrimitiveBoolean",
+      "inputs": {"value": false},
+      "_meta": {"title": "Magic prompt (rewrite the prompt into a caption)"}
+    },
+    "7": {
+      "class_type": "Ideogram46MagicPrompt",
+      "inputs": {
+        "prompt": ["5", 0],
+        "seed": 42,
+        "max_length": 4096,
+        "temperature": 0.4,
+        "top_k": 20,
+        "top_p": 0.8,
+        "clip": ["4", 1],
+        "width": ["60", 0],
+        "height": ["60", 1],
+        "images.image1": ["58", 0]
+      },
+      "_meta": {"title": "Ideogram 4.6 Magic Prompt"}
+    },
+    "8": {
+      "class_type": "ComfySwitchNode",
+      "inputs": {
+        "switch": ["6", 0],
+        "on_false": ["5", 0],
+        "on_true": ["7", 0]
+      },
+      "_meta": {"title": "Use the magic prompt caption"}
+    },
+    "9": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {"text": ["8", 0], "clip": ["2", 0]},
+      "_meta": {"title": "CLIP Text Encode (no LoRA)"}
+    },
+    "10": {
+      "class_type": "KSamplerSelect",
+      "inputs": {"sampler_name": "euler"},
+      "_meta": {"title": "KSamplerSelect"}
+    },
+    "11": {
+      "class_type": "RandomNoise",
+      "inputs": {"noise_seed": 0},
+      "_meta": {"title": "RandomNoise"}
+    },
+    "12": {
+      "class_type": "BasicGuider",
+      "inputs": {"model": ["1", 0], "conditioning": ["59", 0]},
+      "_meta": {"title": "BasicGuider"}
+    },
+    "13": {
+      "class_type": "SamplerCustomAdvanced",
+      "inputs": {
+        "noise": ["11", 0],
+        "guider": ["12", 0],
+        "sampler": ["10", 0],
+        "sigmas": ["15", 0],
+        "latent_image": ["59", 2]
+      },
+      "_meta": {"title": "SamplerCustomAdvanced"}
+    },
+    "14": {
+      "class_type": "VAEDecode",
+      "inputs": {"samples": ["13", 0], "vae": ["3", 0]},
+      "_meta": {"title": "VAEDecode"}
+    },
+    "15": {
+      "class_type": "Ideogram4Scheduler",
+      "inputs": {
+        "steps": 16,
+        "width": ["60", 0],
+        "height": ["60", 1],
+        "mu": 1.25,
+        "std": 2.25,
+        "alpha": 0.25
+      },
+      "_meta": {"title": "Ideogram 4 Scheduler"}
+    },
+    "18": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "studio_edit_ideogram46",
+        "images": ["61", 0]
+      },
+      "_meta": {"title": "SaveImage"}
+    },
+    "55": {
+      "class_type": "LoadImage",
+      "inputs": {"image": "input.png"},
+      "_meta": {"title": "LoadImage"}
+    },
+    "58": {
+      "class_type": "ImageScaleToTotalPixels",
+      "inputs": {
+        "image": ["55", 0],
+        "upscale_method": "lanczos",
+        "megapixels": 4.0,
+        "resolution_steps": 32
+      },
+      "_meta": {"title": "Scale Image to Total Pixels"}
+    },
+    "59": {
+      "class_type": "ReferenceMultiLatent",
+      "inputs": {
+        "resolution": "keep resolution",
+        "positive": ["9", 0],
+        "vae": ["3", 0],
+        "images.image0": ["58", 0]
+      },
+      "_meta": {"title": "ReferenceMultiLatent"}
+    },
+    "60": {
+      "class_type": "GetImageSize",
+      "inputs": {"image": ["58", 0]},
+      "_meta": {"title": "GetImageSize"}
+    },
+    "61": {
+      "class_type": "Ideogram46Snapback",
+      "inputs": {
+        "image": ["14", 0],
+        "reference": ["58", 0],
+        "change_threshold": 12.0,
+        "blur": 4.0,
+        "feather": 24.0,
+        "shade_match": false
+      },
+      "_meta": {"title": "Ideogram 4.6 Snapback"}
+    }
+  }
+}

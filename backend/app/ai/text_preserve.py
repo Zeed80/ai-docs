@@ -187,7 +187,11 @@ def _ocr_pass(
         img = isolate_glyphs(img)
     gray = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2GRAY)
     gray = cv2.resize(gray, None, fx=_OCR_UPSCALE, fy=_OCR_UPSCALE, interpolation=cv2.INTER_CUBIC)
-    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # Flatten uneven lighting / fold shadows before Otsu so shadowed creases on
+    # aged blueprints don't turn entire regions black during OCR.
+    bg = cv2.GaussianBlur(gray.astype(np.float32), (0, 0), sigmaX=31.0, sigmaY=31.0)
+    norm = np.clip(gray.astype(np.float32) / np.maximum(bg, 32.0) * 255.0, 0, 255).astype(np.uint8)
+    _, binary = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     ocr_input = Image.fromarray(binary)
     # psm 12: sparse text + OSD — CAD drawings scatter short labels around
     # geometry rather than dense paragraphs, unlike tesseract's psm 3 default.
@@ -253,17 +257,18 @@ def _extract_ink_alpha(
     gray = sharpened.convert("L")
     arr = np.asarray(gray).astype(np.float32)
     if binarize_ink:
-        # The fixed threshold below assumes near-white paper. A phone photo's
-        # background sits well under it (~190 after CLAHE), which painted the
-        # WHOLE box as a translucent black veil on the first live run — use
-        # the crop's own Otsu split instead, with a short ramp for smooth
-        # glyph edges: strokes fully opaque, photo background fully clear.
+        # Flatten local illumination (fold shadows, yellowed paper gradients)
+        # before Otsu so only genuine glyph strokes become opaque black ink.
         import cv2
 
+        h_c, w_c = arr.shape[:2]
+        sigma = max(6.0, min(h_c, w_c) * 0.25)
+        bg = cv2.GaussianBlur(arr, (0, 0), sigmaX=sigma, sigmaY=sigma)
+        norm = np.clip(arr / np.maximum(bg, 32.0) * 255.0, 0.0, 255.0)
         otsu_thr, _ = cv2.threshold(
-            arr.astype("uint8"), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+            norm.astype("uint8"), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
         )
-        alpha = np.clip((float(otsu_thr) - arr) / 25.0 * 255.0, 0, 255).astype("uint8")
+        alpha = np.clip((float(otsu_thr) - norm) / 25.0 * 255.0, 0, 255).astype("uint8")
         rgba = Image.new("RGBA", sharpened.size, (0, 0, 0, 255))
     else:
         alpha = np.clip((dark_threshold - arr) / dark_threshold * 255.0 * 1.6, 0, 255).astype(
@@ -277,31 +282,50 @@ def _extract_ink_alpha(
 
 _WHITE = (255, 255, 255)
 _MIN_BACKGROUND_BRIGHTNESS = 200  # below this, trust plain white instead (see below)
-_MAX_TEXT_SATURATION = 45  # 0-255; real dimension/label ink is near-monochrome
-_MAX_DARK_FRACTION = 0.35  # text is sparse strokes on white — not a solid dark fill
+_MAX_TEXT_SATURATION = 85  # 0-255; reject vivid colored graphics on neutral white paper
+_MAX_DARK_FRACTION = 0.42  # text is sparse strokes on paper — not a solid dark fill
 
 
 def _looks_like_text(crop_rgb: Image.Image) -> bool:
     """Reject OCR false positives that aren't actually text lines.
 
-    Two independent tells catch different failure modes seen on real
-    drawings: a strongly colored region (a red accent line) is almost always
-    a misdetection — ЕСКД/GOST label ink is black/dark gray. A region that's
-    mostly dark isn't text either, even if achromatic — real text is sparse
-    strokes on a mostly-white background; a solidly dark crop is usually
-    cross-hatching/shading from a 3D illustration that OCR mistook for a
-    text line (observed on exploded-view drawings specifically).
+    Works on both crisp white scans and aged/yellowed diazo blueprints:
+    - Requires real local stroke contrast (rejects solid dark or solid colored
+      blocks, as well as blank paper).
+    - Normalizes local illumination before checking stroke density (rejects
+      solidly dark 3D shading/cross-hatching while keeping yellowed paper).
+    - Rejects vivid colored graphic lines when sitting on neutral white paper,
+      without rejecting dark/sepia/diazo lettering on yellowed blueprint paper.
     """
+    import cv2
     import numpy as np
 
     arr = np.asarray(crop_rgb.convert("RGB"))
-    hsv = np.asarray(crop_rgb.convert("HSV"))
-    mean_saturation = float(hsv[..., 1].mean())
-    if mean_saturation > _MAX_TEXT_SATURATION:
+    if arr.size == 0:
         return False
-    gray = arr.mean(axis=2)
-    dark_fraction = float((gray < 128).mean())
-    return dark_fraction <= _MAX_DARK_FRACTION
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    p2 = float(np.percentile(gray, 2))
+    p95 = float(np.percentile(gray, 95))
+    if (p95 - p2) < 18.0:
+        return False
+
+    h, w = gray.shape[:2]
+    sigma = max(4.0, min(h, w) * 0.25)
+    bg = cv2.GaussianBlur(gray, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    rel = np.clip(gray / np.maximum(bg, 32.0) * 255.0, 0.0, 255.0)
+    dark_fraction = float((rel < 195.0).mean())
+    if dark_fraction < 0.004 or dark_fraction > _MAX_DARK_FRACTION:
+        return False
+
+    hsv = np.asarray(crop_rgb.convert("HSV"))
+    sat = hsv[..., 1].astype(np.float32)
+    paper_mask = gray >= np.percentile(gray, 60)
+    ink_mask = gray <= (p2 + p95) * 0.5
+    paper_sat = float(sat[paper_mask].mean()) if paper_mask.any() else 0.0
+    ink_sat = float(sat[ink_mask].mean()) if ink_mask.any() else 0.0
+    if paper_sat <= 35.0 and ink_sat > _MAX_TEXT_SATURATION:
+        return False
+    return True
 
 
 def _upscale_crop(crop_rgb: Image.Image, factor: int = 2):

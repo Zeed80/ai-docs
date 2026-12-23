@@ -84,6 +84,80 @@ def read_progress(gen_id: str) -> dict | None:
         return None
 
 
+def _comfy_input_budget(graph_template: dict, params: dict) -> tuple[int, int]:
+    """Choose ``(max_side, max_pixels)`` for ``_fit_image_for_comfy``.
+
+    Workflows with ``ReferenceMultiLatent`` or ``ImageScaleToTotalPixels``
+    resize inside ComfyUI to their target ``megapixels`` — pre-crushing a
+    3-4 MP camera scan down to 1.25 MP destroys small Cyrillic dimension
+    numbers before the VAE ever sees them. Direct-VAEEncode graphs still get a
+    safe 24 GB VRAM cap (2.2 MP / 2048 px).
+    """
+    has_internal_scaler = False
+    default_mp: float | None = None
+    for node in (graph_template or {}).values():
+        if not isinstance(node, dict):
+            continue
+        cls = node.get("class_type")
+        inputs = node.get("inputs") or {}
+        if cls == "ImageScaleToTotalPixels":
+            has_internal_scaler = True
+            if isinstance(inputs.get("megapixels"), (int, float)):
+                default_mp = float(inputs["megapixels"])
+        elif cls == "ReferenceMultiLatent":
+            has_internal_scaler = True
+            if isinstance(inputs.get("resolution.megapixels"), (int, float)):
+                default_mp = float(inputs["resolution.megapixels"])
+
+    if has_internal_scaler:
+        raw_mp = params.get("megapixels", default_mp if default_mp is not None else 4.0)
+        try:
+            target_mp = max(1.0, min(8.0, float(raw_mp)))
+        except (TypeError, ValueError):
+            target_mp = 4.0
+        max_pixels = max(4_500_000, int(target_mp * 1_048_576 * 1.15))
+        max_side = max(3200, int((max_pixels * 2.5) ** 0.5))
+        return max_side, max_pixels
+    return 2048, 2_200_000
+
+
+def _apply_ideogram46_json_caption(
+    graph: dict,
+    inject_map: dict,
+    operation: str,
+    *,
+    has_reference: bool,
+) -> dict:
+    """When queueing an Ideogram 4.6 graph with Magic Prompt switched off,
+    normalize/minify the active prompt text into Ideogram 4.6's exact DiT
+    training JSON format."""
+    from app.ai.ideogram_prompt import (
+        ensure_ideogram46_caption,
+        is_ideogram4_graph,
+        is_magic_prompt_enabled,
+    )
+
+    if not is_ideogram4_graph(graph) or is_magic_prompt_enabled(graph):
+        return graph
+
+    prompt_target = (inject_map or {}).get("prompt")
+    targets = prompt_target if isinstance(prompt_target, list) else [prompt_target]
+    for tgt in targets:
+        if not isinstance(tgt, dict):
+            continue
+        nid = str(tgt.get("node") or "")
+        inp = str(tgt.get("input") or "")
+        node = graph.get(nid)
+        if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+            continue
+        raw_val = node["inputs"].get(inp)
+        if isinstance(raw_val, str):
+            node["inputs"][inp] = ensure_ideogram46_caption(
+                raw_val, operation, has_reference=has_reference, pretty=False
+            )
+    return graph
+
+
 def _fit_image_for_comfy(
     content: bytes,
     *,
@@ -511,7 +585,13 @@ async def _run_hd_tiles(
         tile_name = await client.upload_image(buf.getvalue(), f"hd_{generation_id}_{idx}.png")
         tile_values = dict(values)
         tile_values["image"] = tile_name
+        if "megapixels" in inject_map or "megapixels" in tile_values:
+            try:
+                tile_values["megapixels"] = min(float(tile_values.get("megapixels") or 1.5), 1.5)
+            except (TypeError, ValueError):
+                tile_values["megapixels"] = 1.5
         graph = build_workflow(graph_template, inject_map, tile_values)
+        graph = _apply_ideogram46_json_caption(graph, inject_map, "cleanup", has_reference=True)
         graph, missing = auto_resolve_models(graph, object_info)
         if missing:
             raise RuntimeError(f"HD: не хватает моделей: {missing}")
@@ -763,7 +843,10 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 resized_for_comfy = False
                 if operation in ("edit", "inpaint", "cleanup"):
                     try:
-                        upload_content, fit_size, resized_for_comfy = _fit_image_for_comfy(content)
+                        fit_max_side, fit_max_pixels = _comfy_input_budget(graph_template, params)
+                        upload_content, fit_size, resized_for_comfy = _fit_image_for_comfy(
+                            content, max_side=fit_max_side, max_pixels=fit_max_pixels
+                        )
                         if idx == 0:
                             comfy_source_size = fit_size
                             comfy_source_content = upload_content
@@ -861,6 +944,9 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             _apply_quality_preset(values, params.get("quality"))
 
             graph = build_workflow(graph_template, inject_map, values)
+            graph = _apply_ideogram46_json_caption(
+                graph, inject_map, operation, has_reference=bool(uploaded)
+            )
 
             # Make the graph runnable on this server: swap in installed model files
             # for any preferred names that aren't present. Fail clearly if a required
@@ -951,22 +1037,27 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
         # plain proportional mapping.
         source_to_result = None
         _pp = str(params.get("postprocess") or "none")
-        if operation == "cleanup" and enhanced_source and _pp != "none":
+        align_ref = enhanced_source or (download_file(source_paths[0]) if source_paths else None)
+        if (
+            operation in ("cleanup", "edit")
+            and align_ref
+            and _pp in ("text_only", "crisp_text", "full")
+        ):
             try:
                 from app.ai.image_align import estimate_source_to_result
 
-                source_to_result = estimate_source_to_result(result_bytes, enhanced_source)
+                source_to_result = estimate_source_to_result(result_bytes, align_ref)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("align_failed", generation_id=generation_id, error=str(exc))
 
         # Post-processing mode. "none" (DEFAULT) = the raw ComfyUI result,
         # untouched — the safe default: on real busy sheets the classic
         # pipeline (binarize+vectorize) and the OCR text-paste add more
-        # artifacts than they remove (user-confirmed: "куча мусора"). "full" =
-        # binarize + vector reconstruction. "text_only" = gentle autocontrast
-        # + text paste (trained-LoRA workflows opt into this via their
-        # params_schema default, which survives because the composer only
-        # sends postprocess when the user explicitly overrides "auto").
+        # artifacts than they remove (user-confirmed: "куча мусора"). "crisp"
+        # = smooth anti-aliased monochrome CAD finish (whitens residual VAE
+        # halos without vectorization). "full" = binarize + vector
+        # reconstruction. "text_only" / "crisp_text" = crisp monochrome finish
+        # + OCR-anchored original ink paste.
         postprocess = str(params.get("postprocess") or "none")
         if operation == "cleanup" and postprocess == "full":
             try:
@@ -979,25 +1070,24 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 logger.warning(
                     "regularize_drawing_failed", generation_id=generation_id, error=str(exc)
                 )
-        elif operation == "cleanup" and postprocess == "text_only":
+        elif operation == "cleanup" and postprocess in ("crisp", "text_only", "crisp_text"):
             try:
-                from PIL import Image as _PILImage
-                from PIL import ImageOps as _PILImageOps
+                from app.ai.drawing_cleanup import crisp_monochrome_finish
 
-                img = _PILImage.open(io.BytesIO(result_bytes)).convert("RGB")
-                img = _PILImageOps.autocontrast(img, cutoff=1)
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                result_bytes = buf.getvalue()
+                result_bytes = crisp_monochrome_finish(result_bytes)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("autocontrast_failed", generation_id=generation_id, error=str(exc))
+                logger.warning("crisp_finish_failed", generation_id=generation_id, error=str(exc))
 
         # Text preservation (edit/cleanup only): diffusion garbles existing
         # dimension/label text on every pass (confirmed live, with or without
         # ControlNet) — paste the original ink back at its OCR-detected
         # location instead of trusting the model to reproduce it. Best-effort:
         # never fail the generation over this.
-        if operation in ("edit", "cleanup") and source_paths and postprocess != "none":
+        if (
+            operation in ("edit", "cleanup")
+            and source_paths
+            and postprocess in ("text_only", "crisp_text", "full")
+        ):
             try:
                 from app.ai.text_preserve import composite_text_regions, detect_text_regions
 

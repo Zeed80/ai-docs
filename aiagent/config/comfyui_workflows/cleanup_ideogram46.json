@@ -1,0 +1,187 @@
+{
+  "key": "cleanup_ideogram46",
+  "title": "Очистка: фото → чистый чертёж (Ideogram 4.6, точный JSON)",
+  "description": "Очистка и восстановление скана/фото чертежа на Ideogram 4.6 без искажения геометрии и кириллицы. Использует точный структурированный JSON-промпт (Magic prompt отключён по умолчанию), 4 MP с выравниванием до 32 px и корректный сдвиг расписания Ideogram4Scheduler.",
+  "category": "process",
+  "operation": "cleanup",
+  "base_family": "ideogram4",
+  "inject_map": {
+    "prompt": {"node": "5", "input": "value"},
+    "image": {"node": "55", "input": "image"},
+    "seed": {"node": "11", "input": "noise_seed"},
+    "steps": {"node": "15", "input": "steps"},
+    "sampler_name": {"node": "10", "input": "sampler_name"},
+    "megapixels": {"node": "58", "input": "megapixels"},
+    "magic_prompt": {"node": "6", "input": "value"}
+  },
+  "params_schema": {
+    "seed": {"type": "int", "default": 0, "min": 0, "label": "Seed (0 = случайный)"},
+    "steps": {"type": "int", "default": 16, "min": 1, "max": 60, "step": 1, "label": "Шаги"},
+    "megapixels": {"type": "float", "default": 4.0, "min": 0.5, "max": 8.0, "step": 0.25, "label": "Мегапиксели"},
+    "sampler_name": {
+      "type": "str",
+      "default": "euler",
+      "label": "Сэмплер",
+      "options": ["euler", "heun", "dpmpp_2m", "dpmpp_2m_sde", "uni_pc"]
+    },
+    "magic_prompt": {"type": "bool", "default": false, "label": "Magic prompt (автопереписывание VLM; выкл = точный JSON)"}
+  },
+  "graph": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "ideogram_4.6_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {"title": "Load Diffusion Model"}
+    },
+    "2": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+        "type": "ideogram4",
+        "device": "default"
+      },
+      "_meta": {"title": "Load CLIP (Ideogram 4)"}
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {"vae_name": "flux2-vae.safetensors"},
+      "_meta": {"title": "Load VAE"}
+    },
+    "4": {
+      "class_type": "LoraLoader",
+      "inputs": {
+        "model": ["1", 0],
+        "clip": ["2", 0],
+        "lora_name": "qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors",
+        "strength_model": 0,
+        "strength_clip": 1
+      },
+      "_meta": {"title": "Magic prompt LoRA (text encoder only)"}
+    },
+    "5": {
+      "class_type": "PrimitiveStringMultiline",
+      "inputs": {
+        "value": "{\n  \"instruction_caption\": {\n    \"high_level_instruction\": \"Perform an exact 1:1 orthographic restoration and background cleanup of the Russian GOST/ESKD technical drawing in image 1 into a crisp, pure black-and-white CAD blueprint without altering any geometry, dimensions, frames, title blocks, or Cyrillic text.\",\n    \"content_change_instructions\": [\n      {\n        \"type\": \"background_removal\",\n        \"desc\": \"Remove all physical paper aging, yellowing, sepia or diazo tint, stains, dirt, shadows, uneven lighting, fold creases, paper grain, bleed-through, smudges, and any desk or surface outside the drawing sheet, replacing all paper and empty background areas with pure uniform solid white (#FFFFFF).\"\n      },\n      {\n        \"type\": \"general_edits\",\n        \"desc\": \"Restore faded, broken, or low-contrast ink strokes from image 1 into sharp, clean, solid pure black (#000000) technical drafting lines with crisp edges and zero grayscale halos or blur, while preserving GOST line-weight hierarchy (thick main contours, thin dimension/hatching/leader lines, dashed hidden lines, dash-dot centerlines).\"\n      }\n    ],\n    \"content_that_stay_the_same\": [\n      {\n        \"type\": \"layout_reference\",\n        \"desc\": \"Keep the exact 1:1 spatial layout, proportions, scale, orthographic views, cross-sections, hatching angles and spacing, circles, arcs, fillets, centerlines, dimension lines, extension lines, arrowheads, leader lines, ESKD frame borders, and GOST title block table from image 1 in their exact positions without geometric warping, shifting, adding, or removing any element.\"\n      },\n      {\n        \"type\": \"text_reference\",\n        \"desc\": \"Preserve every single Russian Cyrillic letter, word, abbreviation, number, decimal, tolerance, fraction, diameter symbol (⌀), degree sign (°), roughness mark, section label, stamp, and title block entry from image 1 verbatim in its exact position, orientation, size, and GOST technical lettering without translation, Latin transliteration, respelling, or character substitution.\"\n      }\n    ],\n    \"style_change_instructions\": [\n      {\n        \"type\": \"style_transfer\",\n        \"desc\": \"From a degraded, stained, creased, or unevenly lit photograph or scan of paper to a clean, high-resolution monochrome black-ink-on-pure-white technical CAD drawing sheet.\"\n      }\n    ],\n    \"style_that_stay_the_same\": [\n      {\n        \"type\": \"style_reference\",\n        \"desc\": \"Authentic Russian GOST 2.303 / ESKD engineering drafting conventions, line types, arrow styles, and Cyrillic Type B technical font proportions.\"\n      }\n    ]\n  }\n}"
+      },
+      "_meta": {"title": "Prompt (Ideogram 4.6 JSON)"}
+    },
+    "6": {
+      "class_type": "PrimitiveBoolean",
+      "inputs": {"value": false},
+      "_meta": {"title": "Magic prompt (rewrite the prompt into a caption)"}
+    },
+    "7": {
+      "class_type": "Ideogram46MagicPrompt",
+      "inputs": {
+        "prompt": ["5", 0],
+        "seed": 42,
+        "max_length": 4096,
+        "temperature": 0.4,
+        "top_k": 20,
+        "top_p": 0.8,
+        "clip": ["4", 1],
+        "width": ["60", 0],
+        "height": ["60", 1],
+        "images.image1": ["58", 0]
+      },
+      "_meta": {"title": "Ideogram 4.6 Magic Prompt"}
+    },
+    "8": {
+      "class_type": "ComfySwitchNode",
+      "inputs": {
+        "switch": ["6", 0],
+        "on_false": ["5", 0],
+        "on_true": ["7", 0]
+      },
+      "_meta": {"title": "Use the magic prompt caption"}
+    },
+    "9": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {"text": ["8", 0], "clip": ["2", 0]},
+      "_meta": {"title": "CLIP Text Encode (no LoRA)"}
+    },
+    "10": {
+      "class_type": "KSamplerSelect",
+      "inputs": {"sampler_name": "euler"},
+      "_meta": {"title": "KSamplerSelect"}
+    },
+    "11": {
+      "class_type": "RandomNoise",
+      "inputs": {"noise_seed": 0},
+      "_meta": {"title": "RandomNoise"}
+    },
+    "12": {
+      "class_type": "BasicGuider",
+      "inputs": {"model": ["1", 0], "conditioning": ["59", 0]},
+      "_meta": {"title": "BasicGuider"}
+    },
+    "13": {
+      "class_type": "SamplerCustomAdvanced",
+      "inputs": {
+        "noise": ["11", 0],
+        "guider": ["12", 0],
+        "sampler": ["10", 0],
+        "sigmas": ["15", 0],
+        "latent_image": ["59", 2]
+      },
+      "_meta": {"title": "SamplerCustomAdvanced"}
+    },
+    "14": {
+      "class_type": "VAEDecode",
+      "inputs": {"samples": ["13", 0], "vae": ["3", 0]},
+      "_meta": {"title": "VAEDecode"}
+    },
+    "15": {
+      "class_type": "Ideogram4Scheduler",
+      "inputs": {
+        "steps": 16,
+        "width": ["60", 0],
+        "height": ["60", 1],
+        "mu": 1.25,
+        "std": 2.25,
+        "alpha": 0.25
+      },
+      "_meta": {"title": "Ideogram 4 Scheduler"}
+    },
+    "18": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "studio_cleanup_ideogram46",
+        "images": ["14", 0]
+      },
+      "_meta": {"title": "SaveImage"}
+    },
+    "55": {
+      "class_type": "LoadImage",
+      "inputs": {"image": "input.png"},
+      "_meta": {"title": "LoadImage"}
+    },
+    "58": {
+      "class_type": "ImageScaleToTotalPixels",
+      "inputs": {
+        "image": ["55", 0],
+        "upscale_method": "lanczos",
+        "megapixels": 4.0,
+        "resolution_steps": 32
+      },
+      "_meta": {"title": "Scale Image to Total Pixels"}
+    },
+    "59": {
+      "class_type": "ReferenceMultiLatent",
+      "inputs": {
+        "resolution": "keep resolution",
+        "positive": ["9", 0],
+        "vae": ["3", 0],
+        "images.image0": ["58", 0]
+      },
+      "_meta": {"title": "ReferenceMultiLatent"}
+    },
+    "60": {
+      "class_type": "GetImageSize",
+      "inputs": {"image": ["58", 0]},
+      "_meta": {"title": "GetImageSize"}
+    }
+  }
+}

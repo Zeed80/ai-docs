@@ -409,7 +409,7 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
     setHelping(true);
     setErr(null);
     try {
-      const res = await promptHelp(iterPrompt, "edit");
+      const res = await promptHelp(iterPrompt, "edit", workflowId || null);
       if (res.prompt) setIterPrompt(res.prompt);
       if (res.negative_prompt) setIterNegative(res.negative_prompt);
     } catch (e) {

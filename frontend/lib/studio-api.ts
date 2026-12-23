@@ -734,11 +734,16 @@ export async function techDraw(
 export async function promptHelp(
   description: string,
   operation: Operation,
+  workflowId?: string | null,
 ): Promise<{ prompt: string; negative_prompt: string }> {
   const res = await mutFetch(`${BASE}/prompt-help`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ description, operation }),
+    body: JSON.stringify({
+      description,
+      operation,
+      workflow_id: workflowId || undefined,
+    }),
   });
   return jsonOrThrow(res);
 }

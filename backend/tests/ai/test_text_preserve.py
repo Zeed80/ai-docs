@@ -187,3 +187,17 @@ def test_rotated_pass_does_not_duplicate_horizontal_text():
 
     assert _overlaps(same_again, upright)
     assert not _overlaps(elsewhere, upright)
+
+
+def test_looks_like_text_accepts_aged_yellowed_blueprint_crop():
+    """Aged diazo/sepia blueprints have yellow paper (HSV saturation 70-130)
+    with dark sepia/violet lettering — _looks_like_text must accept them
+    instead of silently dropping 99% of text regions."""
+    crop = Image.new("RGB", (180, 50), (215, 185, 125))
+    d = ImageDraw.Draw(crop)
+    try:
+        font = ImageFont.truetype("DejaVuSans-Bold.ttf", 22)
+    except Exception:
+        font = ImageFont.load_default()
+    d.text((15, 10), "К-13033", fill=(90, 50, 45), font=font)
+    assert _looks_like_text(crop) is True

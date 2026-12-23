@@ -450,6 +450,7 @@
       "postprocess_hint": "по умолчанию — сырой результат ComfyUI",
       "postprocess_auto": "Авто",
       "postprocess_none": "Нет",
+      "postprocess_crisp": "Чёткий Ч/Б",
       "postprocess_light": "Лёгкая",
       "postprocess_full": "Полная",
       "quality_hint_fast": "~20с, часто не выполняет инструкцию",

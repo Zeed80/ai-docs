@@ -713,13 +713,18 @@ export default function StudioComposer({
   }, [sourcePickerOpen]);
 
   async function helpWithPrompt() {
-    if (!prompt.trim()) return;
+    const sourceText = operation === "cleanup" ? cleanupPrompt : prompt;
+    if (!sourceText.trim()) return;
     setHelping(true);
     setErr(null);
     try {
-      const res = await promptHelp(prompt, operation);
-      if (res.prompt) setPrompt(res.prompt);
-      if (res.negative_prompt) setNegative(res.negative_prompt);
+      const res = await promptHelp(sourceText, operation, workflowId || null);
+      if (operation === "cleanup") {
+        if (res.prompt) setCleanupPrompt(res.prompt);
+      } else {
+        if (res.prompt) setPrompt(res.prompt);
+        if (res.negative_prompt) setNegative(res.negative_prompt);
+      }
     } catch (e) {
       setErr(String((e as Error).message || e));
     } finally {
@@ -1714,11 +1719,12 @@ export default function StudioComposer({
                   {t("postprocess_hint")}
                 </span>
               </div>
-              <div className="grid grid-cols-4 gap-1 p-1 rounded bg-white/5">
+              <div className="grid grid-cols-5 gap-1 p-1 rounded bg-white/5">
                 {(
                   [
                     ["auto", t("postprocess_auto")],
                     ["none", t("postprocess_none")],
+                    ["crisp", t("postprocess_crisp")],
                     ["text_only", t("postprocess_light")],
                     ["full", t("postprocess_full")],
                   ] as const
@@ -1858,13 +1864,25 @@ export default function StudioComposer({
                 </button>
               </div>
               {cleanupPromptVisible && (
-                <textarea
-                  value={cleanupPrompt}
-                  onChange={(e) => setCleanupPrompt(e.target.value)}
-                  rows={3}
-                  placeholder={t("cleanup_prompt_placeholder")}
-                  className="w-full rounded bg-zinc-900 border border-white/10 p-2 text-sm text-zinc-200"
-                />
+                <>
+                  <textarea
+                    value={cleanupPrompt}
+                    onChange={(e) => setCleanupPrompt(e.target.value)}
+                    rows={5}
+                    placeholder={t("cleanup_prompt_placeholder")}
+                    className="w-full rounded bg-zinc-900 border border-white/10 p-2 text-sm text-zinc-200 font-mono"
+                  />
+                  <div className="mt-1 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={helpWithPrompt}
+                      disabled={helping || !cleanupPrompt.trim()}
+                      className="text-xs text-sky-400 hover:text-sky-300 disabled:opacity-40"
+                    >
+                      {helping ? t("help_prompt_busy") : t("help_prompt")}
+                    </button>
+                  </div>
+                </>
               )}
             </div>
           )}

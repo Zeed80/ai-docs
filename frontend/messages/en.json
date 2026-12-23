@@ -450,6 +450,7 @@
       "postprocess_hint": "default is the raw ComfyUI result",
       "postprocess_auto": "Auto",
       "postprocess_none": "None",
+      "postprocess_crisp": "Crisp B&W",
       "postprocess_light": "Light",
       "postprocess_full": "Full",
       "quality_hint_fast": "~20s, often skips the instruction",

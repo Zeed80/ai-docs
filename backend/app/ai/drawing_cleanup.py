@@ -160,6 +160,45 @@ def regularize_technical_drawing(
         return image_bytes
 
 
+def crisp_monochrome_finish(image_bytes: bytes) -> bytes:
+    """Gentle anti-aliased CAD finish for diffusion cleanup outputs.
+
+    Removes residual off-white VAE tint and soft gray ringing halos around
+    strokes while keeping 1px lines and subpixel edge smoothness intact (no
+    hard 1-bit staircase aliasing and no vector-redraw hallucinations).
+    """
+    try:
+        import cv2
+        import numpy as np
+        from PIL import Image
+
+        img = _open_on_white(image_bytes)
+        gray = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2GRAY).astype(np.float32)
+
+        # Estimate slow background illumination so faint paper tint vanishes
+        # while genuine dark strokes remain untouched.
+        bg = cv2.GaussianBlur(gray, (0, 0), sigmaX=25.0, sigmaY=25.0)
+        bg = np.maximum(bg, 180.0)
+        norm = np.clip(gray / bg * 255.0, 0.0, 255.0)
+
+        # Smooth tone curve: >=228 -> pure 255 white, <=75 -> pure 0 black,
+        # anti-aliased smoothstep ramp in between.
+        lo, hi = 75.0, 228.0
+        t = np.clip((norm - lo) / (hi - lo), 0.0, 1.0)
+        curved = (t * t * (3.0 - 2.0 * t) * 255.0).round().astype(np.uint8)
+        rgb = cv2.cvtColor(curved, cv2.COLOR_GRAY2RGB)
+
+        buf = io.BytesIO()
+        Image.fromarray(rgb).save(buf, format="PNG")
+        return buf.getvalue()
+    except ImportError:
+        logger.debug("drawing_cleanup_no_cv2")
+        return image_bytes
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("crisp_monochrome_finish_failed", error=str(exc))
+        return image_bytes
+
+
 # ── Internal helpers ─────────────────────────────────────────────────────────
 
 
@@ -268,6 +307,31 @@ def dewarp_sheet_with_transform(arr):
     tl, br = pts[np.argmin(sums)], pts[np.argmax(sums)]
     tr, bl = pts[np.argmin(diffs)], pts[np.argmax(diffs)]
     ordered = np.array([tl, tr, br, bl], dtype=np.float32)
+
+    # Non-truncation safety gate: yellowed/aged blueprints can fail the
+    # low-saturation paper test on half the sheet, producing a partial quad
+    # that chops off the rest of the drawing (and title block). Verify that
+    # strong interior drawing strokes are not sitting outside the candidate quad.
+    quad_mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillConvexPoly(quad_mask, ordered.astype(np.int32), 255)
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    bh_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    blackhat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, bh_kernel)
+    margin_y, margin_x = max(4, int(h * 0.05)), max(4, int(w * 0.05))
+    interior = np.zeros((h, w), dtype=bool)
+    interior[margin_y : h - margin_y, margin_x : w - margin_x] = True
+    strong_strokes = (blackhat >= 35) & interior
+    total_strokes = int(strong_strokes.sum())
+    if total_strokes >= 200:
+        inside_strokes = int((strong_strokes & (quad_mask > 0)).sum())
+        coverage = inside_strokes / float(total_strokes)
+        if coverage < 0.85:
+            logger.info(
+                "dewarp_declined_cuts_strokes",
+                coverage=round(coverage, 3),
+                area_fraction=round(area / (w * h), 2),
+            )
+            return None
 
     out_w, out_h = _iso_sheet_size(
         float(max(np.linalg.norm(br - bl), np.linalg.norm(tr - tl))),
@@ -428,11 +492,18 @@ def _rotate(arr, angle: float):
     import cv2
 
     h, w = arr.shape[:2]
-    m = cv2.getRotationMatrix2D((w // 2, h // 2), angle, 1.0)
+    cx, cy = w / 2.0, h / 2.0
+    m = cv2.getRotationMatrix2D((cx, cy), angle, 1.0)
+    cos = abs(m[0, 0])
+    sin = abs(m[0, 1])
+    new_w = int(math.ceil(h * sin + w * cos))
+    new_h = int(math.ceil(h * cos + w * sin))
+    m[0, 2] += (new_w / 2.0) - cx
+    m[1, 2] += (new_h / 2.0) - cy
     return cv2.warpAffine(
         arr,
         m,
-        (w, h),
+        (new_w, new_h),
         flags=cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=(255, 255, 255),
