@@ -782,6 +782,21 @@ export async function deleteWorkflow(id: string): Promise<void> {
   await jsonOrThrow(res);
 }
 
+export async function normalizeWorkflow(
+  raw: Record<string, unknown>,
+): Promise<{
+  graph: Record<string, unknown>;
+  inject_map: Record<string, unknown>;
+  used_object_info: boolean;
+}> {
+  const res = await mutFetch(`${BASE}/workflows/normalize`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ raw }),
+  });
+  return jsonOrThrow(res);
+}
+
 /** Saves this workflow's graph into ComfyUI's own userdata/workflows folder
  * so it appears in the embedded ComfyUI UI's own Workflow browser. */
 export async function pushWorkflowToComfyUI(

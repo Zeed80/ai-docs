@@ -48,30 +48,9 @@ _STRIP_RESPONSE_HEADERS = {
     "x-frame-options",
     "content-security-policy",
 }
-_ALLOWED_PATH_PREFIXES = (
-    "",
-    "__bridge.js",
-    "api/",
-    "assets/",
-    "extensions/",
-    "scripts/",
-    "lib/",
-    "static/",
-    "web/",
-    "models/",
-    "userdata/",
-    "upload/",
-    "history/",
-    "view",
-    "prompt",
-    "queue",
-    "free",
-    "interrupt",
-    "settings",
-    "system_stats",
-    "object_info",
-    "user.css",
-    "favicon",
+_BLOCKED_PATHS = (
+    "manager/reboot",
+    "api/manager/reboot",
 )
 
 
@@ -85,15 +64,23 @@ def _can_access_proxy(user: UserInfo) -> bool:
 
 def _path_allowed(path: str) -> bool:
     cleaned = path.lstrip("/")
-    if ".." in cleaned.split("/"):
+    if "\\" in cleaned or ".." in cleaned.split("/"):
         return False
-    return any(cleaned == p.rstrip("/") or cleaned.startswith(p) for p in _ALLOWED_PATH_PREFIXES)
+    low = cleaned.lower()
+    if any(low == b or low.startswith(f"{b}/") for b in _BLOCKED_PATHS):
+        return False
+    return True
+
+
+def _comfyui_client_config() -> tuple[str, dict[str, str]]:
+    from app.ai.comfyui_client import ComfyUIClient
+
+    client = ComfyUIClient.from_registry()
+    return client.base_url, client._headers()
 
 
 def _comfyui_base_url() -> str:
-    from app.ai.comfyui_client import ComfyUIClient
-
-    return ComfyUIClient.from_registry().base_url
+    return _comfyui_client_config()[0]
 
 
 # Bridges a `postMessage` from our own parent page straight into ComfyUI's
@@ -130,7 +117,42 @@ _BRIDGE_JS = """
   }
   window.addEventListener("message", function (ev) {
     if (ev.origin !== window.location.origin) return;
-    if (!ev.data || ev.data.type !== "ai-docs-load-workflow") return;
+    if (!ev.data) return;
+    if (ev.data.type === "ai-docs-export-workflow") {
+      var reqId = ev.data.requestId || "";
+      var app = getApp();
+      if (!app || typeof app.graphToPrompt !== "function") {
+        window.parent.postMessage(
+          { type: "ai-docs-exported-workflow", requestId: reqId, error: "not_ready" },
+          window.location.origin
+        );
+        return;
+      }
+      Promise.resolve(app.graphToPrompt())
+        .then(function (res) {
+          window.parent.postMessage(
+            {
+              type: "ai-docs-exported-workflow",
+              requestId: reqId,
+              graph: (res && res.output) || null,
+              workflow: (res && res.workflow) || null
+            },
+            window.location.origin
+          );
+        })
+        .catch(function (err) {
+          window.parent.postMessage(
+            {
+              type: "ai-docs-exported-workflow",
+              requestId: reqId,
+              error: String((err && err.message) || err || "export_failed")
+            },
+            window.location.origin
+          );
+        });
+      return;
+    }
+    if (ev.data.type !== "ai-docs-load-workflow") return;
     var graph = ev.data.graph, name = ev.data.name || "workflow";
     var expectedCount = Object.keys(graph || {}).length;
     (function tryLoad(retriesLeft) {
@@ -212,7 +234,7 @@ async def proxy(
     body = await request.body()
     headers = {k: v for k, v in request.headers.items() if k.lower() not in _STRIP_REQUEST_HEADERS}
 
-    client = httpx.AsyncClient(timeout=60.0)
+    client = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0))
     try:
         req = client.build_request(
             request.method, upstream_url, params=request.query_params, content=body, headers=headers
@@ -273,6 +295,10 @@ async def proxy_ws(websocket: WebSocket, user: UserInfo = Depends(get_current_us
     import websockets
 
     base_url = _comfyui_base_url()
+    try:
+        _, upstream_headers = _comfyui_client_config()
+    except Exception:  # noqa: BLE001
+        upstream_headers = {}
     ws_scheme = "wss" if base_url.startswith("https://") else "ws"
     ws_url = ws_scheme + "://" + base_url.split("://", 1)[1] + "/ws"
     query = str(websocket.url.query)
@@ -280,7 +306,13 @@ async def proxy_ws(websocket: WebSocket, user: UserInfo = Depends(get_current_us
         ws_url = f"{ws_url}?{query}"
 
     try:
-        async with websockets.connect(ws_url, max_size=None) as upstream:
+        async with websockets.connect(
+            ws_url,
+            additional_headers=upstream_headers or None,
+            max_size=None,
+            ping_interval=20,
+            ping_timeout=60,
+        ) as upstream:
 
             async def client_to_upstream() -> None:
                 while True:

@@ -120,3 +120,36 @@ async def seed_builtin_workflows(db) -> None:
     if changed:
         await db.commit()
         logger.info("comfyui_workflows_seeded")
+    await repair_stored_workflow_inject_maps(db)
+
+
+async def repair_stored_workflow_inject_maps(db) -> int:
+    """Repair custom workflows whose stored inject_map targets wired graph links."""
+    from sqlalchemy import select
+
+    from app.ai.comfyui_client import sanitize_inject_map
+    from app.db.models import ComfyWorkflow
+
+    rows = (
+        (await db.execute(select(ComfyWorkflow).where(ComfyWorkflow.is_builtin.is_(False))))
+        .scalars()
+        .all()
+    )
+    repaired = 0
+    for wf in rows:
+        graph = wf.graph or {}
+        old_map = wf.inject_map or {}
+        if not graph or not old_map:
+            continue
+        new_map = sanitize_inject_map(graph, old_map)
+        if new_map != old_map:
+            wf.inject_map = new_map
+            repaired += 1
+            logger.info(
+                "comfyui_workflow_inject_map_repaired",
+                workflow_id=str(wf.id),
+                key=wf.key,
+            )
+    if repaired:
+        await db.commit()
+    return repaired

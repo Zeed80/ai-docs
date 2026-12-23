@@ -133,3 +133,92 @@ def test_controlnet_category_reports_missing():
     out, missing = auto_resolve_models(graph, info)
     assert len(missing) == 1
     assert missing[0].category == "controlnet"
+
+
+def test_extracts_v3_combo_schema_options():
+    info = {
+        "UpscaleModelLoader": {
+            "input": {
+                "required": {
+                    "model_name": [
+                        "COMBO",
+                        {"multiselect": False, "options": ["4x-UltraSharp.pth"]},
+                    ]
+                }
+            }
+        },
+        "UNETLoader": {
+            "input": {
+                "required": {
+                    "unet_name": [
+                        "COMBO",
+                        {"options": ["ideogram_4.6_int8_convrot.safetensors"]},
+                    ]
+                }
+            }
+        },
+    }
+    avail = available_models(info)
+    assert avail["upscale_models"] == {"4x-UltraSharp.pth"}
+    assert avail["diffusion_models"] == {"ideogram_4.6_int8_convrot.safetensors"}
+
+    graph = {
+        "1": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": "4x-UltraSharp.pth"}},
+        "2": {
+            "class_type": "UNETLoader",
+            "inputs": {"unet_name": "ideogram_4.6_int8_convrot.safetensors"},
+        },
+    }
+    out, missing = auto_resolve_models(graph, info)
+    assert not missing
+    assert out["1"]["inputs"]["model_name"] == "4x-UltraSharp.pth"
+
+
+def test_dual_clip_loader_resolves_both_clip_inputs_and_windows_paths():
+    info = {
+        "DualCLIPLoader": {
+            "input": {
+                "required": {
+                    "clip_name1": [["flux/clip_l.safetensors", "t5xxl_fp16.safetensors"]],
+                    "clip_name2": [["flux/clip_l.safetensors", "t5xxl_fp16.safetensors"]],
+                }
+            }
+        }
+    }
+    graph = {
+        "1": {
+            "class_type": "DualCLIPLoader",
+            "inputs": {
+                "clip_name1": "flux\\clip_l.safetensors",
+                "clip_name2": "missing_encoder.safetensors",
+            },
+        }
+    }
+    out, missing = auto_resolve_models(graph, info)
+    assert out["1"]["inputs"]["clip_name1"] == "flux/clip_l.safetensors"
+    assert len(missing) == 1
+    assert missing[0].requested == "missing_encoder.safetensors"
+
+
+def test_future_unknown_loader_class_resolved_from_object_info_combo():
+    info = {
+        "FutureDiffusionV5Loader": {
+            "input": {
+                "required": {
+                    "weights_file": [
+                        "COMBO",
+                        {"options": ["sub/future_v5_fp8.safetensors"]},
+                    ]
+                }
+            }
+        }
+    }
+    graph = {
+        "1": {
+            "class_type": "FutureDiffusionV5Loader",
+            "inputs": {"weights_file": "future_v5_fp8.safetensors"},
+        }
+    }
+    out, missing = auto_resolve_models(graph, info)
+    assert not missing
+    assert out["1"]["inputs"]["weights_file"] == "sub/future_v5_fp8.safetensors"

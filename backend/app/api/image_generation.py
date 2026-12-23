@@ -4946,6 +4946,39 @@ async def list_workflows(
     return {"items": [_wf_out(w) for w in rows]}
 
 
+@router.post("/workflows/normalize")
+async def normalize_workflow(
+    body: dict[str, Any],
+    user: UserInfo = Depends(get_current_user),
+) -> dict:
+    """Convert raw pasted ComfyUI JSON (API or visual ``{nodes, links}``) to a
+    normalized API graph + wire-safe auto-detected ``inject_map`` using live
+    ComfyUI ``/object_info`` when available."""
+    if not _can_manage_workflows(user):
+        raise HTTPException(403, "Недостаточно прав для импорта воркфлоу")
+    from app.ai.comfyui_client import (
+        ComfyUIClient,
+        autodetect_inject_map,
+        normalize_visual_workflow,
+    )
+
+    raw_workflow = body.get("raw") if "raw" in body and isinstance(body.get("raw"), dict) else body
+    object_info: dict[str, Any] | None = None
+    try:
+        object_info = await ComfyUIClient.from_registry().object_info()
+    except Exception as exc:  # noqa: BLE001 — fallback to heuristic normalization
+        logger.warning("comfyui_normalize_object_info_unavailable", error=str(exc)[:160])
+
+    graph = normalize_visual_workflow(raw_workflow, object_info=object_info)
+    if not graph:
+        raise HTTPException(400, "Не удалось распознать граф ComfyUI в переданном JSON.")
+    return {
+        "graph": graph,
+        "inject_map": autodetect_inject_map(graph),
+        "used_object_info": object_info is not None,
+    }
+
+
 @router.post("/workflows")
 async def create_workflow(
     body: WorkflowIn,
@@ -4954,6 +4987,13 @@ async def create_workflow(
 ) -> dict:
     if not _can_manage_workflows(user):
         raise HTTPException(403, "Недостаточно прав для создания воркфлоу")
+    from app.ai.comfyui_client import autodetect_inject_map, sanitize_inject_map
+
+    clean_map = (
+        sanitize_inject_map(body.graph, body.inject_map)
+        if body.inject_map
+        else autodetect_inject_map(body.graph)
+    )
     wf = ComfyWorkflow(
         key=body.key,
         title=body.title,
@@ -4961,7 +5001,7 @@ async def create_workflow(
         category=body.category,
         operation=body.operation,
         graph=body.graph,
-        inject_map=body.inject_map,
+        inject_map=clean_map,
         params_schema=body.params_schema,
         is_builtin=False,
         enabled=True,
@@ -5017,7 +5057,14 @@ async def patch_workflow(
         raise HTTPException(400, "Встроенный воркфлоу нельзя править — сделайте копию.")
     if not _can_manage_workflows(user) and wf.owner_sub != user.sub:
         raise HTTPException(403, "Недостаточно прав для изменения воркфлоу")
-    for field, value in body.model_dump(exclude_unset=True).items():
+    updates = body.model_dump(exclude_unset=True)
+    if "graph" in updates or "inject_map" in updates:
+        from app.ai.comfyui_client import sanitize_inject_map
+
+        target_graph = updates.get("graph", wf.graph or {})
+        target_map = updates.get("inject_map", wf.inject_map or {})
+        updates["inject_map"] = sanitize_inject_map(target_graph, target_map)
+    for field, value in updates.items():
         setattr(wf, field, value)
     await db.commit()
     await db.refresh(wf)

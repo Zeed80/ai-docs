@@ -280,16 +280,11 @@ def run_image_generation(self, generation_id: str) -> dict:
 def _pick_upscale_model(object_info: dict) -> str | None:
     """Choose an upscale model available on the node. Prefer a sharp
     line-art-friendly one (UltraSharp / 4x) — ideal for technical drawings."""
+    from app.ai.comfyui_models import extract_combo_options
+
     try:
         mn = object_info["UpscaleModelLoader"]["input"]["required"]["model_name"]
-        # ComfyUI COMBO shapes vary by version: [[opt, ...], {...}] (older) or
-        # ["COMBO", {"options": [...]}] (newer).
-        if mn and isinstance(mn[0], list):
-            models = mn[0]
-        elif len(mn) > 1 and isinstance(mn[1], dict):
-            models = mn[1].get("options") or []
-        else:
-            models = []
+        models = extract_combo_options(mn)
     except Exception:  # noqa: BLE001
         return None
     if not models:
@@ -613,6 +608,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 params.setdefault(key, spec["default"])
         source_paths = list(gen.source_image_paths or [])
         mask_path = gen.mask_path
+        existing_prompt_id = gen.comfyui_prompt_id
         graph_template = dict(wf.graph or {})
         inject_map = dict(wf.inject_map or {})
 
@@ -625,182 +621,253 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 "или обратитесь к администратору."
             )
 
-        # Ollama and ComfyUI share the one GPU. A resident LLM (Ollama keeps a
-        # model warm after agent/OCR calls — ~20GB for gemma4:31b) leaves no
-        # room for the diffusion model and the run OOMs. Evict Ollama weights
-        # first; they reload on the next inference request. Best-effort.
-        try:
-            from app.ai import gpu_lock
+        # ── Fast-path: reuse an already-running or already-completed ComfyUI prompt ──
+        # Protects against duplicate 6-minute GPU runs when a worker restarts or
+        # retries after a transient error/timeout while ComfyUI kept executing.
+        reused_result_bytes: bytes | None = None
+        reused_prompt_id: str | None = None
+        if existing_prompt_id and not (params.get("hd") and operation == "cleanup"):
+            try:
+                prev_hist = await client.get_history_entry(existing_prompt_id)
+                if prev_hist:
+                    prev_status = prev_hist.get("status") or {}
+                    if (
+                        not client._status_has_error(prev_status)
+                        and prev_status.get("completed") is True
+                    ):
+                        prev_outputs = client._extract_outputs(
+                            prev_hist.get("outputs") or {}, include_temp_fallback=True
+                        )
+                        if prev_outputs:
+                            reused_result_bytes = await client.fetch_image(prev_outputs[0])
+                            reused_prompt_id = existing_prompt_id
+                            logger.info(
+                                "image_gen_reused_completed_comfy_prompt",
+                                generation_id=generation_id,
+                                prompt_id=existing_prompt_id,
+                            )
+                elif await client.is_prompt_in_queue(existing_prompt_id) is True:
+                    import asyncio as _asyncio
 
-            gpu_lock.unload_llm_servers()
-        except Exception:  # noqa: BLE001
-            pass
+                    logger.info(
+                        "image_gen_reattached_active_comfy_prompt",
+                        generation_id=generation_id,
+                        prompt_id=existing_prompt_id,
+                    )
+                    progress_task = _asyncio.create_task(
+                        client.stream_progress(
+                            existing_prompt_id,
+                            lambda p: _write_progress(
+                                generation_id, p["value"], p["max"], p["node"]
+                            ),
+                        )
+                    )
+                    try:
+                        prev_outputs = await client.wait_for_result(
+                            existing_prompt_id,
+                            should_cancel=lambda: _is_cancelled(gen_uuid),
+                        )
+                    finally:
+                        progress_task.cancel()
+                    reused_result_bytes = await client.fetch_image(prev_outputs[0])
+                    reused_prompt_id = existing_prompt_id
+            except Exception as exc:  # noqa: BLE001 — fall through to fresh queue
+                logger.warning(
+                    "image_gen_reuse_check_failed",
+                    generation_id=generation_id,
+                    prompt_id=existing_prompt_id,
+                    error=str(exc)[:200],
+                )
 
-        uploaded: list[str] = []
-        enhanced_source: bytes | None = None
-        comfy_source_size: tuple[int, int] | None = None
-        comfy_source_content: bytes | None = None
-        for idx, path in enumerate(source_paths):
-            content = download_file(path)
-            if operation == "cleanup":
-                # Give diffusion a better-conditioned starting point for a
-                # poor-quality photo (dewarp/deskew/denoise/contrast) —
-                # classical CV, not diffusion, is what can actually promise
-                # this. See drawing_cleanup.py for why the split exists at all.
+        if reused_result_bytes is not None and reused_prompt_id is not None:
+            prompt_id = reused_prompt_id
+            result_bytes = reused_result_bytes
+            object_info = await client.object_info()
+            if operation == "cleanup" and source_paths:
                 try:
                     from app.ai.drawing_cleanup import enhance_source_for_diffusion
 
-                    content = enhance_source_for_diffusion(content)
-                except Exception as exc:  # noqa: BLE001 — best-effort
-                    logger.warning(
-                        "enhance_source_failed", generation_id=generation_id, error=str(exc)
-                    )
-                if idx == 0:
-                    # Text preservation below must OCR THIS image, not the raw
-                    # original: dewarp/deskew change the geometry, so boxes
-                    # computed against the original would land in the wrong
-                    # place on the diffusion output.
-                    enhanced_source = content
-            upload_content = content
-            resized_for_comfy = False
-            if operation in ("edit", "inpaint", "cleanup"):
-                try:
-                    upload_content, fit_size, resized_for_comfy = _fit_image_for_comfy(content)
+                    enhanced_source = enhance_source_for_diffusion(download_file(source_paths[0]))
+                except Exception:  # noqa: BLE001
+                    enhanced_source = None
+        else:
+            # Ollama and ComfyUI share the one GPU. A resident LLM (Ollama keeps a
+            # model warm after agent/OCR calls — ~20GB for gemma4:31b) leaves no
+            # room for the diffusion model and the run OOMs. Evict Ollama weights
+            # first; they reload on the next inference request. Best-effort.
+            try:
+                from app.ai import gpu_lock
+
+                gpu_lock.unload_llm_servers()
+            except Exception:  # noqa: BLE001
+                pass
+
+            uploaded: list[str] = []
+            enhanced_source = None
+            comfy_source_size: tuple[int, int] | None = None
+            comfy_source_content: bytes | None = None
+            for idx, path in enumerate(source_paths):
+                content = download_file(path)
+                if operation == "cleanup":
+                    # Give diffusion a better-conditioned starting point for a
+                    # poor-quality photo (dewarp/deskew/denoise/contrast) —
+                    # classical CV, not diffusion, is what can actually promise
+                    # this. See drawing_cleanup.py for why the split exists at all.
+                    try:
+                        from app.ai.drawing_cleanup import enhance_source_for_diffusion
+
+                        content = enhance_source_for_diffusion(content)
+                    except Exception as exc:  # noqa: BLE001 — best-effort
+                        logger.warning(
+                            "enhance_source_failed", generation_id=generation_id, error=str(exc)
+                        )
                     if idx == 0:
-                        comfy_source_size = fit_size
-                        comfy_source_content = upload_content
-                    if resized_for_comfy:
-                        logger.info(
-                            "source_resized_for_comfy",
+                        # Text preservation below must OCR THIS image, not the raw
+                        # original: dewarp/deskew change the geometry, so boxes
+                        # computed against the original would land in the wrong
+                        # place on the diffusion output.
+                        enhanced_source = content
+                upload_content = content
+                resized_for_comfy = False
+                if operation in ("edit", "inpaint", "cleanup"):
+                    try:
+                        upload_content, fit_size, resized_for_comfy = _fit_image_for_comfy(content)
+                        if idx == 0:
+                            comfy_source_size = fit_size
+                            comfy_source_content = upload_content
+                        if resized_for_comfy:
+                            logger.info(
+                                "source_resized_for_comfy",
+                                generation_id=generation_id,
+                                source_index=idx,
+                                size=list(fit_size),
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "source_resize_for_comfy_failed",
                             generation_id=generation_id,
                             source_index=idx,
-                            size=list(fit_size),
+                            error=str(exc),
                         )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "source_resize_for_comfy_failed",
-                        generation_id=generation_id,
-                        source_index=idx,
-                        error=str(exc),
-                    )
-                    upload_content = content
-            server_name = await client.upload_image(
-                upload_content,
-                f"src_{generation_id}_{idx}.png",
-            )
-            uploaded.append(server_name)
-
-        mask_name = None
-        if mask_path:
-            mask_content = download_file(mask_path)
-            if comfy_source_size:
-                try:
-                    mask_content = _resize_mask_for_comfy(mask_content, comfy_source_size)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "mask_resize_for_comfy_failed",
-                        generation_id=generation_id,
-                        error=str(exc),
-                    )
-            mask_name = await client.upload_image(mask_content, f"mask_{generation_id}.png")
-
-        # ControlNet conditioning image (optional): only for workflows that
-        # declare it in inject_map. Preprocessing (canny) happens here, not as
-        # a ComfyUI custom node — see drawing_preprocessor.canny_edge_map.
-        controlnet_name = None
-        if "controlnet_image" in inject_map and uploaded:
-            from app.ai.drawing_preprocessor import canny_edge_map
-
-            source_content = comfy_source_content or download_file(source_paths[0])
-            edge_png = canny_edge_map(source_content)
-            controlnet_name = await client.upload_image(edge_png, f"controlnet_{generation_id}.png")
-
-        seed = params.get("seed")
-        if not seed:  # 0 / None → random so repeated runs differ
-            seed = random.randint(1, 2**31 - 1)
-
-        if operation in ("generate", "eskd"):
-            # "generate"/"eskd" build a drawing from nothing, where a broad
-            # style paragraph is the bulk of what the model has to go on —
-            # for edit/inpaint the user's instruction is inherently narrow
-            # and specific ("remove this chamfer"), and confirmed live: the
-            # appended style paragraph measurably drowns it out (steps=25,
-            # cfg=3 with no Lightning LoRA still failed to perform the edit
-            # once the suffix was appended, but succeeded on the same seed
-            # with the bare instruction). Cleanup's prompt is baked into its
-            # own workflow template and never goes through this at all.
-            prompt, negative = _apply_eskd_style(prompt, negative)
-
-        values: dict = {
-            "prompt": prompt,
-            "negative": negative,
-            "seed": seed,
-        }
-        if uploaded:
-            values["image"] = uploaded[0]
-        if mask_name:
-            values["mask"] = mask_name
-        if controlnet_name:
-            values["controlnet_image"] = controlnet_name
-        for key in ("width", "height", "steps", "cfg", "denoise", "lora_strength", "guidance"):
-            if params.get(key) is not None:
-                values[key] = params[key]
-        if params.get("controlnet_strength") is not None:
-            values["controlnet_strength"] = params["controlnet_strength"]
-
-        _apply_quality_preset(values, params.get("quality"))
-
-        graph = build_workflow(graph_template, inject_map, values)
-
-        # Make the graph runnable on this server: swap in installed model files
-        # for any preferred names that aren't present. Fail clearly if a required
-        # model is missing (so the user knows what to download in settings).
-        from app.ai.comfyui_models import auto_resolve_models
-
-        object_info = await client.object_info()
-        graph, missing = auto_resolve_models(graph, object_info)
-        if missing:
-            names = ", ".join(f"{m.requested} ({m.category})" for m in missing)
-            raise ComfyUIError(
-                "На сервере ComfyUI не хватает моделей: "
-                f"{names}. Скачайте их в Настройки → ComfyUI → Модели."
-            )
-
-        if params.get("hd") and operation == "cleanup" and uploaded:
-            # HD mode: 2x upscale + per-tile diffusion + seam-blended stitch.
-            # Small text/thin lines become 2x bigger for the model — detail
-            # no single ~1MP pass can render (VAE 8x latent compression).
-            hd_source = enhanced_source or download_file(source_paths[0])
-            result_bytes, prompt_id = await _run_hd_tiles(
-                client,
-                graph_template,
-                inject_map,
-                dict(values),
-                hd_source,
-                object_info,
-                generation_id,
-            )
-        else:
-            import asyncio as _asyncio
-
-            prompt_id = await client.queue_workflow(graph)
-            async with factory() as db:
-                gen = await db.get(ImageGeneration, gen_uuid)
-                if gen:
-                    gen.comfyui_prompt_id = prompt_id
-                    await db.commit()
-            # Live progress via WS runs alongside the authoritative HTTP poll.
-            progress_task = _asyncio.create_task(
-                client.stream_progress(
-                    prompt_id,
-                    lambda p: _write_progress(generation_id, p["value"], p["max"], p["node"]),
+                        upload_content = content
+                server_name = await client.upload_image(
+                    upload_content,
+                    f"src_{generation_id}_{idx}.png",
                 )
-            )
-            try:
-                outputs = await client.wait_for_result(prompt_id)
-            finally:
-                progress_task.cancel()
-            result_bytes = await client.fetch_image(outputs[0])
+                uploaded.append(server_name)
+
+            mask_name = None
+            if mask_path:
+                mask_content = download_file(mask_path)
+                if comfy_source_size:
+                    try:
+                        mask_content = _resize_mask_for_comfy(mask_content, comfy_source_size)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "mask_resize_for_comfy_failed",
+                            generation_id=generation_id,
+                            error=str(exc),
+                        )
+                mask_name = await client.upload_image(mask_content, f"mask_{generation_id}.png")
+
+            # ControlNet conditioning image (optional): only for workflows that
+            # declare it in inject_map. Preprocessing (canny) happens here, not as
+            # a ComfyUI custom node — see drawing_preprocessor.canny_edge_map.
+            controlnet_name = None
+            if "controlnet_image" in inject_map and uploaded:
+                from app.ai.drawing_preprocessor import canny_edge_map
+
+                source_content = comfy_source_content or download_file(source_paths[0])
+                edge_png = canny_edge_map(source_content)
+                controlnet_name = await client.upload_image(
+                    edge_png, f"controlnet_{generation_id}.png"
+                )
+
+            seed = params.get("seed")
+            if not seed:  # 0 / None → random so repeated runs differ
+                seed = random.randint(1, 2**31 - 1)
+
+            if operation in ("generate", "eskd"):
+                prompt, negative = _apply_eskd_style(prompt, negative)
+
+            values: dict = {
+                "prompt": prompt,
+                "negative": negative,
+                "seed": seed,
+            }
+            if uploaded:
+                values["image"] = uploaded[0]
+            if mask_name:
+                values["mask"] = mask_name
+            if controlnet_name:
+                values["controlnet_image"] = controlnet_name
+            for key in (
+                "width",
+                "height",
+                "steps",
+                "cfg",
+                "denoise",
+                "lora_strength",
+                "guidance",
+            ):
+                if params.get(key) is not None:
+                    values[key] = params[key]
+            if params.get("controlnet_strength") is not None:
+                values["controlnet_strength"] = params["controlnet_strength"]
+
+            _apply_quality_preset(values, params.get("quality"))
+
+            graph = build_workflow(graph_template, inject_map, values)
+
+            # Make the graph runnable on this server: swap in installed model files
+            # for any preferred names that aren't present. Fail clearly if a required
+            # model is missing (so the user knows what to download in settings).
+            from app.ai.comfyui_models import auto_resolve_models
+
+            object_info = await client.object_info()
+            graph, missing = auto_resolve_models(graph, object_info)
+            if missing:
+                names = ", ".join(f"{m.requested} ({m.category})" for m in missing)
+                raise ComfyUIError(
+                    "На сервере ComfyUI не хватает моделей: "
+                    f"{names}. Скачайте их в Настройки → ComfyUI → Модели."
+                )
+
+            if params.get("hd") and operation == "cleanup" and uploaded:
+                hd_source = enhanced_source or download_file(source_paths[0])
+                result_bytes, prompt_id = await _run_hd_tiles(
+                    client,
+                    graph_template,
+                    inject_map,
+                    dict(values),
+                    hd_source,
+                    object_info,
+                    generation_id,
+                )
+            else:
+                import asyncio as _asyncio
+
+                prompt_id = await client.queue_workflow(graph)
+                async with factory() as db:
+                    gen = await db.get(ImageGeneration, gen_uuid)
+                    if gen:
+                        gen.comfyui_prompt_id = prompt_id
+                        await db.commit()
+                # Live progress via WS runs alongside the authoritative HTTP poll.
+                progress_task = _asyncio.create_task(
+                    client.stream_progress(
+                        prompt_id,
+                        lambda p: _write_progress(generation_id, p["value"], p["max"], p["node"]),
+                    )
+                )
+                try:
+                    outputs = await client.wait_for_result(
+                        prompt_id,
+                        should_cancel=lambda: _is_cancelled(gen_uuid),
+                    )
+                finally:
+                    progress_task.cancel()
+                result_bytes = await client.fetch_image(outputs[0])
 
         if await _is_cancelled(gen_uuid):
             await _mark_cancelled(gen_uuid)
@@ -993,3 +1060,75 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     pass
 
     return {"ok": True, "generation_id": generation_id, "result_path": result_path}
+
+
+async def try_recover_completed_generation(gen_id: uuid.UUID) -> bool:
+    """Harvest a late-completed ComfyUI result for a generation without result_path.
+
+    If a generation previously failed on wait timeout or worker restart, but
+    ComfyUI still has its ``comfyui_prompt_id`` completed in ``/history``, this
+    fetches the output image, uploads it + thumbnail to MinIO, and marks both
+    ``ImageGeneration`` and its ``StudioJob`` as ``done``.
+    """
+    from app.ai.comfyui_client import ComfyUIClient
+    from app.db.models import ImageGeneration, ImageGenStatus
+    from app.db.session import _get_session_factory
+    from app.services import studio_queue
+    from app.storage import download_file, upload_file
+
+    factory = _get_session_factory()
+    async with factory() as db:
+        gen = await db.get(ImageGeneration, gen_id)
+        if not gen or not gen.comfyui_prompt_id or gen.result_path:
+            return False
+        prompt_id = gen.comfyui_prompt_id
+        owner_sub = gen.owner_sub
+        operation = gen.operation
+        source_paths = list(gen.source_image_paths or [])
+
+    client = ComfyUIClient.from_registry()
+    hist = await client.get_history_entry(prompt_id)
+    if not hist:
+        return False
+    status = hist.get("status") or {}
+    if client._status_has_error(status) or status.get("completed") is not True:
+        return False
+    outputs = client._extract_outputs(hist.get("outputs") or {}, include_temp_fallback=True)
+    if not outputs:
+        return False
+
+    result_bytes = await client.fetch_image(outputs[0])
+    if operation in ("cleanup", "edit", "inpaint") and source_paths:
+        try:
+            ref_bytes = download_file(source_paths[0])
+            result_bytes, _changed, _reason, _before = _reconcile_result_size(
+                result_bytes, ref_bytes
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    result_path = f"{_RESULT_BUCKET_PREFIX}/{owner_sub or 'shared'}/{gen_id}.png"
+    upload_file(result_bytes, result_path, "image/png")
+    thumb_path = None
+    thumb_bytes = _make_thumbnail(result_bytes)
+    if thumb_bytes:
+        thumb_path = f"{_RESULT_BUCKET_PREFIX}/{owner_sub or 'shared'}/{gen_id}_thumb.png"
+        upload_file(thumb_bytes, thumb_path, "image/png")
+
+    async with factory() as db:
+        gen = await db.get(ImageGeneration, gen_id)
+        if not gen:
+            return False
+        gen.status = ImageGenStatus.done
+        gen.error = None
+        gen.result_path = result_path
+        gen.thumbnail_path = thumb_path
+        job = await studio_queue.job_for_generation(db, gen_id)
+        await studio_queue.mark_job_done(db, job)
+        await db.commit()
+    logger.info(
+        "image_gen_recovered_from_comfy_history",
+        generation_id=str(gen_id),
+        prompt_id=prompt_id,
+    )
+    return True

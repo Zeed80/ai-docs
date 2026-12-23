@@ -244,6 +244,12 @@ class Settings(BaseSettings):
     # ComfyUI (image generation / editing — drawings studio). On-prem only.
     # Default targets the optional compose service; override: COMFYUI_URL=http://host:8188
     comfyui_url: str = "http://comfyui:8188"
+    # Hard wall-clock ceiling for an active ComfyUI prompt (safely inside Celery
+    # soft_time_limit=2400s). Active prompts in /queue keep running up to this cap.
+    comfyui_timeout_s: float = 1800.0
+    # Grace window before declaring a prompt lost when it vanishes from both
+    # /queue and /history (e.g. ComfyUI service restarted mid-execution).
+    comfyui_lost_prompt_timeout_s: float = 45.0
     # Плоский 2D-режим оцифровки схем и плоских чертежей (Unlimited-SVG в ComfyUI).
     unlimited_svg_checkpoint: str = "unlimited_svg_bf16.safetensors"
     unlimited_svg_timeout_s: float = 360.0

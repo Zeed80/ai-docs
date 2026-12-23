@@ -451,6 +451,7 @@ async def list_models() -> dict:
         }
 
     all_installed = {f for files in installed.values() for f in files}
+    all_installed_basenames = {f.replace("\\", "/").rsplit("/", 1)[-1] for f in all_installed}
     extra_files = _extra_comfy_files()
     file_disks = {fn: ("extra" if fn in extra_files else "primary") for fn in all_installed}
     db = await _manager_model_db()
@@ -462,7 +463,7 @@ async def list_models() -> dict:
         # not appear there yet. ComfyUI-Manager checks the file on disk directly,
         # so its ``installed`` flag is the authoritative, immediate source.
         mgr_installed = str((entry or {}).get("installed", "")).lower() == "true"
-        is_inst = mgr_installed or fn in all_installed
+        is_inst = mgr_installed or fn in all_installed or fn in all_installed_basenames
         recommended.append(
             {
                 **rec,

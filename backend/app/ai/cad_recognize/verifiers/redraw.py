@@ -140,13 +140,18 @@ def run_redraw(comfy: str, crop: Any, seed: int, *, timeout_s: float = 600) -> A
     import numpy as np
     from PIL import Image
 
-    from app.ai.cad_recognize.sheet_upscale import _request, _upload
+    from app.ai.cad_recognize.sheet_upscale import (
+        _request,
+        _resolve_graph_models_best_effort,
+        _upload,
+    )
+    from app.ai.comfyui_client import ComfyUIClient
 
     height, width = crop.shape
     buffer = io.BytesIO()
     Image.fromarray(np.asarray(crop, dtype=np.uint8)).save(buffer, format="PNG")
     name = _upload(comfy, buffer.getvalue())
-    graph = flux2_graph(name, width * height / 1e6, seed)
+    graph = _resolve_graph_models_best_effort(comfy, flux2_graph(name, width * height / 1e6, seed))
     reply = _request(
         comfy + "/prompt",
         data=json.dumps({"prompt": graph}).encode(),
@@ -154,20 +159,30 @@ def run_redraw(comfy: str, crop: Any, seed: int, *, timeout_s: float = 600) -> A
     )
     prompt_id = json.loads(reply)["prompt_id"]
     started = time.monotonic()
+    outputs = []
+    history: dict[str, Any] = {}
     while True:
         history = json.loads(_request(comfy + f"/history/{prompt_id}")).get(prompt_id) or {}
-        if history.get("outputs") or (history.get("status") or {}).get("status_str") == "error":
+        status = history.get("status") or {}
+        if ComfyUIClient._status_has_error(status):
+            raise RuntimeError(ComfyUIClient._format_execution_error(status)[:300])
+        completed = status.get("completed")
+        raw_outputs = history.get("outputs") or {}
+        if completed is True:
+            outputs = ComfyUIClient._extract_outputs(raw_outputs, include_temp_fallback=True)
             break
+        if completed is None:
+            outputs = ComfyUIClient._extract_outputs(raw_outputs, include_temp_fallback=False)
+            if outputs:
+                break
         if time.monotonic() - started > timeout_s:
             raise TimeoutError(f"перерисовка не закончилась за {timeout_s:g} с")
         time.sleep(1.0)
-    images = [
-        image for out in (history.get("outputs") or {}).values() for image in out.get("images", [])
-    ]
-    if not images:
+    if not outputs:
         raise RuntimeError(f"перерисовка без результата: {json.dumps(history.get('status'))[:300]}")
+    out = outputs[0]
     query = urllib.parse.urlencode(
-        {key: images[0][key] for key in ("filename", "subfolder", "type")}
+        {"filename": out.filename, "subfolder": out.subfolder, "type": out.type}
     )
     with urllib.request.urlopen(f"{comfy}/view?{query}", timeout=60) as response:
         data = response.read()

@@ -351,29 +351,73 @@ def _upload(comfy: str, png: bytes) -> str:
         data=body,
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
-    return json.loads(reply)["name"]
+    parsed = json.loads(reply)
+    sub = parsed.get("subfolder") or ""
+    fname = parsed.get("name") or name
+    return f"{sub}/{fname}" if sub else fname
+
+
+def _resolve_graph_models_best_effort(comfy: str, graph: dict) -> dict:
+    try:
+        from app.ai.comfyui_models import auto_resolve_models
+
+        object_info = json.loads(_request(f"{comfy}/object_info", timeout=20))
+        if isinstance(object_info, dict):
+            resolved, _missing = auto_resolve_models(graph, object_info)
+            return resolved
+    except Exception:  # noqa: BLE001 — keep original graph if /object_info unavailable
+        pass
+    return graph
 
 
 def run_comfy_upscale(comfy: str, png: bytes, scale: int, *, timeout_s: float = 600) -> bytes:
     """Увеличить PNG рабочим процессом SeedVR2 в ComfyUI; вернуть PNG результата."""
+    from app.ai.comfyui_client import ComfyUIClient
+
     started = time.monotonic()
     name = _upload(comfy, png)
-    payload = json.dumps({"prompt": workflow(name, scale), "client_id": uuid.uuid4().hex})
+    graph = _resolve_graph_models_best_effort(comfy, workflow(name, scale))
+    payload = json.dumps({"prompt": graph, "client_id": uuid.uuid4().hex})
     reply = _request(
         f"{comfy}/prompt", data=payload.encode(), headers={"Content-Type": "application/json"}
     )
     prompt_id = json.loads(reply)["prompt_id"]
     while time.monotonic() - started < timeout_s:
         history = json.loads(_request(f"{comfy}/history/{prompt_id}", timeout=30)).get(prompt_id)
-        if history and history.get("outputs"):
-            image = history["outputs"]["9"]["images"][0]
-            query = urllib.parse.urlencode(
-                {"filename": image["filename"], "subfolder": image["subfolder"], "type": "output"}
-            )
-            return _request(f"{comfy}/view?{query}", timeout=120)
-        status = (history or {}).get("status") or {}
-        if status.get("status_str") == "error":
-            raise RuntimeError(json.dumps(status, ensure_ascii=False)[:600])
+        if isinstance(history, dict):
+            status = history.get("status") or {}
+            if ComfyUIClient._status_has_error(status):
+                raise RuntimeError(ComfyUIClient._format_execution_error(status)[:600])
+            raw_outputs = history.get("outputs") or {}
+            completed = status.get("completed")
+            if completed is True or (completed is None and raw_outputs):
+                # Prefer node "9" SaveImage when present, else universal extractor.
+                node9_images = (raw_outputs.get("9") or {}).get("images") or []
+                if (
+                    node9_images
+                    and isinstance(node9_images[0], dict)
+                    and node9_images[0].get("filename")
+                ):
+                    img = node9_images[0]
+                    query = urllib.parse.urlencode(
+                        {
+                            "filename": img["filename"],
+                            "subfolder": img.get("subfolder", "") or "",
+                            "type": img.get("type", "output") or "output",
+                        }
+                    )
+                    return _request(f"{comfy}/view?{query}", timeout=120)
+                extracted = ComfyUIClient._extract_outputs(
+                    raw_outputs, include_temp_fallback=(completed is True)
+                )
+                if extracted:
+                    out = extracted[0]
+                    query = urllib.parse.urlencode(
+                        {"filename": out.filename, "subfolder": out.subfolder, "type": out.type}
+                    )
+                    return _request(f"{comfy}/view?{query}", timeout=120)
+                if completed is True:
+                    raise RuntimeError("ComfyUI завершил апскейл без выходного изображения.")
         time.sleep(2.0)
     raise TimeoutError(f"ComfyUI не ответил за {timeout_s:.0f} с")
 

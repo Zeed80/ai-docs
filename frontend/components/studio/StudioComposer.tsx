@@ -398,8 +398,14 @@ export default function StudioComposer({
       >,
     )) {
       const cls = String(node?.class_type || "").toLowerCase();
-      if (!cls.includes("text") && !cls.includes("clip")) continue;
-      for (const input of ["prompt", "text", "string"]) {
+      if (
+        !cls.includes("text") &&
+        !cls.includes("clip") &&
+        !cls.includes("primitivestring")
+      ) {
+        continue;
+      }
+      for (const input of ["prompt", "text", "string", "value"]) {
         const value = node.inputs?.[input];
         if (typeof value === "string" && value.trim()) return value;
       }

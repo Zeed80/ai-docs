@@ -142,6 +142,14 @@ def _run_single_attempt(
         max_tokens=max_tokens,
         image_size=image_size,
     )
+    try:
+        from app.ai.comfyui_models import auto_resolve_models
+
+        oi_resp = client.get(f"{comfy_url}/object_info", timeout=15.0)
+        if oi_resp.status_code == 200 and isinstance(oi_resp.json(), dict):
+            workflow, _missing = auto_resolve_models(workflow, oi_resp.json())
+    except Exception:  # noqa: BLE001 — keep original workflow if /object_info unavailable
+        pass
     resp = client.post(f"{comfy_url}/prompt", json={"prompt": workflow}, timeout=30.0)
     if resp.status_code >= 400:
         raise RuntimeError(f"ComfyUI /prompt HTTP {resp.status_code}: {resp.text[:300]}")
@@ -155,9 +163,21 @@ def _run_single_attempt(
         hresp = client.get(f"{comfy_url}/history/{prompt_id}", timeout=15.0)
         hresp.raise_for_status()
         hist = hresp.json()
-        if prompt_id in hist:
-            hist_entry = hist[prompt_id]
-            break
+        entry = hist.get(prompt_id) if isinstance(hist, dict) else None
+        if isinstance(entry, dict):
+            status = entry.get("status") or {}
+            completed = status.get("completed")
+            status_str = status.get("status_str")
+            if (
+                status_str == "error"
+                or completed is True
+                or (
+                    completed is None
+                    and (_extract_svg_file_ref(entry) is not None or status_str == "success")
+                )
+            ):
+                hist_entry = entry
+                break
         time.sleep(DEFAULT_POLL_INTERVAL_S)
 
     if hist_entry is None:
@@ -233,7 +253,10 @@ def vectorize_image_via_unlimited_svg(
                 timeout=30.0,
             )
             up.raise_for_status()
-            uploaded_name = up.json().get("name") or upload_name
+            up_body = up.json()
+            sub = up_body.get("subfolder") or ""
+            fname = up_body.get("name") or upload_name
+            uploaded_name = f"{sub}/{fname}" if sub else fname
 
             last_error: Exception | None = None
             for idx, attempt in enumerate(attempts, start=1):

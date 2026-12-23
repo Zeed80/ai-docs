@@ -268,3 +268,36 @@ async def test_comfyui_admin_free_gpu_endpoint_unloads_llm_servers(
         "maya_unloaded": False,
         "containers_stopped": ["vllm-server"],
     }
+
+
+def test_proxy_path_allowed_supports_comfyui_049_routes_and_blocks_traversal_or_reboot():
+    for ok_path in (
+        "",
+        "features",
+        "i18n",
+        "workflow_templates",
+        "global_subgraphs",
+        "v2/userdata",
+        "fonts/materialdesignicons-webfont.woff2",
+        "materialdesignicons.min.css",
+        "build-manifest.json",
+        "api/jobs",
+    ):
+        assert comfyui_proxy._path_allowed(ok_path) is True, ok_path
+
+    for bad_path in (
+        "../etc/passwd",
+        "api/../../secret",
+        "manager/reboot",
+        "api/manager/reboot",
+        "foo\\..\\bar",
+    ):
+        assert comfyui_proxy._path_allowed(bad_path) is False, bad_path
+
+
+@pytest.mark.asyncio
+async def test_bridge_js_supports_live_canvas_export(client: AsyncClient):
+    resp = await client.get("/api/comfyui-proxy/__bridge.js")
+    assert resp.status_code == 200
+    assert "ai-docs-export-workflow" in resp.text
+    assert "graphToPrompt" in resp.text

@@ -1,8 +1,9 @@
 """Async client for an external ComfyUI server (image generation / editing).
 
-The drawings studio offloads heavy raster work (Qwen-Image-Edit, text→image,
-inpainting, cleanup) to a ComfyUI node. This module is the low-level driver; the
-Celery task ``tasks.image_generation`` orchestrates a full job on top of it.
+The drawings studio offloads heavy raster work (Qwen-Image-Edit, FLUX.2,
+Ideogram, text→image, inpainting, cleanup) to a ComfyUI node. This module is
+the low-level driver; the Celery task ``tasks.image_generation`` orchestrates a
+full job on top of it.
 
 Node resolution reuses the provider registry (DB → YAML → env) so the same node
 configured in ``/settings/models`` / ``/settings/comfyui`` is used everywhere.
@@ -12,14 +13,16 @@ Because manufacturing drawings are confidential, the node MUST be local/on-prem;
 Standard ComfyUI HTTP flow:
     POST /upload/image  → stored input filename
     POST /prompt        → prompt_id (queued)
-    GET  /history/{id}  → outputs once finished (poll)
+    GET  /history/{id}  → outputs once finished (poll, backed by /queue liveness)
     GET  /view          → output image bytes
 """
 
 from __future__ import annotations
 
 import copy
+import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,13 +34,41 @@ from app.ai.schemas import ProviderKind
 
 logger = structlog.get_logger()
 
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif")
+
+_PASSTHROUGH_TEXT_KEYS = (
+    "source",
+    "value",
+    "prompt",
+    "text",
+    "string",
+    "input",
+    "on_false",
+    "on_true",
+    "a",
+    "b",
+)
+_PASSTHROUGH_SCALAR_KEYS = (
+    "source",
+    "value",
+    "input",
+    "on_false",
+    "on_true",
+)
+_COMPUTE_DIMENSION_CLASSES = (
+    "getimagesize",
+    "imagesize",
+    "getlatentsize",
+    "latentsize",
+)
+
 
 class ComfyUIError(RuntimeError):
     """Raised for connection / workflow / confidentiality failures."""
 
 
 class ComfyUITransientError(ComfyUIError):
-    """Node unreachable / timed out right now — worth retrying (Celery autoretry).
+    """Node unreachable / timed out / restarted — worth retrying (Celery autoretry).
 
     Distinct from a plain ``ComfyUIError`` (e.g. missing model, rejected graph),
     which is a final failure that retrying would not fix.
@@ -57,6 +88,12 @@ def _node_inputs(node: Any) -> dict[str, Any]:
     return {}
 
 
+def _node_title(node: Any) -> str:
+    if isinstance(node, dict) and isinstance(node.get("_meta"), dict):
+        return str(node["_meta"].get("title") or "")
+    return ""
+
+
 def _generic_text_input_names() -> tuple[str, ...]:
     return (
         "prompt",
@@ -74,8 +111,40 @@ def _generic_text_input_names() -> tuple[str, ...]:
     )
 
 
+def _is_link_value(value: Any) -> bool:
+    return isinstance(value, list) and len(value) >= 1 and not isinstance(value[0], (list, dict))
+
+
+def _is_string_primitive_node(node: Any) -> bool:
+    if not isinstance(node, dict):
+        return False
+    cls = str(node.get("class_type") or "").lower()
+    if any(tok in cls for tok in ("boolean", "int", "float", "number", "seed")):
+        return False
+    if not (
+        "primitivestring" in cls
+        or cls in {"string", "stringliteral", "string (multiline)", "text multiline"}
+        or ("string" in cls and "primitive" in cls)
+    ):
+        return False
+    inputs = _node_inputs(node)
+    for k in ("value", "string", "text", "prompt"):
+        val = inputs.get(k)
+        if isinstance(val, str):
+            return True
+    return False
+
+
+def _is_prompt_processor_class(class_type: str) -> bool:
+    """Nodes that transform/rewrite a wired prompt rather than holding a static widget."""
+    cls = class_type.lower()
+    return "magicprompt" in cls or "promptschedule" in cls or "promptupsampler" in cls
+
+
 def _looks_like_text_class(class_type: str) -> bool:
     cls = class_type.lower()
+    if _is_prompt_processor_class(cls):
+        return False
     return (
         "textencode" in cls
         or "text_encode" in cls
@@ -86,12 +155,90 @@ def _looks_like_text_class(class_type: str) -> bool:
     )
 
 
-def _looks_like_text_node(node: Any) -> bool:
+def _looks_like_text_node(
+    node: Any, graph: dict[str, Any] | None = None, node_id: str | None = None
+) -> bool:
     if not isinstance(node, dict):
         return False
+    if _is_string_primitive_node(node):
+        title = _node_title(node).lower()
+        if any(
+            tok in title for tok in ("prompt", "positive", "negative", "text", "промпт", "текст")
+        ):
+            return True
+        if graph is not None and node_id is not None:
+            return (
+                _downstream_role_score(graph, node_id, "positive") > 0
+                or _downstream_role_score(graph, node_id, "negative") > 0
+                or _downstream_reaches_text_encode(graph, node_id)
+            )
+        return True
     cls = str(node.get("class_type") or "").lower()
     inputs = _node_inputs(node)
+    if _is_prompt_processor_class(cls):
+        # Only treat a prompt-processor node as a text node if its prompt/text
+        # input is a literal string (not wired from an upstream PrimitiveString).
+        return any(
+            k in inputs and isinstance(inputs.get(k), str) for k in ("prompt", "text", "string")
+        )
     return _looks_like_text_class(cls) or any(k in inputs for k in _generic_text_input_names())
+
+
+def _literal_text_input_names(node: Any) -> tuple[str, ...]:
+    """Return text input names on ``node`` that currently hold a literal value (not a wire)."""
+    inputs = _node_inputs(node)
+    if _is_string_primitive_node(node):
+        return tuple(
+            k for k in ("value", "string", "text", "prompt") if isinstance(inputs.get(k), str)
+        )
+    candidates = _preferred_text_inputs(node)
+    return tuple(
+        k
+        for k in candidates
+        if k in inputs
+        and not _is_link_value(inputs.get(k))
+        and not isinstance(inputs.get(k), (bool, int, float, dict))
+    )
+
+
+def _has_literal_text_input(
+    node: Any,
+    graph: dict[str, Any] | None = None,
+    node_id: str | None = None,
+) -> bool:
+    if not _looks_like_text_node(node, graph=graph, node_id=node_id):
+        return False
+    inputs = _node_inputs(node)
+    if _literal_text_input_names(node):
+        return True
+    # Allow an empty-inputs CLIPTextEncode/Qwen text node (synthetic templates
+    # without prefilled text) as long as its preferred text slot isn't wired.
+    if _is_string_primitive_node(node):
+        return False
+    preferred = _preferred_text_inputs(node)
+    if any(k in inputs and _is_link_value(inputs.get(k)) for k in preferred):
+        return False
+    return _looks_like_text_class(str(node.get("class_type") or ""))
+
+
+def _downstream_reaches_text_encode(graph: dict[str, Any], source_id: str) -> bool:
+    queue: list[tuple[str, int]] = [(source_id, 0)]
+    visited: set[str] = set()
+    while queue:
+        nid, depth = queue.pop(0)
+        if nid in visited or depth > 6:
+            continue
+        visited.add(nid)
+        for target_id, node in graph.items():
+            for value in _node_inputs(node).values():
+                if not _is_link_value(value) or str(value[0]) != nid:
+                    continue
+                tcls = str(node.get("class_type") or "").lower()
+                if "textencode" in tcls or "cliptext" in tcls or "magicprompt" in tcls:
+                    return True
+                if str(target_id) not in visited:
+                    queue.append((str(target_id), depth + 1))
+    return False
 
 
 def _looks_like_short_negative_prompt(text: str) -> bool:
@@ -124,11 +271,12 @@ def _looks_negative_text_node(node: Any) -> bool:
     inputs = _node_inputs(node)
     text = " ".join(
         str(inputs.get(name) or "")
-        for name in _generic_text_input_names()
+        for name in (*_generic_text_input_names(), "value")
         if isinstance(inputs.get(name), str)
     ).lower()
     cls = str(node.get("class_type") or "").lower() if isinstance(node, dict) else ""
-    haystack = f"{cls} {text}"
+    title = _node_title(node).lower()
+    haystack = f"{cls} {title} {text}"
     if any(token in haystack for token in ("negative", "negative_prompt", "neg prompt", "негатив")):
         return True
     if any(token in cls for token in ("negative", "negprompt")):
@@ -136,24 +284,14 @@ def _looks_negative_text_node(node: Any) -> bool:
     return _looks_like_short_negative_prompt(text)
 
 
-def _fallback_text_input(node: Any) -> str:
-    inputs = _node_inputs(node)
-    for name in _preferred_text_inputs(node):
-        if name in inputs:
-            return name
-    return _preferred_text_inputs(node)[0]
-
-
 def _preferred_text_inputs(node: Any) -> tuple[str, ...]:
-    """Return likely real text input names for this ComfyUI text node.
-
-    Old imported visual workflows in this product sometimes stored Qwen Image
-    Edit text nodes with ``inputs.text`` because the visual widget parser did
-    not know the node's real API input is ``prompt``. At runtime we normalize
-    both old and new workflows by writing to the actual input for known node
-    families and cleaning stale aliases that would otherwise leave the template
-    prompt active.
-    """
+    """Return likely real text input names for this ComfyUI text node."""
+    if _is_string_primitive_node(node):
+        inputs = _node_inputs(node)
+        existing = tuple(
+            k for k in ("value", "string", "text", "prompt") if isinstance(inputs.get(k), str)
+        )
+        return existing or ("value", "string", "text")
     cls = str(node.get("class_type") or "").lower() if isinstance(node, dict) else ""
     if "qwen" in cls and "text" in cls:
         return ("prompt", "text", "string")
@@ -172,9 +310,22 @@ def _preferred_text_inputs(node: Any) -> tuple[str, ...]:
     return _generic_text_input_names()
 
 
-def _set_text_value(node: Any, value: Any) -> str:
+def _set_text_value(node: Any, value: Any, preferred_input: str | None = None) -> str:
     inputs = _node_inputs(node)
-    input_name = _preferred_text_inputs(node)[0]
+    if (
+        preferred_input
+        and preferred_input in inputs
+        and not _is_link_value(inputs.get(preferred_input))
+    ):
+        cls = str(node.get("class_type") or "").lower() if isinstance(node, dict) else ""
+        if "qwen" in cls and "text" in cls:
+            input_name = "prompt"
+        elif "cliptextencode" in cls:
+            input_name = "text"
+        else:
+            input_name = preferred_input
+    else:
+        input_name = _preferred_text_inputs(node)[0]
     inputs[input_name] = value
     # Drop stale aliases created by earlier import heuristics for known text
     # node families. This keeps the API graph from carrying both an old
@@ -189,6 +340,95 @@ def _set_text_value(node: Any, value: Any) -> str:
     return input_name
 
 
+def _trace_upstream_literal_target(
+    graph: dict[str, Any],
+    node_id: str,
+    input_name: str,
+    expected_kind: str,
+) -> tuple[str, str] | None:
+    """Follow a wired input ``[src_id, slot]`` upstream to a unique literal widget.
+
+    Returns ``(leaf_node_id, leaf_input_name)`` if the wire originates from a
+    single editable primitive/text literal node (e.g. ``PrimitiveStringMultiline``
+    behind ``PreviewAny -> ComfySwitchNode -> Ideogram46MagicPrompt``, or
+    ``PrimitiveInt`` feeding ``Flux2Scheduler.steps``). Returns ``None`` when the
+    wire comes from a dynamic compute node (such as ``GetImageSize``) or branches
+    across multiple distinct literal inputs.
+    """
+    start_node = graph.get(node_id)
+    start_val = _node_inputs(start_node).get(input_name)
+    if not _is_link_value(start_val):
+        return None
+
+    queue: list[tuple[str, int]] = [(str(start_val[0]), 0)]
+    visited: set[str] = set()
+    leaves: set[tuple[str, str]] = set()
+    keys_to_follow = _PASSTHROUGH_TEXT_KEYS if expected_kind == "text" else _PASSTHROUGH_SCALAR_KEYS
+
+    while queue:
+        cur_id, depth = queue.pop(0)
+        if cur_id in visited or depth > 8:
+            continue
+        visited.add(cur_id)
+        node = graph.get(cur_id)
+        if not isinstance(node, dict):
+            continue
+        cls = str(node.get("class_type") or "").lower()
+        if any(comp in cls for comp in _COMPUTE_DIMENSION_CLASSES):
+            return None
+
+        inputs = _node_inputs(node)
+        if expected_kind == "text" and _is_string_primitive_node(node):
+            for k in ("value", "string", "text", "prompt"):
+                if isinstance(inputs.get(k), str):
+                    leaves.add((cur_id, k))
+                    break
+            continue
+        if expected_kind in ("int", "float"):
+            is_num_prim = (
+                "primitiveint" in cls
+                or "primitivefloat" in cls
+                or "intconstant" in cls
+                or "floatconstant" in cls
+                or cls in {"int", "float"}
+            )
+            if is_num_prim:
+                val = inputs.get("value")
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    leaves.add((cur_id, "value"))
+                    continue
+
+        followed_any = False
+        for k in keys_to_follow:
+            if k not in inputs:
+                continue
+            val = inputs[k]
+            if _is_link_value(val):
+                followed_any = True
+                next_id = str(val[0])
+                if next_id not in visited:
+                    queue.append((next_id, depth + 1))
+        if not followed_any and expected_kind == "text":
+            for k in ("prompt", "text", "string"):
+                if isinstance(inputs.get(k), str):
+                    leaves.add((cur_id, k))
+                    break
+
+    if len(leaves) == 1:
+        return next(iter(leaves))
+    return None
+
+
+def _expected_kind_for_key(key: str) -> str | None:
+    if key in {"prompt", "negative"}:
+        return "text"
+    if key in {"seed", "width", "height", "steps"}:
+        return "int"
+    if key in {"cfg", "denoise", "guidance", "lora_strength", "controlnet_strength"}:
+        return "float"
+    return None
+
+
 def _fallback_inject_text(
     graph: dict[str, Any],
     key: str,
@@ -196,14 +436,15 @@ def _fallback_inject_text(
     negative_node_ids: set[str],
     skip_ids: set[str] | None = None,
 ) -> None:
-    """Inject prompt/negative into likely text nodes when a custom map is incomplete."""
+    """Inject prompt/negative into likely literal text nodes when a custom map is incomplete."""
     if value is None:
         return
     skip_ids = skip_ids or set()
     text_nodes = [
         (node_id, node)
         for node_id, node in graph.items()
-        if _looks_like_text_node(node) and str(node_id) not in skip_ids
+        if _has_literal_text_input(node, graph=graph, node_id=str(node_id))
+        and str(node_id) not in skip_ids
     ]
     if key == "negative":
         candidates = [item for item in text_nodes if _looks_negative_text_node(item[1])]
@@ -235,17 +476,13 @@ def _targets_for_key(
     return [t for t in targets if isinstance(t, dict)]
 
 
-def _is_link_value(value: Any) -> bool:
-    return isinstance(value, list) and len(value) >= 1 and not isinstance(value[0], (list, dict))
-
-
 def _downstream_role_score(graph: dict[str, Any], source_id: str, role: str) -> int:
     queue: list[tuple[str, int]] = [(source_id, 0)]
     visited: set[str] = set()
     score = 0
     while queue:
         node_id, depth = queue.pop(0)
-        if node_id in visited or depth > 5:
+        if node_id in visited or depth > 7:
             continue
         visited.add(node_id)
         for target_id, node in graph.items():
@@ -254,7 +491,7 @@ def _downstream_role_score(graph: dict[str, Any], source_id: str, role: str) -> 
                     continue
                 lowered = str(input_name).lower()
                 if lowered == role or role in lowered:
-                    score += max(20, 120 - depth * 20)
+                    score += max(20, 140 - depth * 20)
                 if str(target_id) not in visited:
                     queue.append((str(target_id), depth + 1))
     return score
@@ -265,12 +502,12 @@ def _negative_text_node_ids(
     inject_map: dict[str, Any],
 ) -> set[str]:
     out: set[str] = set()
-    text_nodes = [(node_id, node) for node_id, node in graph.items() if _looks_like_text_node(node)]
+    text_nodes = [
+        (node_id, node)
+        for node_id, node in graph.items()
+        if _has_literal_text_input(node, graph=graph, node_id=str(node_id))
+    ]
     text_node_ids = {str(node_id) for node_id, _node in text_nodes}
-    # An explicit map entry must be honored even for a single-text-node graph
-    # (e.g. one CLIPTextEncode with a distinct negative-conditioning sibling
-    # node that isn't itself detected as a "text" node) — only the graph-wide
-    # scoring heuristic below requires >=2 text nodes to compare against.
     for target in _targets_for_key(inject_map, "negative"):
         node_id = str(target.get("node", ""))
         if not node_id or node_id not in text_node_ids:
@@ -292,9 +529,6 @@ def _negative_text_node_ids(
             out.add(node_id_str)
         elif positive_score == negative_score and _looks_negative_text_node(node):
             out.add(node_id_str)
-    # Common ComfyUI shape: positive text encode followed by negative text encode.
-    # Imported workflows often lose that mapping; keep the second text node from
-    # being overwritten by the user's positive prompt.
     if not out and len(text_nodes) > 1:
         out.add(str(text_nodes[1][0]))
     return out
@@ -312,11 +546,12 @@ def _replace_text_nodes(
     skip_ids = skip_ids or set()
     changed = 0
     for node_id, node in graph.items():
-        if str(node_id) in skip_ids:
+        node_id_str = str(node_id)
+        if node_id_str in skip_ids:
             continue
-        if not _looks_like_text_node(node):
+        if not _has_literal_text_input(node, graph=graph, node_id=node_id_str):
             continue
-        is_negative = str(node_id) in negative_node_ids
+        is_negative = node_id_str in negative_node_ids
         if key == "prompt" and is_negative:
             continue
         if key == "negative" and not is_negative:
@@ -326,6 +561,346 @@ def _replace_text_nodes(
     if changed:
         logger.info("comfyui_text_nodes_replaced", key=key, count=changed)
     return changed
+
+
+def sanitize_inject_map(
+    graph: dict[str, Any],
+    inject_map: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Ensure no inject_map target overwrites a wired graph link ``[node_id, slot]``.
+
+    When an existing target points at a wired input, trace upstream to a unique
+    editable literal widget (e.g. ``PrimitiveStringMultiline.value`` or
+    ``PrimitiveInt.value``). If the wire comes from a dynamic compute node (such
+    as ``GetImageSize``), drop the target so the link is preserved intact.
+    """
+    if not inject_map or not isinstance(graph, dict):
+        return {}
+    cleaned: dict[str, Any] = {}
+    resolved_prompt_nodes: set[str] = set()
+
+    # Process prompt before negative so negative can avoid colliding with prompt.
+    ordered_keys = [k for k in ("prompt", "negative") if k in inject_map] + [
+        k for k in inject_map if k not in {"prompt", "negative"}
+    ]
+
+    for key in ordered_keys:
+        raw_target = inject_map.get(key)
+        if not raw_target:
+            continue
+        is_list = isinstance(raw_target, list)
+        targets = raw_target if is_list else [raw_target]
+        new_targets: list[dict[str, str]] = []
+        expected_kind = _expected_kind_for_key(key)
+
+        for tgt in targets:
+            if not isinstance(tgt, dict):
+                continue
+            nid = str(tgt.get("node", ""))
+            inp = str(tgt.get("input", ""))
+            node = graph.get(nid)
+            if not nid or not inp or not isinstance(node, dict):
+                # Keep missing-node target untouched? No — skip cleanly (build_workflow skips it anyway).
+                continue
+            inputs = _node_inputs(node)
+            val = inputs.get(inp)
+            if _is_link_value(val):
+                traced = (
+                    _trace_upstream_literal_target(graph, nid, inp, expected_kind)
+                    if expected_kind
+                    else None
+                )
+                if traced is None:
+                    logger.info(
+                        "comfyui_inject_drop_wired_target",
+                        key=key,
+                        node=nid,
+                        input=inp,
+                    )
+                    continue
+                nid, inp = traced
+                node = graph.get(nid)
+                if not isinstance(node, dict):
+                    continue
+            if key == "negative":
+                if nid in resolved_prompt_nodes:
+                    continue
+                pos_score = _downstream_role_score(graph, nid, "positive")
+                neg_score = _downstream_role_score(graph, nid, "negative")
+                if pos_score > neg_score:
+                    continue
+            if key == "prompt":
+                resolved_prompt_nodes.add(nid)
+            entry = {"node": nid, "input": inp}
+            if entry not in new_targets:
+                new_targets.append(entry)
+
+        if new_targets:
+            cleaned[key] = new_targets if (is_list and len(new_targets) > 1) else new_targets[0]
+    return cleaned
+
+
+def autodetect_inject_map(graph: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """Best-effort detection of literal (non-wired) inject targets from a ComfyUI API graph."""
+    if not isinstance(graph, dict):
+        return {}
+    result: dict[str, dict[str, str]] = {}
+
+    def _first_literal_input(node: dict[str, Any], candidates: tuple[str, ...]) -> str | None:
+        inputs = _node_inputs(node)
+        for name in candidates:
+            if name in inputs and not _is_link_value(inputs.get(name)):
+                return name
+        return None
+
+    def _set_or_trace(
+        key: str, nid: str, node: dict[str, Any], candidates: tuple[str, ...]
+    ) -> None:
+        if key in result:
+            return
+        lit = _first_literal_input(node, candidates)
+        if lit:
+            result[key] = {"node": nid, "input": lit}
+            return
+        expected_kind = _expected_kind_for_key(key)
+        if not expected_kind:
+            return
+        inputs = _node_inputs(node)
+        for name in candidates:
+            if name in inputs and _is_link_value(inputs.get(name)):
+                traced = _trace_upstream_literal_target(graph, nid, name, expected_kind)
+                if traced:
+                    result[key] = {"node": traced[0], "input": traced[1]}
+                    return
+
+    # 1. Text nodes (literal prompt / negative, including PrimitiveStringMultiline)
+    text_candidates: list[tuple[str, dict[str, Any], int, int, int]] = []
+    for idx, (nid, node) in enumerate(graph.items()):
+        nid_str = str(nid)
+        if not isinstance(node, dict):
+            continue
+        if not _has_literal_text_input(node, graph=graph, node_id=nid_str):
+            continue
+        pos = _downstream_role_score(graph, nid_str, "positive")
+        neg = _downstream_role_score(graph, nid_str, "negative")
+        title = _node_title(node).lower()
+        lit_names = _literal_text_input_names(node)
+        text_val = str(_node_inputs(node).get(lit_names[0]) or "").strip() if lit_names else ""
+        pos_score = (
+            pos
+            - neg
+            + (8 if text_val else 0)
+            + (15 if "prompt" in title and "neg" not in title else 0)
+        )
+        neg_score = (
+            neg - pos + (30 if _looks_negative_text_node(node) else 0) + (0 if text_val else 2)
+        )
+        text_candidates.append((nid_str, node, pos_score, neg_score, idx))
+
+    if text_candidates:
+        best_pos = sorted(text_candidates, key=lambda x: (-x[2], x[4]))[0]
+        pos_input = (_literal_text_input_names(best_pos[1]) or _preferred_text_inputs(best_pos[1]))[
+            0
+        ]
+        result["prompt"] = {"node": best_pos[0], "input": pos_input}
+
+        neg_pool = [
+            item
+            for item in text_candidates
+            if item[0] != best_pos[0]
+            and _downstream_role_score(graph, item[0], "positive")
+            <= _downstream_role_score(graph, item[0], "negative")
+        ]
+        if neg_pool:
+            best_neg = sorted(neg_pool, key=lambda x: (-x[3], x[4]))[0]
+            neg_input = (
+                _literal_text_input_names(best_neg[1]) or _preferred_text_inputs(best_neg[1])
+            )[0]
+            result["negative"] = {"node": best_neg[0], "input": neg_input}
+
+    # 2. Image, mask, seed, scheduler/sampler params
+    for nid, node in graph.items():
+        if not isinstance(node, dict):
+            continue
+        nid_str = str(nid)
+        cls = str(node.get("class_type") or "").lower()
+        inputs = _node_inputs(node)
+        if "loadimage" in cls or "imageinput" in cls or "image load" in cls:
+            _set_or_trace("image", nid_str, node, ("image", "path", "filename"))
+        if "mask" in cls or any("mask" in k.lower() for k in inputs):
+            if "loadimage" in cls or "mask" in cls:
+                _set_or_trace("mask", nid_str, node, ("mask", "image"))
+        if "randomnoise" in cls or "ksampler" in cls or "sampler" in cls:
+            _set_or_trace("seed", nid_str, node, ("seed", "noise_seed"))
+        _set_or_trace("width", nid_str, node, ("width",))
+        _set_or_trace("height", nid_str, node, ("height",))
+        _set_or_trace("steps", nid_str, node, ("steps",))
+        _set_or_trace("cfg", nid_str, node, ("cfg",))
+        _set_or_trace("denoise", nid_str, node, ("denoise",))
+        _set_or_trace("guidance", nid_str, node, ("guidance",))
+        if "controlnet" in cls:
+            _set_or_trace("controlnet_image", nid_str, node, ("image", "control_net_image"))
+            _set_or_trace("controlnet_strength", nid_str, node, ("strength",))
+
+    return sanitize_inject_map(graph, result)
+
+
+def normalize_visual_workflow(
+    raw_obj: Any,
+    object_info: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Convert an exported ComfyUI workflow (API or visual ``{nodes, links}``) to API graph.
+
+    When ``object_info`` from a live ComfyUI server is supplied, visual-editor
+    ``widgets_values`` are mapped accurately onto each node's required/optional
+    widget inputs in ComfyUI's exact declaration order (including accounting for
+    ``control_after_generate`` slots after seed widgets).
+    """
+    if not isinstance(raw_obj, dict):
+        return None
+    wrapped = raw_obj.get("prompt") or raw_obj.get("workflow") or raw_obj
+    if isinstance(wrapped, dict) and any(
+        isinstance(n, dict) and "class_type" in n for n in wrapped.values()
+    ):
+        return copy.deepcopy(wrapped)
+
+    visual_root = (
+        raw_obj
+        if isinstance(raw_obj.get("nodes"), list)
+        else (
+            raw_obj.get("workflow")
+            if isinstance(raw_obj.get("workflow"), dict)
+            and isinstance(raw_obj["workflow"].get("nodes"), list)
+            else None
+        )
+    )
+    if not isinstance(visual_root, dict):
+        return None
+
+    links_by_id: dict[str, tuple[str, int]] = {}
+    for link in visual_root.get("links") or []:
+        if isinstance(link, list) and len(link) >= 3:
+            links_by_id[str(link[0])] = (str(link[1]), int(link[2] or 0))
+
+    # Resolve Reroute chains so downstream links point straight at the real source node.
+    nodes_list = visual_root.get("nodes") or []
+    reroute_upstream: dict[str, tuple[str, int]] = {}
+    for node in nodes_list:
+        if not isinstance(node, dict):
+            continue
+        if str(node.get("type") or "") == "Reroute":
+            nid = str(node.get("id") or "")
+            for inp in node.get("inputs") or []:
+                if isinstance(inp, dict) and inp.get("link") is not None:
+                    src = links_by_id.get(str(inp["link"]))
+                    if src:
+                        reroute_upstream[nid] = src
+                        break
+
+    def _resolve_src(src: tuple[str, int]) -> tuple[str, int]:
+        seen: set[str] = set()
+        cur = src
+        while cur[0] in reroute_upstream and cur[0] not in seen:
+            seen.add(cur[0])
+            cur = reroute_upstream[cur[0]]
+        return cur
+
+    api_graph: dict[str, Any] = {}
+    oi = object_info or {}
+
+    for node in nodes_list:
+        if not isinstance(node, dict):
+            continue
+        # Skip muted (mode=2) / bypassed (mode=4) / visual-only Note/Reroute nodes.
+        if node.get("mode") in (2, 4):
+            continue
+        nid = str(node.get("id") or "")
+        cls = str(node.get("type") or node.get("class_type") or "")
+        if not nid or not cls or cls in {"Reroute", "Note", "MarkdownNote"}:
+            continue
+
+        inputs: dict[str, Any] = {}
+        linked_input_names: set[str] = set()
+        ui_inputs = node.get("inputs") if isinstance(node.get("inputs"), list) else []
+        for inp in ui_inputs:
+            if not isinstance(inp, dict):
+                continue
+            iname = str(inp.get("name") or "")
+            link_id = inp.get("link")
+            if iname and link_id is not None and str(link_id) in links_by_id:
+                src_id, src_slot = _resolve_src(links_by_id[str(link_id)])
+                inputs[iname] = [src_id, src_slot]
+                linked_input_names.add(iname)
+
+        widgets = node.get("widgets_values")
+        if isinstance(widgets, dict):
+            for k, v in widgets.items():
+                if k not in linked_input_names:
+                    inputs[k] = v
+        elif isinstance(widgets, list):
+            node_spec = oi.get(cls) if isinstance(oi, dict) else None
+            if isinstance(node_spec, dict):
+                input_def = node_spec.get("input") or {}
+                ordered_specs: list[tuple[str, Any]] = []
+                for section in ("required", "optional"):
+                    sec = input_def.get(section)
+                    if isinstance(sec, dict):
+                        ordered_specs.extend(sec.items())
+                w_idx = 0
+                for iname, ispec in ordered_specs:
+                    if w_idx >= len(widgets):
+                        break
+                    # Non-widget socket types (MODEL, CLIP, IMAGE, CONDITIONING, etc.)
+                    is_widget = False
+                    has_control = False
+                    if isinstance(ispec, (list, tuple)) and ispec:
+                        first = ispec[0]
+                        meta = ispec[1] if len(ispec) > 1 and isinstance(ispec[1], dict) else {}
+                        if isinstance(first, list) or first in {
+                            "COMBO",
+                            "INT",
+                            "FLOAT",
+                            "STRING",
+                            "BOOLEAN",
+                        }:
+                            is_widget = True
+                            if meta.get("control_after_generate") or (
+                                first == "INT" and iname in {"seed", "noise_seed"}
+                            ):
+                                has_control = True
+                    if not is_widget:
+                        continue
+                    if iname not in linked_input_names:
+                        inputs[iname] = widgets[w_idx]
+                    w_idx += 1
+                    if has_control and w_idx < len(widgets) and isinstance(widgets[w_idx], str):
+                        if widgets[w_idx] in {"fixed", "increment", "decrement", "randomize"}:
+                            w_idx += 1
+            else:
+                # Minimal fallback when live object_info is unavailable.
+                low = cls.lower()
+                if (
+                    _is_string_primitive_node({"class_type": cls, "inputs": {"value": ""}})
+                    and widgets
+                ):
+                    inputs["value"] = widgets[0]
+                elif _looks_like_text_class(low) and widgets:
+                    key = "prompt" if ("qwen" in low and "text" in low) else "text"
+                    if key not in linked_input_names:
+                        inputs[key] = widgets[0]
+                elif "loadimage" in low and widgets and "image" not in linked_input_names:
+                    inputs["image"] = widgets[0]
+                elif "saveimage" in low and widgets and "filename_prefix" not in linked_input_names:
+                    inputs["filename_prefix"] = widgets[0]
+                elif "randomnoise" in low and widgets and "noise_seed" not in linked_input_names:
+                    inputs["noise_seed"] = widgets[0]
+
+        entry: dict[str, Any] = {"class_type": cls, "inputs": inputs}
+        if node.get("title"):
+            entry["_meta"] = {"title": str(node["title"])}
+        api_graph[nid] = entry
+
+    return api_graph or None
 
 
 def resolve_node(preferred_instance: str | None = None) -> provider_registry.ResolvedProvider:
@@ -349,7 +924,7 @@ def resolve_node(preferred_instance: str | None = None) -> provider_registry.Res
 
 def build_workflow(
     graph_template: dict[str, Any],
-    inject_map: dict[str, dict[str, str]],
+    inject_map: dict[str, Any],
     values: dict[str, Any],
 ) -> dict[str, Any]:
     """Produce a ready-to-queue API graph by injecting values into the template.
@@ -360,27 +935,40 @@ def build_workflow(
     FLUX.2 t2i feeds width/height to BOTH EmptyFlux2LatentImage and
     Flux2Scheduler). Only keys present (and non-None) in ``values`` are injected,
     so a template keeps its defaults for everything the caller doesn't override.
+
+    Wired graph links ``[node_id, slot]`` are NEVER overwritten: if an entry in
+    ``inject_map`` points at a wired input, ``sanitize_inject_map`` traces
+    upstream to its editable literal widget (or drops it for dynamic compute
+    nodes such as ``GetImageSize``).
     """
     graph = copy.deepcopy(graph_template)
+    effective_map = sanitize_inject_map(graph, inject_map or {})
     explicit_prompt_nodes: set[str] = set()
     explicit_negative_nodes: set[str] = set()
-    for key, target in (inject_map or {}).items():
+
+    for key, target in effective_map.items():
         if key not in values or values[key] is None:
             continue
         targets = target if isinstance(target, list) else [target]
         for tgt in targets:
+            if not isinstance(tgt, dict):
+                continue
             node_id = str(tgt.get("node", ""))
-            input_name = tgt.get("input", "")
+            input_name = str(tgt.get("input", ""))
             node = graph.get(node_id)
             if not node_id or not input_name or not isinstance(node, dict):
                 logger.warning("comfyui_inject_skip", key=key, node=node_id, input=input_name)
                 continue
+            if _is_link_value(_node_inputs(node).get(input_name)):
+                logger.warning(
+                    "comfyui_inject_skip_wired_input",
+                    key=key,
+                    node=node_id,
+                    input=input_name,
+                )
+                continue
             if key in {"prompt", "negative"}:
-                if not _looks_like_text_node(node):
-                    # Old imported workflows sometimes point prompt/negative at
-                    # sampler conditioning inputs or at the wrong node; that
-                    # mapping can't be honored directly, so fall through to the
-                    # graph-aware pass below instead.
+                if not _has_literal_text_input(node, graph=graph, node_id=node_id):
                     logger.warning(
                         "comfyui_text_inject_skip_non_text_node",
                         key=key,
@@ -389,24 +977,16 @@ def build_workflow(
                         class_type=node.get("class_type"),
                     )
                     continue
-                # A map entry that correctly names a real text node is an
-                # explicit, human-configured choice — honor it by writing to
-                # this node (via _set_text_value, which still normalizes
-                # known node families and drops stale aliases) instead of
-                # silently discarding it for the graph-wide heuristic below.
-                _set_text_value(node, values[key])
+                _set_text_value(node, values[key], preferred_input=input_name)
                 if key == "prompt":
                     explicit_prompt_nodes.add(node_id)
                 else:
                     explicit_negative_nodes.add(node_id)
                 continue
             node.setdefault("inputs", {})[input_name] = values[key]
-    # An explicitly mapped prompt node always wins over the heuristic's
-    # ambiguous tie-break (e.g. "assume the 2nd text node is negative") —
-    # otherwise a correctly-configured prompt target could be reclassified
-    # as the negative node and get skipped by the replace pass below.
+
     negative_node_ids = (
-        _negative_text_node_ids(graph, inject_map) | explicit_negative_nodes
+        _negative_text_node_ids(graph, effective_map) | explicit_negative_nodes
     ) - explicit_prompt_nodes
     prompt_changed = _replace_text_nodes(
         graph,
@@ -440,7 +1020,11 @@ def build_workflow(
                 skip_ids=explicit_prompt_nodes,
             )
             if not negative_node_ids:
-                text_node_count = sum(1 for n in graph.values() if _looks_like_text_node(n))
+                text_node_count = sum(
+                    1
+                    for nid, n in graph.items()
+                    if _has_literal_text_input(n, graph=graph, node_id=str(nid))
+                )
                 logger.warning(
                     "comfyui_negative_prompt_no_target",
                     reason="single_text_node"
@@ -450,6 +1034,47 @@ def build_workflow(
     return graph
 
 
+def _format_prompt_rejection(status_code: int, text: str) -> str:
+    """Turn ComfyUI's /prompt 400 JSON into a concise human-readable message."""
+    import json as _json
+
+    try:
+        body = _json.loads(text)
+    except Exception:  # noqa: BLE001
+        return f"ComfyUI отклонил воркфлоу ({status_code}): {text[:500]}"
+    if not isinstance(body, dict):
+        return f"ComfyUI отклонил воркфлоу ({status_code}): {text[:500]}"
+
+    parts: list[str] = []
+    err = body.get("error")
+    if isinstance(err, dict):
+        msg = str(err.get("message") or "").strip()
+        details = str(err.get("details") or "").strip()
+        if msg:
+            parts.append(f"{msg}: {details}" if details else msg)
+    elif isinstance(err, str) and err.strip():
+        parts.append(err.strip())
+
+    node_errors = body.get("node_errors")
+    if isinstance(node_errors, dict):
+        for nid, nerr in list(node_errors.items())[:3]:
+            if not isinstance(nerr, dict):
+                continue
+            cls = str(nerr.get("class_type") or "?")
+            errs = nerr.get("errors") or []
+            details_list = []
+            for e in errs[:2]:
+                if isinstance(e, dict):
+                    em = str(e.get("message") or "").strip()
+                    ed = str(e.get("details") or "").strip()
+                    details_list.append(f"{em} ({ed})" if em and ed else (em or ed))
+            if details_list:
+                parts.append(f"узел #{nid} ({cls}): {'; '.join(details_list)}")
+    if parts:
+        return f"ComfyUI отклонил воркфлоу ({status_code}): " + " | ".join(parts)[:600]
+    return f"ComfyUI отклонил воркфлоу ({status_code}): {text[:500]}"
+
+
 class ComfyUIClient:
     """Thin async wrapper over the ComfyUI HTTP API for one node."""
 
@@ -457,11 +1082,19 @@ class ComfyUIClient:
         self,
         base_url: str,
         api_key: str = "",
-        timeout: float = 300.0,
+        timeout: float | None = None,
+        lost_prompt_timeout: float | None = None,
     ) -> None:
+        from app.config import settings
+
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
-        self.timeout = timeout
+        self.timeout = float(timeout if timeout is not None else settings.comfyui_timeout_s)
+        self.lost_prompt_timeout = float(
+            lost_prompt_timeout
+            if lost_prompt_timeout is not None
+            else settings.comfyui_lost_prompt_timeout_s
+        )
         self.client_id = uuid.uuid4().hex
 
     @classmethod
@@ -484,7 +1117,7 @@ class ComfyUIClient:
 
     async def object_info(self) -> dict[str, Any]:
         """Available nodes/models on the server (used by the workflow editor)."""
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.get(f"{self.base_url}/object_info", headers=self._headers())
             resp.raise_for_status()
             return resp.json()
@@ -511,7 +1144,6 @@ class ComfyUIClient:
                 body = resp.json()
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise ComfyUITransientError(f"ComfyUI недоступен при загрузке файла: {exc}") from exc
-        # ComfyUI returns {"name": "...", "subfolder": "...", "type": "input"}
         sub = body.get("subfolder") or ""
         fname = body.get("name", name)
         return f"{sub}/{fname}" if sub else fname
@@ -528,14 +1160,12 @@ class ComfyUIClient:
             logger.warning("comfyui_queue_llm_unload_failed", error=str(exc)[:160])
         payload = {"prompt": graph, "client_id": self.client_id}
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(timeout=60.0) as client:
                 resp = await client.post(
                     f"{self.base_url}/prompt", json=payload, headers=self._headers()
                 )
                 if resp.status_code >= 400:
-                    raise ComfyUIError(
-                        f"ComfyUI отклонил воркфлоу ({resp.status_code}): {resp.text[:500]}"
-                    )
+                    raise ComfyUIError(_format_prompt_rejection(resp.status_code, resp.text))
                 body = resp.json()
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise ComfyUITransientError(
@@ -556,49 +1186,184 @@ class ComfyUIClient:
             logger.warning("comfyui_interrupt_failed", base_url=self.base_url, error=str(exc))
             return False
 
+    async def get_history_entry(self, prompt_id: str) -> dict[str, Any] | None:
+        """Fetch a single history entry from ``/history/{prompt_id}`` (or ``None``)."""
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(f"{self.base_url}/history/{prompt_id}", headers=self._headers())
+            resp.raise_for_status()
+            data = resp.json()
+        if isinstance(data, dict):
+            entry = data.get(prompt_id)
+            return entry if isinstance(entry, dict) else None
+        return None
+
+    async def is_prompt_in_queue(
+        self,
+        prompt_id: str,
+        client: httpx.AsyncClient | None = None,
+    ) -> bool | None:
+        """Return ``True`` if ``prompt_id`` is running/pending in ComfyUI ``/queue``.
+
+        Returns ``None`` if ``/queue`` cannot be probed (e.g. older proxy or
+        mocked unit test), so callers degrade gracefully to wall-clock deadline.
+        """
+        try:
+            if client is not None:
+                resp = await client.get(f"{self.base_url}/queue", headers=self._headers())
+            else:
+                async with httpx.AsyncClient(timeout=10.0) as own:
+                    resp = await own.get(f"{self.base_url}/queue", headers=self._headers())
+            if resp.status_code >= 400:
+                return None
+            body = resp.json()
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(body, dict):
+            return None
+        for bucket in ("queue_running", "queue_pending"):
+            items = body.get(bucket)
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if isinstance(item, list) and len(item) >= 2 and str(item[1]) == prompt_id:
+                    return True
+                if (
+                    isinstance(item, dict)
+                    and str(item.get("prompt_id") or item.get("id") or "") == prompt_id
+                ):
+                    return True
+        return False
+
+    @staticmethod
+    def _status_has_error(status: dict[str, Any]) -> bool:
+        if status.get("status_str") == "error":
+            return True
+        for msg in status.get("messages") or []:
+            if isinstance(msg, (list, tuple)) and msg and msg[0] == "execution_error":
+                return True
+        return False
+
+    @staticmethod
+    def _format_execution_error(status: dict[str, Any]) -> str:
+        for msg in status.get("messages") or []:
+            if isinstance(msg, (list, tuple)) and len(msg) >= 2 and msg[0] == "execution_error":
+                payload = msg[1] if isinstance(msg[1], dict) else {}
+                node_type = str(payload.get("node_type") or "").strip()
+                node_id = str(payload.get("node_id") or "").strip()
+                exc_msg = str(payload.get("exception_message") or "").strip()
+                exc_type = str(payload.get("exception_type") or "").strip()
+                detail = exc_msg or exc_type
+                if node_type or detail:
+                    loc = f"{node_type} (#{node_id})" if node_id else (node_type or "ComfyUI")
+                    return (
+                        f"Ошибка узла ComfyUI {loc}: {detail}"
+                        if detail
+                        else f"Ошибка узла ComfyUI {loc}"
+                    )
+        return f"ComfyUI workflow error: {status}"
+
     async def wait_for_result(
         self,
         prompt_id: str,
         poll_interval: float = 1.5,
         timeout: float | None = None,
+        should_cancel: Callable[[], Awaitable[bool]] | None = None,
     ) -> list[ComfyOutput]:
-        """Poll /history until the prompt finishes; returns produced images."""
+        """Poll ``/history/{prompt_id}`` until completion; returns produced images.
+
+        Queue-aware: while ``prompt_id`` remains in ComfyUI's ``/queue``
+        (running or pending), keeps waiting up to ``timeout`` (default 1800s).
+        If ``prompt_id`` disappears from both ``/queue`` and ``/history`` for
+        ``lost_prompt_timeout`` (e.g. ComfyUI restarted mid-run), raises
+        ``ComfyUITransientError`` so Celery can retry cleanly.
+        """
         import asyncio
 
-        deadline = timeout if timeout is not None else self.timeout
-        elapsed = 0.0
+        deadline_s = float(timeout if timeout is not None else self.timeout)
+        started = time.monotonic()
+        last_queue_check = started
+        last_cancel_check = started
+        missing_since: float | None = None
+        queue_check_interval = max(5.0, poll_interval * 4.0)
+
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                while elapsed < deadline:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                while (time.monotonic() - started) < deadline_s:
+                    now = time.monotonic()
+                    if should_cancel is not None and (now - last_cancel_check) >= 4.0:
+                        last_cancel_check = now
+                        if await should_cancel():
+                            await self.interrupt()
+                            raise ComfyUIError("Задача отменена пользователем.")
+
                     resp = await client.get(
                         f"{self.base_url}/history/{prompt_id}", headers=self._headers()
                     )
                     resp.raise_for_status()
-                    hist = resp.json().get(prompt_id)
-                    if hist:
+                    payload = resp.json()
+                    hist = payload.get(prompt_id) if isinstance(payload, dict) else None
+                    if isinstance(hist, dict):
+                        missing_since = None
                         status = hist.get("status") or {}
-                        if status.get("status_str") == "error":
-                            raise ComfyUIError(f"ComfyUI workflow error: {status}")
-                        outputs = self._extract_outputs(hist.get("outputs") or {})
-                        if outputs:
-                            return outputs
-                        # Finished but produced no images.
-                        if status.get("completed"):
-                            raise ComfyUIError("ComfyUI завершил воркфлоу без изображений.")
+                        if self._status_has_error(status):
+                            raise ComfyUIError(self._format_execution_error(status))
+
+                        completed_flag = status.get("completed")
+                        raw_outputs = hist.get("outputs") or {}
+                        # Only accept outputs once completed is True, or when a
+                        # legacy server omits the `completed` flag and final
+                        # (non-temp) image outputs are already present.
+                        if completed_flag is True:
+                            outputs = self._extract_outputs(raw_outputs, include_temp_fallback=True)
+                            if outputs:
+                                return outputs
+                            raise ComfyUIError(
+                                "ComfyUI завершил воркфлоу без изображений. "
+                                "Проверьте наличие узла SaveImage или PreviewImage."
+                            )
+                        if completed_flag is None:
+                            outputs = self._extract_outputs(
+                                raw_outputs, include_temp_fallback=False
+                            )
+                            if outputs:
+                                return outputs
+                    elif (now - last_queue_check) >= queue_check_interval:
+                        last_queue_check = now
+                        in_queue = await self.is_prompt_in_queue(prompt_id, client=client)
+                        if in_queue is True:
+                            missing_since = None
+                        elif in_queue is False:
+                            # Race guard: ComfyUI pops /queue right before writing /history.
+                            recheck = await client.get(
+                                f"{self.base_url}/history/{prompt_id}", headers=self._headers()
+                            )
+                            recheck.raise_for_status()
+                            recheck_payload = recheck.json()
+                            if isinstance(recheck_payload, dict) and prompt_id in recheck_payload:
+                                missing_since = None
+                                continue
+                            if missing_since is None:
+                                missing_since = now
+                            elif (now - missing_since) >= self.lost_prompt_timeout:
+                                raise ComfyUITransientError(
+                                    "ComfyUI потерял задачу из очереди "
+                                    "(возможен перезапуск сервера ComfyUI)."
+                                )
+
                     await asyncio.sleep(poll_interval)
-                    elapsed += poll_interval
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise ComfyUITransientError(
                 f"ComfyUI недоступен во время ожидания результата: {exc}"
             ) from exc
-        raise ComfyUIError(f"ComfyUI: превышено время ожидания ({deadline:.0f}s).")
+        raise ComfyUIError(f"ComfyUI: превышено время ожидания ({deadline_s:.0f}s).")
 
     async def stream_progress(self, prompt_id: str, on_progress) -> None:
         """Best-effort live progress via ComfyUI's WebSocket. Calls
-        ``on_progress({"value", "max", "node"})`` for sampling steps of OUR
-        prompt and returns when it finishes/errors. Any failure is swallowed
-        — progress is a nicety; ``wait_for_result`` (HTTP poll) remains the
-        source of truth for completion. Binary preview frames are ignored."""
+        ``on_progress({"value", "max", "node"})`` for sampling steps and node
+        transitions of OUR prompt and returns when it finishes/errors. Any
+        failure is swallowed — progress is a nicety; ``wait_for_result`` (HTTP
+        poll) remains the source of truth for completion. Binary preview frames
+        are ignored."""
         import json as _json
 
         ws_url = (
@@ -613,7 +1378,8 @@ class ComfyUIClient:
                 additional_headers=headers or None,
                 max_size=None,
                 open_timeout=10,
-                ping_interval=None,
+                ping_interval=20,
+                ping_timeout=60,
             ) as ws:
                 async for raw in ws:
                     if isinstance(raw, (bytes, bytearray)):
@@ -634,28 +1400,90 @@ class ComfyUIClient:
                                 "node": data.get("node"),
                             }
                         )
-                    elif mtype == "executing" and data.get("node") is None:
-                        return  # our prompt finished
+                    elif mtype == "executing":
+                        node_id = data.get("node")
+                        if node_id is None:
+                            return  # our prompt finished
+                        on_progress({"value": None, "max": None, "node": node_id})
                     elif mtype in ("execution_success", "execution_error", "execution_interrupted"):
                         return
         except Exception as exc:  # noqa: BLE001
             logger.info("comfyui_ws_progress_unavailable", error=str(exc)[:120])
 
     @staticmethod
-    def _extract_outputs(outputs: dict[str, Any]) -> list[ComfyOutput]:
-        result: list[ComfyOutput] = []
+    def _is_image_output_item(item: Any) -> bool:
+        if not isinstance(item, dict):
+            return False
+        fname = str(item.get("filename") or "").strip()
+        if not fname:
+            return False
+        meta = item.get("metadata")
+        if isinstance(meta, dict) and str(meta.get("kind") or "").lower() == "image":
+            return True
+        return fname.lower().endswith(_IMAGE_EXTS)
+
+    @classmethod
+    def _extract_outputs(
+        cls,
+        outputs: dict[str, Any],
+        *,
+        include_temp_fallback: bool = True,
+    ) -> list[ComfyOutput]:
+        """Extract produced image outputs across ComfyUI V1/V3 node schemas.
+
+        Priority:
+        1. Non-temp items under ``images`` (standard ``SaveImage``).
+        2. Non-temp image items under other output keys (``gifs``, ``webp``,
+           ``animated``, ``files``, V3 custom output keys).
+        3. Temp image items (``PreviewImage``, ``ImageCompare.b_images``) ONLY
+           when no saved output exists and ``include_temp_fallback=True``.
+        """
+        primary: list[ComfyOutput] = []
+        secondary: list[ComfyOutput] = []
+        temp_images: list[ComfyOutput] = []
+        temp_other: list[ComfyOutput] = []
+
+        if not isinstance(outputs, dict):
+            return []
+
         for node_out in outputs.values():
-            for img in node_out.get("images", []) or []:
-                if img.get("type") == "temp":
-                    continue  # skip preview/temp frames
-                result.append(
-                    ComfyOutput(
-                        filename=img.get("filename", ""),
-                        subfolder=img.get("subfolder", "") or "",
-                        type=img.get("type", "output"),
+            if not isinstance(node_out, dict):
+                continue
+            for key, items in node_out.items():
+                if not isinstance(items, list):
+                    continue
+                for img in items:
+                    if key == "images":
+                        if not isinstance(img, dict) or not img.get("filename"):
+                            continue
+                    elif not cls._is_image_output_item(img):
+                        continue
+                    out_type = str(img.get("type") or "output")
+                    entry = ComfyOutput(
+                        filename=str(img.get("filename", "")),
+                        subfolder=str(img.get("subfolder", "") or ""),
+                        type=out_type,
                     )
-                )
-        return result
+                    if out_type == "temp":
+                        if key == "images":
+                            temp_images.append(entry)
+                        elif key == "b_images":
+                            # ImageCompare puts the processed result in b_images.
+                            temp_other.insert(0, entry)
+                        else:
+                            temp_other.append(entry)
+                    elif key == "images":
+                        primary.append(entry)
+                    else:
+                        secondary.append(entry)
+
+        if primary:
+            return primary
+        if secondary:
+            return secondary
+        if include_temp_fallback:
+            return temp_images or temp_other
+        return []
 
     async def fetch_image(self, output: ComfyOutput) -> bytes:
         params = {
@@ -663,7 +1491,7 @@ class ComfyUIClient:
             "subfolder": output.subfolder,
             "type": output.type,
         }
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.get(f"{self.base_url}/view", params=params, headers=self._headers())
             resp.raise_for_status()
             return resp.content

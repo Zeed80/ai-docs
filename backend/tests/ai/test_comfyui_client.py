@@ -439,3 +439,272 @@ def test_builtin_workflow_templates_are_consistent():
             for item in targets:
                 node = str(item["node"])
                 assert node in graph, f"{path.name}: inject '{key}' -> unknown node {node}"
+
+
+def _ideogram46_template() -> dict:
+    return {
+        "5": {
+            "class_type": "PrimitiveStringMultiline",
+            "inputs": {"value": "Restore this scanned technical drawing."},
+            "_meta": {"title": "Prompt"},
+        },
+        "6": {
+            "class_type": "PrimitiveBoolean",
+            "inputs": {"value": True},
+        },
+        "7": {
+            "class_type": "Ideogram46MagicPrompt",
+            "inputs": {
+                "prompt": ["5", 0],
+                "seed": 42,
+                "width": ["60", 0],
+                "height": ["60", 1],
+                "images.image1": ["55", 0],
+            },
+        },
+        "8": {
+            "class_type": "ComfySwitchNode",
+            "inputs": {"switch": ["6", 0], "on_false": ["5", 0], "on_true": ["7", 0]},
+        },
+        "52": {
+            "class_type": "PreviewAny",
+            "inputs": {"source": ["8", 0]},
+        },
+        "9": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {"text": ["52", 0], "clip": ["2", 0]},
+        },
+        "11": {
+            "class_type": "RandomNoise",
+            "inputs": {"noise_seed": 123},
+        },
+        "15": {
+            "class_type": "Ideogram4Scheduler",
+            "inputs": {"steps": 12, "width": ["60", 0], "height": ["60", 1]},
+        },
+        "55": {
+            "class_type": "LoadImage",
+            "inputs": {"image": "IMG_8339.JPG"},
+        },
+        "59": {
+            "class_type": "ReferenceMultiLatent",
+            "inputs": {"positive": ["9", 0], "images.image0": ["55", 0]},
+        },
+        "60": {
+            "class_type": "GetImageSize",
+            "inputs": {"image": ["55", 0]},
+        },
+    }
+
+
+def test_ideogram46_autodetect_and_build_preserve_all_wires():
+    template = _ideogram46_template()
+    broken_legacy_map = {
+        "prompt": {"node": "9", "input": "text"},
+        "negative": {"node": "7", "input": "prompt"},
+        "image": {"node": "55", "input": "image"},
+        "seed": {"node": "11", "input": "noise_seed"},
+        "width": {"node": "7", "input": "width"},
+        "height": {"node": "7", "input": "height"},
+        "steps": {"node": "15", "input": "steps"},
+    }
+
+    sanitized = comfyui_client.sanitize_inject_map(template, broken_legacy_map)
+    assert sanitized["prompt"] == {"node": "5", "input": "value"}
+    assert "negative" not in sanitized
+    assert "width" not in sanitized
+    assert "height" not in sanitized
+    assert sanitized["image"] == {"node": "55", "input": "image"}
+    assert sanitized["seed"] == {"node": "11", "input": "noise_seed"}
+    assert sanitized["steps"] == {"node": "15", "input": "steps"}
+
+    detected = comfyui_client.autodetect_inject_map(template)
+    assert detected["prompt"] == {"node": "5", "input": "value"}
+    assert "negative" not in detected
+    assert "width" not in detected
+    assert "height" not in detected
+
+    built = build_workflow(
+        template,
+        broken_legacy_map,
+        {
+            "prompt": "clean up shaft drawing",
+            "negative": "blur, noise",
+            "image": "uploaded.png",
+            "seed": 999,
+            "width": 1024,
+            "height": 768,
+            "steps": 16,
+        },
+    )
+    assert built["5"]["inputs"]["value"] == "clean up shaft drawing"
+    assert built["6"]["inputs"]["value"] is True
+    assert built["7"]["inputs"]["prompt"] == ["5", 0]
+    assert built["7"]["inputs"]["width"] == ["60", 0]
+    assert built["7"]["inputs"]["height"] == ["60", 1]
+    assert built["9"]["inputs"]["text"] == ["52", 0]
+    assert built["11"]["inputs"]["noise_seed"] == 999
+    assert built["15"]["inputs"]["steps"] == 16
+    assert built["55"]["inputs"]["image"] == "uploaded.png"
+
+
+def test_wired_scheduler_steps_traces_upstream_primitive_int_without_severing_getimagesize():
+    template = {
+        "133": {"class_type": "PrimitiveInt", "inputs": {"value": 20}},
+        "135": {"class_type": "GetImageSize", "inputs": {"image": ["46", 0]}},
+        "118": {
+            "class_type": "Flux2Scheduler",
+            "inputs": {"width": ["135", 0], "height": ["135", 1], "steps": ["133", 0]},
+        },
+        "46": {"class_type": "LoadImage", "inputs": {"image": "src.png"}},
+    }
+    legacy_map = {
+        "width": {"node": "118", "input": "width"},
+        "height": {"node": "118", "input": "height"},
+        "steps": {"node": "118", "input": "steps"},
+    }
+    sanitized = comfyui_client.sanitize_inject_map(template, legacy_map)
+    assert "width" not in sanitized
+    assert "height" not in sanitized
+    assert sanitized["steps"] == {"node": "133", "input": "value"}
+
+    built = build_workflow(template, legacy_map, {"width": 512, "height": 512, "steps": 8})
+    assert built["118"]["inputs"]["width"] == ["135", 0]
+    assert built["118"]["inputs"]["height"] == ["135", 1]
+    assert built["118"]["inputs"]["steps"] == ["133", 0]
+    assert built["133"]["inputs"]["value"] == 8
+
+
+def test_extract_outputs_prefers_saved_and_falls_back_to_temp_preview_or_compare():
+    # Both SaveImage and ImageCompare present -> SaveImage wins.
+    outputs_both = {
+        "52": {"text": ["caption"]},
+        "18": {"images": [{"filename": "final.png", "subfolder": "", "type": "output"}]},
+        "63": {
+            "a_images": [{"filename": "cmp_a.png", "subfolder": "", "type": "temp"}],
+            "b_images": [{"filename": "cmp_b.png", "subfolder": "", "type": "temp"}],
+        },
+    }
+    res = comfyui_client.ComfyUIClient._extract_outputs(outputs_both)
+    assert len(res) == 1
+    assert res[0].filename == "final.png"
+    assert res[0].type == "output"
+
+    # Only PreviewImage / ImageCompare present -> temp fallback succeeds instead of erroring.
+    outputs_temp_only = {
+        "63": {
+            "a_images": [{"filename": "cmp_a.png", "subfolder": "", "type": "temp"}],
+            "b_images": [{"filename": "cmp_b.png", "subfolder": "", "type": "temp"}],
+        }
+    }
+    res_temp = comfyui_client.ComfyUIClient._extract_outputs(outputs_temp_only)
+    assert res_temp[0].filename == "cmp_b.png"
+    assert res_temp[0].type == "temp"
+
+
+@pytest.mark.asyncio
+async def test_wait_for_result_waits_for_completed_flag_and_formats_execution_error(monkeypatch):
+    import httpx
+
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/history/p1"):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # Partial in-progress entry with PreviewAny text only
+                return httpx.Response(
+                    200,
+                    json={
+                        "p1": {
+                            "status": {"completed": False},
+                            "outputs": {"52": {"text": ["working..."]}},
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "p1": {
+                        "status": {"status_str": "success", "completed": True},
+                        "outputs": {
+                            "18": {
+                                "images": [
+                                    {"filename": "done.png", "subfolder": "", "type": "output"}
+                                ]
+                            }
+                        },
+                    }
+                },
+            )
+        if request.url.path.startswith("/history/p_err"):
+            return httpx.Response(
+                200,
+                json={
+                    "p_err": {
+                        "status": {
+                            "status_str": "error",
+                            "completed": False,
+                            "messages": [
+                                [
+                                    "execution_error",
+                                    {
+                                        "node_id": "13",
+                                        "node_type": "SamplerCustomAdvanced",
+                                        "exception_message": "CUDA out of memory",
+                                    },
+                                ]
+                            ],
+                        },
+                        "outputs": {},
+                    }
+                },
+            )
+        return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+
+    class _FakeAsyncClient(httpx.AsyncClient):
+        def __init__(self, *args, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(handler)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(comfyui_client.httpx, "AsyncClient", _FakeAsyncClient)
+    client = comfyui_client.ComfyUIClient("http://comfy:8188", timeout=30.0)
+
+    outs = await client.wait_for_result("p1", poll_interval=0.01)
+    assert len(outs) == 1 and outs[0].filename == "done.png"
+
+    with pytest.raises(ComfyUIError, match="SamplerCustomAdvanced.*CUDA out of memory"):
+        await client.wait_for_result("p_err", poll_interval=0.01)
+
+
+@pytest.mark.asyncio
+async def test_wait_for_result_raises_transient_when_prompt_lost_from_queue(monkeypatch):
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/history/"):
+            return httpx.Response(200, json={})
+        if request.url.path == "/queue":
+            return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+        return httpx.Response(404)
+
+    class _FakeAsyncClient(httpx.AsyncClient):
+        def __init__(self, *args, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(handler)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(comfyui_client.httpx, "AsyncClient", _FakeAsyncClient)
+    # Fast-forward monotonic clock so queue probe + lost_prompt_timeout trigger immediately.
+    clock = {"t": 0.0}
+
+    def fake_monotonic():
+        clock["t"] += 10.0
+        return clock["t"]
+
+    monkeypatch.setattr(comfyui_client.time, "monotonic", fake_monotonic)
+    client = comfyui_client.ComfyUIClient(
+        "http://comfy:8188", timeout=1800.0, lost_prompt_timeout=15.0
+    )
+
+    with pytest.raises(comfyui_client.ComfyUITransientError, match="потерял задачу"):
+        await client.wait_for_result("lost-id", poll_interval=0.001)
