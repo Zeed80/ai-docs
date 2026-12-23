@@ -201,3 +201,48 @@ def test_looks_like_text_accepts_aged_yellowed_blueprint_crop():
         font = ImageFont.load_default()
     d.text((15, 10), "К-13033", fill=(90, 50, 45), font=font)
     assert _looks_like_text(crop) is True
+
+
+def test_rescue_missing_text_regions_restores_erased_heading_and_skips_present():
+    import numpy as np
+
+    from app.ai.text_preserve import rescue_missing_text_regions
+
+    # Synthetic drawing with a CAD frame line and a free-standing Russian heading.
+    src = Image.new("RGB", (900, 600), "white")
+    d = ImageDraw.Draw(src)
+    d.rectangle([40, 40, 860, 560], outline="black", width=3)
+    d.line([100, 210, 800, 210], fill="black", width=3)
+    try:
+        font = ImageFont.truetype("DejaVuSans-Bold.ttf", 24)
+    except Exception:
+        font = ImageFont.load_default()
+    d.text((220, 140), "План на отм. 0.000", fill="black", font=font)
+    src_bytes = _png_bytes(src)
+
+    # 1) When diffusion already preserved the heading, rescue must be a no-op (0 rescued).
+    untouched, count_same = rescue_missing_text_regions(src_bytes, src_bytes)
+    assert count_same == 0
+    assert untouched == src_bytes
+
+    # 2) When diffusion erased the heading to white paper, rescue restores it
+    #    without clipping the adjacent CAD frame line at y=210.
+    erased = src.copy()
+    ImageDraw.Draw(erased).rectangle([200, 125, 620, 185], fill="white")
+    erased_bytes = _png_bytes(erased)
+
+    fixed_bytes, count_fixed = rescue_missing_text_regions(erased_bytes, src_bytes)
+    assert count_fixed >= 1
+    fixed_arr = np.asarray(Image.open(io.BytesIO(fixed_bytes)).convert("L"))
+    # Heading ink is back inside [135:175, 215:520].
+    assert int((fixed_arr[135:175, 215:520] < 100).sum()) > 150
+    # Adjacent horizontal CAD line at y=210 remains completely intact.
+    assert float((fixed_arr[209:212, 150:750] < 80).mean()) > 0.90
+
+    # 3) Unaligned output with mismatched aspect ratio must safely decline.
+    diff_aspect = _png_bytes(erased.resize((900, 800)))
+    declined, count_declined = rescue_missing_text_regions(
+        diff_aspect, src_bytes, source_to_result=None
+    )
+    assert count_declined == 0
+    assert declined == diff_aspect

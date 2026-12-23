@@ -43,31 +43,55 @@ ELEMENT_KEYS = ("type", "text", "desc", "color_palette")
 IDEOGRAM46_DRAWING_CLEANUP_DICT: dict[str, Any] = {
     "instruction_caption": {
         "high_level_instruction": (
-            "Perform an exact 1:1 orthographic restoration and background cleanup "
-            "of the Russian GOST/ESKD technical drawing in image 1 into a crisp, "
-            "pure black-and-white CAD blueprint without altering any geometry, "
-            "dimensions, frames, title blocks, or Cyrillic text."
+            "Perform an exact frontal 2D orthographic CAD restoration, "
+            "trapezoidal/keystone perspective rectification, and background "
+            "cleanup of the flat Russian GOST/ESKD technical drawing sheet in "
+            "image 1 into a strictly flat, rectangular, pure black-and-white "
+            "CAD blueprint while preserving every free-standing view heading, "
+            "title, inscription, room label, dimension, frame, title block, "
+            "and Cyrillic text verbatim."
         ),
         "content_change_instructions": [
+            {
+                "type": "general_edits",
+                "desc": (
+                    "Eliminate all residual trapezoidal, keystone, perspective, "
+                    "camera-tilt, page-curl, and fold-crease geometric "
+                    "distortion: rectify the flat 2D drawing sheet onto a "
+                    "strictly frontal orthographic plane where ESKD outer and "
+                    "inner frame borders, title-block table grids, and "
+                    "horizontal/vertical construction and dimension lines are "
+                    "strictly straight, parallel to the canvas edges (0° "
+                    "horizontal, 90° vertical), and meet at exact 90° right "
+                    "angles."
+                ),
+            },
             {
                 "type": "background_removal",
                 "desc": (
                     "Remove all physical paper aging, yellowing, sepia or diazo "
                     "tint, stains, dirt, shadows, uneven lighting, fold creases, "
-                    "paper grain, bleed-through, smudges, and any desk or surface "
-                    "outside the drawing sheet, replacing all paper and empty "
-                    "background areas with pure uniform solid white (#FFFFFF)."
+                    "spiral binding rings or holes, paper grain, desk or floor "
+                    "outside the sheet, and ultra-faint reverse-page paper "
+                    "bleed-through, turning only blank paper background areas "
+                    "into pure uniform solid white (#FFFFFF) — NEVER erase, "
+                    "whiten, or crop any free-standing text headings, view "
+                    "titles, standalone inscriptions, captions, notes, numbers, "
+                    "or thin front-side annotations floating in open white "
+                    "background space."
                 ),
             },
             {
                 "type": "general_edits",
                 "desc": (
-                    "Restore faded, broken, or low-contrast ink strokes from "
-                    "image 1 into sharp, clean, solid pure black (#000000) "
-                    "technical drafting lines with crisp edges and zero grayscale "
-                    "halos or blur, while preserving GOST line-weight hierarchy "
-                    "(thick main contours, thin dimension/hatching/leader lines, "
-                    "dashed hidden lines, dash-dot centerlines)."
+                    "Render all genuine primary front-side technical drawing "
+                    "strokes and all front-side text inscriptions from image 1 "
+                    "as crisp, sharp, solid pure black (#000000) CAD lines and "
+                    "lettering with clean edges and zero grayscale halos or "
+                    "blur, preserving GOST line-weight hierarchy (thick main "
+                    "contours, thin dimension/hatching/leader lines, dashed "
+                    "hidden lines, dash-dot centerlines). Do NOT amplify faint "
+                    "backside bleed-through or paper folds into lines."
                 ),
             },
         ],
@@ -75,25 +99,32 @@ IDEOGRAM46_DRAWING_CLEANUP_DICT: dict[str, Any] = {
             {
                 "type": "layout_reference",
                 "desc": (
-                    "Keep the exact 1:1 spatial layout, proportions, scale, "
-                    "orthographic views, cross-sections, hatching angles and "
-                    "spacing, circles, arcs, fillets, centerlines, dimension "
-                    "lines, extension lines, arrowheads, leader lines, ESKD frame "
-                    "borders, and GOST title block table from image 1 in their "
-                    "exact positions without geometric warping, shifting, adding, "
-                    "or removing any element."
+                    "Preserve the complete genuine front-side drawing content, "
+                    "internal proportions, orthographic views, cross-sections, "
+                    "hatching angles and spacing, circles, arcs, fillets, "
+                    "centerlines, dimension lines, extension lines, arrowheads, "
+                    "leader lines, ESKD frame borders, and GOST title block "
+                    "table from image 1 without adding, inventing, or deleting "
+                    "any genuine front-side element."
                 ),
             },
             {
                 "type": "text_reference",
                 "desc": (
-                    "Preserve every single Russian Cyrillic letter, word, "
-                    "abbreviation, number, decimal, tolerance, fraction, diameter "
-                    "symbol (⌀), degree sign (°), roughness mark, section label, "
-                    "stamp, and title block entry from image 1 verbatim in its "
-                    "exact position, orientation, size, and GOST technical "
-                    "lettering without translation, Latin transliteration, "
-                    "respelling, or character substitution."
+                    "Strictly preserve and render every single inscription and "
+                    "free-standing view title or heading floating in open space "
+                    "above or below drawings (such as plan, elevation, or "
+                    "section titles 'План на отм. ...', 'Разрез ...', 'Вид ...', "
+                    "quoted axis ranges, room names, and standalone notes), "
+                    "plus every Russian Cyrillic letter, word, abbreviation, "
+                    "number, decimal, elevation mark (+0.000, -6.780), "
+                    "tolerance, fraction, diameter symbol (⌀), degree sign (°), "
+                    "roughness mark, section label, stamp, and GOST title block "
+                    "entry from image 1 verbatim in crisp solid black (#000000) "
+                    "in its exact relative position, orientation, size, and "
+                    "GOST technical lettering without omission, translation, "
+                    "Latin transliteration, respelling, or character "
+                    "substitution."
                 ),
             },
         ],
@@ -101,10 +132,10 @@ IDEOGRAM46_DRAWING_CLEANUP_DICT: dict[str, Any] = {
             {
                 "type": "style_transfer",
                 "desc": (
-                    "From a degraded, stained, creased, or unevenly lit "
-                    "photograph or scan of paper to a clean, high-resolution "
-                    "monochrome black-ink-on-pure-white technical CAD drawing "
-                    "sheet."
+                    "From a perspective-tilted, stained, creased, or unevenly "
+                    "lit photograph or scan of a paper sheet to a flat frontal "
+                    "2D orthographic monochrome black-ink-on-pure-white CAD "
+                    "technical drawing."
                 ),
             }
         ],
@@ -112,9 +143,83 @@ IDEOGRAM46_DRAWING_CLEANUP_DICT: dict[str, Any] = {
             {
                 "type": "style_reference",
                 "desc": (
-                    "Authentic Russian GOST 2.303 / ESKD engineering drafting "
+                    "Authentic Russian GOST 2.303 / ESKD 2D engineering drafting "
                     "conventions, line types, arrow styles, and Cyrillic Type B "
                     "technical font proportions."
+                ),
+            }
+        ],
+    }
+}
+
+IDEOGRAM46_NONFLAT_3D_CLEANUP_DICT: dict[str, Any] = {
+    "instruction_caption": {
+        "high_level_instruction": (
+            "Clean up and restore the 3D/isometric/axonometric Russian technical "
+            "drawing or illustration in image 1 into crisp pure black lines on "
+            "pure white background while strictly preserving all 3D perspective, "
+            "isometric/axonometric projection angles, ellipses, free-standing "
+            "headings, and Cyrillic text verbatim."
+        ),
+        "content_change_instructions": [
+            {
+                "type": "background_removal",
+                "desc": (
+                    "Remove all physical paper aging, yellowing, stains, "
+                    "shadows, uneven lighting, fold creases, paper grain, desk "
+                    "background, and ultra-faint backside bleed-through from "
+                    "the reverse page, turning only blank paper background "
+                    "areas into pure uniform solid white (#FFFFFF) — NEVER "
+                    "erase or whiten any free-standing headings, view titles, "
+                    "captions, or labels floating in open white space."
+                ),
+            },
+            {
+                "type": "general_edits",
+                "desc": (
+                    "Render all genuine front-side drawing lines and text "
+                    "inscriptions cleanly in sharp solid pure black (#000000) "
+                    "without grayscale halos or blur. Do NOT amplify faint "
+                    "backside bleed-through."
+                ),
+            },
+        ],
+        "content_that_stay_the_same": [
+            {
+                "type": "layout_reference",
+                "desc": (
+                    "Strictly preserve the exact 3D perspective, isometric or "
+                    "axonometric projection angles, foreshortening, ellipses, "
+                    "and spatial proportions from image 1 — do NOT flatten 3D "
+                    "views into 2D orthographic projections."
+                ),
+            },
+            {
+                "type": "text_reference",
+                "desc": (
+                    "Strictly preserve every free-standing heading, view title, "
+                    "Russian Cyrillic letter, word, number, dimension, diameter "
+                    "symbol (⌀), degree sign (°), and label from image 1 "
+                    "verbatim in crisp solid black (#000000) without omission, "
+                    "translation, or Latin transliteration."
+                ),
+            },
+        ],
+        "style_change_instructions": [
+            {
+                "type": "style_transfer",
+                "desc": (
+                    "From a degraded paper photograph or scan to a clean "
+                    "monochrome black-on-white technical drawing."
+                ),
+            }
+        ],
+        "style_that_stay_the_same": [
+            {
+                "type": "style_reference",
+                "desc": (
+                    "Authentic Russian GOST/ESKD technical illustration "
+                    "linework and 3D projection geometry."
                 ),
             }
         ],
@@ -284,13 +389,15 @@ def normalize_ideogram46_caption_dict(
 
 
 def compose_ideogram46_edit_dict(
-    instruction_text: str, *, operation: str = "edit"
+    instruction_text: str, *, operation: str = "edit", flat_2d: bool = True
 ) -> dict[str, Any]:
     """Deterministically wrap a plain-language RU/EN request into an Ideogram 4.6
-    ``instruction_caption`` dict that locks 1:1 GOST geometry & Cyrillic text."""
+    ``instruction_caption`` dict that locks GOST geometry & Cyrillic text."""
     clean = (instruction_text or "").strip()
     if operation == "cleanup":
-        base = copy.deepcopy(IDEOGRAM46_DRAWING_CLEANUP_DICT)
+        base = copy.deepcopy(
+            IDEOGRAM46_DRAWING_CLEANUP_DICT if flat_2d else IDEOGRAM46_NONFLAT_3D_CLEANUP_DICT
+        )
         if clean:
             ic = base["instruction_caption"]
             ic["high_level_instruction"] = (
@@ -351,13 +458,16 @@ def ensure_ideogram46_caption(
     operation: str = "cleanup",
     *,
     has_reference: bool = True,
+    flat_2d: bool = True,
     pretty: bool = False,
 ) -> str:
     """Return a schema-valid Ideogram 4.6 JSON caption string.
 
     - Already-valid Ideogram JSON (even pretty-printed or with unordered keys)
-      is normalized and serialized.
-    - Empty prompt on ``cleanup`` yields ``IDEOGRAM46_DRAWING_CLEANUP_DICT``.
+      is normalized and serialized. When the canonical flat-2D cleanup template
+      is passed with ``flat_2d=False``, switches to the 3D-preserving cleanup
+      template so isometric/3D views are never flattened into 2D.
+    - Empty prompt on ``cleanup`` yields the flat-2D or 3D cleanup template.
     - Plain Russian/English text is deterministically wrapped into the exact
       training schema so Magic Prompt can stay off by default.
     """
@@ -366,13 +476,34 @@ def ensure_ideogram46_caption(
     if parsed is not None:
         normalized = normalize_ideogram46_caption_dict(parsed, has_reference=has_reference)
         if normalized is not None:
+            if has_reference and operation == "cleanup":
+                hli = str(
+                    normalized.get("instruction_caption", {}).get("high_level_instruction", "")
+                )
+                is_builtin_cleanup = (
+                    "Perform an exact frontal 2D orthographic CAD restoration" in hli
+                    or "Perform an exact 1:1 orthographic restoration" in hli
+                )
+                if is_builtin_cleanup:
+                    if not flat_2d:
+                        return serialize_ideogram46_caption(
+                            IDEOGRAM46_NONFLAT_3D_CLEANUP_DICT, pretty=pretty
+                        )
+                    if "free-standing view" not in hli.lower():
+                        return serialize_ideogram46_caption(
+                            IDEOGRAM46_DRAWING_CLEANUP_DICT, pretty=pretty
+                        )
             return serialize_ideogram46_caption(normalized, pretty=pretty)
 
     if has_reference:
         if not raw and operation == "cleanup":
-            return serialize_ideogram46_caption(IDEOGRAM46_DRAWING_CLEANUP_DICT, pretty=pretty)
+            return serialize_ideogram46_caption(
+                IDEOGRAM46_DRAWING_CLEANUP_DICT if flat_2d else IDEOGRAM46_NONFLAT_3D_CLEANUP_DICT,
+                pretty=pretty,
+            )
         return serialize_ideogram46_caption(
-            compose_ideogram46_edit_dict(raw, operation=operation), pretty=pretty
+            compose_ideogram46_edit_dict(raw, operation=operation, flat_2d=flat_2d),
+            pretty=pretty,
         )
 
     return serialize_ideogram46_caption(
@@ -567,7 +698,8 @@ def upgrade_ideogram46_workflow_dict(
                     new_schema[pkey]["default"] = False
                     changed = True
 
-    # Replace legacy contradictory cleanup text prompt with canonical Ideogram JSON.
+    # Replace legacy contradictory or v1/v2 cleanup prompt with canonical minified
+    # single-line v3 flat-2D Ideogram JSON (matching Ideogram46MagicPrompt output).
     prompt_target = new_map.get("prompt")
     if isinstance(prompt_target, dict) and operation == "cleanup":
         p_nid = str(prompt_target.get("node") or "")
@@ -575,23 +707,42 @@ def upgrade_ideogram46_workflow_dict(
         p_node = new_graph.get(p_nid)
         if isinstance(p_node, dict) and isinstance(p_node.get("inputs"), dict):
             cur_text = str(p_node["inputs"].get(p_inp) or "")
-            if "remove all dimensions" in cur_text.lower() or not cur_text.strip():
+            low = cur_text.lower()
+            is_older_builtin = (
+                "perform an exact 1:1 orthographic restoration and background cleanup" in low
+                or "perform an exact frontal 2d orthographic cad restoration" in low
+            ) and ("free-standing view" not in low or "\n" in cur_text)
+            if "remove all dimensions" in low or is_older_builtin or not cur_text.strip():
                 p_node["inputs"][p_inp] = serialize_ideogram46_caption(
-                    IDEOGRAM46_DRAWING_CLEANUP_DICT, pretty=True
+                    IDEOGRAM46_DRAWING_CLEANUP_DICT, pretty=False
                 )
                 changed = True
 
-    # Bump default steps from 12 to 16 on Ideogram4Scheduler for crisper thin lines & glyphs.
+    # Bump default steps on Ideogram4Scheduler to 20 for cleanup (reduces Flow
+    # Euler trajectory variance across seeds) and pin RandomNoise seed to 42.
+    target_steps = 20 if operation == "cleanup" else 16
     for nid, node in new_graph.items():
-        if isinstance(node, dict) and node.get("class_type") == "Ideogram4Scheduler":
-            if node.get("inputs", {}).get("steps") == 12:
-                node["inputs"]["steps"] = 16
+        if not isinstance(node, dict):
+            continue
+        cls = node.get("class_type")
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        if cls == "Ideogram4Scheduler":
+            cur_steps = inputs.get("steps")
+            if (operation == "cleanup" and cur_steps in (12, 16)) or (
+                operation != "cleanup" and cur_steps == 12
+            ):
+                inputs["steps"] = target_steps
                 changed = True
-                if (
-                    isinstance(new_schema.get("steps"), dict)
-                    and new_schema["steps"].get("default") == 12
-                ):
-                    new_schema["steps"]["default"] = 16
+                if isinstance(new_schema.get("steps"), dict) and new_schema["steps"].get(
+                    "default"
+                ) in (12, 16):
+                    new_schema["steps"]["default"] = target_steps
                     changed = True
+        elif cls == "RandomNoise" and operation == "cleanup":
+            if inputs.get("noise_seed") == 0:
+                inputs["noise_seed"] = 42
+                changed = True
 
     return new_graph, new_map, new_schema, changed

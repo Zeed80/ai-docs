@@ -92,13 +92,22 @@ def test_is_ideogram4_graph_and_magic_prompt_detection():
 
 
 def test_ensure_ideogram46_caption_produces_minified_training_json():
-    out = ensure_ideogram46_caption("", "cleanup", has_reference=True, pretty=False)
+    out = ensure_ideogram46_caption("", "cleanup", has_reference=True, flat_2d=True, pretty=False)
     assert "\n" not in out
     parsed = json.loads(out)
     ic = parsed["instruction_caption"]
     assert tuple(ic.keys()) == INSTRUCTION_KEYS
-    assert "1:1" in ic["high_level_instruction"]
+    assert "keystone" in ic["high_level_instruction"].lower()
+    assert "reverse-page paper bleed-through" in out.lower()
+    assert "free-standing view" in out.lower()
     assert any(item["type"] == "text_reference" for item in ic["content_that_stay_the_same"])
+
+    # For 3D / isometric drawings (flat_2d=False), preserves 3D angles instead of flattening.
+    out_3d = ensure_ideogram46_caption(
+        out, "cleanup", has_reference=True, flat_2d=False, pretty=False
+    )
+    assert "do not flatten 3d" in out_3d.lower()
+    assert "keystone" not in out_3d.lower()
 
     # Plain Russian user instruction is wrapped deterministically while preserving locks.
     wrapped = ensure_ideogram46_caption(
@@ -161,14 +170,23 @@ def test_upgrade_ideogram46_workflow_fixes_scheduler_size_snapback_and_prompt():
     assert ng["61"]["inputs"]["change_threshold"] == 0
     assert ng["61"]["inputs"]["shade_match"] is False
     assert ng["6"]["inputs"]["value"] is False
-    assert ng["15"]["inputs"]["steps"] == 16
+    assert ng["15"]["inputs"]["steps"] == 20
     assert nm["megapixels"] == {"node": "58", "input": "megapixels"}
     assert ns["megapixels"]["type"] == "float"
     assert ns["p_6_value"]["default"] is False
-    assert ns["steps"]["default"] == 16
-    parsed_prompt = json.loads(ng["5"]["inputs"]["value"])
+    assert ns["steps"]["default"] == 20
+    prompt_val = ng["5"]["inputs"]["value"]
+    assert "\n" not in prompt_val  # minified single-line JSON matches MagicPrompt training format
+    parsed_prompt = json.loads(prompt_val)
     assert "instruction_caption" in parsed_prompt
-    assert "remove all dimensions" not in ng["5"]["inputs"]["value"].lower()
+    assert "remove all dimensions" not in prompt_val.lower()
+    assert "free-standing view" in prompt_val.lower()
+    bg_descs = [
+        item["desc"]
+        for item in parsed_prompt["instruction_caption"]["content_change_instructions"]
+        if item.get("type") == "background_removal"
+    ]
+    assert bg_descs and "never erase" in bg_descs[0].lower()
 
     # Idempotent on second pass.
     _, _, _, changed_again = upgrade_ideogram46_workflow_dict(ng, nm, ns, operation="cleanup")

@@ -239,3 +239,15 @@ def test_comfy_input_budget_preserves_full_resolution_for_ideogram_workflows():
     )
     assert resized is False
     assert fit_size == (2048, 1536)
+
+
+def test_resolve_generation_seed_is_deterministic_for_cleanup_only():
+    assert img_gen_task._resolve_generation_seed("cleanup", 0) == img_gen_task.CLEANUP_DEFAULT_SEED
+    assert (
+        img_gen_task._resolve_generation_seed("cleanup", None) == img_gen_task.CLEANUP_DEFAULT_SEED
+    )
+    assert img_gen_task._resolve_generation_seed("cleanup", 12345) == 12345
+
+    gen_seeds = {img_gen_task._resolve_generation_seed("generate", 0) for _ in range(5)}
+    assert len(gen_seeds) >= 2
+    assert img_gen_task._resolve_generation_seed("generate", 777) == 777

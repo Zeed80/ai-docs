@@ -190,3 +190,119 @@ def test_dewarp_declines_partial_crop_cutting_yellowed_blueprint_strokes():
     for y in range(100, 500, 40):
         cv2.line(arr, (80, y), (720, y), (30, 20, 20), 3)
     assert dewarp_sheet_with_transform(arr) is None
+
+
+def test_rectify_flat_drawing_perspective_straightens_2d_and_skips_3d_isometric():
+    import cv2
+
+    from app.ai.drawing_cleanup import classify_flat_2d_drawing, rectify_flat_drawing_perspective
+
+    # 1) Synthetic flat 2D technical drawing sheet with ESKD frame + orthogonal grid,
+    #    then distorted into a noticeable trapezoid (keystone perspective).
+    flat = np.full((700, 960, 3), 245, dtype=np.uint8)
+    cv2.rectangle(flat, (80, 60), (880, 640), (20, 20, 20), 3)
+    for y in range(140, 600, 80):
+        cv2.line(flat, (100, y), (860, y), (25, 25, 25), 2)
+    for x in range(180, 840, 120):
+        cv2.line(flat, (x, 80), (x, 620), (25, 25, 25), 2)
+
+    src_pts = np.array([[0, 0], [959, 0], [959, 699], [0, 699]], dtype=np.float32)
+    dst_pts = np.array([[40, 20], [910, 85], [935, 625], [20, 680]], dtype=np.float32)
+    h_skew = cv2.getPerspectiveTransform(src_pts, dst_pts)
+    trapezoid = cv2.warpPerspective(
+        flat, h_skew, (960, 700), borderMode=cv2.BORDER_CONSTANT, borderValue=(160, 110, 60)
+    )
+    trap_bytes = _png_bytes(Image.fromarray(trapezoid))
+
+    is_2d, _ = classify_flat_2d_drawing(trapezoid)
+    assert is_2d is True
+
+    rect_bytes, rect_is_2d, info = rectify_flat_drawing_perspective(trap_bytes, mode="auto")
+    assert rect_is_2d is True
+    assert info["applied"] is True
+    assert abs(info["h_keystone_deg"]) > 2.0
+
+    # Measure residual keystone after rectification — should drop close to 0°.
+    rect_arr = np.asarray(Image.open(io.BytesIO(rect_bytes)).convert("RGB"))
+    _, after_info = classify_flat_2d_drawing(rect_arr)
+    from app.ai.drawing_cleanup import _fit_keystone_linear
+
+    _, a1_after = _fit_keystone_linear(
+        after_info["_horiz"], rect_arr.shape[0] * 0.5, float(rect_arr.shape[0])
+    )
+    assert abs(a1_after) < 0.025
+
+    # 2) Synthetic 3D isometric drawing (30° / 150° axes + verticals) — must be
+    #    classified as non-flat and left untouched in auto mode.
+    iso = Image.new("RGB", (900, 700), "white")
+    d = ImageDraw.Draw(iso)
+    c30, s30 = np.cos(np.radians(30)), np.sin(np.radians(30))
+
+    def _iso(px: float, py: float, pz: float) -> tuple[float, float]:
+        return (450.0 + (px - py) * c30, 420.0 - (px + py) * s30 - pz)
+
+    box = [
+        (0, 0, 0),
+        (240, 0, 0),
+        (240, 170, 0),
+        (0, 170, 0),
+        (0, 0, 150),
+        (240, 0, 150),
+        (240, 170, 150),
+        (0, 170, 150),
+    ]
+    for i, j in [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ]:
+        d.line([_iso(*box[i]), _iso(*box[j])], fill="black", width=3)
+    iso_bytes = _png_bytes(iso)
+
+    out_iso, iso_is_2d, iso_info = rectify_flat_drawing_perspective(iso_bytes, mode="auto")
+    assert iso_is_2d is False
+    assert iso_info["applied"] is False
+    assert out_iso == iso_bytes
+
+
+def test_condition_flat_drawing_suppresses_bleed_through_and_darkens_thin_text():
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    from app.ai.drawing_cleanup import condition_flat_drawing_for_diffusion
+
+    # 1) White-paper sheet with faint 5% backside ghost circle (gray=242) and
+    #    mid-gray thin front-side text stroke (gray=140).
+    white_sheet = Image.new("RGB", (400, 300), (250, 250, 250))
+    d = ImageDraw.Draw(white_sheet)
+    d.ellipse([260, 170, 350, 260], outline=(242, 242, 242), width=3)  # reverse-page ghost
+    d.line([60, 60, 180, 60], fill=(140, 140, 140), width=2)  # washed-out front-side stroke
+    cond_bytes = condition_flat_drawing_for_diffusion(_png_bytes(white_sheet))
+    cond_arr = np.asarray(Image.open(io.BytesIO(cond_bytes)).convert("RGB"))
+
+    # Ghost circle contrast drops toward paper white; front-side stroke darkens.
+    ghost_ring = cond_arr[170:261, 260:351].mean(axis=2)
+    assert float(ghost_ring.min()) >= 246.0
+    front_stroke = cond_arr[59:62, 70:170].mean(axis=2)
+    assert float(front_stroke.min()) < 130.0
+
+    # 2) Aged yellow diazo blueprint: paper tint must stay preserved (not bleached).
+    diazo = Image.new("RGB", (400, 300), (218, 192, 130))
+    d2 = ImageDraw.Draw(diazo)
+    d2.line([60, 100, 300, 100], fill=(95, 65, 50), width=2)
+    cond_diazo = np.asarray(
+        Image.open(io.BytesIO(condition_flat_drawing_for_diffusion(_png_bytes(diazo)))).convert(
+            "RGB"
+        )
+    )
+    bg_pixel = cond_diazo[20, 20]
+    assert abs(int(bg_pixel[0]) - 218) <= 4 and abs(int(bg_pixel[2]) - 130) <= 4

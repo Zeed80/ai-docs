@@ -76,6 +76,7 @@ type StudioComposerPrefs = {
   workflowByOperation?: Partial<Record<Operation, string>>;
   workflowParamOverrides?: Record<string, Record<string, unknown>>;
   hd?: boolean;
+  perspectiveFix?: "auto" | "force_2d" | "off";
   upscale?: number;
   postprocess?: string;
   sizePreset?: number;
@@ -209,6 +210,10 @@ export default function StudioComposer({
   const [renameValue, setRenameValue] = useState("");
   // HD tiled cleanup — maximum quality, minutes per sheet.
   const [hd, setHd] = useState(Boolean(prefs.hd));
+  // Trapezoidal/perspective rectification for flat 2D technical drawings.
+  const [perspectiveFix, setPerspectiveFix] = useState<
+    "auto" | "force_2d" | "off"
+  >(prefs.perspectiveFix ?? "auto");
   // High-quality model upscale of the result (any mode): 1 = off, 2/3/4×.
   const [upscale, setUpscale] = useState(prefs.upscale ?? 1);
   // Post-processing after ComfyUI (cleanup/edit). "auto" = let the workflow
@@ -288,6 +293,7 @@ export default function StudioComposer({
           workflowByOperation,
           workflowParamOverrides,
           hd,
+          perspectiveFix,
           upscale,
           postprocess,
           sizePreset,
@@ -323,6 +329,7 @@ export default function StudioComposer({
     workflowByOperation,
     workflowParamOverrides,
     hd,
+    perspectiveFix,
     upscale,
     postprocess,
     sizePreset,
@@ -776,6 +783,10 @@ export default function StudioComposer({
       }
       if (operation === "cleanup" && hd) {
         (input.params as Record<string, unknown>).hd = true;
+      }
+      if (operation === "cleanup") {
+        (input.params as Record<string, unknown>).perspective_fix =
+          perspectiveFix;
       }
       if (upscale > 1) {
         (input.params as Record<string, unknown>).upscale = upscale;
@@ -1637,14 +1648,48 @@ export default function StudioComposer({
           {operation === "generate" && sizePicker()}
 
           {operation === "cleanup" && (
-            <label className="flex items-center gap-2 text-xs text-zinc-400">
-              <input
-                type="checkbox"
-                checked={hd}
-                onChange={(e) => setHd(e.target.checked)}
-              />
-              {t("hd_label")}
-            </label>
+            <div className="space-y-2">
+              <label className="flex items-center gap-2 text-xs text-zinc-400">
+                <input
+                  type="checkbox"
+                  checked={hd}
+                  onChange={(e) => setHd(e.target.checked)}
+                />
+                {t("hd_label")}
+              </label>
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-xs text-zinc-400">
+                    {t("perspective_label")}
+                  </span>
+                  <span className="text-[11px] text-zinc-400">
+                    {t("perspective_hint")}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-1 p-1 rounded bg-white/5">
+                  {(
+                    [
+                      ["auto", t("perspective_auto")],
+                      ["force_2d", t("perspective_force_2d")],
+                      ["off", t("perspective_off")],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      type="button"
+                      key={val}
+                      onClick={() => setPerspectiveFix(val)}
+                      className={`px-2 py-1.5 rounded text-xs ${
+                        perspectiveFix === val
+                          ? "bg-sky-600 text-white"
+                          : "text-zinc-300 hover:bg-white/10"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
           )}
 
           {/* Speed/quality tradeoff: measured live, the fast preset
@@ -1907,7 +1952,9 @@ export default function StudioComposer({
               )}
               <div>
                 <label className="text-xs text-zinc-400">
-                  {t("seed_label")}
+                  {operation === "cleanup"
+                    ? t("seed_label_cleanup")
+                    : t("seed_label")}
                 </label>
                 <input
                   type="number"

@@ -199,6 +199,413 @@ def crisp_monochrome_finish(image_bytes: bytes) -> bytes:
         return image_bytes
 
 
+def classify_flat_2d_drawing(arr) -> tuple[bool, dict]:
+    """Distinguish a flat 2D orthographic technical drawing sheet from a 3D /
+    isometric / axonometric drawing or a real-world 3D object photograph.
+
+    Uses OpenCV LSD (continuous gradient ridges — never hallucinates chords
+    across dense parallel hatching/tubes) inside the eroded interior sheet
+    region, combined with local-illumination-normalized paper background area.
+    """
+    import cv2
+    import numpy as np
+
+    h, w = arr.shape[:2]
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    bg = cv2.GaussianBlur(gray.astype(np.float32), (0, 0), sigmaX=25.0, sigmaY=25.0)
+    norm = np.clip(gray.astype(np.float32) / np.maximum(bg, 32.0) * 255.0, 0.0, 255.0)
+
+    hsv = cv2.cvtColor(arr, cv2.COLOR_RGB2HSV)
+    paper = (hsv[..., 2] > max(110, int(np.percentile(hsv[..., 2], 25)))).astype(np.uint8) * 255
+    paper = cv2.morphologyEx(
+        paper, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
+    )
+    cnts, _ = cv2.findContours(paper, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    sheet_mask = np.full((h, w), 255, dtype=np.uint8)
+    if cnts:
+        biggest = max(cnts, key=cv2.contourArea)
+        if cv2.contourArea(biggest) > 0.25 * w * h:
+            sheet_mask = np.zeros((h, w), dtype=np.uint8)
+            cv2.drawContours(sheet_mask, [cv2.convexHull(biggest)], -1, 255, -1)
+            er = max(16, int(min(h, w) * 0.035))
+            sheet_mask = cv2.erode(
+                sheet_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (er, er))
+            )
+
+    paper_frac = float((norm[sheet_mask > 0] >= 205.0).mean()) if (sheet_mask > 0).any() else 0.0
+
+    lsd = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
+    segs, _, _, _ = lsd.detect(gray)
+    min_len = max(30.0, min(h, w) * 0.035)
+    horiz: list[tuple[float, float, float]] = []
+    vert: list[tuple[float, float, float]] = []
+    h_len = v_len = diag45_len = iso30_len = other_len = 0.0
+    if segs is not None:
+        for seg in segs[:, 0]:
+            x1, y1, x2, y2 = (float(seg[0]), float(seg[1]), float(seg[2]), float(seg[3]))
+            mx, my = int(round((x1 + x2) * 0.5)), int(round((y1 + y2) * 0.5))
+            if not (0 <= mx < w and 0 <= my < h) or sheet_mask[my, mx] == 0:
+                continue
+            length = math.hypot(x2 - x1, y2 - y1)
+            if length < min_len:
+                continue
+            ang = math.degrees(math.atan2(y2 - y1, x2 - x1))
+            if ang > 90.0:
+                ang -= 180.0
+            elif ang <= -90.0:
+                ang += 180.0
+            aang = abs(ang)
+            if aang <= 14.0 and abs(x2 - x1) > 1e-3:
+                horiz.append(((y1 + y2) * 0.5, (y2 - y1) / (x2 - x1), length))
+                h_len += length
+            elif abs(aang - 90.0) <= 14.0 and abs(y2 - y1) > 1e-3:
+                vert.append(((x1 + x2) * 0.5, (x2 - x1) / (y2 - y1), length))
+                v_len += length
+            elif abs(aang - 45.0) <= 8.0:
+                diag45_len += length
+            elif abs(aang - 30.0) <= 8.0 or abs(aang - 60.0) <= 8.0:
+                iso30_len += length
+            else:
+                other_len += length
+
+    hv_len = h_len + v_len
+    non_hatch = max(hv_len + iso30_len + other_len, 1.0)
+    hv_ratio = hv_len / non_hatch
+    is_flat_2d = (
+        paper_frac >= 0.58
+        and hv_ratio >= 0.72
+        and iso30_len < 0.28 * max(hv_len, 1.0)
+        and iso30_len < max(h_len, 1.0)
+        and len(horiz) >= 6
+        and len(vert) >= 6
+    )
+    info = {
+        "is_flat_2d": is_flat_2d,
+        "paper_frac": round(paper_frac, 3),
+        "hv_ratio": round(hv_ratio, 3),
+        "iso_vs_h": round(iso30_len / max(h_len, 1.0), 3),
+        "nh": len(horiz),
+        "nv": len(vert),
+        "_horiz": horiz,
+        "_vert": vert,
+    }
+    return is_flat_2d, info
+
+
+def _fit_keystone_linear(
+    samples: list[tuple[float, float, float]], center: float, span: float
+) -> tuple[float, float]:
+    """Robust Cauchy-RANSAC fit of ``slope(pos) = a0 + a1 * ((pos - center) / span)``.
+
+    Length-weighted so long ESKD frame/wall/dimension lines dominate short ticks.
+    """
+    import numpy as np
+
+    if len(samples) < 6 or span <= 1.0:
+        return 0.0, 0.0
+    pos = np.array([(s[0] - center) / span for s in samples], dtype=np.float64)
+    val = np.array([s[1] for s in samples], dtype=np.float64)
+    wts = np.array([s[2] ** 1.5 for s in samples], dtype=np.float64)
+    if (float(np.percentile(pos, 90)) - float(np.percentile(pos, 10))) < 0.22:
+        return float(np.clip(np.median(val), -0.26, 0.26)), 0.0
+
+    a0_grid = np.linspace(-0.24, 0.24, 97)
+    a1_grid = np.linspace(-0.24, 0.24, 97)
+    tol = 0.012
+    best_score = -1.0
+    best_a0, best_a1 = 0.0, 0.0
+    for a1_c in a1_grid:
+        pred_base = a1_c * pos
+        diff = val[:, None] - pred_base[:, None] - a0_grid[None, :]
+        scores = (wts[:, None] / (1.0 + (diff / tol) ** 2)).sum(axis=0)
+        idx = int(np.argmax(scores))
+        if scores[idx] > best_score:
+            best_score = float(scores[idx])
+            best_a0 = float(a0_grid[idx])
+            best_a1 = float(a1_c)
+
+    inliers = np.abs(val - (best_a0 + best_a1 * pos)) <= tol * 1.5
+    if int(inliers.sum()) >= 4:
+        a_mat = np.column_stack([np.ones(int(inliers.sum())), pos[inliers]])
+        w_in = wts[inliers]
+        coeffs, *_ = np.linalg.lstsq(a_mat * w_in[:, None], val[inliers] * w_in, rcond=None)
+        best_a0, best_a1 = float(coeffs[0]), float(coeffs[1])
+
+    return (
+        float(np.clip(best_a0, -0.26, 0.26)),
+        float(np.clip(best_a1, -0.24, 0.24)),
+    )
+
+
+def _safe_trim_rectified_desk(arr):
+    """After vanishing-point homography has already straightened the sheet,
+    trim outer wooden desk / spiral binding ONLY when a clean bright sheet
+    contour encloses >=92% of all interior drawing strokes."""
+    import cv2
+    import numpy as np
+
+    h, w = arr.shape[:2]
+    hsv = cv2.cvtColor(arr, cv2.COLOR_RGB2HSV)
+    mask = ((hsv[..., 1] < 70) & (hsv[..., 2] > 120)).astype(np.uint8) * 255
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return arr, False
+    sheet = max(contours, key=cv2.contourArea)
+    area = cv2.contourArea(sheet)
+    if area < 0.35 * w * h or area > 0.94 * w * h:
+        return arr, False
+
+    x, y, cw, ch = cv2.boundingRect(sheet)
+    pad_x = max(8, int(w * 0.012))
+    pad_y = max(8, int(h * 0.012))
+    x0, y0 = max(0, x - pad_x), max(0, y - pad_y)
+    x1, y1 = min(w, x + cw + pad_x), min(h, y + ch + pad_y)
+
+    # Verify >=92% of strong interior drawing strokes sit inside [x0:x1, y0:y1].
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    bh = cv2.morphologyEx(
+        gray, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    )
+    my, mx = max(4, int(h * 0.04)), max(4, int(w * 0.04))
+    interior = np.zeros((h, w), dtype=bool)
+    interior[my : h - my, mx : w - mx] = True
+    strong = (bh >= 35) & interior
+    total = int(strong.sum())
+    if total >= 200:
+        inside = int(strong[y0:y1, x0:x1].sum())
+        if inside / float(total) < 0.92:
+            return arr, False
+
+    cropped = arr[y0:y1, x0:x1]
+    cropped = _erase_binding_blocks(cropped)
+    return cropped, True
+
+
+def _condition_flat_sheet_strokes(arr):
+    """Pre-diffusion conditioning for flat 2D technical drawings.
+
+    1. On neutral white-paper sheets (phone photos of album pages), suppresses
+       ultra-faint low-gradient reverse-page bleed-through (norm >= 234 with no
+       real front-side stroke within 1px) so random diffusion seeds cannot
+       bistably amplify ghost lines into black geometry, AND gently darkens/
+       sharpens washed-out 10px front-side lettering before 4MP Lanczos upscale.
+    2. On aged/tinted diazo or sepia blueprints, preserves paper color context
+       and applies only mild stroke-only sharpening so thin faded lettering
+       stays legible under 4MP scaling.
+    """
+    import cv2
+    import numpy as np
+
+    arr_f = arr.astype(np.float32)
+    gray_f = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    bg = cv2.GaussianBlur(gray_f, (0, 0), sigmaX=21.0, sigmaY=21.0)
+    norm = np.clip(gray_f / np.maximum(bg, 32.0) * 255.0, 0.0, 255.0)
+
+    hsv = cv2.cvtColor(arr, cv2.COLOR_RGB2HSV)
+    paper_mask = gray_f >= float(np.percentile(gray_f, 60))
+    paper_sat = float(hsv[..., 1][paper_mask].mean()) if paper_mask.any() else 0.0
+    paper_frac = float((norm >= 205.0).mean())
+
+    if paper_sat <= 32.0 and paper_frac >= 0.68:
+        out_f = arr_f.copy()
+        # 1) Suppress ultra-faint backside bleed-through far from any real stroke.
+        local_min = cv2.erode(norm, np.ones((3, 3), dtype=np.float32))
+        w_ghost = np.clip((norm - 234.0) / 14.0, 0.0, 1.0) * np.clip(
+            (local_min - 218.0) / 14.0, 0.0, 1.0
+        )
+        if float(w_ghost.max()) > 0.0:
+            bg_rgb = cv2.GaussianBlur(arr_f, (0, 0), sigmaX=21.0, sigmaY=21.0)
+            out_f = out_f * (1.0 - w_ghost[..., None]) + bg_rgb * w_ghost[..., None]
+
+        # 2) Gently darken washed-out thin front-side lettering/strokes.
+        norm_safe = np.clip(norm, 1.0, 255.0)
+        gamma_scale = (norm_safe / 255.0) ** 0.32
+        blend = np.clip((212.0 - norm) / 22.0, 0.0, 1.0)
+        scale = 1.0 - blend * (1.0 - gamma_scale)
+        out_f = out_f * scale[..., None]
+
+        # 3) Mild stroke-only unsharp (zero halos on white paper).
+        blur3 = cv2.GaussianBlur(out_f, (0, 0), sigmaX=0.9, sigmaY=0.9)
+        stroke_mask = np.clip((210.0 - norm) / 25.0, 0.0, 1.0)[..., None]
+        out_f = out_f + 0.30 * stroke_mask * (out_f - blur3)
+        return np.clip(out_f, 0.0, 255.0).round().astype(np.uint8)
+
+    # Aged/tinted diazo or sepia blueprint: keep paper tone, crisp thin strokes.
+    blur3 = cv2.GaussianBlur(arr_f, (0, 0), sigmaX=0.9, sigmaY=0.9)
+    stroke_mask = np.clip((205.0 - norm) / 25.0, 0.0, 1.0)[..., None]
+    out_f = arr_f + 0.22 * stroke_mask * (arr_f - blur3)
+    return np.clip(out_f, 0.0, 255.0).round().astype(np.uint8)
+
+
+def condition_flat_drawing_for_diffusion(image_bytes: bytes) -> bytes:
+    """Apply pre-diffusion stroke conditioning & white-paper bleed-through
+    suppression to a flat 2D technical drawing image. Best-effort."""
+    try:
+        import numpy as np
+        from PIL import Image
+
+        img = _open_on_white(image_bytes)
+        conditioned = _condition_flat_sheet_strokes(np.asarray(img))
+        buf = io.BytesIO()
+        Image.fromarray(conditioned).save(buf, format="PNG")
+        return buf.getvalue()
+    except ImportError:
+        logger.debug("drawing_cleanup_no_cv2")
+        return image_bytes
+    except Exception as exc:  # noqa: BLE001 — best-effort
+        logger.warning("condition_flat_drawing_failed", error=str(exc))
+        return image_bytes
+
+
+def rectify_flat_drawing_perspective(
+    image_bytes: bytes,
+    *,
+    mode: str = "auto",
+) -> tuple[bytes, bool, dict]:
+    """Remove trapezoidal/keystone perspective distortion on flat 2D technical
+    drawings using LSD + Cauchy-RANSAC vanishing-point homography.
+
+    ``mode``:
+      - ``"auto"`` (default): runs ``classify_flat_2d_drawing`` first; skips
+        3D/isometric/axonometric drawings and 3D photos untouched.
+      - ``"force_2d"``: always applies 2D orthographic rectification.
+      - ``"off"``: returns ``image_bytes`` unchanged.
+
+    Returns ``(output_bytes, is_flat_2d, info)``.
+    """
+    norm_mode = (mode or "auto").strip().lower()
+    if norm_mode == "off":
+        return image_bytes, False, {"mode": "off", "applied": False, "is_flat_2d": False}
+
+    try:
+        import cv2
+        import numpy as np
+        from PIL import Image
+
+        img = _open_on_white(image_bytes)
+        arr = np.asarray(img)
+        h, w = arr.shape[:2]
+        if min(h, w) < 200:
+            return image_bytes, False, {"mode": norm_mode, "applied": False, "is_flat_2d": False}
+
+        is_flat_2d, info = classify_flat_2d_drawing(arr)
+        horiz = info.pop("_horiz", [])
+        vert = info.pop("_vert", [])
+
+        if norm_mode == "auto" and not is_flat_2d:
+            logger.info("perspective_rectify_skipped_non_flat", **info)
+            return image_bytes, False, {**info, "mode": norm_mode, "applied": False}
+
+        effective_flat_2d = True
+        a0, a1 = _fit_keystone_linear(horiz, h * 0.5, float(h))
+        b0, b1 = _fit_keystone_linear(vert, w * 0.5, float(w))
+        info.update(
+            {
+                "mode": norm_mode,
+                "is_flat_2d": effective_flat_2d,
+                "h_mid_deg": round(math.degrees(math.atan(a0)), 2),
+                "h_keystone_deg": round(math.degrees(math.atan(a1)), 2),
+                "v_mid_deg": round(math.degrees(math.atan(b0)), 2),
+                "v_keystone_deg": round(math.degrees(math.atan(b1)), 2),
+            }
+        )
+
+        warped = arr
+        homography_applied = False
+        if abs(a0) > 0.003 or abs(a1) > 0.005 or abs(b0) > 0.003 or abs(b1) > 0.005:
+            x_l, x_r = 0.1 * w, 0.9 * w
+            y_t, y_b = 0.1 * h, 0.9 * h
+            m_t = a0 + a1 * ((y_t - 0.5 * h) / h)
+            m_b = a0 + a1 * ((y_b - 0.5 * h) / h)
+            t_l = b0 + b1 * ((x_l - 0.5 * w) / w)
+            t_r = b0 + b1 * ((x_r - 0.5 * w) / w)
+
+            def _intersect(y0: float, mh: float, x0: float, tv: float) -> list[float]:
+                denom = 1.0 - mh * tv
+                if abs(denom) < 1e-4:
+                    return [x0, y0]
+                y_val = (y0 + mh * (x0 - 0.5 * w - tv * 0.5 * h)) / denom
+                x_val = x0 + tv * (y_val - 0.5 * h)
+                return [x_val, y_val]
+
+            src_quad = np.array(
+                [
+                    _intersect(y_t, m_t, x_l, t_l),
+                    _intersect(y_t, m_t, x_r, t_r),
+                    _intersect(y_b, m_b, x_r, t_r),
+                    _intersect(y_b, m_b, x_l, t_l),
+                ],
+                dtype=np.float32,
+            )
+            rect_w = 0.5 * (
+                float(np.linalg.norm(src_quad[1] - src_quad[0]))
+                + float(np.linalg.norm(src_quad[2] - src_quad[3]))
+            )
+            rect_h = 0.5 * (
+                float(np.linalg.norm(src_quad[3] - src_quad[0]))
+                + float(np.linalg.norm(src_quad[2] - src_quad[1]))
+            )
+            if rect_w >= 100.0 and rect_h >= 100.0:
+                dst_quad = np.array(
+                    [
+                        [x_l, y_t],
+                        [x_l + rect_w, y_t],
+                        [x_l + rect_w, y_t + rect_h],
+                        [x_l, y_t + rect_h],
+                    ],
+                    dtype=np.float32,
+                )
+                h_mat = cv2.getPerspectiveTransform(src_quad, dst_quad)
+                corners = np.array(
+                    [[[0, 0]], [[w - 1, 0]], [[w - 1, h - 1]], [[0, h - 1]]], dtype=np.float32
+                )
+                tc = cv2.perspectiveTransform(corners, h_mat)[:, 0]
+                min_xy, max_xy = tc.min(axis=0), tc.max(axis=0)
+                out_w = int(math.ceil(float(max_xy[0] - min_xy[0])))
+                out_h = int(math.ceil(float(max_xy[1] - min_xy[1])))
+                # Guard against degenerate homography blow-up.
+                if 100 <= out_w <= int(w * 2.2) and 100 <= out_h <= int(h * 2.2):
+                    t_mat = np.array(
+                        [
+                            [1.0, 0.0, -float(min_xy[0])],
+                            [0.0, 1.0, -float(min_xy[1])],
+                            [0.0, 0.0, 1.0],
+                        ],
+                        dtype=np.float64,
+                    )
+                    warped = cv2.warpPerspective(
+                        arr,
+                        t_mat @ h_mat,
+                        (out_w, out_h),
+                        flags=cv2.INTER_CUBIC,
+                        borderMode=cv2.BORDER_CONSTANT,
+                        borderValue=(255, 255, 255),
+                    )
+                    homography_applied = True
+
+        trimmed, desk_trimmed = _safe_trim_rectified_desk(warped)
+        conditioned = _condition_flat_sheet_strokes(trimmed)
+        applied = homography_applied or desk_trimmed or True
+        info["applied"] = applied
+        info["homography_applied"] = homography_applied
+        info["desk_trimmed"] = desk_trimmed
+        info["stroke_conditioned"] = True
+
+        buf = io.BytesIO()
+        Image.fromarray(conditioned).save(buf, format="PNG")
+        logger.info("perspective_rectify_applied", **info)
+        return buf.getvalue(), effective_flat_2d, info
+    except ImportError:
+        logger.debug("drawing_cleanup_no_cv2")
+        return image_bytes, True, {"mode": norm_mode, "applied": False, "is_flat_2d": True}
+    except Exception as exc:  # noqa: BLE001 — best-effort
+        logger.warning("perspective_rectify_failed", error=str(exc))
+        return image_bytes, True, {"mode": norm_mode, "applied": False, "is_flat_2d": True}
+
+
 # ── Internal helpers ─────────────────────────────────────────────────────────
 
 

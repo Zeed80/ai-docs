@@ -153,7 +153,9 @@ def isolate_glyphs(img: Image.Image) -> Image.Image:
     from PIL import Image
 
     gray = cv2.cvtColor(np.asarray(img.convert("RGB")), cv2.COLOR_RGB2GRAY)
-    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    bg = cv2.GaussianBlur(gray.astype(np.float32), (0, 0), sigmaX=31.0, sigmaY=31.0)
+    norm = np.clip(gray.astype(np.float32) / np.maximum(bg, 32.0) * 255.0, 0, 255).astype(np.uint8)
+    _, binary = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     ink = (binary < 128).astype(np.uint8)
     height, width = ink.shape
     long_side = max(height, width)
@@ -519,6 +521,178 @@ def composite_text_regions(
     buf = io.BytesIO()
     out.convert("RGB").save(buf, format="PNG")
     return buf.getvalue()
+
+
+def _has_glyph_components(crop_rgb: Image.Image, *, min_components: int = 3) -> bool:
+    """True when ``crop_rgb`` contains at least ``min_components`` distinct
+    glyph-sized connected components (rejects single hatch/frame strokes)."""
+    import cv2
+    import numpy as np
+
+    gray = np.asarray(crop_rgb.convert("L")).astype(np.float32)
+    if gray.size == 0:
+        return False
+    h, w = gray.shape[:2]
+    sigma = max(4.0, min(h, w) * 0.25)
+    bg = cv2.GaussianBlur(gray, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    norm = np.clip(gray / np.maximum(bg, 32.0) * 255.0, 0.0, 255.0).astype(np.uint8)
+    _, binary = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    count, _, stats, _ = cv2.connectedComponentsWithStats(binary, 8)
+    vertical = h > w * 1.4
+    glyph_ccs = 0
+    for idx in range(1, count):
+        bw, bh, area = int(stats[idx, 2]), int(stats[idx, 3]), int(stats[idx, 4])
+        if area < 8:
+            continue
+        if vertical:
+            if w * 0.16 <= bw <= w * 0.94 and bh <= h * 0.50:
+                glyph_ccs += 1
+        else:
+            if h * 0.16 <= bh <= h * 0.94 and bw <= w * 0.50:
+                glyph_ccs += 1
+    return glyph_ccs >= min_components
+
+
+def rescue_missing_text_regions(
+    diffusion_png: bytes,
+    source_bytes: bytes,
+    regions: list[TextRegion] | None = None,
+    source_to_result=None,
+) -> tuple[bytes, int]:
+    """Zero-garbage safety net for cleanup: deterministically restore ONLY
+    genuine multi-character inscriptions/headings that diffusion erased or
+    partially dropped, without overwriting text diffusion already drew cleanly
+    and without painting opaque rectangular patches over adjacent CAD lines.
+
+    Returns ``(result_png_bytes, rescued_count)``.
+    """
+    import cv2
+    import numpy as np
+    from PIL import Image, ImageOps
+
+    out = Image.open(io.BytesIO(diffusion_png)).convert("RGBA")
+    src = ImageOps.exif_transpose(Image.open(io.BytesIO(source_bytes))).convert("RGB")
+    sw, sh = src.size
+    ow, oh = out.size
+    if sw <= 0 or sh <= 0 or ow <= 0 or oh <= 0:
+        return diffusion_png, 0
+    sx, sy = ow / sw, oh / sh
+    aspect_diff = abs((sw / sh) - (ow / oh)) / max(sw / sh, 1e-6)
+    if source_to_result is None and aspect_diff > 0.035:
+        return diffusion_png, 0
+
+    if regions is None:
+        # Use min_conf=30 so trailing quoted axis suffixes (e.g. '"1-7"-"А-В"')
+        # merge into the same line before line-level confidence filtering.
+        regions = detect_text_regions(source_bytes, min_conf=30.0)
+    if not regions:
+        return diffusion_png, 0
+
+    rescued = 0
+    for r in regions:
+        # Interior margin filter: ignore desk/spiral-binding edge noise.
+        if (
+            r.x < sw * 0.02
+            or (r.x + r.w) > sw * 0.98
+            or r.y < sh * 0.015
+            or (r.y + r.h) > sh * 0.985
+        ):
+            continue
+        if (
+            r.h > 0.075 * sh
+            or (r.w * r.h) > 0.045 * (sw * sh)
+            or max(r.w, r.h) < max(14, min(sw, sh) * 0.016)
+        ):
+            continue
+
+        alnum = [ch for ch in r.text if ch.isalnum()]
+        letters = [ch for ch in alnum if ch.isalpha()]
+        if len(alnum) < 3 or (len(letters) < 2 and len(alnum) < 4):
+            continue
+        if source_to_result is None:
+            if not (len(alnum) >= 5 and r.conf >= 65.0):
+                continue
+        else:
+            if not (r.conf >= 62.0 or (len(alnum) >= 6 and r.conf >= 50.0)):
+                continue
+
+        pad = max(2, min(14, int(min(r.w, r.h) * 0.30)))
+        x0, y0 = max(0, r.x - pad), max(0, r.y - pad)
+        x1, y1 = min(sw, r.x + r.w + pad), min(sh, r.y + r.h + pad)
+        if x1 <= x0 or y1 <= y0:
+            continue
+
+        crop = _upscale_crop(src.crop((x0, y0, x1, y1)))
+        if not _looks_like_text(crop) or not _has_glyph_components(crop, min_components=3):
+            continue
+
+        if source_to_result is not None:
+            m = source_to_result
+            cx_src, cy_src = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+            cx = m[0][0] * cx_src + m[0][1] * cy_src + m[0][2]
+            cy = m[1][0] * cx_src + m[1][1] * cy_src + m[1][2]
+            box_scale_x = (m[0][0] ** 2 + m[1][0] ** 2) ** 0.5
+            box_scale_y = (m[0][1] ** 2 + m[1][1] ** 2) ** 0.5
+            target_w = max(1, round((x1 - x0) * box_scale_x * sx))
+            target_h = max(1, round((y1 - y0) * box_scale_y * sy))
+            dest = (round(cx * sx - target_w / 2), round(cy * sy - target_h / 2))
+        else:
+            target_w = max(1, round((x1 - x0) * sx))
+            target_h = max(1, round((y1 - y0) * sy))
+            dest = (round(x0 * sx), round(y0 * sy))
+
+        if target_w > ow or target_h > oh:
+            continue
+        dest = (max(0, min(dest[0], ow - target_w)), max(0, min(dest[1], oh - target_h)))
+        crop_rs = crop.resize((target_w, target_h), Image.LANCZOS)
+
+        rgba = _extract_ink_alpha(crop_rs, binarize_ink=True)
+        src_ink = np.asarray(rgba)[..., 3] > 96
+        src_ink_count = int(src_ink.sum())
+        if src_ink_count < 25:
+            continue
+
+        out_gray = np.asarray(
+            out.crop((dest[0], dest[1], dest[0] + target_w, dest[1] + target_h)).convert("L")
+        )
+        out_ink = (out_gray < 165).astype(np.uint8)
+        out_grown = cv2.dilate(out_ink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0
+        recall = float((src_ink & out_grown).sum()) / float(src_ink_count)
+        out_ratio = float(out_ink.sum()) / float(src_ink_count)
+
+        min_span_recall = recall
+        if target_w >= 80 and target_w >= 2.5 * target_h:
+            for span_idx in range(3):
+                sx0 = int(target_w * span_idx / 3)
+                sx1 = int(target_w * (span_idx + 1) / 3)
+                sub_src = src_ink[:, sx0:sx1]
+                if int(sub_src.sum()) >= 20:
+                    sub_rec = float((sub_src & out_grown[:, sx0:sx1]).sum()) / float(sub_src.sum())
+                    min_span_recall = min(min_span_recall, sub_rec)
+
+        if not (
+            (recall < 0.48 and out_ratio < 0.65) or (min_span_recall < 0.25 and out_ratio < 0.80)
+        ):
+            continue
+
+        # Tight soft glyph-halo white backing clears broken half-glyphs directly
+        # under the letters without clipping nearby CAD walls or frame lines.
+        halo = cv2.dilate(
+            (src_ink.astype(np.uint8) * 255),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+        )
+        halo = cv2.GaussianBlur(halo, (0, 0), sigmaX=1.2, sigmaY=1.2)
+        white_halo = Image.new("RGBA", (target_w, target_h), (255, 255, 255, 255))
+        white_halo.putalpha(Image.fromarray(halo))
+        out.alpha_composite(white_halo, dest=dest)
+        out.alpha_composite(rgba, dest=dest)
+        rescued += 1
+
+    if rescued == 0:
+        return diffusion_png, 0
+    buf = io.BytesIO()
+    out.convert("RGB").save(buf, format="PNG")
+    return buf.getvalue(), rescued
 
 
 def text_fidelity_score(

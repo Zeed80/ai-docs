@@ -26,6 +26,17 @@ from app.tasks.celery_app import celery_app
 logger = structlog.get_logger()
 
 _RESULT_BUCKET_PREFIX = "image-gen"
+CLEANUP_DEFAULT_SEED = 42
+
+
+def _resolve_generation_seed(operation: str, raw_seed) -> int:
+    """Resolve effective seed: deterministic canonical seed for technical
+    drawing ``cleanup`` when seed is 0/None, random for creative modes."""
+    if raw_seed:
+        return int(raw_seed)
+    if operation == "cleanup":
+        return CLEANUP_DEFAULT_SEED
+    return random.randint(1, 2**31 - 1)
 
 
 class StudioResourceBusy(RuntimeError):
@@ -127,6 +138,7 @@ def _apply_ideogram46_json_caption(
     operation: str,
     *,
     has_reference: bool,
+    flat_2d: bool = True,
 ) -> dict:
     """When queueing an Ideogram 4.6 graph with Magic Prompt switched off,
     normalize/minify the active prompt text into Ideogram 4.6's exact DiT
@@ -153,7 +165,11 @@ def _apply_ideogram46_json_caption(
         raw_val = node["inputs"].get(inp)
         if isinstance(raw_val, str):
             node["inputs"][inp] = ensure_ideogram46_caption(
-                raw_val, operation, has_reference=has_reference, pretty=False
+                raw_val,
+                operation,
+                has_reference=has_reference,
+                flat_2d=flat_2d,
+                pretty=False,
             )
     return graph
 
@@ -815,29 +831,50 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
 
             uploaded: list[str] = []
             enhanced_source = None
+            detected_flat_2d = True
             comfy_source_size: tuple[int, int] | None = None
             comfy_source_content: bytes | None = None
             preprocess_cleanup = _should_preprocess_cleanup_source(operation, wf_is_builtin, params)
+            perspective_mode = str(params.get("perspective_fix") or "auto")
             for idx, path in enumerate(source_paths):
                 content = download_file(path)
-                if preprocess_cleanup:
-                    # Give diffusion a better-conditioned starting point for a
-                    # poor-quality photo (dewarp/deskew/denoise/contrast) —
-                    # classical CV, not diffusion, is what can actually promise
-                    # this. See drawing_cleanup.py for why the split exists at all.
+                if operation == "cleanup":
+                    # Vanishing-point trapezoidal/perspective rectification for
+                    # flat 2D technical drawings ONLY (skips 3D/isometric views
+                    # automatically when perspective_mode == "auto").
+                    rectified_applied = False
                     try:
-                        from app.ai.drawing_cleanup import enhance_source_for_diffusion
+                        from app.ai.drawing_cleanup import rectify_flat_drawing_perspective
 
-                        content = enhance_source_for_diffusion(content)
+                        content, is_flat_2d, rect_info = rectify_flat_drawing_perspective(
+                            content, mode=perspective_mode
+                        )
+                        if idx == 0:
+                            detected_flat_2d = is_flat_2d
+                        rectified_applied = bool(rect_info.get("applied"))
                     except Exception as exc:  # noqa: BLE001 — best-effort
                         logger.warning(
-                            "enhance_source_failed", generation_id=generation_id, error=str(exc)
+                            "rectify_perspective_failed",
+                            generation_id=generation_id,
+                            error=str(exc),
                         )
-                    if idx == 0:
-                        # Text preservation below must OCR THIS image, not the raw
-                        # original: dewarp/deskew change the geometry, so boxes
-                        # computed against the original would land in the wrong
-                        # place on the diffusion output.
+
+                    if preprocess_cleanup and not rectified_applied:
+                        # Fallback classical CV conditioning for builtin models
+                        # when vanishing-point rectification did not fire.
+                        try:
+                            from app.ai.drawing_cleanup import enhance_source_for_diffusion
+
+                            content = enhance_source_for_diffusion(content)
+                        except Exception as exc:  # noqa: BLE001 — best-effort
+                            logger.warning(
+                                "enhance_source_failed",
+                                generation_id=generation_id,
+                                error=str(exc),
+                            )
+                    if idx == 0 and (rectified_applied or preprocess_cleanup):
+                        # Text preservation and size reconciliation must compare
+                        # against the rectified frame, not the skewed trapezoid.
                         enhanced_source = content
                 upload_content = content
                 resized_for_comfy = False
@@ -898,9 +935,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     edge_png, f"controlnet_{generation_id}.png"
                 )
 
-            seed = params.get("seed")
-            if not seed:  # 0 / None → random so repeated runs differ
-                seed = random.randint(1, 2**31 - 1)
+            seed = _resolve_generation_seed(operation, params.get("seed"))
 
             if operation in ("generate", "eskd"):
                 prompt, negative = _apply_eskd_style(prompt, negative)
@@ -945,7 +980,11 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
 
             graph = build_workflow(graph_template, inject_map, values)
             graph = _apply_ideogram46_json_caption(
-                graph, inject_map, operation, has_reference=bool(uploaded)
+                graph,
+                inject_map,
+                operation,
+                has_reference=bool(uploaded),
+                flat_2d=detected_flat_2d,
             )
 
             # Make the graph runnable on this server: swap in installed model files
@@ -1035,13 +1074,26 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
         # drags it onto the source photo's residual tilt; confirmed live:
         # straight windows became parallelograms). Best-effort: None keeps
         # plain proportional mapping.
+        # Post-processing mode.
+        # - "auto" (or omitted) on cleanup → "rescue_text": keeps raw ComfyUI
+        #   pixels untouched everywhere diffusion drew cleanly, and ONLY
+        #   restores multi-character inscriptions/headings that diffusion erased.
+        # - "none" → explicit opt-out: raw ComfyUI result untouched.
+        # - "crisp" → smooth anti-aliased monochrome CAD finish + missing-text rescue.
+        # - "text_only" / "crisp_text" → crisp finish + full OCR ink paste.
+        # - "full" → binarize + vector reconstruction + full OCR ink paste.
+        raw_pp = params.get("postprocess")
+        if raw_pp is None or str(raw_pp).strip() in ("", "auto"):
+            postprocess = "rescue_text" if operation == "cleanup" else "none"
+        else:
+            postprocess = str(raw_pp).strip()
+
         source_to_result = None
-        _pp = str(params.get("postprocess") or "none")
         align_ref = enhanced_source or (download_file(source_paths[0]) if source_paths else None)
         if (
             operation in ("cleanup", "edit")
             and align_ref
-            and _pp in ("text_only", "crisp_text", "full")
+            and postprocess in ("rescue_text", "crisp", "text_only", "crisp_text", "full")
         ):
             try:
                 from app.ai.image_align import estimate_source_to_result
@@ -1050,15 +1102,6 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("align_failed", generation_id=generation_id, error=str(exc))
 
-        # Post-processing mode. "none" (DEFAULT) = the raw ComfyUI result,
-        # untouched — the safe default: on real busy sheets the classic
-        # pipeline (binarize+vectorize) and the OCR text-paste add more
-        # artifacts than they remove (user-confirmed: "куча мусора"). "crisp"
-        # = smooth anti-aliased monochrome CAD finish (whitens residual VAE
-        # halos without vectorization). "full" = binarize + vector
-        # reconstruction. "text_only" / "crisp_text" = crisp monochrome finish
-        # + OCR-anchored original ink paste.
-        postprocess = str(params.get("postprocess") or "none")
         if operation == "cleanup" and postprocess == "full":
             try:
                 from app.ai.drawing_cleanup import regularize_technical_drawing
@@ -1077,6 +1120,28 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 result_bytes = crisp_monochrome_finish(result_bytes)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("crisp_finish_failed", generation_id=generation_id, error=str(exc))
+
+        # Deterministic zero-garbage rescue of erased/dropped headings & labels.
+        if operation == "cleanup" and source_paths and postprocess in ("rescue_text", "crisp"):
+            try:
+                from app.ai.text_preserve import rescue_missing_text_regions
+
+                source_for_ocr = enhanced_source or download_file(source_paths[0])
+                result_bytes, rescued_count = rescue_missing_text_regions(
+                    result_bytes,
+                    source_for_ocr,
+                    source_to_result=source_to_result,
+                )
+                if rescued_count:
+                    logger.info(
+                        "missing_text_rescued",
+                        generation_id=generation_id,
+                        rescued=rescued_count,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "missing_text_rescue_failed", generation_id=generation_id, error=str(exc)
+                )
 
         # Text preservation (edit/cleanup only): diffusion garbles existing
         # dimension/label text on every pass (confirmed live, with or without
