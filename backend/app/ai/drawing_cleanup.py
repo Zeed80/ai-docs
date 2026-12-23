@@ -164,15 +164,19 @@ def regularize_technical_drawing(
 
 
 def _open_on_white(image_bytes: bytes):
-    """Open as RGB with any alpha composited onto WHITE. A plain
-    ``convert("RGB")`` renders transparent PNG background as black, which
-    binarization then reads as a solid sheet of ink (confirmed on real
-    transparent-background drawings: ink fraction came out 0.94-1.0)."""
+    """Open as RGB with EXIF orientation applied and any alpha composited onto
+    WHITE. A plain ``convert("RGB")`` renders transparent PNG background as
+    black, which binarization then reads as a solid sheet of ink (confirmed on
+    real transparent-background drawings: ink fraction came out 0.94-1.0)."""
     import io as _io
 
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     img = Image.open(_io.BytesIO(image_bytes))
+    try:
+        img = ImageOps.exif_transpose(img)
+    except Exception:  # noqa: BLE001 — malformed EXIF must not break opening
+        pass
     if "A" in img.getbands():
         img = img.convert("RGBA")
         base = Image.new("RGBA", img.size, (255, 255, 255, 255))

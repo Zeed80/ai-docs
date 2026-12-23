@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import io
 
+from PIL import Image
+
 from app.ai.comfyui_client import ComfyUITransientError
 from app.tasks import image_generation as img_gen_task
 
@@ -149,3 +151,73 @@ def test_reconcile_result_size_resizes_only_when_aspect_matches():
     assert reason == "resized"
     assert _png_size(out) == (1200, 1800)
     assert before_size == (1210, 1800)
+
+
+def _jpeg_with_exif_orientation(w: int, h: int, orientation: int) -> bytes:
+    img = Image.new("RGB", (w, h), "white")
+    exif = Image.Exif()
+    exif[274] = orientation
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", exif=exif.tobytes())
+    return buf.getvalue()
+
+
+def test_fit_image_for_comfy_bakes_exif_orientation_even_without_resize():
+    raw_jpg = _jpeg_with_exif_orientation(600, 800, 6)  # visually 800x600
+    out, fit_size, resized = img_gen_task._fit_image_for_comfy(raw_jpg)
+
+    assert resized is False
+    assert fit_size == (800, 600)
+    decoded = Image.open(io.BytesIO(out))
+    assert decoded.size == (800, 600)
+    assert decoded.getexif().get(274) in (None, 1)
+
+
+def test_reconcile_result_size_respects_exif_orientation_of_reference():
+    source_jpg = _jpeg_with_exif_orientation(600, 800, 6)  # visually 800x600 (landscape)
+    result_png = _png(1200, 900)  # matching 4:3 landscape aspect
+
+    out, changed, reason, _ = img_gen_task._reconcile_result_size(result_png, source_jpg)
+
+    assert changed is False
+    assert reason == "same-size"
+    assert _png_size(out) == (1200, 900)
+
+
+def test_should_preprocess_cleanup_source_defaults_by_workflow_builtin():
+    assert img_gen_task._should_preprocess_cleanup_source("cleanup", True, {}) is True
+    assert img_gen_task._should_preprocess_cleanup_source("cleanup", False, {}) is False
+    assert (
+        img_gen_task._should_preprocess_cleanup_source(
+            "cleanup", False, {"preprocess_source": True}
+        )
+        is True
+    )
+    assert (
+        img_gen_task._should_preprocess_cleanup_source(
+            "cleanup", True, {"preprocess_source": False}
+        )
+        is False
+    )
+    assert img_gen_task._should_preprocess_cleanup_source("edit", True, {}) is False
+
+
+def test_upload_orientation_normalization_and_source_media_detection():
+    from app.api.image_generation import (
+        _detect_source_media_type_and_ext,
+        _normalize_uploaded_raster_orientation,
+    )
+
+    raw_jpg = _jpeg_with_exif_orientation(300, 400, 6)
+    norm_bytes, norm_ext, norm_ctype = _normalize_uploaded_raster_orientation(
+        raw_jpg, "jpg", "image/jpeg"
+    )
+    assert norm_ext == "jpg"
+    assert norm_ctype == "image/jpeg"
+    img = Image.open(io.BytesIO(norm_bytes))
+    assert img.size == (400, 300)
+    assert img.getexif().get(274) in (None, 1)
+
+    assert _detect_source_media_type_and_ext("a/b.jpg", norm_bytes) == ("image/jpeg", "jpg")
+    assert _detect_source_media_type_and_ext("a/b.png", _png(10, 10)) == ("image/png", "png")
+    assert _detect_source_media_type_and_ext("a/b.pdf", b"%PDF-1.7\n") == ("application/pdf", "pdf")

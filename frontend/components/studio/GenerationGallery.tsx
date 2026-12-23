@@ -2,7 +2,11 @@
 
 import { useTranslations } from "next-intl";
 
-import { Generation, resultUrl } from "@/lib/studio-api";
+import {
+  downloadGenerationResult,
+  Generation,
+  resultUrl,
+} from "@/lib/studio-api";
 
 function generationLabel(g: Generation): string {
   return g.prompt?.trim() || g.operation;
@@ -78,20 +82,37 @@ export default function GenerationGallery({
               </div>
             )}
 
-            {/* Delete on hover (any status, incl. failed) */}
-            {onDelete && (
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onDelete(g);
-                }}
-                title={t("detail.delete")}
-                aria-label={t("detail.delete")}
-                className="absolute top-1 right-1 z-10 w-7 h-7 sm:w-6 sm:h-6 rounded bg-black/60 text-red-300 hover:bg-red-500/40 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition text-xs"
-              >
-                ✕
-              </button>
-            )}
+            {/* Quick download + delete on hover */}
+            <div className="absolute top-1 right-1 z-10 flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition">
+              {g.has_result && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void downloadGenerationResult(g.id);
+                  }}
+                  title={t("detail.download")}
+                  aria-label={t("detail.download")}
+                  className="w-7 h-7 sm:w-6 sm:h-6 rounded bg-black/60 text-sky-300 hover:bg-sky-500/40 text-xs"
+                >
+                  ⬇
+                </button>
+              )}
+              {onDelete && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDelete(g);
+                  }}
+                  title={t("detail.delete")}
+                  aria-label={t("detail.delete")}
+                  className="w-7 h-7 sm:w-6 sm:h-6 rounded bg-black/60 text-red-300 hover:bg-red-500/40 text-xs"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
 
             {/* Live progress bar while running */}
             {busy && (

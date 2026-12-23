@@ -77,7 +77,7 @@ def align_result_to_source(result_png: bytes, source_bytes: bytes) -> bytes:
     try:
         import cv2
         import numpy as np
-        from PIL import Image
+        from PIL import Image, ImageOps
 
         got = _estimate(result_png, source_bytes)
         if got is None:
@@ -85,7 +85,7 @@ def align_result_to_source(result_png: bytes, source_bytes: bytes) -> bytes:
         warp, scale = got
         full = warp.copy()
         full[:, 2] /= scale
-        src_img = Image.open(io.BytesIO(source_bytes))
+        src_img = ImageOps.exif_transpose(Image.open(io.BytesIO(source_bytes)))
         res_img = Image.open(io.BytesIO(result_png)).convert("RGB")
         res_full = np.asarray(res_img.resize(src_img.size, Image.LANCZOS))
         aligned = cv2.warpAffine(
@@ -117,9 +117,9 @@ def _estimate(result_png: bytes, source_bytes: bytes):
     try:
         import cv2
         import numpy as np
-        from PIL import Image
+        from PIL import Image, ImageOps
 
-        src_img = Image.open(io.BytesIO(source_bytes)).convert("L")
+        src_img = ImageOps.exif_transpose(Image.open(io.BytesIO(source_bytes))).convert("L")
         res_img = Image.open(io.BytesIO(result_png)).convert("RGB")
 
         scale = _WORK_LONG_SIDE / max(src_img.size)

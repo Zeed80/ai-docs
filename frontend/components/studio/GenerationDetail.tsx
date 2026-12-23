@@ -12,6 +12,8 @@ import {
   acceptGeneration,
   artifactUrl,
   deleteGeneration,
+  downloadGenerationResult,
+  downloadGenerationSource,
   duplicateWorkflow,
   getCadModelOutputs,
   iterateGeneration,
@@ -235,9 +237,39 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
   const [iterNegative, setIterNegative] = useState("");
   const [iterSeed, setIterSeed] = useState("0");
   const [busy, setBusy] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [viewerTarget, setViewerTarget] = useState<"result" | "source" | null>(
+    null,
+  );
+  const [viewerActualSize, setViewerActualSize] = useState(false);
   const [helping, setHelping] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const hasSource = (gen.source_image_paths?.length ?? 0) > 0;
+
+  useEffect(() => {
+    if (!viewerTarget) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setViewerTarget(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [viewerTarget]);
+
+  async function handleDownload(target: "result" | "source") {
+    setDownloading(true);
+    setErr(null);
+    try {
+      if (target === "result") {
+        await downloadGenerationResult(gen.id);
+      } else {
+        await downloadGenerationSource(gen.id, 0);
+      }
+    } catch (e) {
+      setErr(String((e as Error).message || e));
+    } finally {
+      setDownloading(false);
+    }
+  }
 
   // Iteration = edit with an instruction. The "fast" (Lightning 4-step) preset
   // never actually performs the edit — default to "quality" so the prompt is
@@ -695,13 +727,26 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
             </button>
           )}
           {gen.has_result && (
-            <a
-              href={resultUrl(gen.id)}
-              download={`studio-${gen.id}.png`}
-              className="px-3 py-1.5 rounded bg-white/10 hover:bg-white/20 text-sm"
+            <button
+              type="button"
+              onClick={() => {
+                setViewerActualSize(false);
+                setViewerTarget("result");
+              }}
+              className="px-3 py-1.5 rounded bg-sky-600/80 hover:bg-sky-500 text-white text-sm"
             >
-              {t("detail.download")}
-            </a>
+              {t("detail.open")}
+            </button>
+          )}
+          {gen.has_result && (
+            <button
+              type="button"
+              disabled={downloading}
+              onClick={() => void handleDownload("result")}
+              className="px-3 py-1.5 rounded bg-white/10 hover:bg-white/20 text-sm disabled:opacity-50"
+            >
+              {downloading ? t("detail.downloading") : t("detail.download")}
+            </button>
           )}
           {hasDxf && (
             <a
@@ -806,12 +851,22 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
             <figcaption className="text-[11px] text-zinc-400 mb-1">
               {t("detail.source_label")}
             </figcaption>
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={sourceUrl(gen.id, 0)}
-              alt={t("composer.source_alt")}
-              className="w-full rounded border border-white/10 bg-zinc-900"
-            />
+            <button
+              type="button"
+              onClick={() => {
+                setViewerActualSize(false);
+                setViewerTarget("source");
+              }}
+              title={t("detail.click_to_zoom")}
+              className="group relative block w-full cursor-zoom-in overflow-hidden rounded border border-white/10 bg-zinc-900 hover:border-sky-500/60"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={sourceUrl(gen.id, 0)}
+                alt={t("composer.source_alt")}
+                className="w-full"
+              />
+            </button>
           </figure>
         )}
         {gen.has_result && (
@@ -819,15 +874,133 @@ export default function GenerationDetail({ gen, onChanged, onClose }: Props) {
             <figcaption className="text-[11px] text-zinc-400 mb-1">
               {t("detail.result_label")}
             </figcaption>
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={resultUrl(gen.id)}
-              alt={t("gallery.result_alt")}
-              className="w-full rounded border border-white/10 bg-zinc-900"
-            />
+            <button
+              type="button"
+              onClick={() => {
+                setViewerActualSize(false);
+                setViewerTarget("result");
+              }}
+              title={t("detail.click_to_zoom")}
+              className="group relative block w-full cursor-zoom-in overflow-hidden rounded border border-white/10 bg-zinc-900 hover:border-sky-500/60"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={resultUrl(gen.id)}
+                alt={t("gallery.result_alt")}
+                className="w-full"
+              />
+            </button>
           </figure>
         )}
       </div>
+
+      {viewerTarget && (
+        <div
+          className="fixed inset-0 z-[70] flex flex-col bg-black/90 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setViewerTarget(null)}
+        >
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-zinc-950/90 px-4 py-2.5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-1.5">
+              {gen.has_result && (
+                <button
+                  type="button"
+                  onClick={() => setViewerTarget("result")}
+                  className={`rounded px-2.5 py-1 text-xs ${
+                    viewerTarget === "result"
+                      ? "bg-sky-600 text-white"
+                      : "bg-white/10 text-zinc-300 hover:bg-white/20"
+                  }`}
+                >
+                  {t("detail.result_label")}
+                </button>
+              )}
+              {hasSource && (
+                <button
+                  type="button"
+                  onClick={() => setViewerTarget("source")}
+                  className={`rounded px-2.5 py-1 text-xs ${
+                    viewerTarget === "source"
+                      ? "bg-sky-600 text-white"
+                      : "bg-white/10 text-zinc-300 hover:bg-white/20"
+                  }`}
+                >
+                  {t("detail.source_label")}
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setViewerActualSize((cur) => !cur)}
+                className="rounded bg-white/10 px-2.5 py-1 text-xs text-zinc-200 hover:bg-white/20"
+              >
+                {viewerActualSize
+                  ? t("detail.zoom_fit")
+                  : t("detail.zoom_actual")}
+              </button>
+              <a
+                href={
+                  viewerTarget === "result"
+                    ? resultUrl(gen.id)
+                    : sourceUrl(gen.id, 0)
+                }
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rounded bg-white/10 px-2.5 py-1 text-xs text-zinc-200 hover:bg-white/20"
+              >
+                {t("detail.open_new_tab")}
+              </a>
+              <button
+                type="button"
+                disabled={downloading}
+                onClick={() => void handleDownload(viewerTarget)}
+                className="rounded bg-emerald-600 px-3 py-1 text-xs text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                {downloading ? t("detail.downloading") : t("detail.download")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewerTarget(null)}
+                aria-label="Close"
+                className="rounded px-2 py-1 text-sm text-zinc-300 hover:bg-white/10 hover:text-white"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+          <div
+            className="flex-1 overflow-auto p-4 flex items-center justify-center"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setViewerTarget(null);
+            }}
+          >
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={
+                viewerTarget === "result"
+                  ? resultUrl(gen.id)
+                  : sourceUrl(gen.id, 0)
+              }
+              alt={
+                viewerTarget === "result"
+                  ? t("gallery.result_alt")
+                  : t("composer.source_alt")
+              }
+              onClick={() => setViewerActualSize((cur) => !cur)}
+              className={
+                viewerActualSize
+                  ? "max-w-none cursor-zoom-out rounded border border-white/10 bg-zinc-900"
+                  : "max-h-[85vh] max-w-[95vw] cursor-zoom-in object-contain rounded border border-white/10 bg-zinc-900"
+              }
+            />
+          </div>
+        </div>
+      )}
 
       {gen.prompt && <p className="text-xs text-zinc-400">{gen.prompt}</p>}
 

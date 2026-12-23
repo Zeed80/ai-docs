@@ -26,7 +26,7 @@ import structlog
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field, TypeAdapter, model_validator
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.agent_config import get_builtin_agent_config
@@ -554,6 +554,57 @@ def _wf_out(wf: ComfyWorkflow) -> dict:
 # ── Source upload (UI helper) ────────────────────────────────────────────────
 
 
+def _normalize_uploaded_raster_orientation(
+    content: bytes, ext: str, content_type: str
+) -> tuple[bytes, str, str]:
+    """Bake EXIF Orientation into pixel order on upload so every downstream
+    consumer (ComfyUI, cleanup CV, CAD digitization, previews) sees upright
+    pixels instead of 90°-rotated raw camera rasters."""
+    if ext == "pdf" or content_type == "application/pdf":
+        return content, ext, content_type
+    try:
+        from PIL import Image, ImageOps
+
+        img = Image.open(io.BytesIO(content))
+        orientation = img.getexif().get(274)
+        if orientation in (None, 1):
+            return content, ext, content_type
+        transposed = ImageOps.exif_transpose(img)
+        buf = io.BytesIO()
+        if ext == "png":
+            transposed.save(buf, format="PNG")
+            return buf.getvalue(), "png", "image/png"
+        if ext == "webp":
+            transposed.save(buf, format="WEBP", quality=95)
+            return buf.getvalue(), "webp", "image/webp"
+        rgb = transposed.convert("RGB") if transposed.mode not in ("RGB", "L") else transposed
+        rgb.save(buf, format="JPEG", quality=95, subsampling=0)
+        return buf.getvalue(), ext, "image/jpeg"
+    except Exception as exc:  # noqa: BLE001 — keep raw upload on malformed EXIF/bytes
+        logger.warning("upload_source_exif_normalize_failed", error=str(exc))
+        return content, ext, content_type
+
+
+def _detect_source_media_type_and_ext(path: str, data: bytes) -> tuple[str, str]:
+    """Infer MIME type and extension from magic bytes (falling back to path)."""
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg", "jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png", "png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    if data[:4] == b"%PDF":
+        return "application/pdf", "pdf"
+    low = (path or "").lower()
+    if low.endswith((".jpg", ".jpeg")):
+        return "image/jpeg", "jpg"
+    if low.endswith(".webp"):
+        return "image/webp", "webp"
+    if low.endswith(".pdf"):
+        return "application/pdf", "pdf"
+    return "image/png", "png"
+
+
 @router.post("/upload-source")
 async def upload_source(
     file: UploadFile = File(...),
@@ -578,8 +629,10 @@ async def upload_source(
         ext = file.filename.rsplit(".", 1)[-1].lower()[:5]
     if ext not in _ALLOWED_UPLOAD_EXTS:
         raise HTTPException(400, "Поддержаны PNG, JPEG, WebP и PDF.")
+    upload_ctype = file.content_type or "image/png"
+    content, ext, upload_ctype = _normalize_uploaded_raster_orientation(content, ext, upload_ctype)
     path = f"{_SOURCE_PREFIX}/{user.sub}/{uuid.uuid4().hex}.{ext}"
-    upload_file(content, path, file.content_type or "image/png")
+    upload_file(content, path, upload_ctype)
     return {"path": path}
 
 
@@ -1241,7 +1294,9 @@ def _assertion_source_crop(gen, graph, assertion, *, full_sheet: bool = False):
     if source and source.sha256 and hashlib.sha256(content).hexdigest() != source.sha256:
         raise HTTPException(409, "Источник SourceRegion не прошёл SHA-256 проверку")
     try:
-        image = Image.open(io.BytesIO(content)).convert("RGB")
+        from PIL import ImageOps
+
+        image = ImageOps.exif_transpose(Image.open(io.BytesIO(content))).convert("RGB")
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(409, "Источник SourceRegion не является изображением") from exc
     normalized = evidence.payload.get("bbox_normalized")
@@ -1278,9 +1333,9 @@ def verification_overlay_png(image_bytes: bytes, bbox: list[float], *, pad: floa
     Оператор видит, ГДЕ на листе проверка нашла элемент и что замерила, а не
     только число в панели: «опровергнуто» без картинки не проверить глазами.
     """
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageDraw, ImageOps
 
-    image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    image = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGB")
     x0, y0, x1, y1 = (float(value) for value in bbox)
     reach = max(40.0, pad * max(x1 - x0, y1 - y0))
     box = (
@@ -1854,6 +1909,7 @@ async def get_solid_input_diff(
 async def get_result(
     generation_id: uuid.UUID,
     thumb: bool = False,
+    download: bool = False,
     db: AsyncSession = Depends(get_db),
     user: UserInfo = Depends(get_current_user),
 ) -> Response:
@@ -1864,7 +1920,14 @@ async def get_result(
     if not path:
         raise HTTPException(404, "Результат ещё не готов")
     data = download_file(path)
-    return Response(content=data, media_type="image/png")
+    disposition = "attachment" if download else "inline"
+    suffix = "_thumb" if thumb else ""
+    filename = f"studio-{generation_id}{suffix}.png"
+    return Response(
+        content=data,
+        media_type="image/png",
+        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+    )
 
 
 @router.get("/{generation_id}/source")
@@ -1872,6 +1935,7 @@ async def get_source(
     generation_id: uuid.UUID,
     index: int = 0,
     variant: Literal["original", "normalized"] = "original",
+    download: bool = False,
     db: AsyncSession = Depends(get_db),
     user: UserInfo = Depends(get_current_user),
 ) -> Response:
@@ -1895,7 +1959,14 @@ async def get_source(
             error=str(exc),
         )
         raise HTTPException(404, "Файл источника не найден") from exc
-    return Response(content=data, media_type="image/png")
+    media_type, ext = _detect_source_media_type_and_ext(paths[index], data)
+    disposition = "attachment" if download else "inline"
+    filename = f"studio-source-{generation_id}-{index}.{ext}"
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+    )
 
 
 _ARTIFACT_MEDIA_TYPES = {
@@ -5110,6 +5181,11 @@ async def delete_workflow(
         raise HTTPException(400, "Встроенный воркфлоу нельзя удалить (только выключить).")
     if not _can_manage_workflows(user) and wf.owner_sub != user.sub:
         raise HTTPException(403, "Недостаточно прав для удаления воркфлоу")
+    # Historical generations already keep workflow_snapshot; detach FK so
+    # deleting a custom workflow never fails with ForeignKeyViolationError.
+    await db.execute(
+        update(ImageGeneration).where(ImageGeneration.workflow_id == wf.id).values(workflow_id=None)
+    )
     await db.delete(wf)
     await db.commit()
     return {"ok": True}

@@ -329,7 +329,7 @@ export default function StudioPage() {
               )}
             />
           </div>
-          <div className="lg:overflow-y-auto p-4 grid xl:grid-cols-[1fr_360px] gap-4">
+          <div className="lg:overflow-y-auto p-4 grid 2xl:grid-cols-[1fr_400px] gap-4">
             <div>
               <div className="mb-4">
                 <StudioQueuePanel
@@ -370,10 +370,10 @@ export default function StudioPage() {
               />
             </div>
             {selected && (
-              // Mobile: a full-screen overlay so the actions (download/accept/
-              // iterate) are reachable without scrolling past the whole gallery.
-              // Desktop (xl): the inline side panel.
-              <div className="fixed inset-0 z-50 overflow-y-auto bg-zinc-950/95 p-4 xl:static xl:z-auto xl:overflow-visible xl:rounded-lg xl:border xl:border-white/10 xl:bg-zinc-900/40 xl:h-fit">
+              // Mobile & medium desktop: a full-screen overlay so the actions
+              // (open/download/accept/iterate) are never cramped when the side
+              // panels are open. Wide desktop (2xl): the inline side panel.
+              <div className="fixed inset-0 z-50 overflow-y-auto bg-zinc-950/95 p-4 2xl:static 2xl:z-auto 2xl:overflow-visible 2xl:rounded-lg 2xl:border 2xl:border-white/10 2xl:bg-zinc-900/40 2xl:h-fit">
                 <GenerationDetail
                   gen={selected}
                   onChanged={load}

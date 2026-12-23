@@ -820,16 +820,90 @@ export async function pushWorkflowToComfyUI(
 export const COMFYUI_PROXY_URL = `${API}/api/comfyui-proxy/`;
 
 /** URL for the result/thumbnail/source image (served by the backend, auth via cookie). */
-export function resultUrl(id: string, thumb = false): string {
-  return `${BASE}/${id}/result${thumb ? "?thumb=true" : ""}`;
+export function resultUrl(
+  id: string,
+  thumb = false,
+  download = false,
+): string {
+  const qs = new URLSearchParams();
+  if (thumb) qs.set("thumb", "true");
+  if (download) qs.set("download", "true");
+  const query = qs.toString();
+  return `${BASE}/${id}/result${query ? `?${query}` : ""}`;
 }
 
 export function sourceUrl(
   id: string,
   index = 0,
   variant: "original" | "normalized" = "original",
+  download = false,
 ): string {
-  return `${BASE}/${id}/source?index=${index}&variant=${variant}`;
+  const qs = new URLSearchParams({ index: String(index), variant });
+  if (download) qs.set("download", "true");
+  return `${BASE}/${id}/source?${qs.toString()}`;
+}
+
+function filenameFromContentDisposition(header: string | null): string | null {
+  if (!header) return null;
+  const utf8 = header.match(/filename\*=UTF-8''([^;]+)/i);
+  if (utf8?.[1]) {
+    try {
+      return decodeURIComponent(utf8[1]);
+    } catch {
+      // fall through
+    }
+  }
+  const quoted = header.match(/filename="([^"]+)"/i);
+  if (quoted?.[1]) return quoted[1];
+  const bare = header.match(/filename=([^;\s]+)/i);
+  return bare?.[1] ?? null;
+}
+
+/** Authenticated download via fetch→Blob→objectURL so saving works reliably
+ * across desktop browsers, PWAs, and WebViews without silent link failures. */
+export async function downloadStudioBlob(
+  url: string,
+  fallbackFilename: string,
+): Promise<void> {
+  const res = await apiFetch(url);
+  if (!res.ok) {
+    let detail = `${res.status}`;
+    try {
+      const text = await res.text();
+      if (text) detail = text.slice(0, 200);
+    } catch {
+      // ignore body read error
+    }
+    throw new Error(detail);
+  }
+  const blob = await res.blob();
+  const filename =
+    filenameFromContentDisposition(res.headers.get("Content-Disposition")) ||
+    fallbackFilename;
+  const blobUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = blobUrl;
+  link.download = filename;
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  // Delay revoke so Chromium/Firefox/Safari finish reading the blob URL.
+  window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+}
+
+export async function downloadGenerationResult(id: string): Promise<void> {
+  await downloadStudioBlob(resultUrl(id, false, true), `studio-${id}.png`);
+}
+
+export async function downloadGenerationSource(
+  id: string,
+  index = 0,
+): Promise<void> {
+  await downloadStudioBlob(
+    sourceUrl(id, index, "original", true),
+    `studio-source-${id}-${index}.png`,
+  );
 }
 
 export type ArtifactKind =

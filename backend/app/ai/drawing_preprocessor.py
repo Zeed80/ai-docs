@@ -70,9 +70,9 @@ def preprocess_drawing_image(
         PreprocessedDrawing with enhanced full image, title block crop, and view segments
     """
     try:
-        from PIL import Image
+        from PIL import Image, ImageOps
 
-        img = Image.open(io.BytesIO(raw_bytes))
+        img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes)))
         if img.mode not in ("RGB", "RGBA", "L"):
             img = img.convert("RGB")
         if img.mode == "RGBA":
@@ -619,9 +619,9 @@ def canny_edge_map(image_bytes: bytes, low: int = 50, high: int = 150) -> bytes:
     """
     import cv2
     import numpy as np
-    from PIL import Image
+    from PIL import Image, ImageOps
 
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGB")
     arr = np.array(img)
     gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
     edges = cv2.Canny(gray, low, high, apertureSize=3)

@@ -147,3 +147,19 @@ def test_in_any_box_respects_padding():
     assert _in_any_box(15, 15, boxes) is True
     assert _in_any_box(11, 11, boxes) is True  # inside
     assert _in_any_box(100, 100, boxes) is False
+
+
+def test_enhance_source_for_diffusion_applies_exif_orientation():
+    """Camera JPEGs with EXIF Orientation=6 (90° CW) must be transposed upright
+    before OpenCV runs — otherwise saving to PNG strips EXIF and passes a
+    90°-rotated sheet into ComfyUI."""
+    img = Image.new("RGB", (200, 300), "white")
+    ImageDraw.Draw(img).rectangle([30, 40, 170, 260], outline="black", width=2)
+    exif = Image.Exif()
+    exif[274] = 6  # Rotate 90 CW -> visual size becomes 300x200
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", exif=exif.tobytes())
+
+    out = enhance_source_for_diffusion(buf.getvalue())
+    out_img = Image.open(io.BytesIO(out))
+    assert out_img.size == (300, 200)

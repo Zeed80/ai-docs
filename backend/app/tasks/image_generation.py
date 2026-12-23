@@ -99,12 +99,17 @@ def _fit_image_for_comfy(
     from PIL import Image as _PILImage
     from PIL import ImageOps as _PILImageOps
 
-    img = _PILImage.open(io.BytesIO(content))
-    img = _PILImageOps.exif_transpose(img).convert("RGB")
+    raw_img = _PILImage.open(io.BytesIO(content))
+    needs_transpose = raw_img.getexif().get(274) not in (None, 1)
+    img = _PILImageOps.exif_transpose(raw_img).convert("RGB")
     w, h = img.size
     scale = min(1.0, max_side / max(w, h), (max_pixels / max(w * h, 1)) ** 0.5)
-    if scale >= 0.999:
+    if scale >= 0.999 and not needs_transpose:
         return content, (w, h), False
+    if scale >= 0.999:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue(), (w, h), False
     target = (
         max(64, round(w * scale / 8) * 8),
         max(64, round(h * scale / 8) * 8),
@@ -146,8 +151,9 @@ def _reconcile_result_size(
     callers that just want it for logging don't need to decode the PNG again.
     """
     from PIL import Image as _PILImage
+    from PIL import ImageOps as _PILImageOps
 
-    ref_w, ref_h = _PILImage.open(io.BytesIO(ref_bytes)).size
+    ref_w, ref_h = _PILImageOps.exif_transpose(_PILImage.open(io.BytesIO(ref_bytes))).size
     out_img = _PILImage.open(io.BytesIO(result_bytes))
     out_w, out_h = out_img.size
     original_size = (out_w, out_h)
@@ -480,12 +486,13 @@ async def _run_hd_tiles(
     import io as _io
 
     from PIL import Image as _PILImage
+    from PIL import ImageOps as _PILImageOps
 
     from app.ai.comfyui_client import build_workflow
     from app.ai.comfyui_models import auto_resolve_models
     from app.ai.hd_tiles import split_tiles, stitch_tiles
 
-    src = _PILImage.open(_io.BytesIO(source_bytes)).convert("RGB")
+    src = _PILImageOps.exif_transpose(_PILImage.open(_io.BytesIO(source_bytes))).convert("RGB")
     scale = min(2.0, _HD_MAX_LONG_SIDE / max(src.size))
     if scale > 1.0:
         src = src.resize((round(src.width * scale), round(src.height * scale)), _PILImage.LANCZOS)
@@ -518,6 +525,29 @@ async def _run_hd_tiles(
     out = _io.BytesIO()
     stitched.save(out, format="PNG")
     return out.getvalue(), prompt_id
+
+
+def _should_preprocess_cleanup_source(operation: str, wf_is_builtin: bool, params: dict) -> bool:
+    """Decide whether to run classical-CV dewarp/deskew/CLAHE before diffusion.
+
+    Builtin cleanup workflows expect pre-conditioned sheets, whereas custom
+    imported ComfyUI workflows (e.g. Ideogram 4.6 / Flux.2 edit graphs) handle
+    perspective/stain cleanup themselves and can be badly cropped by classical
+    paper-saturation dewarping on yellowed blueprints. Callers can still
+    override via ``params["preprocess_source"]``.
+    """
+    if operation != "cleanup":
+        return False
+    override = params.get("preprocess_source")
+    if isinstance(override, bool):
+        return override
+    if isinstance(override, str):
+        low = override.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    return bool(wf_is_builtin)
 
 
 async def _run(generation_id: str, task_id: str | None) -> dict:
@@ -590,6 +620,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
 
         owner_sub = gen.owner_sub
         operation = gen.operation
+        wf_is_builtin = bool(wf.is_builtin)
         prompt = gen.prompt
         negative = gen.negative_prompt
         params = dict(gen.params or {})
@@ -683,7 +714,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             prompt_id = reused_prompt_id
             result_bytes = reused_result_bytes
             object_info = await client.object_info()
-            if operation == "cleanup" and source_paths:
+            if _should_preprocess_cleanup_source(operation, wf_is_builtin, params) and source_paths:
                 try:
                     from app.ai.drawing_cleanup import enhance_source_for_diffusion
 
@@ -706,9 +737,10 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             enhanced_source = None
             comfy_source_size: tuple[int, int] | None = None
             comfy_source_content: bytes | None = None
+            preprocess_cleanup = _should_preprocess_cleanup_source(operation, wf_is_builtin, params)
             for idx, path in enumerate(source_paths):
                 content = download_file(path)
-                if operation == "cleanup":
+                if preprocess_cleanup:
                     # Give diffusion a better-conditioned starting point for a
                     # poor-quality photo (dewarp/deskew/denoise/contrast) —
                     # classical CV, not diffusion, is what can actually promise
@@ -973,8 +1005,11 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 regions = detect_text_regions(source_for_ocr)
                 if regions:
                     from PIL import Image as _PILImage
+                    from PIL import ImageOps as _PILImageOps
 
-                    src_w, src_h = _PILImage.open(io.BytesIO(source_for_ocr)).size
+                    src_w, src_h = _PILImageOps.exif_transpose(
+                        _PILImage.open(io.BytesIO(source_for_ocr))
+                    ).size
                     result_bytes = composite_text_regions(
                         result_bytes,
                         source_for_ocr,

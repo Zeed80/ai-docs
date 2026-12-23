@@ -82,13 +82,13 @@ def detect_text_regions(
     """
     try:
         import pytesseract  # noqa: F401
-        from PIL import Image
+        from PIL import Image, ImageOps
     except ImportError:
         logger.debug("text_preserve_ocr_unavailable")
         return []
 
     try:
-        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        img = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGB")
         regions = _ocr_pass(img, lang, min_conf, glyphs_only)
         if include_rotated:
             # ЕСКД vertical text (frame columns, vertical dimensions like ⌀46)
@@ -418,10 +418,10 @@ def composite_text_regions(
     the source photo's residual tilt (which turned straight windows into
     parallelograms — confirmed live).
     """
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     out = Image.open(io.BytesIO(diffusion_png)).convert("RGBA")
-    src = Image.open(io.BytesIO(source_bytes)).convert("RGB")
+    src = ImageOps.exif_transpose(Image.open(io.BytesIO(source_bytes))).convert("RGB")
     ow, oh = out.size
     if source_w <= 0 or source_h <= 0:
         return diffusion_png
@@ -515,14 +515,14 @@ def text_fidelity_score(
     to avoid re-running OCR when comparing several results against one source.
     """
     import numpy as np
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     if regions is None:
         regions = detect_text_regions(source_bytes)
     if not regions:
         return {"mean_abs_diff": None, "region_count": 0}
 
-    src_img = Image.open(io.BytesIO(source_bytes)).convert("L")
+    src_img = ImageOps.exif_transpose(Image.open(io.BytesIO(source_bytes))).convert("L")
     out_img = Image.open(io.BytesIO(result_bytes)).convert("L")
     sw, sh = src_img.size
     ow, oh = out_img.size
