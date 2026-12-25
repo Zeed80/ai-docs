@@ -180,7 +180,7 @@ async def run_cad_agent_loop(
     is_cancelled: CancelCheckFn | None = None,
 ) -> CadAgentRunResult:
     """Execute the multi-step multimodal CAD digitization agent loop."""
-    reg = registry or build_default_core_registry()
+    reg = registry or build_default_core_registry(router=router)
     tr = tracer or CadAgentTracer(generation_id=workspace.generation_id)
     sys_prompt = system_prompt or _build_default_system_prompt(reg, tool_protocol=tool_protocol)
 

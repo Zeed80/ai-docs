@@ -10,6 +10,7 @@ from app.ai.cad_agent.cancel import (
 from app.ai.cad_agent.context import compact_context, count_images_in_messages
 from app.ai.cad_agent.loop import CadAgentRunResult, run_cad_agent_loop
 from app.ai.cad_agent.methods import format_methods_index, list_methods, read_method
+from app.ai.cad_agent.perception import register_perception_tools, render_coordinate_frame_png
 from app.ai.cad_agent.tools import (
     CadToolDef,
     CadToolRegistry,
@@ -41,6 +42,8 @@ __all__ = [
     "is_cad_agent_cancelled",
     "list_methods",
     "read_method",
+    "register_perception_tools",
+    "render_coordinate_frame_png",
     "request_cad_agent_cancel",
     "run_cad_agent_loop",
     "to_wire_tool_name",

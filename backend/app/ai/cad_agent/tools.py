@@ -287,8 +287,10 @@ async def _handle_refuse(ws: CadAgentWorkspace, args: BaseModel) -> ToolEnvelope
     )
 
 
-def build_default_core_registry() -> CadToolRegistry:
-    """Create a registry populated with core P2.3 tools (perception/build/verify added in P3–P4)."""
+def build_default_core_registry(*, router: Any | None = None) -> CadToolRegistry:
+    """Create a registry populated with core + P3 perception tools."""
+    from app.ai.cad_agent.perception import register_perception_tools
+
     reg = CadToolRegistry()
     reg.register(
         CadToolDef(
@@ -353,4 +355,5 @@ def build_default_core_registry() -> CadToolRegistry:
             cost_class="cheap",
         )
     )
+    register_perception_tools(reg, router=router)
     return reg

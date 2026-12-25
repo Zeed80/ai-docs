@@ -537,13 +537,13 @@ flowchart LR
 
 ### P3. Инструменты восприятия (обёртки, без новых эвристик)
 
-- [ ] **P3.1** `sheet.zoom`, `sheet.overview` с координатной рамкой (подписи осей в px на полях
+- [x] **P3.1** `sheet.zoom`, `sheet.overview` с координатной рамкой (подписи осей в px на полях
   выреза, чтобы модель могла назвать bbox).
-- [ ] **P3.2** `views.detect` / `views.set` — обёртка `cad_views/sheet_reading.py` +
+- [x] **P3.2** `views.detect` / `views.set` — обёртка `cad_views/sheet_reading.py` +
   `section_material.py` (признак штриховки); роли — кандидаты, модель подтверждает.
-- [ ] **P3.3** `labels.read` (VLM по вырезу, рассуждение, структурный вывод + `parse_label`),
+- [x] **P3.3** `labels.read` (VLM по вырезу, рассуждение, структурный вывод + `parse_label`),
   `labels.list`, `labels.bind` (`dimension_lines.py`).
-- [ ] **P3.4** `measure.scale`, `measure.distance`, `measure.revolve_profile`,
+- [x] **P3.4** `measure.scale`, `measure.distance`, `measure.revolve_profile`,
   `measure.contour`, `measure.nominals` — обёртки `cad_views/*`. Каждая обёртка
   возвращает и изображение-наложение (что именно измерено), чтобы модель видела, где код
   ошибся (например, силуэт захватил размерную линию — известный провал `views`).
@@ -697,6 +697,7 @@ flowchart LR
 | P1 (`cad_native`, те же 10 сложных dev-листов vs P0) | 2026-12-25 | P0(10) → P1(10): built `8/8 → 7/8` · IoU `0.7711 → 0.6503` · bbox±1% `5/7 → 3/7` · labels@place `68.8% → 67.2%` (kcov `76.5% → 72.3%`) · reproj `68.9% → 66.1%` · honest `0/2 → 0/2` · `1055.2 → 1055.0 с` | — | Выросли `4264de9f_p009` (`labels@place 63.2%→75.0%`), `793539cc_p012` (`16.5%→50.0%`), `synth_plate_0_photo` (`IoU 0.985→1.000`). `5c7d2ba9_p121` словил `cad-kernel HTTP 500`; после снятия жёстких корпусных эвристик из промпта (`P1.1`) `synth_housing_0/1` и отказы `0/2` подтверждают потребность в библиотеке методик `cad_methods/` и живой сессии (P4–P5). Артефакты: `data/cad-bench/p1_cad_native_dev/` |
 | P1 (`flat_svg`, 10 dev-листов 2D vs P0) | 2026-12-25 | P0 → P1: `10/10` · labels exact `48.7% → 48.1%` · dim agree `1.1% → 1.1%` · line class `52.0% → 52.1%` · recall@4px `97.3% → 97.7%` · prec@4px `96.5% → 96.5%` · DXF `100%` · `247.7 → 144.4 с` | — | Аудит возвращает структурированные `problem_zones` (`synth_housing_1`, `synth_flange_0/1`, `synth_plate_0`); в прогоне пойман и сразу исправлен `UnboundLocalError: covered` в ветке `target_zones` (`engineer_constructor.py` + регрессионный тест). Артефакты: `data/cad-bench/p1_flat_svg_dev/` |
 | P2.1–P2.5 (роутер + пробы Strata + каркас `cad_agent` + Celery resume) | 2026-12-25 | Живая проба P2.1 (3 картинки в `user`+`tool` через `ai_router`): `3/3` цветов («Red, Green, Blue», `1.02 с`). Живая проба P2.2 (50 синтетических шагов `native` `tool_calls` на Strata `nemochonk`): **`50/50 (100.0%)`** валидных схем и точных имён инструментов (`57.53 с`, `0` ошибок) | — | Подтверждено нативное `tool_calls` по умолчанию (`cad_agent_tool_protocol = "native"`, JSON-блок сохранён резервом); `visibility_timeout = 86400`, `run_cad_agent` (`max_retries = 0`, пошаговые чекпоинты, резюм, отмена `POST /api/image-gen/{id}/cancel`). Юнит-тесты `180 passed`, `cad-kernel-smoke 60/60`, `cad-runner-smoke 10/10`. Артефакт: `data/cad-bench/p2_tool_protocol_probe.json` |
+| P3.1–P3.4 (инструменты восприятия `perception.py`) | 2026-12-25 | 12 обёрток поверх `cad_views/*` (`sheet.overview/zoom` с координатной рамкой, `views.detect/set` с детекцией штриховки, `labels.read/list/bind` с обратным поворотом bbox, `measure.scale/distance/revolve_profile/contour/nominals` с наложениями ≤1024 px и `origin="measured"`). Юнит-тесты `185 passed` (реальные фикстуры `bearing_housing_section`/`shaft_detail`/`flange_detail`, VLM замокан) | — | Всего в реестре 18 инструментов (все wire-имена валидны `^[a-zA-Z0-9_-]{1,64}$`), новых эвристик не добавлено; `cad-kernel-smoke 60/60`, `cad-runner-smoke 10/10` |
 
 ## 9. Решения владельца (2026-12-23)
 
