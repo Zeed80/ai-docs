@@ -436,7 +436,7 @@ flowchart LR
 
 ### P0. Измерительная база (делать первым)
 
-- [ ] **P0.1 Корпус в репозитории, не в `/tmp`.**
+- [x] **P0.1 Корпус в репозитории, не в `/tmp`.**
   *Что:* `cad-dataset-out/digitization-bench/manifest.json` — единый манифест: 13 реальных
   листов текущего корпуса (`example-drawings/`, реальные листы `cad_api_corpus_eval.py`),
   41 лист `real-web` (`truth_reading.json`), эталоны тел вращения
@@ -451,14 +451,14 @@ flowchart LR
   построенные `sheet_from_solid` из STEP-эталонов (IR известен точно) + их растр/фото-деградации.
   *Приёмка:* ≥ 40 листов 3D (из них ≥ 15 с STEP или bbox-эталоном), ≥ 15 листов 2D с
   эталонным IR; holdout ≥ 1/3, помечен.
-- [ ] **P0.2 Единый харнесс `backend/scripts/cad_digitize_bench.py`.**
+- [x] **P0.2 Единый харнесс `backend/scripts/cad_digitize_bench.py`.**
   `--method cad_api|cad_native|cad_agent|flat_svg|cad_agent_2d --split dev|holdout --tag <t>`;
   вызывает пайплайны так же, как `cad_trace` (общая подготовка листа, `precomputed_reading`),
   пишет `data/cad-bench/<tag>/<id>.json` (bind-mount `data/` — переживает перезапуск) +
   `summary.json` + `diff_vs_<baseline>.md` по каждому файлу. Метрики — раздел 5. Использует
   `/compare-step-iou` ядра.
   *Тесты:* `backend/tests/test_cad_digitize_bench.py` (метрики на фикстурах, без модели).
-- [ ] **P0.3 Базовая линия.** Прогнать `cad_api`, `cad_native`, `flat_svg` на dev и holdout;
+- [x] **P0.3 Базовая линия.** Прогнать `cad_api`, `cad_native`, `flat_svg` на dev и holdout;
   таблицу записать в этот документ (раздел 8). Без базовой линии P1+ не начинать.
 
 ### P1. Быстрые чистки текущих движков (пользу видно сразу, базовая линия честнее)
@@ -690,9 +690,9 @@ flowchart LR
 
 | Пакет | Дата | dev: built / IoU / bbox / labels@place / время | holdout | Комментарий |
 |---|---|---|---|---|
-| P0.3 базовая `cad_api` | | | | |
-| P0.3 базовая `cad_native` | | | | |
-| P0.3 базовая `flat_svg` (2D-метрики) | | | | |
+| P0.3 базовая `cad_api` | 2026-12-24 | `25/25 (100%)` · IoU `0.8966` (10 STEP) · bbox±1% `16/21 (76.2%)` · labels@place `67.0%` (kcov `76.4%`) · reproj `63.4%` · honest `2/3` · `746.1 с` | `13/14 (92.9%)` · IoU `0.9145` (7 STEP) · bbox±1% `5/8 (62.5%)` · labels@place `66.6%` (kcov `72.2%`) · reproj `66.8%` · honest `1/2` · `787.3 с` | Локальная Strata `strata_nemochonk` (`NemoChonk-Nano-95B-A7B`), 43 листа 3D (`27 dev` / `16 holdout`). Валы/фланцы/пластины (включая фото) `IoU 0.95–1.00`; корпуса `0.49–0.76`; упал на `c8d8313e_p018`, не отказался от буквенной схемы `1c411279_p003` и сборки `5bc5f05e_p021`. Артефакты: `data/cad-bench/p0_cad_api_{dev,holdout}/` |
+| P0.3 базовая `cad_native` | 2026-12-24 | `25/25 (100%)` · IoU `0.9296` (10 STEP) · bbox±1% `19/21 (90.5%)` · labels@place `68.8%` (kcov `77.0%`) · reproj `63.6%` · honest `1/3` · `911.2 с` | `14/14 (100%)` · IoU `0.9073` (7 STEP) · bbox±1% `6/8 (75.0%)` · labels@place `73.0%` (kcov `80.0%`) · reproj `66.4%` · honest `0/2` · `954.8 с` | Та же модель и кэш Stage 1. Сильнее по `bbox ±1%` (`+14.3 п.п.` dev, `+12.5 п.п.` holdout), `built 100%` везде (собрал `c8d8313e_p018`), `synth_housing_1` `0.491→0.760`, но не отказывается от сборок/схем (`honest 1/3` dev, `0/2` holdout). Артефакты: `data/cad-bench/p0_cad_native_{dev,holdout}/` |
+| P0.3 базовая `flat_svg` (2D-метрики) | 2026-12-25 | `10/10` · labels exact `48.7%` · dim agree `1.1%` · line class `52.0%` · recall@4px `97.3%` · prec@4px `96.5%` · DXF `100%` · `247.7 с` | `6/6` · labels exact `47.2%` · dim agree `3.1%` · line class `51.2%` · recall@4px `98.1%` · prec@4px `97.0%` · DXF `100%` · `126.4 с` | 16 листов 2D (`10 dev` / `6 holdout`, все с эталонным `CadIR`+DXF). Эмпирически подтверждён дефект B5: при `97–98%` пиксельном recall/precision точный текст ~48%, классы линий ~51%, ассоциативные согласованные размеры `1–3%`. Артефакты: `data/cad-bench/p0_flat_svg_{dev,holdout}/` |
 
 ## 9. Решения владельца (2026-12-23)
 
