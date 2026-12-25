@@ -17,6 +17,11 @@ from app.ai.cad_agent.context import compact_context, count_images_in_messages
 from app.ai.cad_agent.loop import CadAgentRunResult, run_cad_agent_loop
 from app.ai.cad_agent.methods import format_methods_index, list_methods, read_method
 from app.ai.cad_agent.perception import register_perception_tools, render_coordinate_frame_png
+from app.ai.cad_agent.pipeline import CadAgentBuildOutcome, run_cad_agent_pipeline
+from app.ai.cad_agent.prompts import (
+    build_cad_agent_initial_user_message,
+    build_cad_agent_system_prompt,
+)
 from app.ai.cad_agent.tools import (
     CadToolDef,
     CadToolRegistry,
@@ -39,6 +44,7 @@ __all__ = [
     "ArbiterVerdict",
     "BuildRecord",
     "CadAgentBudget",
+    "CadAgentBuildOutcome",
     "CadAgentRunResult",
     "CadAgentTracer",
     "CadAgentWorkspace",
@@ -46,6 +52,8 @@ __all__ = [
     "CadToolRegistry",
     "ToolEnvelope",
     "ViewEntry",
+    "build_cad_agent_initial_user_message",
+    "build_cad_agent_system_prompt",
     "build_default_core_registry",
     "clear_cad_agent_cancel",
     "compact_context",
@@ -63,6 +71,7 @@ __all__ = [
     "render_coordinate_frame_png",
     "request_cad_agent_cancel",
     "run_cad_agent_loop",
+    "run_cad_agent_pipeline",
     "run_verify_envelope",
     "run_verify_labels",
     "run_verify_mass",

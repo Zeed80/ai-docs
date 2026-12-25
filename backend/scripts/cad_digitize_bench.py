@@ -528,14 +528,28 @@ async def _eval_3d_entry(
                     encoding="utf-8",
                 )
 
-        runner_fn = run_cad_native_pipeline if method == "cad_native" else pmod.run_cad_api_pipeline
-        res = await runner_fn(
-            gray,
-            router=ai_router,
-            enable_visual_audit=True,
-            budget_s=budget_s,
-            precomputed_reading=precomputed_reading,
-        )
+        if method == "cad_agent":
+            from app.ai.cad_agent.pipeline import run_cad_agent_pipeline
+
+            res = await run_cad_agent_pipeline(
+                gray,
+                router=ai_router,
+                enable_visual_audit=True,
+                budget_s=budget_s,
+                precomputed_reading=precomputed_reading,
+                generation_id=f"bench_{entry.id}",
+            )
+        else:
+            runner_fn = (
+                run_cad_native_pipeline if method == "cad_native" else pmod.run_cad_api_pipeline
+            )
+            res = await runner_fn(
+                gray,
+                router=ai_router,
+                enable_visual_audit=True,
+                budget_s=budget_s,
+                precomputed_reading=precomputed_reading,
+            )
         wall_elapsed_s = round(time.monotonic() - started, 2)
         total_elapsed_s = round(wall_elapsed_s + (stage1_cached_s if reading_cache_hit else 0.0), 2)
 
@@ -616,6 +630,9 @@ async def _eval_3d_entry(
             "honest_outcome": honest_outcome,
             "code": str(res.code or ""),
             "turns": int(res.turns or 0),
+            "methods_read": list(getattr(res, "methods_read", []) or []),
+            "agent_engine": str(getattr(res, "engine", "") or ""),
+            "agent_trace": list(getattr(res, "agent_trace", []) or []),
             "llm_calls_count": llm_calls,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
@@ -1008,9 +1025,9 @@ def _write_run_outputs(
 
 async def _main_async(args: argparse.Namespace) -> int:
     method = str(args.method)
-    if method in ("cad_agent", "cad_agent_2d"):
+    if method == "cad_agent_2d":
         print(
-            f"[ERROR] Method {method!r} is not implemented yet (scheduled for P6/P8).",
+            f"[ERROR] Method {method!r} is not implemented yet (scheduled for P8).",
             file=sys.stderr,
             flush=True,
         )

@@ -48,9 +48,15 @@ async def _compile_cad_api_code(code: str) -> tuple[bool, str, dict[str, Any]]:
         return False, f"Скрипт вызвал cad.refuse: {build_res.refusal_reason}", {}
     if build_res.candidate is None:
         return False, "Скрипт не создал геометрию (candidate is None)", {}
+    meta: dict[str, str | int | float | bool | None] = {
+        k: v
+        for k, v in (build_res.part_info or {}).items()
+        if isinstance(v, (str, int, float, bool)) or v is None
+    }
+    meta.setdefault("source", "cad_agent")
     try:
         artifacts = await cad_kernel.compile_candidate(
-            build_res.candidate, confirm_assumptions=True
+            build_res.candidate, confirm_assumptions=True, metadata=meta
         )
     except Exception as exc:  # noqa: BLE001
         return False, f"Ошибка компиляции cad-kernel: {exc}", {}
@@ -95,8 +101,16 @@ async def _compile_native_snapshot(
             )
         ],
     )
+    meta: dict[str, str | int | float | bool | None] = {
+        k: v
+        for k, v in (run_res.part_meta or {}).items()
+        if isinstance(v, (str, int, float, bool)) or v is None
+    }
+    meta.setdefault("source", "cad_agent")
     try:
-        artifacts = await cad_kernel.compile_candidate(cand, confirm_assumptions=True)
+        artifacts = await cad_kernel.compile_candidate(
+            cand, confirm_assumptions=True, metadata=meta
+        )
     except Exception as exc:  # noqa: BLE001
         return False, f"Ошибка компиляции B-Rep в cad-kernel: {exc}", {}
 
@@ -374,7 +388,17 @@ def register_build_tools(registry: CadToolRegistry) -> None:
                             "solid_count": rec.kernel_summary.get("solid_count"),
                         }
                     else:
-                        build_info = {"compile_warning": err_c}
+                        return ToolEnvelope(
+                            ok=False,
+                            summary=f"Шаг выполнен в сессии, но компиляция B-Rep в cad-kernel не удалась: {err_c[:240]}",
+                            data={
+                                "engine": "cad_native",
+                                "step_count": len(ws.accepted_steps),
+                                "objects": objects,
+                                "error": err_c,
+                            },
+                            warnings=["compile_failed"],
+                        )
                 else:
                     # Keep session alive; model may still be constructing intermediate objects
                     build_info = {"snapshot_note": snap_res.error}

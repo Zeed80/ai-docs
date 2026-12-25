@@ -71,7 +71,10 @@ async def test_build_api_help_and_cad_api_cumulative_exec_undo_inspect_render(
     Image.new("RGB", (64, 64), color=(240, 240, 240)).save(dummy_png, format="PNG")
     dummy_png_bytes = dummy_png.getvalue()
 
-    async def fake_compile(cand: Any, confirm_assumptions: bool = True) -> Any:
+    async def fake_compile(
+        cand: Any, *, confirm_assumptions: bool = True, metadata: dict[str, Any]
+    ) -> Any:
+        assert isinstance(metadata, dict)
         return SimpleNamespace(
             report={
                 "bounds_mm": {"x": 100.0, "y": 60.0, "z": 10.0},
@@ -194,7 +197,10 @@ async def test_build_native_session_exec_objects_boolean_undo(
             "assembled_script": "\n\n".join(fake_state["steps"]),
         }
 
-    async def fake_compile(cand: Any, confirm_assumptions: bool = True) -> Any:
+    async def fake_compile(
+        cand: Any, *, confirm_assumptions: bool = True, metadata: dict[str, Any]
+    ) -> Any:
+        assert isinstance(metadata, dict)
         return SimpleNamespace(
             report={
                 "bounds_mm": {"x": 100.0, "y": 60.0, "z": 10.0},

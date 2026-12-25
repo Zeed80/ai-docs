@@ -16,8 +16,11 @@ from app.ai.cad_agent.arbiter import (
     evaluate_agent_outcome_async,
 )
 from app.ai.cad_agent.budget import CadAgentBudget
-from app.ai.cad_agent.context import compact_context
-from app.ai.cad_agent.methods import format_methods_index
+from app.ai.cad_agent.context import compact_context, count_images_in_messages
+from app.ai.cad_agent.prompts import (
+    build_cad_agent_initial_user_message,
+    build_cad_agent_system_prompt,
+)
 from app.ai.cad_agent.tools import CadToolRegistry, build_default_core_registry
 from app.ai.cad_agent.trace import CadAgentTracer
 from app.ai.cad_agent.workspace import CadAgentWorkspace
@@ -91,77 +94,19 @@ def _build_default_system_prompt(
     registry: CadToolRegistry,
     *,
     tool_protocol: Literal["native", "json"],
+    mode: Literal["3d", "2d"] = "3d",
 ) -> str:
-    methods_idx = format_methods_index()
-    lines = [
-        "Ты — ведущий инженер-конструктор CAD. Твоя задача — оцифровать чертёж в точную 3D-модель (1:1 в мм) и чертёж ЕСКД.",
-        "Принципы:",
-        "- Все числа геометрии бери только из надписей или измерений листа; угаданное фиксируй через note.assumption.",
-        "- Не выдумывай PMI и не подделывай проверку: итоговую приёмку всегда выполняет детерминированный арбитр.",
-        "- Вызывай инструменты пошагово; когда модель готова — вызови finalize, когда 3D неопределимо (сборка, 2D-схема, один плоский вид без толщины) — вызови refuse.",
-        "",
-        "Библиотека методик (читай по необходимости через methods.read):",
-        methods_idx,
-    ]
-    if tool_protocol == "json":
-        tool_lines = [
-            f"- `{t.name}`: {t.description} Схема: {json.dumps(t.to_tool_spec().input_schema, ensure_ascii=False)}"
-            for t in registry.list_tools()
-        ]
-        lines.extend(
-            [
-                "",
-                "ПРОТОКОЛ ВЫЗОВА ИНСТРУМЕНТОВ:",
-                'На каждом шаге верни РОВНО ОДИН JSON-блок вида ```json\n{"tool": "<имя>", "arguments": {...}}\n```.',
-                "Доступные инструменты:",
-                *tool_lines,
-            ]
-        )
-    return "\n".join(lines)
+    return build_cad_agent_system_prompt(registry, tool_protocol=tool_protocol, mode=mode)
 
 
 def _build_initial_messages(
     workspace: CadAgentWorkspace,
     system_prompt: str,
 ) -> list[ChatMessage]:
-    msgs: list[ChatMessage] = [ChatMessage(role="system", content=system_prompt)]
-    if workspace.step_history:
-        # Resume after worker restart without replaying prior model calls
-        recent_lines = [
-            f"- Шаг {s.get('step')}: {s.get('tool')} (ok={s.get('ok')}) — {str(s.get('summary') or '')[:160]}"
-            for s in workspace.step_history[-10:]
-        ]
-        resume_text = (
-            f"Продолжение прогона после перезапуска воркера. Выполнено шагов: {len(workspace.step_history)}.\n"
-            f"Лучшая сборка: {workspace.best_build_id or 'нет'}; "
-            f"прочитаны методики: {', '.join(workspace.methods_read) or 'нет'}; "
-            f"надписей в реестре: {len(workspace.label_registry)}; "
-            f"допущений: {len(workspace.assumptions)}.\n"
-            "Последние шаги:\n" + "\n".join(recent_lines) + "\n"
-            "Продолжи работу с текущего состояния без повтора уже выполненных шагов."
-        )
-        msgs.append(ChatMessage(role="user", content=resume_text))
-    else:
-        passport_str = (
-            json.dumps(workspace.seed_passport, ensure_ascii=False)
-            if workspace.seed_passport
-            else "нет"
-        )
-        hint = (
-            f" Подсказка типа оцифровки: {workspace.digitization_type}."
-            if workspace.digitization_type
-            else ""
-        )
-        msgs.append(
-            ChatMessage(
-                role="user",
-                content=(
-                    f"Начни оцифровку листа (режим {workspace.mode}). Паспорт: {passport_str}.{hint} "
-                    "Сначала получи обзор листа (sheet.overview) или изучи доступные данные."
-                ),
-            )
-        )
-    return msgs
+    return [
+        ChatMessage(role="system", content=system_prompt),
+        ChatMessage(role="user", content=build_cad_agent_initial_user_message(workspace)),
+    ]
 
 
 async def run_cad_agent_loop(
@@ -185,7 +130,9 @@ async def run_cad_agent_loop(
     """Execute the multi-step multimodal CAD digitization agent loop."""
     reg = registry or build_default_core_registry(router=router)
     tr = tracer or CadAgentTracer(generation_id=workspace.generation_id)
-    sys_prompt = system_prompt or _build_default_system_prompt(reg, tool_protocol=tool_protocol)
+    sys_prompt = system_prompt or _build_default_system_prompt(
+        reg, tool_protocol=tool_protocol, mode=workspace.mode
+    )
 
     budget = CadAgentBudget(
         max_steps=max_steps,
@@ -213,12 +160,22 @@ async def run_cad_agent_loop(
                 stop_reason = reason
                 break
 
-            messages = compact_context(
-                messages,
-                max_images=max_images,
-                compact_every=compact_every,
-                step=budget.steps_used,
+            # Block-wise compaction (Section 4.8.1): keep messages append-only between
+            # compaction boundaries so Strata reuses its KV-cache prefix across turns.
+            image_high_water = max(max_images + 3, max_images * 2)
+            periodic_compact = (
+                budget.steps_used > 0
+                and compact_every > 0
+                and (budget.steps_used % compact_every == 0)
             )
+            if periodic_compact or count_images_in_messages(messages) > image_high_water:
+                messages = compact_context(
+                    messages,
+                    max_images=max_images,
+                    compact_every=compact_every,
+                    step=budget.steps_used,
+                    pin_first_overview=True,
+                )
 
             req = AIRequest(
                 task=AITask.CAD_SPEC_READ,

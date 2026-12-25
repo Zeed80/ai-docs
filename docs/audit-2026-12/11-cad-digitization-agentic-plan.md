@@ -591,15 +591,15 @@ flowchart LR
 
 ### P5. Методики и системный промпт
 
-- [ ] **P5.1** `aiagent/cad_methods/` — 16 методик 3D + 2 для 2D (раздел 4.4). Источники
+- [x] **P5.1** `aiagent/cad_methods/` — 16 методик 3D + 2 для 2D (раздел 4.4). Источники
   содержания: текущие промпты (после P1.1), `CAD_DIGITIZATION_AUDIT.md` §8–9 (D1–D4m, правила
   «как инженер»), `drawing-features-and-tolerances.md`.
-- [ ] **P5.2** Тест-страж `backend/tests/ai/test_cad_methods_library.py`: frontmatter валиден,
+- [x] **P5.2** Тест-страж `backend/tests/ai/test_cad_methods_library.py`: frontmatter валиден,
   ≤ 120 строк, нет литералов листов корпуса (имена файлов из манифеста, характерные числа
   `470`, `56.55`, `102` …), каждая методика упоминает хотя бы один существующий инструмент.
-- [ ] **P5.3** Системный промпт `cad_agent/prompts.py` (≤ 120 строк, раздел 4.5) + шаблон
+- [x] **P5.3** Системный промпт `cad_agent/prompts.py` (≤ 120 строк, раздел 4.5) + шаблон
   первого сообщения (обзор листа, паспорт из Stage 1, если есть `precomputed_reading`).
-- [ ] **P5.4** Сухой прогон на 5 dev-листах разных классов: разбор журналов — какие методики
+- [x] **P5.4** Сухой прогон на 5 dev-листах разных классов: разбор журналов — какие методики
   читались, где модель застревала; правки **только** в методиках/описаниях инструментов
   (не в коде логики).
 
@@ -703,6 +703,7 @@ flowchart LR
 | P2.1–P2.5 (роутер + пробы Strata + каркас `cad_agent` + Celery resume) | 2026-12-25 | Живая проба P2.1 (3 картинки в `user`+`tool` через `ai_router`): `3/3` цветов («Red, Green, Blue», `1.02 с`). Живая проба P2.2 (50 синтетических шагов `native` `tool_calls` на Strata `nemochonk`): **`50/50 (100.0%)`** валидных схем и точных имён инструментов (`57.53 с`, `0` ошибок) | — | Подтверждено нативное `tool_calls` по умолчанию (`cad_agent_tool_protocol = "native"`, JSON-блок сохранён резервом); `visibility_timeout = 86400`, `run_cad_agent` (`max_retries = 0`, пошаговые чекпоинты, резюм, отмена `POST /api/image-gen/{id}/cancel`). Юнит-тесты `180 passed`, `cad-kernel-smoke 60/60`, `cad-runner-smoke 10/10`. Артефакт: `data/cad-bench/p2_tool_protocol_probe.json` |
 | P3.1–P3.4 (инструменты восприятия `perception.py`) | 2026-12-25 | 12 обёрток поверх `cad_views/*` (`sheet.overview/zoom` с координатной рамкой, `views.detect/set` с детекцией штриховки, `labels.read/list/bind` с обратным поворотом bbox, `measure.scale/distance/revolve_profile/contour/nominals` с наложениями ≤1024 px и `origin="measured"`). Юнит-тесты `185 passed` (реальные фикстуры `bearing_housing_section`/`shaft_detail`/`flange_detail`, VLM замокан) | — | Всего в реестре 18 инструментов (все wire-имена валидны `^[a-zA-Z0-9_-]{1,64}$`), новых эвристик не добавлено; `cad-kernel-smoke 60/60`, `cad-runner-smoke 10/10` |
 | P4.0–P4.5 (сессионный FreeCAD, `build.*`, `verify.*`, арбитр) | 2026-12-25 | Живая сессия `cad-freecad-runner` (`POST /session`, `/exec`, `/objects`, `/undo`, `/snapshot`, `DELETE`) под gVisor + AST-шлюз; 8 инструментов `build.*` + 4 детерминированных `verify.*` (`verify.reproject` на произвольном B-Rep с рамками расхождений, `verify.labels` с геометрическим местом, `verify.envelope`, `verify.mass`) + арбитр `arbiter.py` (игнорирует `"VERIFIED"` от модели). Юнит-тесты `158 passed`, `cad-kernel-smoke 60/60`, `cad-runner-smoke 17/17` | — | Всего в реестре 30 инструментов; пойман и исправлен segfault FreeCAD 1.x при импорте `Part` до `FreeCAD` в `session_worker.py` и пропущенное поле `score` в `_compile_native_snapshot`; `brep_zlib_b64` не попадает в `to_state_dict()`. |
+| P5.1–P5.4 (18 методик, `prompts.py`, сухой прогон `cad_agent` на 5 dev-листах) | 2026-12-25 | P0 `cad_api` (5) → `cad_agent` (5): built `4/4 → 4/4 (100%)` · IoU `0.8668 → 0.8799 (+0.0131)` (`synth_shaft_0` `0.997→1.000`, `synth_plate_0_photo` `0.985→1.000`, `synth_flange_0` `0.994→0.994`, `synth_housing_1` `0.491→0.526`) · bbox±1% `3/4 → 3/4` · honest `0/1 → 1/1 (100%)` (`1c411279_p003` отклонён как `SCHEME` за 7 шагов) · ср. `50.8` шагов | — | 18 карточек `aiagent/cad_methods/*.md` (страж `test_cad_methods_library.py` пройден, `164 passed`). Первый сухой прогон вскрыл и закрыл 2 бага: пропущенный `metadata` в `compile_candidate()` (`build_tools.py`) и сброс KV-кэша Strata из-за пошагового сжатия контекста (`loop.py` переведён на блочное сжатие с закреплением `sheet.overview`). На каждом листе агент сам выбрал профильные методики (`rotation-bodies`, `plates-and-flanges`, `prismatic-three-views`, `underdetermined-and-refusal`, `verification-loop`). Артефакты: `data/cad-bench/p5_cad_agent_dryrun_v2/` |
 
 ## 9. Решения владельца (2026-12-23)
 

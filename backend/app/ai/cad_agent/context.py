@@ -20,25 +20,36 @@ def compact_context(
     compact_every: int = 15,
     step: int = 0,
     max_old_tool_chars: int = 600,
+    pin_first_overview: bool = False,
 ) -> list[ChatMessage]:
-    """Return a compacted copy of ``messages`` keeping at most ``max_images`` newest images.
+    """Return a compacted copy of ``messages`` keeping at most ``max_images`` images.
 
     Older ``ImagePart`` blocks are replaced with a short text placeholder while retaining
-    the tool's textual summary. Every ``compact_every`` steps, verbose older tool payloads
-    are truncated to keep context tokens bounded on long runs.
+    the tool's textual summary. When ``pin_first_overview=True`` and ``max_images >= 2``,
+    the first ``sheet.overview`` image (or earliest image) is pinned alongside the newest
+    ``max_images - 1`` images so the agent never loses global sheet orientation.
     """
     keep_images = max(1, int(max_images))
     # Locate all (msg_index, part_index) image slots in chronological order
     image_slots: list[tuple[int, int]] = []
+    overview_slot: tuple[int, int] | None = None
     for mi, msg in enumerate(messages):
         if isinstance(msg.content, list):
             for pi, part in enumerate(msg.content):
                 if isinstance(part, ImagePart):
-                    image_slots.append((mi, pi))
+                    slot = (mi, pi)
+                    image_slots.append(slot)
+                    if overview_slot is None and (msg.name == "sheet.overview" or mi <= 3):
+                        overview_slot = slot
 
     evict_slots: set[tuple[int, int]] = set()
     if len(image_slots) > keep_images:
-        evict_slots = set(image_slots[:-keep_images])
+        if pin_first_overview and keep_images >= 2 and overview_slot is not None:
+            others = [s for s in image_slots if s != overview_slot]
+            keep_set = {overview_slot, *others[-(keep_images - 1) :]}
+            evict_slots = {s for s in image_slots if s not in keep_set}
+        else:
+            evict_slots = set(image_slots[:-keep_images])
 
     should_trim_text = step > 0 and compact_every > 0 and (step % compact_every == 0)
     recent_cutoff = max(0, len(messages) - 6)

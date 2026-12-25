@@ -151,6 +151,34 @@ async def test_cad_agent_loop_json_protocol_parse_error_retry_and_recovery() -> 
     assert res.verdict.blockers[0]["code"] == "SCHEME"
 
 
+def test_context_compaction_pins_first_overview_when_enabled() -> None:
+    msgs = [
+        ChatMessage(role="system", content="sys"),
+        ChatMessage(
+            role="tool",
+            tool_call_id="c0",
+            name="sheet.overview",
+            content=[TextPart(text="overview"), ImagePart(b64="OV", media_type="image/png")],
+        ),
+        *[
+            ChatMessage(
+                role="tool",
+                tool_call_id=f"c{i}",
+                name="sheet.zoom",
+                content=[
+                    TextPart(text=f"zoom {i}"),
+                    ImagePart(b64=f"Z{i}", media_type="image/png"),
+                ],
+            )
+            for i in range(1, 6)
+        ],
+    ]
+    out = compact_context(msgs, max_images=3, pin_first_overview=True)
+    assert count_images_in_messages(out) == 3
+    kept_b64 = [p.b64 for m in out for p in m.image_parts()]
+    assert kept_b64 == ["OV", "Z4", "Z5"]
+
+
 def test_context_compaction_caps_images_to_k_newest() -> None:
     msgs = [
         ChatMessage(role="system", content="sys"),
