@@ -93,18 +93,46 @@ _AUDIT_PROMPT = (
     "- quality_score: целое число от 1 до 10\n"
     "- geometry_coherent: true если линии, контуры и узлы согласованы как единый чертёж\n"
     "- labels_complete: true если ключевые размеры/подписи читаемы и на месте\n"
-    "- summary_ru: краткое инженерное заключение (1-2 предложения по-русски)."
+    "- summary_ru: краткое инженерное заключение (1-2 предложения по-русски)\n"
+    "- problem_zones: список до 4 проблемных областей на ИСХОДНОМ (левом) чертеже, "
+    "где пропущены линии, размеры, стрелки или подписи; каждый элемент — объект "
+    '{"bbox": [x0, y0, x1, y1], "issue": "краткое описание"}, где bbox в координатах '
+    "0..1000 относительно левого изображения (пустой список [], если проблемных зон нет)."
 )
 
 _AUDIT_SCHEMA = {
     "type": "object",
+    "additionalProperties": False,
     "properties": {
         "quality_score": {"type": "integer"},
         "geometry_coherent": {"type": "boolean"},
         "labels_complete": {"type": "boolean"},
         "summary_ru": {"type": "string"},
+        "problem_zones": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "bbox": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                    },
+                    "issue": {"type": "string"},
+                },
+                "required": ["bbox", "issue"],
+            },
+        },
     },
-    "required": ["quality_score", "geometry_coherent", "labels_complete", "summary_ru"],
+    "required": [
+        "quality_score",
+        "geometry_coherent",
+        "labels_complete",
+        "summary_ru",
+        "problem_zones",
+    ],
 }
 
 _GIBBERISH_MIX_RE = re.compile(r"[А-Яа-яЁё][A-Za-z]{3,}|[A-Za-z]{3,}[А-Яа-яЁё]")
@@ -281,8 +309,9 @@ async def recover_missed_zones_and_labels(
     blueprint: SheetBlueprint,
     *,
     max_zones: int = 4,
+    target_zones: list[dict[str, Any]] | None = None,
 ) -> dict[str, int]:
-    """Run 2x zoomed recovery on large uncovered non-text ink clusters and audit critical labels."""
+    """Run 2x zoomed recovery on uncovered ink clusters or explicit audit problem zones."""
     from app.ai.cad_flat.geometry_refine import (
         _build_text_exclusion_mask,
         _draw_existing_geometry_mask,
@@ -299,28 +328,55 @@ async def recover_missed_zones_and_labels(
     if img is None:
         return {"zones_recovered": 0, "zone_entities_added": 0, "zone_texts_added": 0}
     h, w = img.shape[:2]
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    ink = gray < 205
-
     covered = _draw_existing_geometry_mask(ir, w, h, thickness=9)
-    text_excl = _build_text_exclusion_mask(ir, w, h, pad=8)
-    missing = (ink & (~covered) & (~text_excl)).astype(np.uint8) * 255
 
-    # Cluster nearby missing ink into coherent zones (e.g., missed sub-scheme or detail view).
-    grouped = cv2.dilate(missing, np.ones((21, 21), np.uint8))
-    n_lbl, _labels, stats, _c = cv2.connectedComponentsWithStats(grouped, 8)
     zones: list[tuple[int, int, int, int, int]] = []
-    for idx in range(1, n_lbl):
-        bx, by, bw, bh, area = (int(v) for v in stats[idx])
-        if area < 900 or bw < 28 or bh < 28:
-            continue
-        # Count actual uncovered ink pixels inside the box
-        ink_px = int((missing[by : by + bh, bx : bx + bw] > 0).sum())
-        if ink_px < 120:
-            continue
-        zones.append((ink_px, bx, by, bw, bh))
-    zones.sort(key=lambda z: -z[0])
-    zones = zones[:max_zones]
+    if target_zones:
+        for z in target_zones:
+            if not isinstance(z, dict):
+                continue
+            raw_bbox = z.get("bbox_px") or z.get("bbox")
+            if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
+                continue
+            try:
+                fx0, fy0, fx1, fy1 = (float(v) for v in raw_bbox)
+            except (TypeError, ValueError):
+                continue
+            if fx1 < fx0:
+                fx0, fx1 = fx1, fx0
+            if fy1 < fy0:
+                fy0, fy1 = fy1, fy0
+            bx0 = max(0, min(w - 1, int(round(fx0))))
+            by0 = max(0, min(h - 1, int(round(fy0))))
+            bx1 = max(bx0 + 1, min(w, int(round(fx1))))
+            by1 = max(by0 + 1, min(h, int(round(fy1))))
+            bw = bx1 - bx0
+            bh = by1 - by0
+            if bw < 16 or bh < 16:
+                continue
+            zones.append((bw * bh, bx0, by0, bw, bh))
+        zones = zones[:max_zones]
+    else:
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        ink = gray < 205
+
+        text_excl = _build_text_exclusion_mask(ir, w, h, pad=8)
+        missing = (ink & (~covered) & (~text_excl)).astype(np.uint8) * 255
+
+        # Cluster nearby missing ink into coherent zones (e.g., missed sub-scheme or detail view).
+        grouped = cv2.dilate(missing, np.ones((21, 21), np.uint8))
+        n_lbl, _labels, stats, _c = cv2.connectedComponentsWithStats(grouped, 8)
+        for idx in range(1, n_lbl):
+            bx, by, bw, bh, area = (int(v) for v in stats[idx])
+            if area < 900 or bw < 28 or bh < 28:
+                continue
+            # Count actual uncovered ink pixels inside the box
+            ink_px = int((missing[by : by + bh, bx : bx + bw] > 0).sum())
+            if ink_px < 120:
+                continue
+            zones.append((ink_px, bx, by, bw, bh))
+        zones.sort(key=lambda z: -z[0])
+        zones = zones[:max_zones]
 
     zones_recovered = 0
     zone_entities_added = 0
@@ -538,7 +594,7 @@ async def audit_redrawn_sheet(
         confidential=True,
         allow_cloud=False,
         thinking=False,
-        max_output_tokens=400,
+        max_output_tokens=600,
         inference_params={"temperature": 0.0},
         metadata={"json_schema": _AUDIT_SCHEMA},
     )
@@ -553,11 +609,114 @@ async def audit_redrawn_sheet(
     data = _extract_json_obj(resp.text or getattr(resp, "content", "") or "")
     if not data:
         return {}
+    src_h, src_w = src.shape[:2]
+    problem_zones: list[dict[str, Any]] = []
+    raw_zones = data.get("problem_zones")
+    if isinstance(raw_zones, list):
+        for item in raw_zones[:4]:
+            if not isinstance(item, dict):
+                continue
+            bbox = item.get("bbox")
+            if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                continue
+            try:
+                nx0, ny0, nx1, ny1 = (float(v) for v in bbox)
+            except (TypeError, ValueError):
+                continue
+            if nx1 < nx0:
+                nx0, nx1 = nx1, nx0
+            if ny1 < ny0:
+                ny0, ny1 = ny1, ny0
+            # Map normalized 0..1000 coordinates on left/source image to source pixels.
+            px0 = max(0, min(src_w - 1, int(round(max(0.0, min(1000.0, nx0)) / 1000.0 * src_w))))
+            py0 = max(0, min(src_h - 1, int(round(max(0.0, min(1000.0, ny0)) / 1000.0 * src_h))))
+            px1 = max(px0 + 1, min(src_w, int(round(max(0.0, min(1000.0, nx1)) / 1000.0 * src_w))))
+            py1 = max(py0 + 1, min(src_h, int(round(max(0.0, min(1000.0, ny1)) / 1000.0 * src_h))))
+            if (px1 - px0) < 16 or (py1 - py0) < 16:
+                continue
+            problem_zones.append(
+                {
+                    "bbox_norm": [
+                        round(max(0.0, min(1000.0, nx0)), 1),
+                        round(max(0.0, min(1000.0, ny0)), 1),
+                        round(max(0.0, min(1000.0, nx1)), 1),
+                        round(max(0.0, min(1000.0, ny1)), 1),
+                    ],
+                    "bbox_px": [px0, py0, px1, py1],
+                    "issue": str(item.get("issue") or "").strip()[:200],
+                }
+            )
     return {
         "quality_score": max(1, min(10, int(data.get("quality_score") or 5))),
         "geometry_coherent": bool(data.get("geometry_coherent")),
         "labels_complete": bool(data.get("labels_complete")),
         "summary_ru": str(data.get("summary_ru") or "").strip()[:400],
+        "problem_zones": problem_zones,
+    }
+
+
+async def run_audit_driven_recovery_if_needed(
+    ir: CadIR,
+    cleaned_png: bytes,
+    blueprint: SheetBlueprint,
+    audit_dict: dict[str, Any] | None,
+    *,
+    score_threshold: int = 6,
+    max_zones: int = 4,
+) -> dict[str, Any]:
+    """Trigger a single targeted 2x recovery pass when 2D visual audit scores <= threshold."""
+    if not isinstance(audit_dict, dict):
+        return {
+            "triggered": False,
+            "zones_recovered": 0,
+            "zone_entities_added": 0,
+            "zone_texts_added": 0,
+        }
+    raw_score = audit_dict.get("quality_score")
+    try:
+        score = int(raw_score)
+    except (TypeError, ValueError):
+        return {
+            "triggered": False,
+            "zones_recovered": 0,
+            "zone_entities_added": 0,
+            "zone_texts_added": 0,
+        }
+    if score > score_threshold:
+        return {
+            "triggered": False,
+            "zones_recovered": 0,
+            "zone_entities_added": 0,
+            "zone_texts_added": 0,
+        }
+
+    target_zones = audit_dict.get("problem_zones")
+    if not isinstance(target_zones, list) or not target_zones:
+        target_zones = None
+
+    stats = await recover_missed_zones_and_labels(
+        ir,
+        cleaned_png,
+        blueprint,
+        max_zones=max_zones,
+        target_zones=target_zones,
+    )
+    coord_stats: dict[str, int] = {}
+    if stats.get("zone_entities_added", 0) > 0:
+        from app.ai.cad_flat.geometry_refine import coordinate_engineering_geometry
+
+        coord = coordinate_engineering_geometry(ir, cleaned_png, sheet_class=blueprint.sheet_class)
+        coord_stats = {
+            "dimensions_promoted": int(coord.dimensions_promoted),
+            "arrows_emitted": int(coord.arrows_emitted),
+            "collinear_pipes_bridged": int(coord.collinear_pipes_bridged),
+        }
+    return {
+        "triggered": True,
+        "trigger_score": score,
+        "used_problem_zones": bool(target_zones),
+        **stats,
+        "coord": coord_stats,
     }
 
 
@@ -567,4 +726,5 @@ __all__ = [
     "cleanse_and_populate_title_block",
     "read_sheet_blueprint",
     "recover_missed_zones_and_labels",
+    "run_audit_driven_recovery_if_needed",
 ]

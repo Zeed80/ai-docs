@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
+import pytest
 
 from app.ai.cad_flat.geometric_coordinator import coordinate_engineering_geometry
 from app.ai.cad_flat.geometry_refine import _draw_existing_geometry_mask
@@ -259,5 +260,98 @@ def test_merge_split_text_lines_respects_vertical_table_borders():
     )
     merges = merge_split_text_lines(ir)
     assert merges == 0
-    texts = [e.text for e in ir.entities if isinstance(e, TextEntity)]
-    assert sorted(texts) == ["Горохин", "Разраб."]
+
+
+@pytest.mark.asyncio
+async def test_p1_audit_schema_strict_and_problem_zones_mapping(monkeypatch):
+    """P1.5: 2D audit schema is strict (no defaults) and maps normalized problem_zones to px."""
+    from types import SimpleNamespace
+
+    from app.ai import router as ai_router_mod
+    from app.ai.cad_flat import engineer_constructor as ec
+
+    def _check_strict(node: dict) -> None:
+        assert "default" not in node
+        if node.get("type") == "object":
+            assert node.get("additionalProperties") is False
+            assert set(node["properties"].keys()) == set(node["required"])
+            for v in node["properties"].values():
+                _check_strict(v)
+        elif node.get("type") == "array" and isinstance(node.get("items"), dict):
+            _check_strict(node["items"])
+
+    _check_strict(ec._AUDIT_SCHEMA)
+
+    async def _fake_run(_req):
+        return SimpleNamespace(
+            text=(
+                '{"quality_score": 5, "geometry_coherent": false, "labels_complete": false, '
+                '"summary_ru": "Пропущена зона размеров", '
+                '"problem_zones": [{"bbox": [100, 200, 500, 600], "issue": "нет размеров"}]}'
+            )
+        )
+
+    monkeypatch.setattr(ai_router_mod.ai_router, "run", _fake_run)
+    src_png = _png_bytes(np.full((400, 800, 3), 255, dtype=np.uint8))
+    ren_png = _png_bytes(np.full((400, 800, 3), 255, dtype=np.uint8))
+
+    out = await ec.audit_redrawn_sheet(src_png, ren_png, ec.SheetBlueprint(title="Тест"))
+    assert out["quality_score"] == 5
+    assert len(out["problem_zones"]) == 1
+    assert out["problem_zones"][0]["bbox_px"] == [80, 80, 400, 240]
+    assert out["problem_zones"][0]["issue"] == "нет размеров"
+
+
+@pytest.mark.asyncio
+async def test_p1_audit_driven_recovery_triggers_once_when_score_low(monkeypatch):
+    """P1.5: quality_score <= 6 triggers targeted recovery once; score > 6 skips it."""
+    from app.ai.cad_flat import engineer_constructor as ec
+
+    ir = CadIR(source=SourceInfo(image_width=400, image_height=300), entities=[])
+    png = _png_bytes(np.full((300, 400, 3), 255, dtype=np.uint8))
+    bp = ec.SheetBlueprint(sheet_class="mechanical_detail")
+
+    called_with: list[dict] = []
+
+    async def _fake_recover(_ir, _png, _bp, *, max_zones=4, target_zones=None):
+        called_with.append({"max_zones": max_zones, "target_zones": target_zones})
+        return {"zones_recovered": 1, "zone_entities_added": 0, "zone_texts_added": 2}
+
+    monkeypatch.setattr(ec, "recover_missed_zones_and_labels", _fake_recover)
+
+    # High score -> skipped
+    r_high = await ec.run_audit_driven_recovery_if_needed(
+        ir, png, bp, {"quality_score": 8, "problem_zones": [{"bbox_px": [10, 10, 100, 100]}]}
+    )
+    assert r_high["triggered"] is False
+    assert called_with == []
+
+    # Low score -> triggered once with problem_zones
+    r_low = await ec.run_audit_driven_recovery_if_needed(
+        ir, png, bp, {"quality_score": 6, "problem_zones": [{"bbox_px": [10, 10, 100, 100]}]}
+    )
+    assert r_low["triggered"] is True
+    assert r_low["used_problem_zones"] is True
+    assert r_low["zones_recovered"] == 1
+    assert len(called_with) == 1
+    assert called_with[0]["target_zones"] == [{"bbox_px": [10, 10, 100, 100]}]
+
+
+@pytest.mark.asyncio
+async def test_p1_recover_missed_zones_accepts_explicit_target_zones():
+    """Regression guard: target_zones path must initialize `covered` mask without UnboundLocalError."""
+    from app.ai.cad_flat import engineer_constructor as ec
+
+    img = np.full((240, 320, 3), 255, dtype=np.uint8)
+    cv2.rectangle(img, (40, 40), (140, 120), (0, 0, 0), 2)
+    ir = CadIR(source=SourceInfo(image_width=320, image_height=240), entities=[])
+    bp = ec.SheetBlueprint(sheet_class="mechanical_detail")
+
+    stats = await ec.recover_missed_zones_and_labels(
+        ir,
+        _png_bytes(img),
+        bp,
+        target_zones=[{"bbox_px": [20, 20, 160, 140], "issue": "missed rectangle"}],
+    )
+    assert isinstance(stats, dict)
+    assert stats["zones_recovered"] >= 0

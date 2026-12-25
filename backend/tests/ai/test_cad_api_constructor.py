@@ -1294,7 +1294,9 @@ async def test_audit_accepts_verified_when_only_informational_warning_present(mo
     assert res.ok is True
     assert len(prompts_seen) == 2
     assert "ЗАПРЕЩЕНО отвечать VERIFIED" not in prompts_seen[1]
-    assert any("VERIFIED" in n for n in res.notes)
+    assert any("без правок кода" in n for n in res.notes)
+    # P1.3: model "VERIFIED" alone cannot self-certify built_verified when coverage is incomplete
+    assert res.build_status != "built_verified"
 
 
 def test_compute_hard_discrepancies_flags_disconnected_solids():
@@ -1847,3 +1849,178 @@ def test_inspection_panel_arc_and_csg_bore_and_shaded_stl() -> None:
         is_z_rotational=False,
     )
     assert overlay_png.startswith(b"\x89PNG")
+
+
+def test_p1_despecialized_prompts_and_split_housings_method():
+    """P1.1: system prompts must not contain narrow housing literals; method card exists."""
+    import re
+    from pathlib import Path
+
+    from app.ai.cad_api_constructor import pipeline as api_p
+    from app.ai.cad_native import prompts as nat_p
+
+    forbidden_patterns = (
+        r"\bванн[аыуеой]\b",
+        r"\bразъ[её]м\w*",
+        r"\bпостел\w*",
+        r"60°",
+    )
+    for text in (
+        api_p._SYNTHESIS_PROMPT,
+        api_p._AUDIT_PROMPT,
+        nat_p.NATIVE_SYNTHESIS_PROMPT,
+        nat_p.NATIVE_AUDIT_PROMPT,
+    ):
+        low = text.lower()
+        for pat in forbidden_patterns:
+            assert re.search(pat, low) is None, f"Found forbidden pattern {pat!r} in prompt"
+
+    method_path = (
+        Path(__file__).resolve().parents[3] / "aiagent" / "cad_methods" / "split-housings.md"
+    )
+    assert method_path.is_file()
+    content = method_path.read_text(encoding="utf-8")
+    assert content.startswith("---")
+    assert len(content.splitlines()) <= 120
+
+
+def test_p1_zone_reading_json_schema_strict_no_defaults():
+    """P1.4: Ollama JSON schema must require every property and forbid defaults."""
+    from app.ai.cad_api_constructor.pipeline import ZONE_READING_JSON_SCHEMA
+
+    def _check_node(node: dict) -> None:
+        assert "default" not in node
+        if node.get("type") == "object":
+            assert node.get("additionalProperties") is False
+            props = node.get("properties") or {}
+            req = set(node.get("required") or [])
+            assert set(props.keys()) == req
+            for child in props.values():
+                _check_node(child)
+        elif node.get("type") == "array" and isinstance(node.get("items"), dict):
+            _check_node(node["items"])
+
+    _check_node(ZONE_READING_JSON_SCHEMA)
+
+
+@pytest.mark.asyncio
+async def test_p1_stage1_label_registry_and_thinking_flag(monkeypatch):
+    """P1.2 + P1.4: Stage 1 respects _cad_thinking_enabled and populates LabelRegistry."""
+    import numpy as np
+
+    from app.ai.cad_api_constructor import pipeline
+
+    arr = np.full((600, 800), 255, dtype=np.uint8)
+    # Draw a simple dark rectangle so region detector finds a view
+    arr[80:520, 80:720] = 250
+    arr[100:500, 100:700] = 255
+    arr[100:104, 100:700] = 0
+    arr[496:500, 100:700] = 0
+    arr[100:500, 100:104] = 0
+    arr[100:500, 696:700] = 0
+
+    calls: list[dict] = []
+
+    async def _fake_ask(prompt, images, router, **kwargs):
+        calls.append({"kwargs": kwargs, "prompt": prompt})
+        if kwargs.get("json_schema"):
+            return (
+                '{"sheet_kind": "detail", '
+                '"title_block_notes": "Вал", "views_notes": "Вид 1, масштаб 2:1", '
+                '"technical_requirements": [], "labels": ['
+                '{"text": "Ø35", "bbox_in_zone": [100, 200, 220, 260], "view_hint": "вид 1, 2 отверстия", "kind": "diameter"}, '
+                '{"text": "185", "bbox_in_zone": [400, 500, 520, 560], "view_hint": "вид 1, общая длина", "kind": "linear"}'
+                "]}"
+            )
+        return "Вал. Габариты 185 x Ø35."
+
+    monkeypatch.setattr(pipeline, "_ask_vlm_free", _fake_ask)
+    monkeypatch.setattr(pipeline, "_cad_thinking_enabled", lambda: True)
+    monkeypatch.setattr(pipeline, "_STAGE1_THINKING_ZONES_ONLY", False)
+    monkeypatch.setattr(pipeline, "_resolve_cad_vlm_model", lambda: "test-vlm")
+
+    reading = await pipeline.read_drawing_sheet(arr, router=object())
+    assert len(calls) >= 2
+    assert all(c["kwargs"].get("thinking") is True for c in calls)
+    assert all(c["kwargs"].get("expect_code", False) is False for c in calls)
+    assert "@" not in reading.merged_notes
+    assert "UNDERDETERMINED_SINGLE_VIEW" not in reading.merged_notes
+    # Zero bbox pixel coordinates and zero view_hint prose numbers may leak into extracted_labels
+    assert "Ø35" in reading.extracted_labels
+    assert "185" in reading.extracted_labels
+    assert set(reading.extracted_labels).issubset({"Ø35", "35", "185"})
+    reg_dicts = reading.label_registry.to_dict()
+    assert len(reg_dicts) >= 2
+    kinds = {entry["kind"] for entry in reg_dicts}
+    assert "diameter" in kinds and "linear" in kinds
+    for entry in reg_dicts:
+        assert entry["origin"] == "label"
+        assert len(entry["bbox_px"]) == 4
+        x0, y0, x1, y1 = entry["bbox_px"]
+        assert 0 <= x0 < x1 <= 800
+        assert 0 <= y0 < y1 <= 600
+
+
+def test_p1_is_verified_audit_reply_and_deterministic_build_status():
+    """P1.3: model 'VERIFIED' cannot mask discrepancies or self-certify built_verified."""
+    from app.ai.cad_api_constructor.pipeline import (
+        _is_verified_audit_reply,
+        evaluate_deterministic_build_status,
+        parse_audit_discrepancies,
+    )
+
+    assert _is_verified_audit_reply("VERIFIED") is True
+    assert _is_verified_audit_reply("РАСХОЖДЕНИЯ:\n- [NONE]: замечаний нет\nVERIFIED") is True
+    # View discrepancy present -> MUST NOT be treated as verified
+    assert (
+        _is_verified_audit_reply(
+            "РАСХОЖДЕНИЯ:\n- [FRONT]: отсутствует сквозное отверстие Ø20\nVERIFIED"
+        )
+        is False
+    )
+    assert len(parse_audit_discrepancies("- [ISO]: не хватает фланца\n- [NONE]: ок")) == 1
+
+    # Deterministic arbiter: critical discrepancy or low kcov prevents built_verified
+    st_bad, degraded_bad, reasons_bad = evaluate_deterministic_build_status(
+        ok=True,
+        refused=False,
+        hard_discrepancies=["КРИТИЧНО: габарит 185 не сошёлся"],
+        kcov_dict={"share": 0.9, "explained": ["185", "35", "20"], "missing": []},
+        solid_count=1,
+    )
+    assert st_bad == "preview_review_required"
+    assert degraded_bad is True
+    assert reasons_bad
+
+    st_low_kcov, degraded_low, _ = evaluate_deterministic_build_status(
+        ok=True,
+        refused=False,
+        hard_discrepancies=[],
+        kcov_dict={"share": 0.5, "explained": ["185", "35"], "missing": ["20", "10"]},
+        solid_count=1,
+    )
+    assert st_low_kcov == "preview_review_required"
+    assert degraded_low is True
+
+    st_assumption, degraded_assumption, reasons_assumption = evaluate_deterministic_build_status(
+        ok=True,
+        refused=False,
+        hard_discrepancies=[],
+        kcov_dict={"share": 0.9, "explained": ["185", "35", "20"], "missing": []},
+        assumptions=["толщина стенки принята 10 мм"],
+        solid_count=1,
+    )
+    assert st_assumption == "preview_review_required"
+    assert degraded_assumption is True
+    assert reasons_assumption
+
+    st_ok, degraded_ok, reasons_ok = evaluate_deterministic_build_status(
+        ok=True,
+        refused=False,
+        hard_discrepancies=[],
+        kcov_dict={"share": 0.8, "explained": ["185", "35", "20", "10"], "missing": ["5"]},
+        solid_count=1,
+    )
+    assert st_ok == "built_verified"
+    assert degraded_ok is False
+    assert reasons_ok == []

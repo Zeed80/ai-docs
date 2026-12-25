@@ -138,18 +138,27 @@ def _reading_code_fingerprint() -> str:
 
     h = hashlib.sha256()
     h.update(inspect.getsource(pmod.read_drawing_sheet).encode("utf-8"))
+    if hasattr(pmod, "_parse_zone_readout"):
+        h.update(inspect.getsource(pmod._parse_zone_readout).encode("utf-8"))
     h.update(str(getattr(pmod, "_ROTATED_READ_PROMPT", "")).encode("utf-8"))
     h.update(str(getattr(pmod, "_ZONE_READ_PROMPT", "")).encode("utf-8"))
+    h.update(
+        json.dumps(getattr(pmod, "ZONE_READING_JSON_SCHEMA", {}), sort_keys=True).encode("utf-8")
+    )
+    h.update(str(getattr(pmod, "_STAGE1_THINKING_ZONES_ONLY", False)).encode("utf-8"))
     h.update(str(pmod._cad_thinking_enabled()).encode("utf-8"))
     h.update(str(pmod._resolve_cad_vlm_model()).encode("utf-8"))
     return h.hexdigest()[:16]
 
 
 def _serialize_sheet_reading(reading: Any, *, stage1_elapsed_s: float) -> dict[str, Any]:
+    raw_reg = getattr(reading, "label_registry", None)
+    reg_dicts = raw_reg.to_dict() if hasattr(raw_reg, "to_dict") else list(raw_reg or [])
     return {
         "overview_b64": reading.overview_b64,
         "merged_notes": reading.merged_notes,
         "extracted_labels": list(reading.extracted_labels or []),
+        "label_registry": reg_dicts,
         "detected_regions": list(reading.detected_regions or []),
         "notes": list(reading.notes or []),
         "is_scheme": bool(reading.is_scheme),
@@ -161,7 +170,7 @@ def _serialize_sheet_reading(reading: Any, *, stage1_elapsed_s: float) -> dict[s
 
 
 def _deserialize_sheet_reading(payload: dict[str, Any], prepared_png: bytes) -> tuple[Any, float]:
-    from app.ai.cad_api_constructor.pipeline import SheetReading
+    from app.ai.cad_api_constructor.pipeline import LabelRegistry, SheetReading
 
     pil_full = Image.open(io.BytesIO(prepared_png)).convert("RGB")
     arr = np.asarray(pil_full.convert("L"))
@@ -171,6 +180,7 @@ def _deserialize_sheet_reading(payload: dict[str, Any], prepared_png: bytes) -> 
         overview_b64=str(payload.get("overview_b64") or ""),
         merged_notes=str(payload.get("merged_notes") or ""),
         extracted_labels=list(payload.get("extracted_labels") or []),
+        label_registry=LabelRegistry.from_dict(payload.get("label_registry") or []),
         detected_regions=list(payload.get("detected_regions") or []),
         notes=list(payload.get("notes") or []),
         is_scheme=bool(payload.get("is_scheme", False)),
@@ -591,6 +601,8 @@ async def _eval_3d_entry(
             "built": built,
             "refused": bool(res.refused),
             "degraded": bool(getattr(res, "degraded", False)),
+            "build_status": str(getattr(res, "build_status", "") or ""),
+            "label_registry_count": len(getattr(res, "label_registry", []) or []),
             "reason": str(res.reason or ""),
             "review_reasons": list(getattr(res, "review_reasons", []) or []),
             "sheet_kind": str(res.sheet_kind or ""),
@@ -672,6 +684,7 @@ async def _run_flat_svg_batch(
         cleanse_and_populate_title_block,
         read_sheet_blueprint,
         recover_missed_zones_and_labels,
+        run_audit_driven_recovery_if_needed,
     )
     from app.ai.cad_flat.geometric_coordinator import coordinate_engineering_geometry
     from app.ai.cad_flat.geometry_refine import refine_geometry_against_raster
@@ -852,6 +865,20 @@ async def _run_flat_svg_batch(
                         ir, keep_raster=None, thin_px=thin_px, thick_px=thick_px, draw_text=True
                     )
                     audit_dict = await audit_redrawn_sheet(cleaned, preview_png, blueprint)
+                    audit_recovery = await run_audit_driven_recovery_if_needed(
+                        ir, cleaned, blueprint, audit_dict
+                    )
+                    if audit_recovery.get("triggered"):
+                        zone_stats["zones_recovered"] = int(
+                            zone_stats.get("zones_recovered", 0)
+                        ) + int(audit_recovery.get("zones_recovered", 0))
+                        zone_stats["zone_entities_added"] = int(
+                            zone_stats.get("zone_entities_added", 0)
+                        ) + int(audit_recovery.get("zone_entities_added", 0))
+                        zone_stats["zone_texts_added"] = int(
+                            zone_stats.get("zone_texts_added", 0)
+                        ) + int(audit_recovery.get("zone_texts_added", 0))
+                        zone_stats["audit_recovery_triggered"] = 1
                 except Exception as exc:  # noqa: BLE001 — same fallback as cad_trace
                     vlm_err = f"{type(exc).__name__}: {str(exc)[:200]}"
                     refine_geometry_against_raster(ir, cleaned)
@@ -969,6 +996,9 @@ def _write_run_outputs(
         if base_summary_path.is_file():
             base_data = json.loads(base_summary_path.read_text(encoding="utf-8"))
             base_records = list(base_data.get("records") or [])
+            curr_ids = {str(r.get("id")) for r in records}
+            if curr_ids and len(curr_ids) < len(base_records):
+                base_records = [r for r in base_records if str(r.get("id")) in curr_ids]
             diff_md = render_diff_markdown(
                 records, base_records, curr_tag=tag, base_tag=baseline, mode=mode
             )

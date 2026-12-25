@@ -463,7 +463,7 @@ flowchart LR
 
 ### P1. Быстрые чистки текущих движков (пользу видно сразу, базовая линия честнее)
 
-- [ ] **P1.1 Деспециализировать промпты (A2).** Из `_SYNTHESIS_PROMPT`, `_AUDIT_PROMPT`
+- [x] **P1.1 Деспециализировать промпты (A2).** Из `_SYNTHESIS_PROMPT`, `_AUDIT_PROMPT`
   (`cad_api_constructor/pipeline.py`) и `NATIVE_SYNTHESIS_PROMPT`, `NATIVE_AUDIT_PROMPT`
   (`cad_native/prompts.py`) убрать содержимое про редукторный корпус; оставить универсальный
   каркас («определи класс по признакам, выбери стратегию, сверяй все три оси»). Содержимое
@@ -471,19 +471,19 @@ flowchart LR
   `test_cad_api_constructor.py`/`test_cad_native.py`: базовые промпты не содержат
   «ванн», «разъём», «постел», «60°». *Приёмка:* бенч не хуже по корпусам на dev (по файлам),
   лучше или равно на остальных классах.
-- [ ] **P1.2 Чтение с рассуждением (A5).** `read_drawing_sheet`: `thinking` через
+- [x] **P1.2 Чтение с рассуждением (A5).** `read_drawing_sheet`: `thinking` через
   `_cad_thinking_enabled()` (как синтез), `max_tokens` с запасом; замерить время. Если время
   > +40 % — рассуждение только для зон с размерами (решение по бенчу).
-- [ ] **P1.3 Аудит без самосертификации (A3).** `VERIFIED` от модели больше не ставит
+- [x] **P1.3 Аудит без самосертификации (A3).** `VERIFIED` от модели больше не ставит
   `built_verified` сам по себе: итоговый статус = функция детерминированных проверок
   (`compute_hard_discrepancies`, kcov, позже `verify.reproject`). Ответ аудита — сначала
   структурный список расхождений (вид, что не так), затем скрипт. Обновить тесты
   `_is_verified_audit_reply`.
-- [ ] **P1.4 Надписи с координатами (A4).** `_ZONE_READ_PROMPT` → структурный вывод
+- [x] **P1.4 Надписи с координатами (A4).** `_ZONE_READ_PROMPT` → структурный вывод
   (json-объект на надпись: `text, bbox_in_zone, view_hint, kind`), пересчёт в координаты
   листа (зоны известны), `LabelRegistry` в `SheetReading` (новое поле, старое `merged_notes`
   оставить для совместимости). Ollama: строгая схема без optional-умолчаний (GEMINI.md §3).
-- [ ] **P1.5 2D: оценка ведёт к действию (B2).** `audit_redrawn_sheet` возвращает
+- [x] **P1.5 2D: оценка ведёт к действию (B2).** `audit_redrawn_sheet` возвращает
   ещё `problem_zones: [{bbox, issue}]`; при `quality_score ≤ 6` повторно запускается
   `recover_missed_zones_and_labels` по этим зонам (один раз). Тесты в
   `test_cad_flat_engineer_constructor.py`.
@@ -693,6 +693,9 @@ flowchart LR
 | P0.3 базовая `cad_api` | 2026-12-24 | `25/25 (100%)` · IoU `0.8966` (10 STEP) · bbox±1% `16/21 (76.2%)` · labels@place `67.0%` (kcov `76.4%`) · reproj `63.4%` · honest `2/3` · `746.1 с` | `13/14 (92.9%)` · IoU `0.9145` (7 STEP) · bbox±1% `5/8 (62.5%)` · labels@place `66.6%` (kcov `72.2%`) · reproj `66.8%` · honest `1/2` · `787.3 с` | Локальная Strata `strata_nemochonk` (`NemoChonk-Nano-95B-A7B`), 43 листа 3D (`27 dev` / `16 holdout`). Валы/фланцы/пластины (включая фото) `IoU 0.95–1.00`; корпуса `0.49–0.76`; упал на `c8d8313e_p018`, не отказался от буквенной схемы `1c411279_p003` и сборки `5bc5f05e_p021`. Артефакты: `data/cad-bench/p0_cad_api_{dev,holdout}/` |
 | P0.3 базовая `cad_native` | 2026-12-24 | `25/25 (100%)` · IoU `0.9296` (10 STEP) · bbox±1% `19/21 (90.5%)` · labels@place `68.8%` (kcov `77.0%`) · reproj `63.6%` · honest `1/3` · `911.2 с` | `14/14 (100%)` · IoU `0.9073` (7 STEP) · bbox±1% `6/8 (75.0%)` · labels@place `73.0%` (kcov `80.0%`) · reproj `66.4%` · honest `0/2` · `954.8 с` | Та же модель и кэш Stage 1. Сильнее по `bbox ±1%` (`+14.3 п.п.` dev, `+12.5 п.п.` holdout), `built 100%` везде (собрал `c8d8313e_p018`), `synth_housing_1` `0.491→0.760`, но не отказывается от сборок/схем (`honest 1/3` dev, `0/2` holdout). Артефакты: `data/cad-bench/p0_cad_native_{dev,holdout}/` |
 | P0.3 базовая `flat_svg` (2D-метрики) | 2026-12-25 | `10/10` · labels exact `48.7%` · dim agree `1.1%` · line class `52.0%` · recall@4px `97.3%` · prec@4px `96.5%` · DXF `100%` · `247.7 с` | `6/6` · labels exact `47.2%` · dim agree `3.1%` · line class `51.2%` · recall@4px `98.1%` · prec@4px `97.0%` · DXF `100%` · `126.4 с` | 16 листов 2D (`10 dev` / `6 holdout`, все с эталонным `CadIR`+DXF). Эмпирически подтверждён дефект B5: при `97–98%` пиксельном recall/precision точный текст ~48%, классы линий ~51%, ассоциативные согласованные размеры `1–3%`. Артефакты: `data/cad-bench/p0_flat_svg_{dev,holdout}/` |
+| P1 (`cad_api`, срез 10 сложных dev-листов vs те же 10 в P0) | 2026-12-25 | P0(10) → P1(10): built `8/8 → 7/8` · IoU `0.6797 → 0.7777` (+0.0980) · bbox±1% `2/7 → 4/7` (`28.6% → 57.1%`) · labels@place `58.5% → 61.5%` (kcov `68.1% → 71.4%`) · reproj `62.5% → 66.6%` · honest `1/2 → 2/2 (100%)` · `783.0 → 833.1 с` (+6.4%) | — (по согласованию с владельцем holdout на P6.4/P9.1) | Замер P1.2 (3 листа): полное рассуждение Stage 1 дало `1211.8 с` против P0 `711.75 с` (`+70.3% > +40%`), поэтому включён `_STAGE1_THINKING_ZONES_ONLY = True` (`+6.4%` по времени). По сложным листам: `bearing_housing_section` `bbox NO→yes`, `labels@place 66.7%→100%`, `reproj 38.6%→63.1%`; `5c7d2ba9_p121` `bbox NO→yes`, `reproj 60.9%→69.2%`; `793539cc_p012` `labels@place 13.9%→61.8%`; `synth_housing_0/1` IoU `0.563→0.637` / `0.491→0.696`; `synth_plate_0_photo` `0.985→1.000`; `1c411279_p003` честно отклонён. Все листы с заполненным `LabelRegistry` (`8..114` записей) и детерминированным `build_status`. Артефакты: `data/cad-bench/p1_cad_api_dev/` |
+| P1 (`cad_native`, те же 10 сложных dev-листов vs P0) | 2026-12-25 | P0(10) → P1(10): built `8/8 → 7/8` · IoU `0.7711 → 0.6503` · bbox±1% `5/7 → 3/7` · labels@place `68.8% → 67.2%` (kcov `76.5% → 72.3%`) · reproj `68.9% → 66.1%` · honest `0/2 → 0/2` · `1055.2 → 1055.0 с` | — | Выросли `4264de9f_p009` (`labels@place 63.2%→75.0%`), `793539cc_p012` (`16.5%→50.0%`), `synth_plate_0_photo` (`IoU 0.985→1.000`). `5c7d2ba9_p121` словил `cad-kernel HTTP 500`; после снятия жёстких корпусных эвристик из промпта (`P1.1`) `synth_housing_0/1` и отказы `0/2` подтверждают потребность в библиотеке методик `cad_methods/` и живой сессии (P4–P5). Артефакты: `data/cad-bench/p1_cad_native_dev/` |
+| P1 (`flat_svg`, 10 dev-листов 2D vs P0) | 2026-12-25 | P0 → P1: `10/10` · labels exact `48.7% → 48.1%` · dim agree `1.1% → 1.1%` · line class `52.0% → 52.1%` · recall@4px `97.3% → 97.7%` · prec@4px `96.5% → 96.5%` · DXF `100%` · `247.7 → 144.4 с` | — | Аудит возвращает структурированные `problem_zones` (`synth_housing_1`, `synth_flange_0/1`, `synth_plate_0`); в прогоне пойман и сразу исправлен `UnboundLocalError: covered` в ветке `target_zones` (`engineer_constructor.py` + регрессионный тест). Артефакты: `data/cad-bench/p1_flat_svg_dev/` |
 
 ## 9. Решения владельца (2026-12-23)
 

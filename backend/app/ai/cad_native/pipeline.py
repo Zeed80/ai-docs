@@ -539,6 +539,9 @@ async def run_cad_native_pipeline(
             refused=True,
             reason="Лист является 2D-схемой; построение 3D-тела неприменимо",
             sheet_kind="scheme",
+            build_status="refused",
+            labels=extracted_labels,
+            label_registry=reading.label_registry.to_dict(),
             notes=notes,
         )
 
@@ -579,7 +582,9 @@ async def run_cad_native_pipeline(
             ok=False,
             refused=True,
             reason=refusal,
+            build_status="refused",
             labels=extracted_labels,
+            label_registry=reading.label_registry.to_dict(),
             notes=notes,
             regions=detected_regions,
             turns=turns,
@@ -737,7 +742,9 @@ async def run_cad_native_pipeline(
         return _api.CadApiPipelineResult(
             ok=False,
             reason=f"FreeCAD Python (нативный): {last_error[:300] or 'не удалось собрать 3D-модель'}",
+            build_status="blocked",
             labels=extracted_labels,
+            label_registry=reading.label_registry.to_dict(),
             code=code,
             notes=notes,
             regions=detected_regions,
@@ -795,6 +802,7 @@ async def run_cad_native_pipeline(
         return hard, score
 
     best_hard, best_score = _score_state(brep_summary, coverage, kernel_report, part_info)
+    unresolved_audit_issues: list[str] = []
 
     # Stage 4: Closed-loop visual 3D + orthographic self-audit (always run at least Round 1!)
     if enable_visual_audit and overlay_png and (deadline - time.monotonic()) < 120.0:
@@ -876,11 +884,15 @@ async def run_cad_native_pipeline(
                     },
                 )
                 if _api._is_verified_audit_reply(audit_reply) and not critical_best:
-                    notes.append("визуальная сверка проекций FreeCAD (нативный): VERIFIED")
+                    notes.append("визуальная сверка проекций FreeCAD (нативный): без правок кода")
                     break
 
                 rev_code = extract_python_code(audit_reply)
                 if not rev_code or rev_code == code:
+                    for item in _api.parse_audit_discrepancies(audit_reply):
+                        unresolved_audit_issues.append(
+                            f"Аудит проекций ({item['view']}): {item['detail']}"
+                        )
                     break
 
                 rev_run = await execute_freecad_script(rev_code, timeout_s=90.0)
@@ -983,18 +995,19 @@ async def run_cad_native_pipeline(
         for a in (part_info.get("assumptions") or candidate.missing_data or [])
         if str(a).strip()
     ]
-    review_reasons: list[str] = []
-    for line in best_hard:
-        if "КРИТИЧНО" in line:
-            cleaned = line.lstrip("- ").strip()
-            if cleaned and cleaned not in review_reasons:
-                review_reasons.append(cleaned)
-    if assumptions:
-        note = "Угаданные размеры (требуется подтверждение): " + "; ".join(assumptions[:4])
-        if note not in review_reasons:
-            review_reasons.append(note)
-    review_reasons = review_reasons[:10]
-    degraded = bool(review_reasons)
+    kcov_final = coverage.get("kernel_only") or evaluate_unified_kernel_coverage(
+        extracted_labels, kernel_report
+    )
+    coverage = {**coverage, "kernel_only": kcov_final}
+    build_status, degraded, review_reasons = _api.evaluate_deterministic_build_status(
+        ok=True,
+        refused=False,
+        hard_discrepancies=best_hard,
+        kcov_dict=kcov_final,
+        assumptions=assumptions,
+        unresolved_audit_issues=unresolved_audit_issues,
+        solid_count=int(brep_summary.get("body_count") or 1),
+    )
 
     compat_spec = _build_compat_spec(part_info, pmi, run_res.measurements, coverage=coverage)
     notes.append(
@@ -1005,16 +1018,17 @@ async def run_cad_native_pipeline(
         "cad_native.compile",
         "completed",
         f"FreeCAD Python (нативный): тело построено ({' × '.join(f'{v:g}' for v in brep_summary['bounds_mm'])} мм)",
-        {**brep_summary, "degraded": degraded, "review_reasons": review_reasons},
+        {
+            **brep_summary,
+            "build_status": build_status,
+            "degraded": degraded,
+            "review_reasons": review_reasons,
+        },
     )
-    coverage = {
-        **coverage,
-        "kernel_only": coverage.get("kernel_only")
-        or evaluate_unified_kernel_coverage(extracted_labels, kernel_report),
-    }
     return _api.CadApiPipelineResult(
         ok=True,
         sheet_kind="detail",
+        build_status=build_status,
         candidate=candidate,
         artifacts=artifacts,
         kernel_report=kernel_report,
@@ -1022,6 +1036,7 @@ async def run_cad_native_pipeline(
         part_info=part_info,
         pmi=pmi,
         labels=extracted_labels,
+        label_registry=reading.label_registry.to_dict(),
         coverage=coverage,
         overlay_png=overlay_png,
         code=code,

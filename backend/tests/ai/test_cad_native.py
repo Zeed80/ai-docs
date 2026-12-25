@@ -1060,4 +1060,93 @@ async def test_cad_native_audit_accepts_verified_when_only_noncritical_warning(m
     assert res.ok is True
     assert len(prompts_seen) == 2
     assert "ЗАПРЕЩЕНО отвечать VERIFIED" not in prompts_seen[1]
-    assert any("VERIFIED" in n for n in res.notes)
+    assert any("без правок кода" in n for n in res.notes)
+    assert res.build_status != "built_verified"
+
+
+@pytest.mark.asyncio
+async def test_p1_cad_native_verified_cannot_mask_hard_discrepancy(monkeypatch):
+    """P1.3: even if the audit model replies VERIFIED, missing key dimensions stay unverified."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import numpy as np
+
+    from app.ai.cad_api_constructor import pipeline as api_pipeline
+    from app.ai.cad_native import pipeline as native_pipeline
+    from app.ai.cad_native.runner_client import NativeRunResult
+    from app.services import cad_kernel
+
+    arr = np.full((64, 64), 255, dtype=np.uint8)
+    reading = api_pipeline.SheetReading(
+        arr=arr,
+        pil_full=None,
+        overview_b64="AA==",
+        merged_notes="Вал Ø100 длиной 200, канавка Ø45, отверстие Ø22, фаска 5",
+        extracted_labels=["Ø100", "200", "Ø45", "Ø22", "5"],
+        detected_regions=[],
+        notes=[],
+        is_scheme=False,
+        vlm_model_name="test-vlm",
+    )
+
+    replies = [
+        "```python\nimport Part\nresult = Part.makeCylinder(50.0, 20.0)\n```",
+        "РАСХОЖДЕНИЯ:\n- [NONE]: нет\nVERIFIED",
+    ]
+
+    async def _fake_ask(*_a, **_k):
+        return replies.pop(0)
+
+    async def _fake_exec(*_a, **_k):
+        return NativeRunResult(
+            ok=True,
+            brep_bytes=b"BREP",
+            brep_zlib_b64="eJw=",
+            brep_sha256="a" * 64,
+            measurements={
+                "bbox": {"x": 100.0, "y": 100.0, "z": 20.0},
+                "volume_mm3": 157079.6,
+                "faces": 3,
+                "cylinder_diameters_mm": [100.0],
+                "inner_cylinder_diameters_mm": [],
+                "planar_levels_mm": {"x": [], "y": [], "z": [0.0, 20.0]},
+            },
+            part_meta={"name": "Вал"},
+            pmi_meta={},
+        )
+
+    async def _fake_compile(*_a, **_k):
+        return SimpleNamespace(
+            step=b"STEP",
+            fcstd=b"FCSTD",
+            stl=b"\x00" * 84,
+            iges=None,
+            topology={},
+            report={
+                "bounds_mm": {"x": 100.0, "y": 100.0, "z": 20.0},
+                "volume_mm3": 157079.6,
+                "solid_count": 1,
+                "faces": [{"cylinder_diameter_mm": 100.0}],
+                "warnings": [],
+            },
+        )
+
+    monkeypatch.setattr(api_pipeline, "_ask_vlm_free", _fake_ask)
+    monkeypatch.setattr(api_pipeline, "_cad_thinking_enabled", lambda: False)
+    monkeypatch.setattr(api_pipeline, "_resolve_cad_vlm_model", lambda: "test-vlm")
+    monkeypatch.setattr(native_pipeline, "execute_freecad_script", _fake_exec)
+    monkeypatch.setattr(cad_kernel, "compile_candidate", _fake_compile)
+    monkeypatch.setattr(cad_kernel, "project_candidate", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        native_pipeline, "render_orthographic_audit_panel", lambda *_a, **_k: b"PNG"
+    )
+
+    res = await native_pipeline.run_cad_native_pipeline(
+        arr,
+        router=object(),
+        enable_visual_audit=True,
+        precomputed_reading=reading,
+    )
+    assert res.ok is True
+    assert res.build_status != "built_verified"

@@ -43,16 +43,74 @@ _ROTATED_READ_PROMPT = """Ты — инженер-конструктор. Пер
 3. Если на листе показан РОВНО ОДИН плоский вид не-тела-вращения (нет второго вида, нет разреза, нет толщины `s...` и нет глубины по 3-й оси — например сварной кронштейн только спереди) — напиши `UNDERDETERMINED_SINGLE_VIEW: yes`. Иначе `UNDERDETERMINED_SINGLE_VIEW: no`.
 4. Выпиши ВСЕ размеры, которые на этой повёрнутой картинке стоят ГОРИЗОНТАЛЬНО слева направо (особенно диаметры `Ø...` на левом и правом краю детали, допуски `h6/H7/js7`, внутренние диаметры, вертикальные высоты и т.п.) цифра в цифру, без повторов."""
 
+ZONE_READING_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "sheet_kind": {
+            "type": "string",
+            "enum": ["detail", "assembly", "scheme"],
+        },
+        "title_block_notes": {"type": "string"},
+        "views_notes": {"type": "string"},
+        "technical_requirements": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "labels": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "text": {"type": "string"},
+                    "bbox_in_zone": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                    },
+                    "view_hint": {"type": "string"},
+                    "kind": {
+                        "type": "string",
+                        "enum": [
+                            "diameter",
+                            "radius",
+                            "thread",
+                            "linear",
+                            "chamfer",
+                            "angle",
+                            "roughness",
+                            "tolerance",
+                            "note",
+                        ],
+                    },
+                },
+                "required": ["text", "bbox_in_zone", "view_hint", "kind"],
+            },
+        },
+    },
+    "required": [
+        "sheet_kind",
+        "title_block_notes",
+        "views_notes",
+        "technical_requirements",
+        "labels",
+    ],
+}
+
 _ZONE_READ_PROMPT = """Ты — инженер-конструктор. Перед тобой фрагмент технического чертежа в высоком разрешении.
-Сделай ДОСЛОВНУЮ выписку всех видимых на фрагменте обозначений и размеров с привязкой к виду/разрезу и положению на контуре (внутри штриховки/полости или снаружи):
-1. Основная надпись (штамп): название детали, обозначение, материал, масса, масштаб, формат (только если штамп виден на фрагменте). ВАЖНО по ГОСТ 2.104: графы `Лит. | Масса | Масштаб` стоят рядом в правом нижнем углу — `Масштаб` ВСЕГДА содержит двоеточие (`1:1`, `1:2`, `2:1`, `1:4`, `4:1`), а `Масса` — число в килограммах (`50,0`, `2,45` и т.п.) СЛЕВА от масштаба. Никогда не путай их местами и не теряй двоеточие в `1:1`!
-2. Виды, разрезы, сечения, выносные элементы (например: «главный разрез», «вид слева», «Б-Б», «выносной элемент А»).
-3. Все диаметры `Ø...`, резьбы `M...`, конусы (`7:24`, `1:10`, `1:20`) и отверстия (`N отв. Ø...`): для каждого укажи текст дословно, вид/разрез, у какого элемента стоит и ориентировочную пометку (`OUTER` — снаружи стенки, `BORE` — внутри полости, `CROSS` — поперечное отверстие в стенке, или `?` при сомнении).
-4. Все линейные размеры (отдельно отметь общий габарит, если он виден), фаски (`c×45°`), радиусы (`R...` — внимательно проверяй десятичную запятую, например `R1,6` vs `R16`), канавки, шпоночные пазы (наружные или внутренние `d + t2`), шлицы (`D-z×d×D×b`), таблицы зубчатых колёс (`Модуль m`, `Число зубьев z`, `Делительный диаметр d`), углы.
-5. Только реально видимые на фрагменте: шероховатость (`Ra ...`, `Rz ...`, общая в углу), базы, допуски формы/биения, твёрдость и нумерованные пункты Технических требований ДОСЛОВНО (ничего не додумывай, если на фрагменте нет).
-6. Если это 2D-схема (электрическая, гидравлическая, P&ID) — напиши `SHEET_KIND: scheme`.
-7. Если на листе ровно ОДИН плоский вид не-тела-вращения БЕЗ толщины `s...`, БЕЗ глубины и БЕЗ второго вида/разреза — напиши `UNDERDETERMINED_SINGLE_VIEW: yes`.
-Отвечай структурированным простым текстом без JSON и без повторов."""
+Сделай ДОСЛОВНУЮ структурную выписку всех видимых на фрагменте обозначений и размеров с координатами на фрагменте и верни СТРОГО валидный JSON по схеме:
+- `sheet_kind`: `"detail"` (чертёж одной детали), `"assembly"` (сборочный чертёж с позициями/несколькими деталями) или `"scheme"` (2D-схема или учебный чертёж с буквенными размерами без чисел).
+- `title_block_notes`: штамп ГОСТ 2.104 (название, обозначение, материал, масса, масштаб, формат — только если виден; помни: `Масштаб` содержит двоеточие `1:1`/`1:2`/`2:1`, а `Масса` стоит слева от масштаба).
+- `views_notes`: какие виды, разрезы (`А-А`, `Б-Б`), сечения и выносные элементы видны на фрагменте.
+- `technical_requirements`: список реально видимых нумерованных пунктов Технических требований дословно (иначе `[]`).
+- `labels`: массив всех видимых размеров и обозначений; для каждой надписи укажи:
+  * `text`: дословный текст (`Ø6,5g6`, `M12x1,5`, `R1,6`, `4 отв. Ø10`, `2×45°`, `Ra 1,6` — внимательно проверяй десятичную запятую и `H`/`h`!);
+  * `bbox_in_zone`: рамка надписи `[x0, y0, x1, y1]` в нормированных координатах `0..1000` относительно ЭТОГО фрагмента (левый верх `[0,0]`, правый низ `[1000,1000]`);
+  * `view_hint`: к какому виду/разрезу и месту относится (`главный вид OUTER`, `разрез А-А BORE`, `вид сверху CROSS`, `штамп` и т.п.);
+  * `kind`: строго одно из `diameter`, `radius`, `thread`, `linear`, `chamfer`, `angle`, `roughness`, `tolerance`, `note`.
+Ничего не выдумывай и не повторяй одинаковые записи. Верни ТОЛЬКО JSON."""
 
 _CAD_API_CHEATSHEET = """ДОСТУПНЫЙ API `cad` (Python + `math`, уже создан объект `cad = CadBuilder()`):
 Поддерживаются обычные Python-функции (`def ...`), циклы `for`/`while`, `try/except`, генераторы списков и переменные.
@@ -114,13 +172,14 @@ _SYNTHESIS_PROMPT = """Ты — ведущий инженер-конструкт
 
 МЕТОДИКА ПОСТРОЕНИЯ (СНАЧАЛА ОБЪЁМНАЯ СТРУКТУРА ПО ВСЕМ ВИДАМ, ЗАТЕМ ДЕТАЛИЗАЦИЯ):
 1. **Сверяйся с изображением чертежа как с первоисточником**: выписка зон ниже помогает читать мелкий шрифт, но может ошибаться или что-то пропустить — форму, взаимное расположение видов, разрезов (`А-А`, `Б-Б`) и габариты по всем трём осям `X × Y × Z` проверяй непосредственно по картинке. Строй строго 1:1 в миллиметрах (не умножай и не дели на масштаб штампа `1:2` / `2:1`).
-2. **Выбери конструктивную стратегию под реальный класс детали**:
-   - **Корпусные, литые, фланцевые, коробчатые детали и кронштейны** (корпус редуктора, крышка, опора, клапан, кронштейн — несколько видов и разрезов, литьё `СЧ`/`ВЧ`/алюминий/сталь):
-     * Сначала проверь по всем видам **тип корпуса и положение плоскости разъёма**:
-       - В **разъёмных корпусах (например, нижняя часть корпуса редуктора / масляная ванна)** верхняя обработанная плоскость (`Z = H_total`) является **плоскостью разъёма**, проходящей прямо через оси посадочных мест подшипников! Поэтому посадочные расточки и наружные приливы подшипников — это **полуцилиндры (`180°` полукруглые постели, срезанные заподлицо по плоскости разъёма `Z = H_total`)**, а НЕ замкнутые `360°` кольца под глухой крышей! Внутренняя полость (масляная ванна) при этом **открыта вверх через плоскость разъёма** (вид сверху/в плане показывает широкий ободок фланца разъёма с резьбовыми/крепёжными отверстиями вокруг открытого окна ванны и полукруглых постелей).
-       - Внимательно читай **вид с торца (`Вид А` / вид слева)**: у литых корпусов ширина по `Y` ступенчатая (широкое основание с лапами внизу → более узкая замкнутая ванна корпуса в средней части → верхний фланец разъёма). Самый точный способ — выдавить точный ступенчатый контур вида с торца `plane="YZ", span=(x_start, x_end)` (или пересечь `op="common"` с контуром главного вида `plane="XZ"`), добавить скруглённую опорную плиту основания и верхний фланец разъёма (`plane="XY"`), снаружи боковых стенок прилить полукруглые бобышки подшипников + наклонные (`60°` и т.п.) и вертикальные рёбра жёсткости, на торцевой стенке — круглые приливы/бобышки смотрового и сливного отверстий, затем вырезать (`op="cut"`) внутреннюю полость ванны, полукруглые посадочные расточки (открытые вверх по `Z = H_total`!), все крепёжные отверстия основания с цековками/подрезками, отверстия по ободку фланца разъёма и торцевые отверстия!
-       - **ЗАПРЕЩЕНО** вырезать сквозные прямоугольные «окна» в наружных стенках закрытого корпуса/масляной ванны, если на чертеже нет явного каркасного проёма (штриховые или внутренние прямоугольники на торцевом виде — это стенки внутренней полости/приливы, а не дыры наружу!). НИКОГДА не оставляй опоры подшипников или патрубки висеть в воздухе без сплошных стенок корпуса! Каждое `op="add"` тело должно перекрываться с основным корпусом на 0.5–2 мм, чтобы получился один монолитный solid (`Solids=1`).
-       - Сверь расчётную массу (объём × плотность материала: чугун `7.2`, сталь `7.85`, алюминий `2.7` г/см³) с массой в штампе: пустой каркас без стенок сразу выдаёт слишком малый объём!
+2. **Проверь применимость 3D-построения одной детали**:
+   - Если лист является **сборочным чертежом** (несколько сопряжённых деталей со штриховкой в разные стороны, номера позиций на полках выносок или спецификация) — НЕ строй сборку как одну деталь, вызови `cad.refuse("ASSEMBLY: сборочный чертёж")`.
+   - Если лист является **2D-схемой** (принципиальной, структурной, P&ID) или **учебной схемой с буквенными обозначениями размеров** (`d`, `l`, `L`) без числовых размеров в мм — НЕ выдумывай числа, вызови `cad.refuse("SCHEME: схема без числовых размеров детали")`.
+3. **Определи класс детали по признакам видов и выбери конструктивную стратегию**:
+   - **Призматические, корпусные, литые, фланцевые детали и кронштейны** (несколько видов и разрезов, литьё `СЧ`/`ВЧ`/алюминий/сталь, крышки, опоры, клапаны, кронштейны):
+     * Проверь по всем ортогональным видам (`главный вид`, `вид сверху/в плане`, `вид сбоку/с торца`, разрезы `А-А`/`Б-Б`) габариты по всем трём осям `X × Y × Z` и пространственную структуру детали: основание, стенки, фланцы, приливы, бобышки, рёбра жёсткости.
+     * Выдавливай точные 2D-контуры соответствующих видов (`cad.prism(..., plane="XY"|"YZ"|"XZ", span=(lo, hi))`) или пересекай ортогональные силуэты (`op="common"`); проверь по разрезам, являются ли внутренние полости и расточки сквозными, глухими или открытыми на одну из граней.
+     * Не прорезай сквозные «окна» в сплошных наружных стенках без явного проёма на чертеже; обеспечивай перекрытие `0.5–2 мм` между стыкуемыми `op="add"` телами, чтобы получился один монолитный solid (`Solids=1`), и сверяй расчётную массу (объём × плотность: чугун `7.2`, сталь `7.85`, алюминий `2.7` г/см³) с массой в штампе (если указана).
    - **Тела вращения** (валы, шпиндели, втулки, круглые фланцы, зубчатые колёса):
      * Строй через `cad.revolve_steps` / `cad.revolve_profile` (ось `+Z`, от `z=0` слева направо), строго разделяя наружный контур `outer` и внутреннюю расточку `bore` (`r_bore < r_outer` на каждом `z`, наружный `Ø` заштрихованной стенки доводи до торца, максимальный наружный `Ø`/фланец обязательно в `outer`).
      * По ГОСТ 2.307 параллельные координаты от одной базы вычитай (не складывай!), незаразмеренное замыкающее звено выражай `l_closing = L_total - sum_known` без хрупких `assert`.
@@ -128,9 +187,9 @@ _SYNTHESIS_PROMPT = """Ты — ведущий инженер-конструкт
    - **Плоские плиты/планки, листовой металл и сварные узлы**:
      * Пластина с толщиной `s...` → `cad.prism` / `cad.extrude_sketch` + отверстия/пазы; гнутый лист → `cad.sheet_metal_bend`; сварной узел → связный набор плит/косынок/труб по всем видам с перекрытием в стыках.
      * Если на листе ровно ОДИН плоский вид не-тела-вращения без толщины `s...` и без второго вида/разреза — либо честно откажись `cad.refuse("UNDERDETERMINED_SINGLE_VIEW: ...")`, либо задекларируй ТОЛЬКО действительно отсутствующие размеры через `cad.note_assumption(...)`.
-3. **Инженерные данные (PMI)**: переноси только реально указанные на листе допуски, шероховатости, базы, биения, твёрдость и пункты ТТ — ничего не выдумывай.
-4. **Импорты**: разрешён только `math` (не импортируй `FreeCAD`/`Part` — объект `cad` уже создан). Можно писать свои вспомогательные функции `def ...` для контуров и массивов отверстий.
-5. Верни ОДИН готовый исполняемый блок ```python ... ```.
+4. **Инженерные данные (PMI)**: переноси только реально указанные на листе допуски, шероховатости, базы, биения, твёрдость и пункты ТТ — ничего не выдумывай.
+5. **Импорты**: разрешён только `math` (не импортируй `FreeCAD`/`Part` — объект `cad` уже создан). Можно писать свои вспомогательные функции `def ...` для контуров и массивов отверстий.
+6. Верни ОДИН готовый исполняемый блок ```python ... ```.
 
 {cheatsheet}
 
@@ -178,13 +237,88 @@ _AUDIT_PROMPT = """Ты — главный инженер-контролёр CAD
 ```
 
 Строго проверь 3D-модель (Изображение 2) по всем 4 пунктам против исходного чертежа (Изображение 1):
-1. **3D-изометрия (`ISO 1/2/3`)**: похожа ли реальная объёмная деталь на чертёж? Для корпусов/ванн: сплошные ли наружные стенки (нет ли дырявого каркаса или выдуманных сквозных окон в торцах?), правильно ли оформлена плоскость разъёма (открытая вверх ванна и полукруглые `180°` постели подшипников на верхнем срезе, а НЕ замкнутые висящие кольца под глухой крышкой!), есть ли наружные наклонные/вертикальные рёбра жёсткости, торцевые бобышки и монолитность в 1 тело (`Solids=1`)?
-2. **Главный вид (`FRONT`)**: совпадает ли силуэт, высоты фланцев, полукруглые приливы подшипников, углы рёбер (`60°` и т.п.) и положение расточек?
-3. **Вид в плане (`TOP PLAN`)**: совпадает ли внешний скруглённый контур, ширина полок фланца разъёма вокруг открытой полости, сетка отверстий крепления основания и фланца?
-4. **Вид с торца / Вид А (`END / SIDE`)**: совпадает ли ступенчатый профиль ширины корпуса (верхний фланец → суженная стенка ванны → широкое основание), торцевая круглая бобышка с отверстиями и нижняя сливная бобышка? (Для тел вращения: разделены ли `outer`/`bore`, есть ли `Ø_max`, пазы, канавки, резьбы и верные глубины глухих отверстий?)
+1. **3D-изометрия (`ISO 1/2/3`)**: соответствует ли общая объёмная топология чертежу? Сплошные ли стенки и стыки (`Solids=1`), нет ли выдуманных проёмов или висящих элементов, верно ли ориентированы полости, фланцы, рёбра и бобышки?
+2. **Главный вид (`FRONT`)**: совпадают ли наружный силуэт, габариты, высоты/ступени, полости/расточки и элементы разрезов?
+3. **Вид в плане (`TOP PLAN`)**: совпадают ли внешний контур, ширина полок/фланцев, форма открытых или скрытых полостей и массивы отверстий?
+4. **Вид сбоку / с торца (`END / SIDE`)**: совпадают ли поперечный профиль и толщины по третьей оси, боковые бобышки/патрубки/отверстия? (Для тел вращения: разделены ли `outer`/`bore`, есть ли `Ø_max`, пазы, канавки, резьбы и верные глубины глухих отверстий?)
 
-- Отвечай ОДНИМ словом `VERIFIED` ТОЛЬКО если И 3D-изометрия, И все 3 ортогональные проекции визуально точно соответствуют чертежу без грубых упрощений (игнорируя лишь явный шум OCR вроде делительного диаметра PCD или масштаба штампа).
-- Если на 3D-изометрии или любой проекции есть реальные расхождения формы, пропуски стенок/рёбер/бобышек/отверстий или неверная топология — ОБЯЗАТЕЛЬНО выдай ПОЛНЫЙ исправленный Python-скрипт в одном блоке ```python ... ``` (можно использовать `cad.prism(..., plane="XY"|"YZ"|"XZ", span=(lo, hi), op="add"|"cut"|"common")`)."""
+ФОРМАТ ОТВЕТА:
+1. Сначала ВСЕГДА выведи короткий структурированный список расхождений по видам:
+```
+РАСХОЖДЕНИЯ:
+- [ISO|FRONT|TOP|SIDE]: <конкретное расхождение геометрии или размера>
+```
+Если на всех 4 видах расхождений нет, напиши ровно одну строку `- [NONE]: расхождений формы и размеров не обнаружено`.
+2. Далее:
+- Если расхождений нет (`[NONE]`), заверши ответ последней строкой `VERIFIED` (это означает лишь отсутствие правок кода в этом раунде; итоговую приёмку выполняет детерминированная проверка).
+- Если есть хотя бы одно расхождение на любом виде — ОБЯЗАТЕЛЬНО выдай ПОЛНЫЙ исправленный Python-скрипт в одном блоке ```python ... ``` (можно использовать `cad.prism(..., plane="XY"|"YZ"|"XZ", span=(lo, hi), op="add"|"cut"|"common")`)."""
+
+
+@dataclass
+class LabelEntry:
+    """Single dimension or annotation label bound to sheet pixel coordinates."""
+
+    id: str
+    text: str
+    bbox_px: list[float]
+    bbox_in_zone: list[float]
+    zone_title: str = ""
+    view_hint: str = ""
+    view_id: str | None = None
+    kind: str = "note"
+    origin: str = "label"
+    parsed: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "text": self.text,
+            "bbox_px": list(self.bbox_px),
+            "bbox_in_zone": list(self.bbox_in_zone),
+            "zone_title": self.zone_title,
+            "view_hint": self.view_hint,
+            "view_id": self.view_id,
+            "kind": self.kind,
+            "origin": self.origin,
+            "parsed": dict(self.parsed),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LabelEntry:
+        return cls(
+            id=str(data.get("id") or ""),
+            text=str(data.get("text") or ""),
+            bbox_px=[float(v) for v in (data.get("bbox_px") or [0, 0, 0, 0])[:4]],
+            bbox_in_zone=[float(v) for v in (data.get("bbox_in_zone") or [0, 0, 0, 0])[:4]],
+            zone_title=str(data.get("zone_title") or ""),
+            view_hint=str(data.get("view_hint") or ""),
+            view_id=str(data["view_id"]) if data.get("view_id") else None,
+            kind=str(data.get("kind") or "note"),
+            origin=str(data.get("origin") or "label"),
+            parsed=dict(data.get("parsed") or {}),
+        )
+
+
+@dataclass
+class LabelRegistry:
+    """Coordinate-bound registry of labels extracted during Stage 1 reading."""
+
+    items: list[LabelEntry] = field(default_factory=list)
+
+    def texts(self) -> list[str]:
+        return [item.text for item in self.items if item.text]
+
+    def by_view(self, view_id: str) -> list[LabelEntry]:
+        return [item for item in self.items if item.view_id == view_id]
+
+    def to_dict(self) -> list[dict[str, Any]]:
+        return [item.to_dict() for item in self.items]
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> LabelRegistry:
+        if not isinstance(raw, list):
+            return cls()
+        return cls(items=[LabelEntry.from_dict(d) for d in raw if isinstance(d, dict)])
 
 
 @dataclass
@@ -193,6 +327,7 @@ class CadApiPipelineResult:
     refused: bool = False
     reason: str = ""
     sheet_kind: str = "detail"
+    build_status: str = "blocked"
     candidate: FeatureTreeCandidate | None = None
     artifacts: Any | None = None
     kernel_report: dict[str, Any] = field(default_factory=dict)
@@ -200,6 +335,7 @@ class CadApiPipelineResult:
     part_info: dict[str, Any] = field(default_factory=dict)
     pmi: dict[str, Any] = field(default_factory=dict)
     labels: list[str] = field(default_factory=list)
+    label_registry: list[dict[str, Any]] = field(default_factory=list)
     coverage: dict[str, Any] = field(default_factory=dict)
     overlay_png: bytes | None = None
     code: str = ""
@@ -213,7 +349,7 @@ class CadApiPipelineResult:
 
 @dataclass
 class SheetReading:
-    """Shared Stage-1 output: oriented raster, zone notes, labels, and regions."""
+    """Shared Stage-1 output: oriented raster, zone notes, labels, coordinates, and regions."""
 
     arr: Any
     pil_full: Any
@@ -226,26 +362,120 @@ class SheetReading:
     vlm_model_name: str
     incomplete_reading: bool = False
     zone_b64s: list[str] = field(default_factory=list)
+    label_registry: LabelRegistry = field(default_factory=LabelRegistry)
 
 
 def _envelope_penalty(disc_list: list[str]) -> int:
     return sum(1 for d_line in disc_list if "КРИТИЧНО" in d_line)
 
 
+_AUDIT_DISC_LINE_RE = re.compile(
+    r"^\s*(?:[-*•]\s*)?\[\s*(ISO|FRONT|TOP|TOP\s*PLAN|SIDE|END|END\s*/\s*SIDE|NONE)\s*\]\s*[:\-–—]\s*(.+)$",
+    re.IGNORECASE,
+)
+
+
+def parse_audit_discrepancies(reply: str) -> list[dict[str, str]]:
+    """Extract structured view discrepancies (`- [VIEW]: detail`) from visual audit replies."""
+    out: list[dict[str, str]] = []
+    for raw_ln in (reply or "").splitlines():
+        m = _AUDIT_DISC_LINE_RE.match(raw_ln.strip())
+        if not m:
+            continue
+        view = m.group(1).upper().strip()
+        detail = m.group(2).strip()
+        if view == "NONE":
+            continue
+        if re.search(r"расхождений.*не\s+обнаружено|no\s+discrepanc", detail, re.IGNORECASE):
+            continue
+        if detail:
+            out.append({"view": view, "detail": detail[:240]})
+    return out
+
+
 def _is_verified_audit_reply(reply: str) -> bool:
-    """Return True when the visual auditor confirmed VERIFIED without emitting a new script."""
+    """Return True only when the auditor proposes NO code revision and lists NO discrepancies.
+
+    Note: this stops further visual audit rounds; it NEVER certifies `built_verified`
+    on its own (final status is computed deterministically by `evaluate_deterministic_build_status`).
+    """
     txt = (reply or "").strip()
     if not txt:
         return False
-    if txt.upper().startswith("VERIFIED"):
-        return True
     if "```" in txt and ("cad." in txt or "Part." in txt or "result =" in txt):
         return False
+    if parse_audit_discrepancies(txt):
+        return False
+    if txt.upper().startswith("VERIFIED"):
+        return True
     non_empty = [ln.strip() for ln in txt.splitlines() if ln.strip()]
     if not non_empty:
         return False
     edge_lines = (non_empty[0], non_empty[-1])
     return any(re.search(r"\bVERIFIED\b", ln, flags=re.IGNORECASE) for ln in edge_lines)
+
+
+def evaluate_deterministic_build_status(
+    *,
+    ok: bool,
+    refused: bool,
+    hard_discrepancies: list[str],
+    kcov_dict: dict[str, Any] | None,
+    assumptions: list[str] | tuple[str, ...] = (),
+    soft_warnings: list[str] | tuple[str, ...] = (),
+    dropped_reasons: list[str] | tuple[str, ...] = (),
+    unresolved_audit_issues: list[str] | tuple[str, ...] = (),
+    solid_count: int = 1,
+    min_kcov_for_verified: float = 0.70,
+) -> tuple[str, bool, list[str]]:
+    """Compute final build_status, degraded flag, and review_reasons deterministically.
+
+    Model self-certification (`VERIFIED`) is intentionally NOT an input here.
+    """
+    raw_reasons: list[str] = [
+        *soft_warnings,
+        *dropped_reasons,
+        *(line.lstrip("- ").strip() for line in (hard_discrepancies or []) if "КРИТИЧНО" in line),
+        *unresolved_audit_issues,
+    ]
+    clean_assumptions = [str(a).strip() for a in (assumptions or []) if str(a).strip()]
+    if clean_assumptions:
+        raw_reasons.append(
+            "Угаданные размеры (требуется подтверждение): " + "; ".join(clean_assumptions[:4])
+        )
+    if refused:
+        return "refused", True, _dedup_reasons(raw_reasons)
+    if not ok or int(solid_count) != 1:
+        if ok and int(solid_count) != 1:
+            raw_reasons.append(f"Некорректное число твёрдых тел B-Rep: {solid_count}")
+        return "blocked", True, _dedup_reasons(raw_reasons)
+
+    kcov = kcov_dict or {}
+    explained_n = len(kcov.get("explained") or [])
+    missing_n = len(kcov.get("missing") or [])
+    measurable_n = explained_n + missing_n
+    kcov_share = kcov.get("share")
+    if measurable_n >= 3 and (
+        not isinstance(kcov_share, (int, float)) or float(kcov_share) < min_kcov_for_verified
+    ):
+        share_pct = float(kcov_share or 0.0)
+        raw_reasons.append(
+            f"Низкое детерминированное покрытие размеров ядром: {share_pct:.0%} (< {min_kcov_for_verified:.0%})"
+        )
+
+    review_reasons = _dedup_reasons(raw_reasons)
+    if review_reasons:
+        return "preview_review_required", True, review_reasons
+    return "built_verified", False, []
+
+
+def _dedup_reasons(raw_reasons: list[str], limit: int = 10) -> list[str]:
+    out: list[str] = []
+    for item in raw_reasons:
+        cleaned = str(item or "").strip()
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return out[:limit]
 
 
 def _sanitize_vlm_readout(text: str) -> str:
@@ -651,26 +881,36 @@ def _analyze_sheet_regions_and_geometry(arr: Any, pil_full: Any) -> dict[str, An
             f"осевая симметрия={sym:.2f})"
         )
 
+    zone_boxes: list[tuple[int, int, int, int]] = []
     if w >= 1100 and h >= 700:
         # Always guarantee 100% spatial coverage with overlapping bands so fragmented
         # OpenCV contours never leave shaft ends or outer overall dimensions in a blind spot.
-        main_left = pil_full.crop((0, 0, int(w * 0.58), int(h * 0.68)))
-        main_right = pil_full.crop((int(w * 0.42), 0, w, int(h * 0.68)))
-        bottom_band = pil_full.crop((0, int(h * 0.46), w, h))
+        box_left = (0, 0, int(w * 0.58), int(h * 0.68))
+        box_right = (int(w * 0.42), 0, w, int(h * 0.68))
+        box_bottom = (0, int(h * 0.46), w, h)
         zones = [
-            ("ГЛАВНАЯ ПРОЕКЦИЯ — ЛЕВАЯ ПОЛОВИНА И ТОРЕЦ", main_left),
-            ("ГЛАВНАЯ ПРОЕКЦИЯ — ПРАВАЯ ПОЛОВИНА, ВИД С ТОРЦА И ВЕРХНИЕ СЕЧЕНИЯ", main_right),
+            ("ГЛАВНАЯ ПРОЕКЦИЯ — ЛЕВАЯ ПОЛОВИНА И ТОРЕЦ", pil_full.crop(box_left)),
+            (
+                "ГЛАВНАЯ ПРОЕКЦИЯ — ПРАВАЯ ПОЛОВИНА, ВИД С ТОРЦА И ВЕРХНИЕ СЕЧЕНИЯ",
+                pil_full.crop(box_right),
+            ),
             (
                 "НИЖНИЙ ПОЯС — ДОПОЛНИТЕЛЬНЫЕ РАЗРЕЗЫ/СЕЧЕНИЯ, ВЫНОСНЫЕ ЭЛЕМЕНТЫ, ТТ И ШТАМП",
-                bottom_band,
+                pil_full.crop(box_bottom),
             ),
         ]
+        zone_boxes = [box_left, box_right, box_bottom]
     elif max(w, h) >= 1100:
-        left_crop = pil_full.crop((0, 0, int(w * 0.58), h))
-        right_crop = pil_full.crop((int(w * 0.42), 0, w, h))
-        zones = [("ЛЕВАЯ ПОЛОВИНА ЛИСТА", left_crop), ("ПРАВАЯ ПОЛОВИНА ЛИСТА", right_crop)]
+        box_left = (0, 0, int(w * 0.58), h)
+        box_right = (int(w * 0.42), 0, w, h)
+        zones = [
+            ("ЛЕВАЯ ПОЛОВИНА ЛИСТА", pil_full.crop(box_left)),
+            ("ПРАВАЯ ПОЛОВИНА ЛИСТА", pil_full.crop(box_right)),
+        ]
+        zone_boxes = [box_left, box_right]
     else:
         zones = [("ВЕСЬ ЛИСТ", pil_full)]
+        zone_boxes = [(0, 0, w, h)]
 
     hint = ""
     if geometry_lines:
@@ -682,12 +922,12 @@ def _analyze_sheet_regions_and_geometry(arr: Any, pil_full: Any) -> dict[str, An
                 "\nПодсказка по форме: обнаружено несколько крупных видов с невысокой осевой "
                 "симметрией — проверь, не является ли деталь составным/литым/фланцевым корпусом "
                 "(строй связную CSG-конструкцию в единый solid: основание + наружные стенки + "
-                "вырез внутренней полости + фланцы разъёма + перегородки/опоры/бобышки + отверстия)."
+                "вырез внутренней полости + фланцы + перегородки/опоры/бобышки + отверстия)."
                 if len(top_views) >= 2 and max_sym < 0.48
                 else ""
             )
         )
-    return {"zones": zones, "regions": regions, "geometry_hint": hint}
+    return {"zones": zones, "zone_boxes": zone_boxes, "regions": regions, "geometry_hint": hint}
 
 
 def _encode_pil_png(image: Any, max_side: int, *, max_pixels: int = 2_350_000) -> str:
@@ -996,9 +1236,11 @@ async def _ask_vlm_free(
     thinking: bool | None = False,
     thinking_level: str | None = None,
     expect_code: bool = False,
+    json_schema: dict[str, Any] | None = None,
+    reasoning_budget_tokens: int | None = None,
     meta_out: dict[str, Any] | None = None,
 ) -> str:
-    """Call the routed vision model WITHOUT strict json_schema grammar (Hermes-style)."""
+    """Call the routed vision model (free-form or strict json_schema)."""
     from app.ai.schemas import AIRequest, ChatMessage
 
     if isinstance(image_b64, (list, tuple)):
@@ -1031,10 +1273,17 @@ async def _ask_vlm_free(
     if not (eff_thinking is True and profile.provider == "strata" and temperature <= 0.25):
         if profile.min_temperature is None or temperature >= profile.min_temperature:
             inf_params["temperature"] = temperature
-    if eff_thinking is True and profile.provider == "strata" and expect_code:
-        # Reserve at least half of eff_max_tokens for final Python code output so
-        # reasoning never exhausts the token budget and forces a truncated reply.
-        inf_params["reasoning_budget_tokens"] = max(4096, min(14336, eff_max_tokens // 2))
+    if eff_thinking is True and profile.provider == "strata":
+        if reasoning_budget_tokens is not None:
+            inf_params["reasoning_budget_tokens"] = max(256, int(reasoning_budget_tokens))
+        elif expect_code:
+            # Reserve at least half of eff_max_tokens for final Python code output so
+            # reasoning never exhausts the token budget and forces a truncated reply.
+            inf_params["reasoning_budget_tokens"] = max(4096, min(14336, eff_max_tokens // 2))
+        else:
+            inf_params["reasoning_budget_tokens"] = min(2048, max(1024, eff_max_tokens // 3))
+
+    req_metadata: dict[str, Any] = {"json_schema": json_schema} if json_schema else {}
 
     def _make_req(imgs: list[str]) -> AIRequest:
         return AIRequest(
@@ -1048,7 +1297,7 @@ async def _ask_vlm_free(
             thinking_level=eff_level,
             max_output_tokens=eff_max_tokens,
             inference_params=inf_params,
-            metadata={},
+            metadata=dict(req_metadata),
         )
 
     try:
@@ -1245,6 +1494,246 @@ def _detect_portrait_gost_rotation(arr: Any) -> str | None:
     return None
 
 
+_STAGE1_THINKING_ZONES_ONLY: bool = True
+
+
+def _map_zone_bbox_to_sheet(
+    bbox_in_zone: Any,
+    zone_box: tuple[int, int, int, int],
+    enc_size: tuple[int, int],
+    sheet_size: tuple[int, int],
+) -> list[float]:
+    """Map a zone-relative bbox (0..1000 normalized or encoded pixels) to full-sheet pixels."""
+    zx0, zy0, zx1, zy1 = zone_box
+    zw = max(1.0, float(zx1 - zx0))
+    zh = max(1.0, float(zy1 - zy0))
+    sw, sh = float(max(1, sheet_size[0])), float(max(1, sheet_size[1]))
+    ew, eh = float(max(1, enc_size[0])), float(max(1, enc_size[1]))
+
+    if not isinstance(bbox_in_zone, (list, tuple)) or len(bbox_in_zone) < 4:
+        return [
+            round(float(zx0), 1),
+            round(float(zy0), 1),
+            round(float(zx1), 1),
+            round(float(zy1), 1),
+        ]
+    try:
+        vals = [float(bbox_in_zone[i]) for i in range(4)]
+    except (TypeError, ValueError):
+        return [
+            round(float(zx0), 1),
+            round(float(zy0), 1),
+            round(float(zx1), 1),
+            round(float(zy1), 1),
+        ]
+
+    x0, y0, x1, y1 = vals
+    if max(vals) <= 1005.0 and min(vals) >= -5.0:
+        sx0 = zx0 + (x0 / 1000.0) * zw
+        sy0 = zy0 + (y0 / 1000.0) * zh
+        sx1 = zx0 + (x1 / 1000.0) * zw
+        sy1 = zy0 + (y1 / 1000.0) * zh
+    else:
+        sx0 = zx0 + (x0 / ew) * zw
+        sy0 = zy0 + (y0 / eh) * zh
+        sx1 = zx0 + (x1 / ew) * zw
+        sy1 = zy0 + (y1 / eh) * zh
+
+    lo_x, hi_x = max(0.0, min(sx0, sx1)), min(sw, max(sx0, sx1))
+    lo_y, hi_y = max(0.0, min(sy0, sy1)), min(sh, max(sy0, sy1))
+    return [round(lo_x, 1), round(lo_y, 1), round(hi_x, 1), round(hi_y, 1)]
+
+
+def _match_region_for_bbox(
+    bbox_px: list[float],
+    detected_regions: list[dict[str, Any]],
+) -> str | None:
+    """Bind a sheet-space label bbox to its enclosing or nearest detected view region."""
+    if not detected_regions or len(bbox_px) < 4:
+        return None
+    cx = 0.5 * (bbox_px[0] + bbox_px[2])
+    cy = 0.5 * (bbox_px[1] + bbox_px[3])
+    best_name: str | None = None
+    best_dist = 48.0
+    for reg in detected_regions:
+        if not isinstance(reg, dict):
+            continue
+        box = reg.get("box") or reg.get("bbox")
+        if not isinstance(box, (list, tuple)) or len(box) < 4:
+            continue
+        rx0, ry0, rx1, ry1 = (float(box[i]) for i in range(4))
+        name = str(reg.get("name") or reg.get("role") or "").strip() or None
+        if rx0 <= cx <= rx1 and ry0 <= cy <= ry1:
+            return name
+        dx = max(rx0 - cx, 0.0, cx - rx1)
+        dy = max(ry0 - cy, 0.0, cy - ry1)
+        dist = math.hypot(dx, dy)
+        if dist <= best_dist:
+            best_dist = dist
+            best_name = name
+    return best_name
+
+
+def _zone_has_dimension_ink(z_img: Any) -> bool:
+    """Return True when a zone crop contains non-trivial dark ink worth reasoning over."""
+    try:
+        import numpy as np
+
+        gray = np.asarray(z_img.convert("L"))
+        if gray.size == 0:
+            return False
+        return float((gray < 210).mean()) >= 0.001
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _extract_json_dict(raw_txt: str) -> dict[str, Any] | None:
+    txt = (raw_txt or "").strip()
+    if not txt:
+        return None
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"\s*```\s*$", "", txt)
+    start = txt.find("{")
+    end = txt.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        obj = json.loads(txt[start : end + 1])
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _parse_zone_readout(
+    raw_txt: str,
+    *,
+    zone_title: str,
+    zone_box: tuple[int, int, int, int],
+    enc_size: tuple[int, int],
+    sheet_size: tuple[int, int],
+    detected_regions: list[dict[str, Any]],
+    next_label_idx: int,
+) -> tuple[str, list[LabelEntry], str | None, bool]:
+    """Parse structured JSON zone readout into readable notes + LabelEntry list, with text fallback."""
+    from app.ai.cad_views.labels import parse_label
+
+    data = _extract_json_dict(raw_txt)
+    entries: list[LabelEntry] = []
+    idx = next_label_idx
+
+    if data is not None and isinstance(data.get("labels"), list):
+        sheet_kind = str(data.get("sheet_kind") or "detail").strip().lower()
+        tb_notes = str(data.get("title_block_notes") or "").strip()
+        views_notes = str(data.get("views_notes") or "").strip()
+        tech_reqs = [
+            str(t).strip() for t in (data.get("technical_requirements") or []) if str(t).strip()
+        ]
+
+        note_lines: list[str] = []
+        if sheet_kind in ("detail", "assembly", "scheme"):
+            note_lines.append(f"SHEET_KIND: {sheet_kind}")
+        if tb_notes:
+            note_lines.append(f"Штамп: {tb_notes}")
+        if views_notes:
+            note_lines.append(f"Виды и разрезы: {views_notes}")
+
+        label_lines: list[str] = []
+        for item in data.get("labels") or []:
+            if not isinstance(item, dict):
+                continue
+            txt = str(item.get("text") or "").strip()
+            if not txt:
+                continue
+            raw_bbox = item.get("bbox_in_zone")
+            bbox_in_zone = (
+                [round(float(v), 1) for v in raw_bbox[:4]]
+                if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) >= 4
+                else [0.0, 0.0, 1000.0, 1000.0]
+            )
+            bbox_px = _map_zone_bbox_to_sheet(bbox_in_zone, zone_box, enc_size, sheet_size)
+            view_hint = str(item.get("view_hint") or "").strip()
+            kind = str(item.get("kind") or "note").strip().lower()
+            view_id = _match_region_for_bbox(bbox_px, detected_regions)
+            parsed_obj = parse_label(txt)
+            parsed_dict = {
+                "kind": parsed_obj.kind,
+                "value": parsed_obj.value,
+                "fit": parsed_obj.fit,
+                "surface": parsed_obj.surface,
+                "depth": parsed_obj.depth,
+                "count": parsed_obj.count,
+                "pitch": parsed_obj.pitch,
+                "angle": parsed_obj.angle,
+            }
+            entries.append(
+                LabelEntry(
+                    id=f"lbl_{idx}",
+                    text=txt,
+                    bbox_px=bbox_px,
+                    bbox_in_zone=bbox_in_zone,
+                    zone_title=zone_title,
+                    view_hint=view_hint,
+                    view_id=view_id,
+                    kind=kind,
+                    parsed=parsed_dict,
+                )
+            )
+            idx += 1
+            loc_tag = f" [{view_hint}]" if view_hint else ""
+            label_lines.append(f"- {txt}{loc_tag}")
+
+        if label_lines:
+            note_lines.append("Надписи и размеры:\n" + "\n".join(label_lines))
+        if tech_reqs:
+            note_lines.append("Технические требования:\n" + "\n".join(tech_reqs))
+        return "\n".join(note_lines).strip(), entries, sheet_kind, True
+
+    # Plain-text fallback (compatibility with non-JSON responses and unit-test mocks)
+    fallback_box = [float(v) for v in zone_box]
+    for tok in _extract_labels_from_notes(raw_txt, structured_only=False):
+        parsed_obj = parse_label(tok)
+        entries.append(
+            LabelEntry(
+                id=f"lbl_{idx}",
+                text=tok,
+                bbox_px=list(fallback_box),
+                bbox_in_zone=[0.0, 0.0, 1000.0, 1000.0],
+                zone_title=zone_title,
+                view_hint="",
+                view_id=_match_region_for_bbox(fallback_box, detected_regions),
+                kind=parsed_obj.kind,
+                parsed={"kind": parsed_obj.kind, "value": parsed_obj.value},
+            )
+        )
+        idx += 1
+    return raw_txt, entries, None, False
+
+
+def _dedup_label_registry(entries: list[LabelEntry]) -> LabelRegistry:
+    """Deduplicate identical labels captured in overlapping zone bands (within 28 px)."""
+    kept: list[LabelEntry] = []
+    for cand in entries:
+        norm_c = re.sub(r"\s+", " ", cand.text.strip()).lower().replace(",", ".")
+        cx = 0.5 * (cand.bbox_px[0] + cand.bbox_px[2])
+        cy = 0.5 * (cand.bbox_px[1] + cand.bbox_px[3])
+        dup = False
+        for prev in kept:
+            norm_p = re.sub(r"\s+", " ", prev.text.strip()).lower().replace(",", ".")
+            if norm_c != norm_p:
+                continue
+            px = 0.5 * (prev.bbox_px[0] + prev.bbox_px[2])
+            py = 0.5 * (prev.bbox_px[1] + prev.bbox_px[3])
+            if math.hypot(cx - px, cy - py) <= 28.0:
+                dup = True
+                break
+        if not dup:
+            kept.append(cand)
+    for new_idx, item in enumerate(kept, start=1):
+        item.id = f"lbl_{new_idx}"
+    return LabelRegistry(items=kept)
+
+
 async def read_drawing_sheet(
     gray: Any,
     *,
@@ -1254,12 +1743,18 @@ async def read_drawing_sheet(
     record: Any | None = None,
     stage_prefix: str = "cad_api",
     vlm_model_name: str | None = None,
+    thinking_zones_only: bool | None = None,
 ) -> SheetReading:
-    """Shared Stage 1: rotated vertical readout, auto-rotation, and zone OCR/VLM reading."""
+    """Shared Stage 1: rotated vertical readout, auto-rotation, and structured zone reading."""
     import numpy as np
     from PIL import Image
 
     model_name = vlm_model_name or _resolve_cad_vlm_model()
+    use_read_thinking = _cad_thinking_enabled()
+    zones_only_thinking = (
+        _STAGE1_THINKING_ZONES_ONLY if thinking_zones_only is None else bool(thinking_zones_only)
+    )
+    rot_thinking = use_read_thinking and not zones_only_thinking
 
     async def _log(
         stage: str, status: str, msg: str, details: dict[str, Any] | None = None
@@ -1281,19 +1776,24 @@ async def read_drawing_sheet(
     vlm_texts: list[str] = []
     rotated_vlm_texts: list[str] = []
     upright_vlm_texts: list[str] = []
+    raw_registry_entries: list[LabelEntry] = []
+    structured_sheet_kinds: list[str] = []
     rotated_90_cw = pil_full.transpose(Image.Transpose.ROTATE_270)
     rot_txt = ""
     try:
+        rot_meta: dict[str, Any] = {}
         rot_txt = _sanitize_vlm_readout(
             await _ask_vlm_free(
                 _ROTATED_READ_PROMPT,
                 _encode_pil_png(rotated_90_cw, 1600),
                 router=router,
                 confidential=confidential,
-                max_tokens=3072,
+                max_tokens=6144 if rot_thinking else 3072,
                 temperature=0.1,
-                timeout_s=140.0,
-                thinking=False,
+                timeout_s=220.0 if rot_thinking else 140.0,
+                thinking=rot_thinking,
+                reasoning_budget_tokens=1536 if rot_thinking else None,
+                meta_out=rot_meta,
             )
         )
         await _log(
@@ -1306,7 +1806,7 @@ async def read_drawing_sheet(
                     "model": model_name,
                     "prompt": _ROTATED_READ_PROMPT,
                     "answer": rot_txt,
-                    "thinking": "",
+                    "thinking": rot_meta.get("thinking", ""),
                     "parsed": bool(rot_txt),
                 }
             },
@@ -1345,10 +1845,11 @@ async def read_drawing_sheet(
                     _encode_pil_png(pil_full.transpose(Image.Transpose.ROTATE_270), 1600),
                     router=router,
                     confidential=confidential,
-                    max_tokens=3072,
+                    max_tokens=6144 if rot_thinking else 3072,
                     temperature=0.1,
-                    timeout_s=120.0,
-                    thinking=False,
+                    timeout_s=220.0 if rot_thinking else 120.0,
+                    thinking=rot_thinking,
+                    reasoning_budget_tokens=1536 if rot_thinking else None,
                 )
             )
             if vert_after_rot:
@@ -1382,25 +1883,88 @@ async def read_drawing_sheet(
 
     sheet_analysis = _analyze_sheet_regions_and_geometry(arr, pil_full)
     zones = sheet_analysis["zones"]
+    zone_boxes = sheet_analysis.get("zone_boxes") or [
+        (0, 0, pil_full.width, pil_full.height)
+    ] * len(zones)
     detected_regions = sheet_analysis["regions"]
     geometry_hint = sheet_analysis["geometry_hint"]
     if geometry_hint:
         zone_texts.append(geometry_hint)
 
-    for z_title, z_img in zones:
+    async def _ask_zone(z_img: Any, max_side: int) -> tuple[str, dict[str, Any]]:
+        z_think = use_read_thinking and _zone_has_dimension_ink(z_img)
+        z_meta: dict[str, Any] = {}
+        encoded = _encode_pil_png(z_img, max_side)
         try:
-            txt = _sanitize_vlm_readout(
-                await _ask_vlm_free(
+            raw = await _ask_vlm_free(
+                _ZONE_READ_PROMPT,
+                encoded,
+                router=router,
+                confidential=confidential,
+                max_tokens=8192 if z_think else 4096,
+                temperature=0.1,
+                timeout_s=240.0 if z_think else 150.0,
+                thinking=z_think,
+                json_schema=ZONE_READING_JSON_SCHEMA,
+                reasoning_budget_tokens=2048 if z_think else None,
+                meta_out=z_meta,
+            )
+            return raw, z_meta
+        except TypeError:
+            # Compatibility with unit-test fakes that do not accept new kwargs.
+            raw = await _ask_vlm_free(
+                _ZONE_READ_PROMPT,
+                encoded,
+                router=router,
+                confidential=confidential,
+                max_tokens=8192 if z_think else 4096,
+                temperature=0.1,
+                timeout_s=240.0 if z_think else 150.0,
+                thinking=z_think,
+            )
+            return raw, z_meta
+        except Exception as schema_exc:  # noqa: BLE001
+            err_low = str(schema_exc).lower()
+            if "schema" in err_low or "response_format" in err_low or "400" in err_low:
+                logger.info("cad_api_zone_schema_fallback_text", error=str(schema_exc)[:160])
+                raw = await _ask_vlm_free(
                     _ZONE_READ_PROMPT,
-                    _encode_pil_png(z_img, 1800),
+                    encoded,
                     router=router,
                     confidential=confidential,
-                    max_tokens=4096,
+                    max_tokens=8192 if z_think else 4096,
                     temperature=0.1,
-                    timeout_s=150.0,
-                    thinking=False,
+                    timeout_s=240.0 if z_think else 150.0,
+                    thinking=z_think,
+                    reasoning_budget_tokens=2048 if z_think else None,
+                    meta_out=z_meta,
                 )
+                return raw, z_meta
+            raise
+
+    structured_label_texts: list[str] = []
+    plain_upright_texts: list[str] = []
+
+    for (z_title, z_img), z_box in zip(zones, zone_boxes):
+        try:
+            raw_zone, z_meta = await _ask_zone(z_img, 1800)
+            txt = _sanitize_vlm_readout(raw_zone)
+            formatted_txt, z_entries, z_kind, z_structured = _parse_zone_readout(
+                txt,
+                zone_title=z_title,
+                zone_box=z_box,
+                enc_size=z_img.size,
+                sheet_size=pil_full.size,
+                detected_regions=detected_regions,
+                next_label_idx=len(raw_registry_entries) + 1,
             )
+            raw_registry_entries.extend(z_entries)
+            if z_structured:
+                structured_label_texts.extend(e.text for e in z_entries if e.text)
+            elif formatted_txt:
+                plain_upright_texts.append(formatted_txt)
+            if z_kind:
+                structured_sheet_kinds.append(z_kind)
             await _log(
                 read_stage,
                 "running",
@@ -1410,16 +1974,16 @@ async def read_drawing_sheet(
                         "kind": read_stage,
                         "model": model_name,
                         "prompt": f"[{z_title}]\n{_ZONE_READ_PROMPT}",
-                        "answer": txt,
-                        "thinking": "",
-                        "parsed": bool(txt),
+                        "answer": formatted_txt,
+                        "thinking": z_meta.get("thinking", ""),
+                        "parsed": bool(formatted_txt),
                     }
                 },
             )
-            if txt:
-                zone_texts.append(f"=== {z_title} ===\n{txt}")
-                vlm_texts.append(txt)
-                upright_vlm_texts.append(txt)
+            if formatted_txt:
+                zone_texts.append(f"=== {z_title} ===\n{formatted_txt}")
+                vlm_texts.append(formatted_txt)
+                upright_vlm_texts.append(formatted_txt)
         except Exception as exc:  # noqa: BLE001
             logger.warning("cad_api_zone_read_failed", zone=z_title, error=str(exc)[:200])
 
@@ -1427,23 +1991,29 @@ async def read_drawing_sheet(
     fallback_upright_ok = False
     if not upright_vlm_texts:
         try:
-            fb_txt = _sanitize_vlm_readout(
-                await _ask_vlm_free(
-                    _ZONE_READ_PROMPT,
-                    _encode_pil_png(pil_full, 1540),
-                    router=router,
-                    confidential=confidential,
-                    max_tokens=4096,
-                    temperature=0.1,
-                    timeout_s=150.0,
-                    thinking=False,
-                )
+            raw_fb, fb_meta = await _ask_zone(pil_full, 1540)
+            fb_txt = _sanitize_vlm_readout(raw_fb)
+            formatted_fb, fb_entries, fb_kind, fb_structured = _parse_zone_readout(
+                fb_txt,
+                zone_title="ВЕСЬ ЛИСТ (резервное чтение)",
+                zone_box=(0, 0, pil_full.width, pil_full.height),
+                enc_size=pil_full.size,
+                sheet_size=pil_full.size,
+                detected_regions=detected_regions,
+                next_label_idx=len(raw_registry_entries) + 1,
             )
-            if fb_txt:
+            raw_registry_entries.extend(fb_entries)
+            if fb_structured:
+                structured_label_texts.extend(e.text for e in fb_entries if e.text)
+            elif formatted_fb:
+                plain_upright_texts.append(formatted_fb)
+            if fb_kind:
+                structured_sheet_kinds.append(fb_kind)
+            if formatted_fb:
                 fallback_upright_ok = True
-                zone_texts.append(f"=== ВЕСЬ ЛИСТ (резервное чтение) ===\n{fb_txt}")
-                vlm_texts.append(fb_txt)
-                upright_vlm_texts.append(fb_txt)
+                zone_texts.append(f"=== ВЕСЬ ЛИСТ (резервное чтение) ===\n{formatted_fb}")
+                vlm_texts.append(formatted_fb)
+                upright_vlm_texts.append(formatted_fb)
                 await _log(
                     read_stage,
                     "running",
@@ -1453,8 +2023,8 @@ async def read_drawing_sheet(
                             "kind": read_stage,
                             "model": model_name,
                             "prompt": f"[ВЕСЬ ЛИСТ — резерв]\n{_ZONE_READ_PROMPT}",
-                            "answer": fb_txt,
-                            "thinking": "",
+                            "answer": formatted_fb,
+                            "thinking": fb_meta.get("thinking", ""),
                             "parsed": True,
                         }
                     },
@@ -1465,6 +2035,7 @@ async def read_drawing_sheet(
     incomplete_reading = (not upright_vlm_texts) or (
         len(zones) >= 2 and not fallback_upright_ok and len(upright_vlm_texts) * 2 < len(zones)
     )
+    label_registry = _dedup_label_registry(raw_registry_entries)
 
     merged_notes = "\n\n".join(zone_texts).strip()
     if seed_passport and isinstance(seed_passport, dict):
@@ -1474,13 +2045,16 @@ async def read_drawing_sheet(
         )
     all_read_text = f"{rot_txt}\n" + "\n\n".join(vlm_texts)
     if upright_vlm_texts:
-        # Take bare linear numbers strictly from upright zone passes so sideways OCR typos
-        # on the 90°-rotated pass (e.g. reading horizontal 185 as 195) never pollute hard checks,
-        # while still keeping vertical structured callouts (Ø..., M..., R..., N отв., c×45°).
+        # Take bare linear numbers strictly from structured label texts (and plain-text
+        # fallback zones) so view_hint/views_notes prose numbers and sideways OCR typos
+        # on the 90°-rotated pass never pollute hard checks, while still keeping structured
+        # callouts (Ø..., M..., R..., N отв., c×45°) from all upright/rotated passes.
         merged_labels: list[str] = []
         seen_labels: set[str] = set()
         for tok in [
-            *_extract_labels_from_notes("\n\n".join(upright_vlm_texts), structured_only=False),
+            *_extract_labels_from_notes("\n".join(structured_label_texts), structured_only=False),
+            *_extract_labels_from_notes("\n\n".join(plain_upright_texts), structured_only=False),
+            *_extract_labels_from_notes("\n\n".join(upright_vlm_texts), structured_only=True),
             *_extract_labels_from_notes("\n\n".join(rotated_vlm_texts), structured_only=True),
         ]:
             if tok not in seen_labels:
@@ -1492,7 +2066,7 @@ async def read_drawing_sheet(
     scheme_source = "\n\n".join(upright_vlm_texts) if upright_vlm_texts else all_read_text
     is_scheme_decl = bool(
         re.search(r"(?im)^\s*(?:[-*]\s*)?SHEET_KIND\s*:\s*scheme\b", scheme_source)
-    )
+    ) or (bool(structured_sheet_kinds) and all(k == "scheme" for k in structured_sheet_kinds))
     all_read_low = all_read_text.lower()
     has_mech_diams = any(
         t.startswith(("Ø", "ø", "⌀", "M", "М", "R")) for t in extracted_labels
@@ -1508,6 +2082,7 @@ async def read_drawing_sheet(
             {
                 "zones": len(vlm_texts),
                 "labels_count": len(extracted_labels),
+                "registry_count": len(label_registry.items),
                 "incomplete_reading": incomplete_reading,
             },
         )
@@ -1530,6 +2105,7 @@ async def read_drawing_sheet(
         vlm_model_name=model_name,
         incomplete_reading=incomplete_reading,
         zone_b64s=zone_b64s,
+        label_registry=label_registry,
     )
 
 
@@ -1599,6 +2175,9 @@ async def run_cad_api_pipeline(
             refused=True,
             reason="Лист является 2D-схемой; построение 3D-тела неприменимо",
             sheet_kind="scheme",
+            build_status="refused",
+            labels=extracted_labels,
+            label_registry=reading.label_registry.to_dict(),
             notes=notes,
         )
 
@@ -1685,9 +2264,11 @@ async def run_cad_api_pipeline(
                     ok=False,
                     refused=True,
                     reason=attempt_build.refusal_reason,
+                    build_status="refused",
                     part_info=attempt_build.part_info,
                     pmi=attempt_build.pmi,
                     labels=extracted_labels,
+                    label_registry=reading.label_registry.to_dict(),
                     code=attempt_build.code,
                     notes=attempt_build.notes,
                     turns=turns,
@@ -1811,7 +2392,9 @@ async def run_cad_api_pipeline(
         return CadApiPipelineResult(
             ok=False,
             reason=f"CAD API (FreeCAD): {last_error[:300] or 'не удалось собрать 3D-модель'}",
+            build_status="blocked",
             labels=extracted_labels,
+            label_registry=reading.label_registry.to_dict(),
             code=code,
             notes=notes,
             turns=turns,
@@ -1870,6 +2453,7 @@ async def run_cad_api_pipeline(
         )
 
     # Stage 4: Closed-loop visual orthographic self-audit (up to 2 refinement rounds)
+    unresolved_audit_issues: list[str] = []
     if enable_visual_audit and overlay_png and (deadline - time.monotonic()) < 110.0:
         notes.append(
             "визуальная сверка пропущена по бюджету времени — сохранена валидная 3D-сборка"
@@ -1962,10 +2546,14 @@ async def run_cad_api_pipeline(
                     },
                 )
                 if _is_verified_audit_reply(audit_reply) and not critical_discrepancies:
-                    notes.append("визуальная сверка проекций FreeCAD: VERIFIED")
+                    notes.append("визуальная сверка проекций FreeCAD: без правок кода")
                     break
                 rev_code = extract_python_code(audit_reply)
                 if not rev_code or rev_code == code or "cad." not in rev_code:
+                    for item in parse_audit_discrepancies(audit_reply):
+                        unresolved_audit_issues.append(
+                            f"Аудит проекций ({item['view']}): {item['detail']}"
+                        )
                     break
                 accepted_revision = False
                 try:
@@ -2093,29 +2681,25 @@ async def run_cad_api_pipeline(
                 logger.warning("cad_api_audit_failed", error=str(audit_exc)[:180])
                 break
 
-    # Final hard-discrepancy check (runs even if visual audit was skipped or disabled).
+    # Final deterministic acceptance check (runs even if visual audit was skipped or disabled).
     final_hard = _compute_hard_discrepancies(brep_summary, coverage, build_res, dropped_reasons)
     assumptions = [
         str(a).strip()
         for a in (getattr(build_res, "assumptions", None) or candidate.missing_data or [])
         if str(a).strip()
     ]
-    raw_reasons = [
-        *build_res.soft_warnings,
-        *dropped_reasons,
-        *(line.lstrip("- ").strip() for line in final_hard if "КРИТИЧНО" in line),
-    ]
-    if assumptions:
-        raw_reasons.append(
-            "Угаданные размеры (требуется подтверждение): " + "; ".join(assumptions[:4])
-        )
-    review_reasons: list[str] = []
-    for item in raw_reasons:
-        cleaned_reason = str(item).strip()
-        if cleaned_reason and cleaned_reason not in review_reasons:
-            review_reasons.append(cleaned_reason)
-    review_reasons = review_reasons[:10]
-    degraded = bool(review_reasons)
+    kcov_final = evaluate_unified_kernel_coverage(extracted_labels, kernel_report)
+    build_status, degraded, review_reasons = evaluate_deterministic_build_status(
+        ok=True,
+        refused=False,
+        hard_discrepancies=final_hard,
+        kcov_dict=kcov_final,
+        assumptions=assumptions,
+        soft_warnings=build_res.soft_warnings,
+        dropped_reasons=dropped_reasons,
+        unresolved_audit_issues=unresolved_audit_issues,
+        solid_count=int(brep_summary.get("solid_count") or brep_summary.get("body_count") or 1),
+    )
 
     notes.extend(build_res.notes)
     notes.append(
@@ -2126,15 +2710,21 @@ async def run_cad_api_pipeline(
         "cad_api.compile",
         "completed",
         f"CAD API (FreeCAD): тело построено ({' × '.join(f'{v:g}' for v in brep_summary['bounds_mm'])} мм)",
-        {**brep_summary, "degraded": degraded, "review_reasons": review_reasons},
+        {
+            **brep_summary,
+            "build_status": build_status,
+            "degraded": degraded,
+            "review_reasons": review_reasons,
+        },
     )
     coverage = {
         **coverage,
-        "kernel_only": evaluate_unified_kernel_coverage(extracted_labels, kernel_report),
+        "kernel_only": kcov_final,
     }
     return CadApiPipelineResult(
         ok=True,
         sheet_kind="detail",
+        build_status=build_status,
         candidate=candidate,
         artifacts=artifacts,
         kernel_report=kernel_report,
@@ -2142,6 +2732,7 @@ async def run_cad_api_pipeline(
         part_info=build_res.part_info,
         pmi=build_res.pmi,
         labels=extracted_labels,
+        label_registry=reading.label_registry.to_dict(),
         coverage=coverage,
         overlay_png=overlay_png,
         code=code,

@@ -3233,12 +3233,17 @@ async def _run_cad_api_method(
         "notes": res.notes,
         "regions": res.regions,
         "labels": res.labels,
+        "label_registry": list(getattr(res, "label_registry", []) or []),
         "sheet_kind": res.sheet_kind,
         "coverage": res.coverage,
         "cad_api_code": res.code,
         "part_info": res.part_info,
         "pmi": res.pmi,
         "degraded": res.degraded,
+        "build_status": str(
+            getattr(res, "build_status", "")
+            or ("preview_review_required" if res.degraded else "built_unverified")
+        ),
         "review_reasons": res.review_reasons,
         "turns": res.turns,
     }
@@ -3301,7 +3306,10 @@ async def _run_cad_api_method(
         **({"views_spec": compat_spec} if compat_spec else {}),
         "solid_3d": {
             "built": True,
-            "build_status": "preview_review_required" if res.degraded else "built_unverified",
+            "build_status": str(
+                getattr(res, "build_status", "")
+                or ("preview_review_required" if res.degraded else "built_unverified")
+            ),
             "complete": not res.degraded,
             "method": "cad_api",
             "label": candidate.label,
@@ -3373,12 +3381,17 @@ async def _run_cad_native_method(
         "notes": res.notes,
         "regions": res.regions,
         "labels": res.labels,
+        "label_registry": list(getattr(res, "label_registry", []) or []),
         "sheet_kind": res.sheet_kind,
         "coverage": res.coverage,
         "cad_api_code": res.code,
         "part_info": res.part_info,
         "pmi": res.pmi,
         "degraded": res.degraded,
+        "build_status": str(
+            getattr(res, "build_status", "")
+            or ("preview_review_required" if res.degraded else "built_unverified")
+        ),
         "review_reasons": res.review_reasons,
         "turns": res.turns,
     }
@@ -3470,7 +3483,10 @@ async def _run_cad_native_method(
         **({"views_spec": compat_spec} if compat_spec else {}),
         "solid_3d": {
             "built": True,
-            "build_status": "preview_review_required" if res.degraded else "built_unverified",
+            "build_status": str(
+                getattr(res, "build_status", "")
+                or ("preview_review_required" if res.degraded else "built_unverified")
+            ),
             "complete": not res.degraded,
             "method": "cad_native",
             "label": candidate.label,
@@ -5216,6 +5232,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 cleanse_and_populate_title_block,
                 read_sheet_blueprint,
                 recover_missed_zones_and_labels,
+                run_audit_driven_recovery_if_needed,
             )
             from app.ai.cad_flat.geometric_coordinator import coordinate_engineering_geometry
             from app.ai.cad_flat.geometry_refine import refine_geometry_against_raster
@@ -5293,6 +5310,28 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                         draw_text=True,
                     )
                     audit_dict = await audit_redrawn_sheet(_cleaned, preview_png, blueprint)
+                    audit_recovery = await run_audit_driven_recovery_if_needed(
+                        flat_result.ir, _cleaned, blueprint, audit_dict
+                    )
+                    if audit_recovery.get("triggered"):
+                        zone_stats["zones_recovered"] = int(
+                            zone_stats.get("zones_recovered", 0)
+                        ) + int(audit_recovery.get("zones_recovered", 0))
+                        zone_stats["zone_entities_added"] = int(
+                            zone_stats.get("zone_entities_added", 0)
+                        ) + int(audit_recovery.get("zone_entities_added", 0))
+                        zone_stats["zone_texts_added"] = int(
+                            zone_stats.get("zone_texts_added", 0)
+                        ) + int(audit_recovery.get("zone_texts_added", 0))
+                        zone_stats["audit_recovery_triggered"] = 1
+                        coord_extra = audit_recovery.get("coord") or {}
+                        refine_stats["dimensions_promoted"] += int(
+                            coord_extra.get("dimensions_promoted", 0)
+                        )
+                        refine_stats["arrows_emitted"] += int(coord_extra.get("arrows_emitted", 0))
+                        refine_stats["collinear_pipes_bridged"] += int(
+                            coord_extra.get("collinear_pipes_bridged", 0)
+                        )
 
                 await _record(
                     "flat_svg.blueprint",
