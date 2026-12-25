@@ -346,13 +346,35 @@ def _measure_shape(shape: Part.Shape) -> dict[str, Any]:
     planes_x: set[float] = set()
     planes_y: set[float] = set()
     planes_z: set[float] = set()
+    faces_detail: list[dict[str, Any]] = []
 
-    for face in shape.Faces:
+    for f_idx, face in enumerate(shape.Faces):
         surf = face.Surface
         sname = type(surf).__name__
+        f_bb = face.BoundBox
+        f_center = face.CenterOfMass
+        f_info: dict[str, Any] = {
+            "index": f_idx,
+            "type": sname,
+            "center": [
+                round(float(f_center.x), 2),
+                round(float(f_center.y), 2),
+                round(float(f_center.z), 2),
+            ],
+            "bbox": [
+                round(float(f_bb.XMin), 2),
+                round(float(f_bb.YMin), 2),
+                round(float(f_bb.ZMin), 2),
+                round(float(f_bb.XMax), 2),
+                round(float(f_bb.YMax), 2),
+                round(float(f_bb.ZMax), 2),
+            ],
+        }
         if sname == "Cylinder":
             diam = round(2.0 * float(surf.Radius), 2)
             cyl_diams.add(diam)
+            f_info["diameter_mm"] = diam
+            is_inner = False
             try:
                 u0, u1, v0, v1 = face.ParameterRange
                 um = 0.5 * (u0 + u1)
@@ -361,16 +383,24 @@ def _measure_shape(shape: Part.Shape) -> dict[str, Any]:
                 n = face.normalAt(um, vm)
                 center = surf.Center
                 axis = surf.Axis
+                f_info["axis"] = [
+                    round(float(axis.x), 3),
+                    round(float(axis.y), 3),
+                    round(float(axis.z), 3),
+                ]
                 proj = center + axis * ((p - center).dot(axis))
                 rad = p - proj
                 if n.dot(rad) < 0.0:
                     inner_cyl_diams.add(diam)
+                    is_inner = True
             except Exception:  # noqa: BLE001, S110
                 pass
+            f_info["internal"] = is_inner
         elif sname == "Plane":
             try:
                 n = surf.Axis
                 c = face.CenterOfMass
+                f_info["axis"] = [round(float(n.x), 3), round(float(n.y), 3), round(float(n.z), 3)]
                 if abs(n.x) > 0.999:
                     planes_x.add(round(float(c.x), 2))
                 elif abs(n.y) > 0.999:
@@ -379,6 +409,8 @@ def _measure_shape(shape: Part.Shape) -> dict[str, Any]:
                     planes_z.add(round(float(c.z), 2))
             except Exception:  # noqa: BLE001, S110
                 pass
+        if len(faces_detail) < 80:
+            faces_detail.append(f_info)
 
     return {
         "bbox": {
@@ -403,6 +435,7 @@ def _measure_shape(shape: Part.Shape) -> dict[str, Any]:
             "y": sorted(planes_y)[:40],
             "z": sorted(planes_z)[:40],
         },
+        "faces_detail": faces_detail,
     }
 
 

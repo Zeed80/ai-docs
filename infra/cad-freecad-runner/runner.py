@@ -475,3 +475,250 @@ def execute(req: ExecuteRequest) -> ExecuteResponse:
         duration_s=duration_s,
         stdout_tail=stdout_tail,
     )
+
+
+# ---------------------------------------------------------------------------
+# Stateful FreeCAD Session Mode (P4.1)
+# ---------------------------------------------------------------------------
+
+import contextlib
+import select
+import shutil
+import uuid
+
+SESSION_WORKER_PATH = Path(__file__).resolve().parent / "session_worker.py"
+SESSION_TTL_S = int(os.environ.get("CAD_RUNNER_SESSION_TTL_S", "1800"))
+_SESSION_READY_LINE = "__SESSION_READY__"
+_SESSION_RESP_PREFIX = "__RESP__"
+
+
+class _LiveSession:
+    def __init__(self, session_id: str, proc: subprocess.Popen[str], scratch_dir: str) -> None:
+        self.session_id = session_id
+        self.proc = proc
+        self.scratch_dir = scratch_dir
+        self.last_used = time.monotonic()
+        self.lock = threading.Lock()
+
+    def close(self) -> None:
+        try:
+            if self.proc.poll() is None:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                with contextlib.suppress(Exception):
+                    self.proc.wait(timeout=3)
+        finally:
+            shutil.rmtree(self.scratch_dir, ignore_errors=True)
+
+
+_SESSIONS: dict[str, _LiveSession] = {}
+_SESSIONS_LOCK = threading.Lock()
+
+
+def _sweep_expired_sessions_locked(now: float | None = None) -> None:
+    cur = time.monotonic() if now is None else now
+    expired = [
+        sid
+        for sid, sess in _SESSIONS.items()
+        if (cur - sess.last_used) > SESSION_TTL_S or sess.proc.poll() is not None
+    ]
+    for sid in expired:
+        sess = _SESSIONS.pop(sid, None)
+        if sess is not None:
+            sess.close()
+
+
+def _read_line_with_timeout(stream: Any, timeout_s: float) -> str | None:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        ready, _, _ = select.select([stream], [], [], min(0.5, remaining))
+        if ready:
+            line = stream.readline()
+            return line if line else None
+
+
+def _session_rpc(
+    sess: _LiveSession,
+    payload: dict[str, Any],
+    *,
+    timeout_s: float = 60.0,
+) -> dict[str, Any]:
+    with sess.lock:
+        if sess.proc.poll() is not None or sess.proc.stdin is None or sess.proc.stdout is None:
+            return {"ok": False, "error": "Процесс сессии FreeCAD завершился"}
+        sess.last_used = time.monotonic()
+        try:
+            sess.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            sess.proc.stdin.flush()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"Ошибка записи в сессию FreeCAD: {exc}"}
+
+        line = _read_line_with_timeout(sess.proc.stdout, timeout_s)
+        if line is None:
+            sess.close()
+            with _SESSIONS_LOCK:
+                _SESSIONS.pop(sess.session_id, None)
+            return {
+                "ok": False,
+                "error": f"Превышен лимит времени выполнения шага ({timeout_s:.0f} с); сессия закрыта",
+            }
+        line = line.strip()
+        if not line.startswith(_SESSION_RESP_PREFIX):
+            return {"ok": False, "error": f"Неожиданный ответ сессии: {line[:200]}"}
+        try:
+            return json.loads(line[len(_SESSION_RESP_PREFIX) :])
+        except json.JSONDecodeError as exc:
+            return {"ok": False, "error": f"Некорректный JSON от session_worker: {exc}"}
+
+
+class SessionExecRequest(BaseModel):
+    code: str
+    step_name: str | None = None
+    timeout_s: float = Field(default=60.0, ge=MIN_TIMEOUT_S, le=MAX_TIMEOUT_S)
+
+
+class SessionUndoRequest(BaseModel):
+    steps: int = Field(default=1, ge=1, le=25)
+
+
+class SessionSnapshotRequest(BaseModel):
+    target: str = "result"
+    timeout_s: float = Field(default=60.0, ge=MIN_TIMEOUT_S, le=MAX_TIMEOUT_S)
+
+
+@app.post("/session")
+def create_session() -> dict[str, Any]:
+    with _SESSIONS_LOCK:
+        _sweep_expired_sessions_locked()
+        if len(_SESSIONS) >= MAX_CONCURRENT_EXECUTIONS:
+            raise HTTPException(
+                status_code=429,
+                detail="Превышен лимит одновременных сессий FreeCAD",
+                headers={"Retry-After": "2"},
+            )
+        scratch = tempfile.mkdtemp(prefix="fc_sess_", dir="/tmp")
+        env = _clean_env(scratch)
+        env["PYTHONPATH"] = (
+            f"{SESSION_WORKER_PATH.parent}:{env['PYTHONPATH']}"
+            if env.get("PYTHONPATH")
+            else str(SESSION_WORKER_PATH.parent)
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(SESSION_WORKER_PATH)],
+            cwd=scratch,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+            env=env,
+        )
+        ready = _read_line_with_timeout(proc.stdout, 20.0)
+        if not ready or ready.strip() != _SESSION_READY_LINE:
+            err = ""
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            shutil.rmtree(scratch, ignore_errors=True)
+            raise HTTPException(
+                status_code=500,
+                detail=f"Не удалось запустить session_worker FreeCAD: {err[:300]}",
+            )
+        sid = uuid.uuid4().hex
+        _SESSIONS[sid] = _LiveSession(sid, proc, scratch)
+    return {"ok": True, "session_id": sid, "ttl_s": SESSION_TTL_S}
+
+
+def _get_session_or_404(session_id: str) -> _LiveSession:
+    with _SESSIONS_LOCK:
+        _sweep_expired_sessions_locked()
+        sess = _SESSIONS.get(session_id)
+        if sess is None:
+            raise HTTPException(status_code=404, detail="Сессия FreeCAD не найдена или истекла")
+        return sess
+
+
+@app.post("/session/{session_id}/exec")
+def session_exec(session_id: str, req: SessionExecRequest) -> dict[str, Any]:
+    t0 = time.monotonic()
+    sess = _get_session_or_404(session_id)
+    if not req.code or not req.code.strip():
+        return {"ok": False, "error": "Пустой фрагмент кода", "duration_s": 0.0}
+    if len(req.code) > MAX_CODE_LEN:
+        return {
+            "ok": False,
+            "error": f"Код слишком длинный ({len(req.code)} > {MAX_CODE_LEN} символов)",
+            "duration_s": 0.0,
+        }
+    gate_errors = _ast_gate(req.code)
+    if gate_errors:
+        return {
+            "ok": False,
+            "error": "Проверка безопасности отклонила скрипт:\n" + "\n".join(gate_errors[:12]),
+            "duration_s": round(time.monotonic() - t0, 3),
+        }
+    if not _EXEC_SEMAPHORE.acquire(blocking=False):
+        raise HTTPException(
+            status_code=429,
+            detail="cad-freecad-runner занят: превышен лимит одновременных запусков FreeCAD",
+            headers={"Retry-After": "2"},
+        )
+    try:
+        out = _session_rpc(
+            sess,
+            {"cmd": "exec", "code": req.code, "step_name": req.step_name},
+            timeout_s=float(req.timeout_s),
+        )
+        out["duration_s"] = round(time.monotonic() - t0, 3)
+        return out
+    finally:
+        _EXEC_SEMAPHORE.release()
+
+
+@app.get("/session/{session_id}/objects")
+def session_objects(session_id: str) -> dict[str, Any]:
+    sess = _get_session_or_404(session_id)
+    return _session_rpc(sess, {"cmd": "objects"}, timeout_s=15.0)
+
+
+@app.post("/session/{session_id}/undo")
+def session_undo(session_id: str, req: SessionUndoRequest) -> dict[str, Any]:
+    sess = _get_session_or_404(session_id)
+    return _session_rpc(sess, {"cmd": "undo", "steps": int(req.steps)}, timeout_s=15.0)
+
+
+@app.post("/session/{session_id}/snapshot")
+def session_snapshot(session_id: str, req: SessionSnapshotRequest) -> dict[str, Any]:
+    t0 = time.monotonic()
+    sess = _get_session_or_404(session_id)
+    if not _EXEC_SEMAPHORE.acquire(blocking=False):
+        raise HTTPException(
+            status_code=429,
+            detail="cad-freecad-runner занят",
+            headers={"Retry-After": "2"},
+        )
+    try:
+        out = _session_rpc(
+            sess,
+            {"cmd": "snapshot", "target": req.target},
+            timeout_s=float(req.timeout_s),
+        )
+        out["duration_s"] = round(time.monotonic() - t0, 3)
+        return out
+    finally:
+        _EXEC_SEMAPHORE.release()
+
+
+@app.delete("/session/{session_id}")
+def delete_session(session_id: str) -> dict[str, Any]:
+    with _SESSIONS_LOCK:
+        sess = _SESSIONS.pop(session_id, None)
+    if sess is not None:
+        sess.close()
+    return {"ok": True, "session_id": session_id}

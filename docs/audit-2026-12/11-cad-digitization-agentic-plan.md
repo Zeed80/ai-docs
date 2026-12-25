@@ -253,14 +253,18 @@ Runtime для неё избыточен. Берём соглашения (ко�
 | `measure.contour` | `view_id` | замкнутые контуры основной линии (для выдавливания/призмы) | `cad_views/extrude_body.py`, `prismatic.py` |
 | `measure.nominals` | `view_id`, `axis` | привязка замеренных станций к цепочкам надписей | `cad_views/nominals.py` |
 
-**Построение:**
+**Построение (P4.0 — нативная живая сессия FreeCAD + накопительный `CadBuilder`):**
 
 | Инструмент | Вход | Выход |
 |---|---|---|
-| `build.run` | `script`, `engine` (`cad_api`/`cad_native`), `mode` (`replace`/`append_step`) | отчёт ядра: ok, ошибки с подсказками (`difflib`, сигнатуры — уже есть в `_SafeAstEvaluator`), габариты, объём, число тел, диаметры, грани, резьбы; `build_id` |
-| `build.render` | `build_id`, `views` (`front/top/side/iso/section:<plane>`), `hidden` | изображение проекций в **той же ориентации и раскладке, что виды листа** (ГОСТ 2.305, `true_orientation`) |
-| `build.inspect` | `build_id`, запрос (`faces_at`, `diameters`, `wall_thickness_at`) | числовые ответы по B-Rep |
-| `build.api_help` | `topic` | раздел шпаргалки `CadBuilder` или идиом `Part` (вместо того чтобы держать всё в промпте) |
+| `build.exec` | `code`, `engine` (`cad_native`/`cad_api`), `step_name` | выполнение одного шага в живой сессии FreeCAD (`POST /session/{id}/exec`) или накопительном `CadBuilder` с атомарным откатом при ошибке; возвращает список объектов, `build_id`, габариты, объём, `solid_count` |
+| `build.objects` | — | список именованных объектов текущей сессии FreeCAD (`name`, `type`, `bbox`, `volume_mm3`, `valid`) и число принятых шагов |
+| `build.boolean` | `operation` (`fuse`/`cut`/`common`), `target_obj`, `tool_obj`, `assign_to`, `step_name` | булева операция между именованными объектами живой сессии с записью в стек шагов и пересборкой снимка |
+| `build.undo` | `steps` (1..20) | откат последних принятых шагов в живой сессии (`POST /session/{id}/undo`) или накопительном `CadBuilder` |
+| `build.run` | `script`, `engine` (`cad_api`/`cad_native`), `mode` (`replace`/`append_step`) | полная пересборка (`replace`) или добавление шага; отчёт ядра: габариты, объём, число тел, диаметры, резьбы, `build_id` |
+| `build.render` | `build_id`, `views` (`front/top/side/iso`), `hidden` | 6-панельное изображение проекций (ISO 1/2/3 + FRONT/TOP/SIDE, ≤1024 px) через `/project` ядра |
+| `build.inspect` | `build_id`, `query` (`summary`/`diameters`/`planar_levels`/`faces_at`/`wall_thickness_at`), `axis`, `coord_mm`, `tol_mm` | точные числовые ответы по B-Rep (цилиндры, уровни плоскостей, грани у координаты, толщины стенок) |
+| `build.api_help` | `topic` (`cad_api`/`freecad_part`/`booleans`/`revolve_loft`/`threads_pmi`) | раздел шпаргалки `CadBuilder` или идиом FreeCAD `Part` (вместо раздувания системного промпта) |
 
 **Проверка (детерминированная, модель только читает результат):**
 
@@ -552,13 +556,13 @@ flowchart LR
 
 ### P4. Инструменты построения и проверки
 
-- [ ] **P4.0** Набор инструментов `build.*` проектируется самостоятельно, нативно поверх
+- [x] **P4.0** Набор инструментов `build.*` проектируется самостоятельно, нативно поверх
   встроенного FreeCAD (раздел 4.1a), без внешнего MCP и без вопросов владельцу. Ориентир
   гранулярности — типовой набор открытых MCP-серверов FreeCAD (создать объект/эскиз, булева
   операция, размещение, список объектов со свойствами, снимок вида, выполнить фрагмент кода,
   отменить шаг); имена — по-английски, в стиле существующих `CadBuilder`/`Part`. Результат —
   таблица инструментов в этом документе.
-- [ ] **P4.1** `build.*` как **сессия с состоянием**. `cad_native`: в `cad-freecad-runner`
+- [x] **P4.1** `build.*` как **сессия с состоянием**. `cad_native`: в `cad-freecad-runner`
   добавить сессионный режим (документ живёт между вызовами в пределах прогона:
   `POST /session` → `session_id`, `POST /session/{id}/exec` фрагмента, `GET /session/{id}/objects`,
   `POST /session/{id}/snapshot`, `DELETE`; TTL, лимит памяти, та же AST-проверка и gVisor,
@@ -570,18 +574,18 @@ flowchart LR
   скрипт, собранный из принятых шагов (воспроизводимость и граф P7.1). *Тесты:*
   `infra/cad-freecad-runner/test_runner.py` (сессии: изоляция, TTL, запреты AST в
   фрагментах), `make cad-runner-smoke`.
-- [ ] **P4.2** `build.render` в раскладке и ориентации листа (`true_orientation`, ядро
+- [x] **P4.2** `build.render` в раскладке и ориентации листа (`true_orientation`, ядро
   `/project`), `build.inspect` (новые лёгкие запросы к ядру — при необходимости эндпоинт
   `POST /inspect` в `infra/cad-kernel/server.py` + проверки в `cad_kernel_smoke.py`).
-- [ ] **P4.3** `verify.reproject` для произвольного тела: проекция вида ядром → совмещение
+- [x] **P4.3** `verify.reproject` для произвольного тела: проекция вида ядром → совмещение
   масштаба/сдвига с рамкой вида листа по надписям и кромкам → доли «объяснено/лишнее» →
   рамки расхождений (обобщение `cad_views/reprojection.py`; переиспользовать
   `_score_and_overlay`, `_cluster_discrepancy_boxes`). *Тесты:* синтетика, где тело известно
   (лист из `sheet_from_solid`) → доля ≈ 1; тело с удалённым отверстием → рамка на месте отверстия.
-- [ ] **P4.4** `verify.labels` с геометрическим местом (надпись Ø → цилиндрическая грань с этим
+- [x] **P4.4** `verify.labels` с геометрическим местом (надпись Ø → цилиндрическая грань с этим
   диаметром **в виде, к которому привязана надпись**; линейный → пара параллельных граней/
   уступов вдоль оси вида), `verify.envelope`, `verify.mass`.
-- [ ] **P4.5** Арбитр (`arbiter.py`) — раздел 4.6; пороги-заглушки до калибровки в P6.
+- [x] **P4.5** Арбитр (`arbiter.py`) — раздел 4.6; пороги-заглушки до калибровки в P6.
 - *Проверки:* `make cad-kernel-smoke`, `make cad-runner-smoke`,
   `backend/tests/ai/test_cad_agent_build_verify.py`.
 
@@ -698,6 +702,7 @@ flowchart LR
 | P1 (`flat_svg`, 10 dev-листов 2D vs P0) | 2026-12-25 | P0 → P1: `10/10` · labels exact `48.7% → 48.1%` · dim agree `1.1% → 1.1%` · line class `52.0% → 52.1%` · recall@4px `97.3% → 97.7%` · prec@4px `96.5% → 96.5%` · DXF `100%` · `247.7 → 144.4 с` | — | Аудит возвращает структурированные `problem_zones` (`synth_housing_1`, `synth_flange_0/1`, `synth_plate_0`); в прогоне пойман и сразу исправлен `UnboundLocalError: covered` в ветке `target_zones` (`engineer_constructor.py` + регрессионный тест). Артефакты: `data/cad-bench/p1_flat_svg_dev/` |
 | P2.1–P2.5 (роутер + пробы Strata + каркас `cad_agent` + Celery resume) | 2026-12-25 | Живая проба P2.1 (3 картинки в `user`+`tool` через `ai_router`): `3/3` цветов («Red, Green, Blue», `1.02 с`). Живая проба P2.2 (50 синтетических шагов `native` `tool_calls` на Strata `nemochonk`): **`50/50 (100.0%)`** валидных схем и точных имён инструментов (`57.53 с`, `0` ошибок) | — | Подтверждено нативное `tool_calls` по умолчанию (`cad_agent_tool_protocol = "native"`, JSON-блок сохранён резервом); `visibility_timeout = 86400`, `run_cad_agent` (`max_retries = 0`, пошаговые чекпоинты, резюм, отмена `POST /api/image-gen/{id}/cancel`). Юнит-тесты `180 passed`, `cad-kernel-smoke 60/60`, `cad-runner-smoke 10/10`. Артефакт: `data/cad-bench/p2_tool_protocol_probe.json` |
 | P3.1–P3.4 (инструменты восприятия `perception.py`) | 2026-12-25 | 12 обёрток поверх `cad_views/*` (`sheet.overview/zoom` с координатной рамкой, `views.detect/set` с детекцией штриховки, `labels.read/list/bind` с обратным поворотом bbox, `measure.scale/distance/revolve_profile/contour/nominals` с наложениями ≤1024 px и `origin="measured"`). Юнит-тесты `185 passed` (реальные фикстуры `bearing_housing_section`/`shaft_detail`/`flange_detail`, VLM замокан) | — | Всего в реестре 18 инструментов (все wire-имена валидны `^[a-zA-Z0-9_-]{1,64}$`), новых эвристик не добавлено; `cad-kernel-smoke 60/60`, `cad-runner-smoke 10/10` |
+| P4.0–P4.5 (сессионный FreeCAD, `build.*`, `verify.*`, арбитр) | 2026-12-25 | Живая сессия `cad-freecad-runner` (`POST /session`, `/exec`, `/objects`, `/undo`, `/snapshot`, `DELETE`) под gVisor + AST-шлюз; 8 инструментов `build.*` + 4 детерминированных `verify.*` (`verify.reproject` на произвольном B-Rep с рамками расхождений, `verify.labels` с геометрическим местом, `verify.envelope`, `verify.mass`) + арбитр `arbiter.py` (игнорирует `"VERIFIED"` от модели). Юнит-тесты `158 passed`, `cad-kernel-smoke 60/60`, `cad-runner-smoke 17/17` | — | Всего в реестре 30 инструментов; пойман и исправлен segfault FreeCAD 1.x при импорте `Part` до `FreeCAD` в `session_worker.py` и пропущенное поле `score` в `_compile_native_snapshot`; `brep_zlib_b64` не попадает в `to_state_dict()`. |
 
 ## 9. Решения владельца (2026-12-23)
 

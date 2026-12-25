@@ -220,6 +220,122 @@ def _check_concurrency_semaphore(max_concurrency: int) -> None:
     )
 
 
+def _check_stateful_session() -> None:
+    st, created = _request("POST", "/session", timeout=25.0)
+    if st != 200 or not isinstance(created, dict) or not created.get("session_id"):
+        check("stateful session create", False, f"HTTP {st}: {created}")
+        return
+    sid = str(created["session_id"])
+    try:
+        # Step 1: create base box
+        st1, d1 = _request(
+            "POST",
+            f"/session/{sid}/exec",
+            {
+                "code": "import Part\nfrom FreeCAD import Vector\nbody = Part.makeBox(40, 30, 20)\nresult = body",
+                "step_name": "base_box",
+            },
+        )
+        ok1 = (
+            st1 == 200
+            and isinstance(d1, dict)
+            and d1.get("ok") is True
+            and d1.get("step_count") == 1
+        )
+        check(
+            "stateful session step 1 (base box)",
+            ok1,
+            f"HTTP {st1}, steps={d1.get('step_count') if isinstance(d1, dict) else d1}",
+        )
+
+        # Hostile AST fragment rejected without killing session
+        st_ast, d_ast = _request(
+            "POST",
+            f"/session/{sid}/exec",
+            {"code": "import os\nresult = None"},
+        )
+        ok_ast = (
+            st_ast == 200
+            and isinstance(d_ast, dict)
+            and d_ast.get("ok") is False
+            and "запрещ" in str(d_ast.get("error") or "")
+        )
+        check(
+            "stateful session AST gate rejects hostile fragment",
+            ok_ast,
+            f"error={str(d_ast.get('error', ''))[:100]}",
+        )
+
+        # Step 2: cut cylinder hole using variable `body` from Step 1
+        st2, d2 = _request(
+            "POST",
+            f"/session/{sid}/exec",
+            {
+                "code": "hole = Part.makeCylinder(6, 30, Vector(20, 15, -5))\nresult = body.cut(hole)",
+                "step_name": "center_hole",
+            },
+        )
+        vol2 = (
+            float(((d2.get("result_measurements") or {}).get("volume_mm3")) or 0.0)
+            if isinstance(d2, dict)
+            else 0.0
+        )
+        ok2 = (
+            st2 == 200
+            and isinstance(d2, dict)
+            and d2.get("ok") is True
+            and d2.get("step_count") == 2
+            and 21000 < vol2 < 22500
+        )
+        check("stateful session step 2 cuts hole on persisted `body`", ok2, f"vol={vol2:.1f} mm3")
+
+        # Runtime error rolls back atomically
+        st_err, d_err = _request("POST", f"/session/{sid}/exec", {"code": "x = 1 / 0"})
+        ok_err = (
+            st_err == 200
+            and isinstance(d_err, dict)
+            and d_err.get("ok") is False
+            and d_err.get("step_count") == 2
+        )
+        check(
+            "stateful session runtime error rolls back atomically",
+            ok_err,
+            f"steps={d_err.get('step_count') if isinstance(d_err, dict) else d_err}",
+        )
+
+        # Snapshot returns valid B-Rep + assembled script with STEP markers
+        st_snap, d_snap = _request("POST", f"/session/{sid}/snapshot", {"target": "result"})
+        snap_ok = (
+            st_snap == 200
+            and isinstance(d_snap, dict)
+            and d_snap.get("ok") is True
+            and bool((d_snap.get("result") or {}).get("brep_zlib_b64"))
+            and 'STEP("base_box")' in str(d_snap.get("assembled_script") or "")
+            and 'STEP("center_hole")' in str(d_snap.get("assembled_script") or "")
+        )
+        check("stateful session snapshot exports B-Rep & STEP script", snap_ok, f"HTTP {st_snap}")
+
+        # Undo restores step 1 (full 24000 mm3 box)
+        st_undo, d_undo = _request("POST", f"/session/{sid}/undo", {"steps": 1})
+        objs = d_undo.get("objects") or [] if isinstance(d_undo, dict) else []
+        res_obj = next((o for o in objs if o.get("name") == "result"), {})
+        undo_ok = (
+            st_undo == 200
+            and isinstance(d_undo, dict)
+            and d_undo.get("ok") is True
+            and d_undo.get("step_count") == 1
+            and abs(float(res_obj.get("volume_mm3") or 0.0) - 24000.0) < 1.0
+        )
+        check(
+            "stateful session undo restores step 1 volume (24000 mm3)",
+            undo_ok,
+            f"vol={res_obj.get('volume_mm3')}",
+        )
+    finally:
+        st_del, _ = _request("DELETE", f"/session/{sid}", timeout=10.0)
+        check("stateful session delete cleans up", st_del == 200, f"HTTP {st_del}")
+
+
 def main() -> int:
     max_concurrency = _check_health()
     _check_valid_solid()
@@ -228,6 +344,7 @@ def main() -> int:
     _check_timeout_kill()
     _check_oversize_code()
     _check_concurrency_semaphore(max_concurrency)
+    _check_stateful_session()
 
     failed = [name for ok, name, _detail in _results if not ok]
     print(f"\n{len(_results) - len(failed)}/{len(_results)} passed")

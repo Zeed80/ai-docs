@@ -124,8 +124,12 @@ class CadAgentWorkspace:
     elapsed_prior_s: float = 0.0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
-    # Transient runtime-only binary (never serialized to Postgres)
+    active_engine: Literal["cad_api", "cad_native"] = "cad_api"
+    accepted_steps: list[dict[str, Any]] = field(default_factory=list)
+    # Transient runtime-only fields (never serialized to Postgres)
     prepared_png: bytes | None = field(default=None, repr=False)
+    native_session_id: str | None = field(default=None, repr=False)
+    runtime_builds: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
 
     @property
     def completed_steps(self) -> int:
@@ -181,6 +185,8 @@ class CadAgentWorkspace:
             "elapsed_prior_s": round(float(self.elapsed_prior_s), 2),
             "total_input_tokens": int(self.total_input_tokens),
             "total_output_tokens": int(self.total_output_tokens),
+            "active_engine": self.active_engine,
+            "accepted_steps": list(self.accepted_steps),
         }
 
     @classmethod
@@ -228,5 +234,7 @@ class CadAgentWorkspace:
             elapsed_prior_s=float(data.get("elapsed_prior_s") or 0.0),
             total_input_tokens=int(data.get("total_input_tokens") or 0),
             total_output_tokens=int(data.get("total_output_tokens") or 0),
+            active_engine="cad_native" if data.get("active_engine") == "cad_native" else "cad_api",
+            accepted_steps=list(data.get("accepted_steps") or []),
             prepared_png=prepared_png,
         )

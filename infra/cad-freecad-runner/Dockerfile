@@ -29,7 +29,7 @@ RUN python3 -m venv --system-site-packages /opt/runner \
         "fastapi==0.115.*" "uvicorn==0.34.*" "pydantic==2.*"
 
 WORKDIR /app
-COPY runner.py harness.py /app/
+COPY runner.py harness.py session_worker.py /app/
 
 RUN python3 -c "import FreeCAD, Part; print(FreeCAD.Version())" \
     && groupadd --gid 10002 cadrunner \

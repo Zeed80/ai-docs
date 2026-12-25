@@ -121,3 +121,57 @@ def test_concurrency_semaphore_and_health() -> None:
         "status": "ok",
         "max_concurrency": _MOD.MAX_CONCURRENT_EXECUTIONS,
     }
+
+
+def test_session_ast_gate_and_limits_without_freecad() -> None:
+    """Verify session endpoints enforce AST gate, 404 on unknown session, TTL sweep, and 429 cap."""
+    import tempfile
+    import time
+
+    client = TestClient(_MOD.app)
+
+    # Unknown session -> 404
+    r404 = client.get("/session/nonexistent/objects")
+    assert r404.status_code == 404
+
+    class _FakeProc:
+        pid = 999999
+        stdin = None
+        stdout = None
+
+        def poll(self):
+            return None
+
+    # Fill _SESSIONS up to MAX_CONCURRENT_EXECUTIONS and test AST gate + 429 cap + TTL sweep
+    created_sids: list[str] = []
+    try:
+        with _MOD._SESSIONS_LOCK:
+            for i in range(_MOD.MAX_CONCURRENT_EXECUTIONS):
+                sid = f"fake_sess_{i}"
+                scratch = tempfile.mkdtemp(prefix="fc_test_")
+                sess = _MOD._LiveSession(sid, _FakeProc(), scratch)
+                _MOD._SESSIONS[sid] = sess
+                created_sids.append(sid)
+
+        # Creating another session hits 429
+        r429 = client.post("/session")
+        assert r429.status_code == 429
+        assert "Retry-After" in r429.headers
+
+        # Hostile fragment on an existing session is rejected by AST gate before hitting worker
+        r_bad = client.post(
+            f"/session/{created_sids[0]}/exec",
+            json={"code": "import os\nresult = None"},
+        )
+        assert r_bad.status_code == 200
+        assert r_bad.json()["ok"] is False
+        assert "запрещ" in r_bad.json()["error"]
+
+        # TTL expiry sweeps stale sessions cleanly
+        with _MOD._SESSIONS_LOCK:
+            _MOD._SESSIONS[created_sids[0]].last_used = time.monotonic() - (_MOD.SESSION_TTL_S + 10)
+            _MOD._sweep_expired_sessions_locked()
+            assert created_sids[0] not in _MOD._SESSIONS
+    finally:
+        for sid in created_sids:
+            client.delete(f"/session/{sid}")

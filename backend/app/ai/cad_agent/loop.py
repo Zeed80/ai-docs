@@ -11,7 +11,10 @@ from typing import Any, Literal
 
 import structlog
 
-from app.ai.cad_agent.arbiter import ArbiterVerdict, evaluate_agent_outcome
+from app.ai.cad_agent.arbiter import (
+    ArbiterVerdict,
+    evaluate_agent_outcome_async,
+)
 from app.ai.cad_agent.budget import CadAgentBudget
 from app.ai.cad_agent.context import compact_context
 from app.ai.cad_agent.methods import format_methods_index
@@ -199,187 +202,198 @@ async def run_cad_agent_loop(
     stop_reason = ""
     parse_retries = 0
 
-    while True:
-        if is_cancelled is not None and await is_cancelled():
-            stop_reason = "cancelled_by_operator"
-            break
+    try:
+        while True:
+            if is_cancelled is not None and await is_cancelled():
+                stop_reason = "cancelled_by_operator"
+                break
 
-        exhausted, reason = budget.is_exhausted()
-        if exhausted:
-            stop_reason = reason
-            break
+            exhausted, reason = budget.is_exhausted()
+            if exhausted:
+                stop_reason = reason
+                break
 
-        messages = compact_context(
-            messages,
-            max_images=max_images,
-            compact_every=compact_every,
-            step=budget.steps_used,
-        )
+            messages = compact_context(
+                messages,
+                max_images=max_images,
+                compact_every=compact_every,
+                step=budget.steps_used,
+            )
 
-        req = AIRequest(
-            task=AITask.CAD_SPEC_READ,
-            messages=messages,
-            tools=tool_specs,
-            confidential=True,
-            allow_cloud=False,
-            thinking=thinking,
-            thinking_level=thinking_level,
-            max_output_tokens=max_output_tokens,
-            inference_params={"temperature": 0.1 if thinking else 0.0},
-        )
-        t_call = time.monotonic()
-        resp: AIResponse = await router.run(req)
-        call_elapsed = time.monotonic() - t_call
+            req = AIRequest(
+                task=AITask.CAD_SPEC_READ,
+                messages=messages,
+                tools=tool_specs,
+                confidential=True,
+                allow_cloud=False,
+                thinking=thinking,
+                thinking_level=thinking_level,
+                max_output_tokens=max_output_tokens,
+                inference_params={"temperature": 0.1 if thinking else 0.0},
+            )
+            t_call = time.monotonic()
+            resp: AIResponse = await router.run(req)
+            call_elapsed = time.monotonic() - t_call
 
-        if resp.usage is not None:
-            budget.record_usage(resp.usage.input_tokens, resp.usage.output_tokens)
-            workspace.total_input_tokens = budget.input_tokens
-            workspace.total_output_tokens = budget.output_tokens
+            if resp.usage is not None:
+                budget.record_usage(resp.usage.input_tokens, resp.usage.output_tokens)
+                workspace.total_input_tokens = budget.input_tokens
+                workspace.total_output_tokens = budget.output_tokens
 
-        # Extract tool call according to protocol (native with JSON fallback, or pure JSON)
-        selected_name: str | None = None
-        selected_args: dict[str, Any] = {}
-        selected_call_id = f"call_{budget.steps_used + 1}"
-        parse_error: str | None = None
+            # Extract tool call according to protocol (native with JSON fallback, or pure JSON)
+            selected_name: str | None = None
+            selected_args: dict[str, Any] = {}
+            selected_call_id = f"call_{budget.steps_used + 1}"
+            parse_error: str | None = None
 
-        if tool_protocol == "native" and resp.proposed_tool_calls:
-            tc = resp.proposed_tool_calls[0]
-            selected_name = tc.name
-            selected_args = dict(tc.arguments or {})
-            selected_call_id = tc.id or selected_call_id
-        else:
-            p_name, p_args, p_err = _extract_json_tool_call(resp.text or "")
-            if p_name is not None and p_args is not None:
-                selected_name = p_name
-                selected_args = p_args
+            if tool_protocol == "native" and resp.proposed_tool_calls:
+                tc = resp.proposed_tool_calls[0]
+                selected_name = tc.name
+                selected_args = dict(tc.arguments or {})
+                selected_call_id = tc.id or selected_call_id
             else:
-                parse_error = p_err or "Не удалось распознать вызов инструмента"
+                p_name, p_args, p_err = _extract_json_tool_call(resp.text or "")
+                if p_name is not None and p_args is not None:
+                    selected_name = p_name
+                    selected_args = p_args
+                else:
+                    parse_error = p_err or "Не удалось распознать вызов инструмента"
 
-        if selected_name is None:
-            parse_retries += 1
-            messages.append(ChatMessage(role="assistant", content=resp.text or ""))
-            if parse_retries <= 2:
-                messages.append(
-                    ChatMessage(
-                        role="user",
-                        content=(
-                            f"Ошибка разбора вызова инструмента ({parse_error}). "
-                            'Повтори ответ строго одним JSON-блоком ```json\n{"tool": "<имя>", "arguments": {...}}\n```.'
-                        ),
-                    )
-                )
-                continue
-            stop_reason = f"tool_parse_failed: {parse_error}"
-            break
-
-        parse_retries = 0
-        next_step = budget.steps_used + 1
-
-        canonical_name, env = await reg.invoke(selected_name, selected_args, workspace)
-        soft_warning = budget.record_step(
-            tool_name=canonical_name,
-            arguments=selected_args,
-            ok=env.ok,
-            error_head="" if env.ok else env.summary,
-        )
-        steps_this_run += 1
-        workspace.elapsed_prior_s = budget.elapsed_s()
-
-        trace_entry = await tr.record_step(
-            step_index=next_step,
-            tool_name=canonical_name,
-            arguments=selected_args,
-            ok=env.ok,
-            summary=env.summary,
-            warnings=env.warnings,
-            image_b64=env.image_b64,
-            elapsed_s=call_elapsed,
-        )
-        workspace.step_history.append(
-            {
-                "step": next_step,
-                "tool": canonical_name,
-                "ok": env.ok,
-                "summary": env.summary[:300],
-                "thumbnail_ref": trace_entry.get("thumbnail_ref"),
-            }
-        )
-
-        # Append assistant turn + tool response to conversation history
-        if tool_protocol == "native" and resp.proposed_tool_calls:
-            messages.append(
-                ChatMessage(
-                    role="assistant",
-                    content=resp.text or "",
-                    tool_calls=[
-                        ProposedToolCall(
-                            id=selected_call_id,
-                            name=resp.proposed_tool_calls[0].name,
-                            arguments=selected_args,
+            if selected_name is None:
+                parse_retries += 1
+                messages.append(ChatMessage(role="assistant", content=resp.text or ""))
+                if parse_retries <= 2:
+                    messages.append(
+                        ChatMessage(
+                            role="user",
+                            content=(
+                                f"Ошибка разбора вызова инструмента ({parse_error}). "
+                                'Повтори ответ строго одним JSON-блоком ```json\n{"tool": "<имя>", "arguments": {...}}\n```.'
+                            ),
                         )
-                    ],
-                )
+                    )
+                    continue
+                stop_reason = f"tool_parse_failed: {parse_error}"
+                break
+
+            parse_retries = 0
+            next_step = budget.steps_used + 1
+
+            canonical_name, env = await reg.invoke(selected_name, selected_args, workspace)
+            soft_warning = budget.record_step(
+                tool_name=canonical_name,
+                arguments=selected_args,
+                ok=env.ok,
+                error_head="" if env.ok else env.summary,
             )
-            payload_text = json.dumps(env.to_public_dict(), ensure_ascii=False)
-            if soft_warning:
-                payload_text += f"\n[ПРЕДУПРЕЖДЕНИЕ] {soft_warning}"
-            payload_text += f"\n{budget.status_footer()}"
-            tool_parts: list[TextPart | ImagePart] = [TextPart(text=payload_text)]
-            if env.image_b64:
-                tool_parts.append(ImagePart(b64=env.image_b64, media_type="image/png"))
-            messages.append(
-                ChatMessage(
-                    role="tool",
-                    tool_call_id=selected_call_id,
-                    name=canonical_name,
-                    content=tool_parts if env.image_b64 else payload_text,
-                )
+            steps_this_run += 1
+            workspace.elapsed_prior_s = budget.elapsed_s()
+
+            trace_entry = await tr.record_step(
+                step_index=next_step,
+                tool_name=canonical_name,
+                arguments=selected_args,
+                ok=env.ok,
+                summary=env.summary,
+                warnings=env.warnings,
+                image_b64=env.image_b64,
+                elapsed_s=call_elapsed,
             )
-        else:
-            messages.append(ChatMessage(role="assistant", content=resp.text or ""))
-            payload_text = (
-                f"Результат `{canonical_name}`:\n"
-                f"{json.dumps(env.to_public_dict(), ensure_ascii=False)}"
+            workspace.step_history.append(
+                {
+                    "step": next_step,
+                    "tool": canonical_name,
+                    "ok": env.ok,
+                    "summary": env.summary[:300],
+                    "thumbnail_ref": trace_entry.get("thumbnail_ref"),
+                }
             )
-            if soft_warning:
-                payload_text += f"\n[ПРЕДУПРЕЖДЕНИЕ] {soft_warning}"
-            payload_text += f"\n{budget.status_footer()}"
-            if env.image_b64:
+
+            # Append assistant turn + tool response to conversation history
+            if tool_protocol == "native" and resp.proposed_tool_calls:
                 messages.append(
                     ChatMessage(
-                        role="user",
-                        content=[
-                            TextPart(text=payload_text),
-                            ImagePart(b64=env.image_b64, media_type="image/png"),
+                        role="assistant",
+                        content=resp.text or "",
+                        tool_calls=[
+                            ProposedToolCall(
+                                id=selected_call_id,
+                                name=resp.proposed_tool_calls[0].name,
+                                arguments=selected_args,
+                            )
                         ],
                     )
                 )
+                payload_text = json.dumps(env.to_public_dict(), ensure_ascii=False)
+                if soft_warning:
+                    payload_text += f"\n[ПРЕДУПРЕЖДЕНИЕ] {soft_warning}"
+                payload_text += f"\n{budget.status_footer()}"
+                tool_parts: list[TextPart | ImagePart] = [TextPart(text=payload_text)]
+                if env.image_b64:
+                    tool_parts.append(ImagePart(b64=env.image_b64, media_type="image/png"))
+                messages.append(
+                    ChatMessage(
+                        role="tool",
+                        tool_call_id=selected_call_id,
+                        name=canonical_name,
+                        content=tool_parts if env.image_b64 else payload_text,
+                    )
+                )
             else:
-                messages.append(ChatMessage(role="user", content=payload_text))
+                messages.append(ChatMessage(role="assistant", content=resp.text or ""))
+                payload_text = (
+                    f"Результат `{canonical_name}`:\n"
+                    f"{json.dumps(env.to_public_dict(), ensure_ascii=False)}"
+                )
+                if soft_warning:
+                    payload_text += f"\n[ПРЕДУПРЕЖДЕНИЕ] {soft_warning}"
+                payload_text += f"\n{budget.status_footer()}"
+                if env.image_b64:
+                    messages.append(
+                        ChatMessage(
+                            role="user",
+                            content=[
+                                TextPart(text=payload_text),
+                                ImagePart(b64=env.image_b64, media_type="image/png"),
+                            ],
+                        )
+                    )
+                else:
+                    messages.append(ChatMessage(role="user", content=payload_text))
 
-        if on_checkpoint is not None:
-            await on_checkpoint(workspace, trace_entry)
+            if on_checkpoint is not None:
+                await on_checkpoint(workspace, trace_entry)
 
-        if workspace.terminal_action is not None:
-            stop_reason = str(workspace.terminal_action.get("action") or "terminal")
-            break
+            if workspace.terminal_action is not None:
+                stop_reason = str(workspace.terminal_action.get("action") or "terminal")
+                break
 
-    requested_build_id = (
-        workspace.terminal_action.get("build_id")
-        if isinstance(workspace.terminal_action, dict)
-        and workspace.terminal_action.get("action") == "finalize"
-        else None
-    )
-    verdict = evaluate_agent_outcome(
-        workspace,
-        requested_build_id=requested_build_id,
-        stop_reason=stop_reason,
-    )
-    return CadAgentRunResult(
-        workspace=workspace,
-        verdict=verdict,
-        steps_executed_this_run=steps_this_run,
-        total_steps=budget.steps_used,
-        stop_reason=stop_reason,
-        trace=list(tr.entries),
-    )
+        requested_build_id = (
+            workspace.terminal_action.get("build_id")
+            if isinstance(workspace.terminal_action, dict)
+            and workspace.terminal_action.get("action") == "finalize"
+            else None
+        )
+        verdict = await evaluate_agent_outcome_async(
+            workspace,
+            requested_build_id=requested_build_id,
+            stop_reason=stop_reason,
+        )
+        return CadAgentRunResult(
+            workspace=workspace,
+            verdict=verdict,
+            steps_executed_this_run=steps_this_run,
+            total_steps=budget.steps_used,
+            stop_reason=stop_reason,
+            trace=list(tr.entries),
+        )
+    finally:
+        if workspace.native_session_id:
+            sid = workspace.native_session_id
+            workspace.native_session_id = None
+            try:
+                from app.ai.cad_native.runner_client import delete_freecad_session
+
+                await delete_freecad_session(sid)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("cad_agent.session_cleanup_failed", session_id=sid, error=str(exc))

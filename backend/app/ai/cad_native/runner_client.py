@@ -140,3 +140,127 @@ async def execute_freecad_script(
         duration_s=duration_s,
         stdout_tail=stdout_tail,
     )
+
+
+async def create_freecad_session() -> str:
+    """Open a new live stateful FreeCAD session in ``cad-freecad-runner``."""
+    url = f"{settings.cad_freecad_runner_url.rstrip('/')}/session"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0)) as client:
+            resp = await client.post(url)
+    except httpx.HTTPError as exc:
+        raise NativeRunnerUnavailable(f"cad-freecad-runner недоступен: {exc}") from exc
+    if resp.status_code != 200:
+        raise NativeRunnerUnavailable(
+            f"Не удалось открыть сессию FreeCAD (HTTP {resp.status_code}): {resp.text[:300]}"
+        )
+    data = resp.json()
+    sid = str(data.get("session_id") or "")
+    if not sid:
+        raise NativeRunnerUnavailable("cad-freecad-runner не вернул session_id")
+    return sid
+
+
+async def exec_freecad_session(
+    session_id: str,
+    code: str,
+    *,
+    step_name: str | None = None,
+    timeout_s: float = 60.0,
+) -> dict[str, Any]:
+    """Execute one incremental FreeCAD Python fragment inside an active session."""
+    url = f"{settings.cad_freecad_runner_url.rstrip('/')}/session/{session_id}/exec"
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(float(timeout_s) + 15.0, connect=5.0)
+        ) as client:
+            resp = await client.post(
+                url,
+                json={"code": code, "step_name": step_name, "timeout_s": float(timeout_s)},
+            )
+    except httpx.HTTPError as exc:
+        raise NativeRunnerUnavailable(f"cad-freecad-runner недоступен: {exc}") from exc
+    if resp.status_code == 404:
+        return {"ok": False, "session_expired": True, "error": "Сессия FreeCAD истекла"}
+    if resp.status_code >= 500:
+        raise NativeRunnerUnavailable(
+            f"cad-freecad-runner вернул HTTP {resp.status_code}: {resp.text[:300]}"
+        )
+    return resp.json()
+
+
+async def get_freecad_session_objects(session_id: str) -> dict[str, Any]:
+    url = f"{settings.cad_freecad_runner_url.rstrip('/')}/session/{session_id}/objects"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0)) as client:
+            resp = await client.get(url)
+    except httpx.HTTPError as exc:
+        raise NativeRunnerUnavailable(f"cad-freecad-runner недоступен: {exc}") from exc
+    if resp.status_code == 404:
+        return {"ok": False, "session_expired": True, "error": "Сессия FreeCAD истекла"}
+    return resp.json()
+
+
+async def undo_freecad_session(session_id: str, *, steps: int = 1) -> dict[str, Any]:
+    url = f"{settings.cad_freecad_runner_url.rstrip('/')}/session/{session_id}/undo"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0)) as client:
+            resp = await client.post(url, json={"steps": int(steps)})
+    except httpx.HTTPError as exc:
+        raise NativeRunnerUnavailable(f"cad-freecad-runner недоступен: {exc}") from exc
+    if resp.status_code == 404:
+        return {"ok": False, "session_expired": True, "error": "Сессия FreeCAD истекла"}
+    return resp.json()
+
+
+async def snapshot_freecad_session(
+    session_id: str,
+    *,
+    target: str = "result",
+    timeout_s: float = 60.0,
+) -> tuple[NativeRunResult, str]:
+    """Export validated B-Rep + assembled script from a live session."""
+    url = f"{settings.cad_freecad_runner_url.rstrip('/')}/session/{session_id}/snapshot"
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(float(timeout_s) + 15.0, connect=5.0)
+        ) as client:
+            resp = await client.post(url, json={"target": target, "timeout_s": float(timeout_s)})
+    except httpx.HTTPError as exc:
+        raise NativeRunnerUnavailable(f"cad-freecad-runner недоступен: {exc}") from exc
+    if resp.status_code != 200:
+        return NativeRunResult(ok=False, error=f"HTTP {resp.status_code}: {resp.text[:300]}"), ""
+    data = resp.json()
+    assembled = str(data.get("assembled_script") or "")
+    if not data.get("ok"):
+        return NativeRunResult(
+            ok=False, error=str(data.get("error") or "Ошибка snapshot")
+        ), assembled
+    res = data.get("result") or {}
+    b64 = res.get("brep_zlib_b64")
+    if not isinstance(b64, str) or not b64:
+        return NativeRunResult(ok=False, error="Snapshot не вернул brep_zlib_b64"), assembled
+    raw_brep = zlib.decompress(base64.b64decode(b64.encode("ascii"), validate=True))
+    actual_sha = hashlib.sha256(raw_brep).hexdigest().lower()
+    return (
+        NativeRunResult(
+            ok=True,
+            brep_zlib_b64=b64,
+            brep_sha256=actual_sha,
+            brep_bytes=raw_brep,
+            measurements=dict(res.get("measurements") or {}),
+            part_meta=res.get("part_meta") if isinstance(res.get("part_meta"), dict) else None,
+            pmi_meta=res.get("pmi_meta") if isinstance(res.get("pmi_meta"), dict) else None,
+            duration_s=float(data.get("duration_s") or 0.0),
+        ),
+        assembled,
+    )
+
+
+async def delete_freecad_session(session_id: str) -> None:
+    url = f"{settings.cad_freecad_runner_url.rstrip('/')}/session/{session_id}"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0)) as client:
+            await client.delete(url)
+    except Exception:  # noqa: BLE001 — best-effort cleanup
+        pass
