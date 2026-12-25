@@ -16,8 +16,10 @@ from app.ai.schemas import (
     AIResponse,
     AIUsage,
     ChatMessage,
+    ImagePart,
     ProposedToolCall,
     ProviderKind,
+    TextPart,
 )
 from app.ai.thinking_params import apply_strata_recommended_sampling
 
@@ -293,6 +295,47 @@ def _inference_params(
     return result
 
 
+_TOOL_ROLE_IMAGE_KINDS: frozenset[ProviderKind] = frozenset(
+    {
+        ProviderKind.STRATA,
+        ProviderKind.VLLM,
+        ProviderKind.LLAMACPP,
+        ProviderKind.OPENAI_COMPATIBLE,
+        ProviderKind.LMSTUDIO,
+    }
+)
+
+
+def _supports_tool_role_images(kind: ProviderKind) -> bool:
+    return kind in _TOOL_ROLE_IMAGE_KINDS
+
+
+def _image_part_to_data_url(part: ImagePart) -> str:
+    if part.url and part.url.startswith(("data:", "http://", "https://", "file://")):
+        return part.url
+    raw = (part.b64 or part.url or "").strip()
+    if raw.startswith(("data:", "http://", "https://", "file://")):
+        return raw
+    return f"data:{part.media_type or 'image/png'};base64,{raw}"
+
+
+def _parts_to_openai_content(msg: ChatMessage) -> str | list[dict[str, Any]]:
+    if isinstance(msg.content, str):
+        return msg.content
+    if not msg.has_images():
+        return msg.text_content()
+    blocks: list[dict[str, Any]] = []
+    for part in msg.content:
+        if isinstance(part, TextPart):
+            if part.text:
+                blocks.append({"type": "text", "text": part.text})
+        elif isinstance(part, ImagePart):
+            blocks.append(
+                {"type": "image_url", "image_url": {"url": _image_part_to_data_url(part)}}
+            )
+    return blocks or ""
+
+
 class OpenAICompatibleProvider(AIProvider):
     kind = ProviderKind.OPENAI_COMPATIBLE
 
@@ -307,19 +350,89 @@ class OpenAICompatibleProvider(AIProvider):
         return headers
 
     def _messages(self, request: AIRequest) -> list[dict[str, Any]]:
+        import json as _json
+
+        source_msgs: list[ChatMessage]
         if request.messages:
-            messages = [message.model_dump() for message in request.messages]
+            source_msgs = list(request.messages)
         elif request.prompt:
-            messages = [ChatMessage(role="user", content=request.prompt).model_dump()]
+            source_msgs = [ChatMessage(role="user", content=request.prompt)]
         elif request.input_text:
-            messages = [ChatMessage(role="user", content=request.input_text).model_dump()]
+            source_msgs = [ChatMessage(role="user", content=request.input_text)]
         else:
             return []
+
+        messages: list[dict[str, Any]] = []
+        allow_tool_imgs = _supports_tool_role_images(self.config.kind)
+        for msg in source_msgs:
+            if msg.role == "assistant":
+                entry: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": _parts_to_openai_content(msg),
+                }
+                if msg.tool_calls:
+                    entry["tool_calls"] = [
+                        {
+                            "id": tc.id or f"call_{idx}",
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": _json.dumps(tc.arguments, ensure_ascii=False),
+                            },
+                        }
+                        for idx, tc in enumerate(msg.tool_calls)
+                    ]
+                messages.append(entry)
+            elif msg.role == "tool":
+                imgs = msg.image_parts()
+                if imgs and allow_tool_imgs:
+                    entry = {
+                        "role": "tool",
+                        "content": _parts_to_openai_content(msg),
+                    }
+                    if msg.tool_call_id:
+                        entry["tool_call_id"] = msg.tool_call_id
+                    if msg.name:
+                        entry["name"] = msg.name
+                    messages.append(entry)
+                else:
+                    entry = {
+                        "role": "tool",
+                        "content": msg.text_content(),
+                    }
+                    if msg.tool_call_id:
+                        entry["tool_call_id"] = msg.tool_call_id
+                    if msg.name:
+                        entry["name"] = msg.name
+                    messages.append(entry)
+                    if imgs:
+                        label = msg.name or msg.tool_call_id or "tool"
+                        user_blocks: list[dict[str, Any]] = [
+                            {
+                                "type": "text",
+                                "text": f"[Изображение из результата инструмента {label}]",
+                            },
+                            *(
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": _image_part_to_data_url(p)},
+                                }
+                                for p in imgs
+                            ),
+                        ]
+                        messages.append({"role": "user", "content": user_blocks})
+            else:
+                messages.append({"role": msg.role, "content": _parts_to_openai_content(msg)})
+
         hint = _schema_hint(request)
         if hint:
             for message in reversed(messages):
                 if message.get("role") == "user":
-                    message["content"] = f"{message.get('content') or ''}{hint}"
+                    cur = message.get("content")
+                    if isinstance(cur, list):
+                        cur.append({"type": "text", "text": hint})
+                    else:
+                        message["content"] = f"{cur or ''}{hint}"
                     break
         return messages
 
@@ -384,6 +497,7 @@ class OpenAICompatibleProvider(AIProvider):
             function = call.get("function", {})
             tool_calls.append(
                 ProposedToolCall(
+                    id=call.get("id"),
                     name=function.get("name", ""),
                     arguments=_parse_json_object(function.get("arguments")),
                 )
@@ -429,9 +543,9 @@ class OpenAICompatibleProvider(AIProvider):
         user_parts: list[str] = []
         for message in request.messages:
             if message.role == "system":
-                system_text = message.content
+                system_text = message.text_content()
             elif message.role in ("user", "assistant"):
-                user_parts.append(message.content)
+                user_parts.append(message.text_content())
         question = "\n\n".join(user_parts) or request.prompt or request.input_text or ""
         question_with_hint = question + _schema_hint(request)
 

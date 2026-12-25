@@ -111,6 +111,14 @@ class BuiltinAgentConfig(BaseModel):
     # planning model need to raise this.
     orchestrator_plan_timeout_seconds: float = Field(8.0, ge=2.0, le=180.0)
     max_worker_steps: int = Field(64, ge=1, le=200)
+    # CAD digitization agent settings (P2.4)
+    cad_agent_max_steps: int = Field(200, ge=1, le=1000)
+    cad_agent_budget_s: int = Field(7200, ge=0, le=86400)
+    cad_agent_max_images: int = Field(3, ge=1, le=12)
+    cad_agent_compact_every: int = Field(15, ge=3, le=200)
+    cad_agent_tool_protocol: Literal["native", "json"] = "native"
+    cad_agent_disable_thinking: bool | None = None
+    cad_agent_thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
     # After a completed multi-step order a background model call may propose a
     # procedure for the owner to approve (hermes-agent's self-written skills).
     procedure_autopropose_enabled: bool = False
@@ -459,12 +467,14 @@ ROLE_THINKING_FIELDS: dict[str, str] = {
     "orchestrator": "orchestrator_disable_thinking",
     "worker": "worker_disable_thinking",
     "auditor": "auditor_disable_thinking",
+    "cad_agent": "cad_agent_disable_thinking",
 }
 
 ROLE_THINKING_LEVEL_FIELDS: dict[str, str] = {
     "orchestrator": "orchestrator_thinking_level",
     "worker": "worker_thinking_level",
     "auditor": "auditor_thinking_level",
+    "cad_agent": "cad_agent_thinking_level",
 }
 
 

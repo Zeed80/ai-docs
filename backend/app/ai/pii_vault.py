@@ -262,6 +262,22 @@ def tokenize_ai_request(request: Any) -> tuple[Any, PiiVaultSession]:
         for msg in request.messages:
             if hasattr(msg, "model_copy") and isinstance(getattr(msg, "content", None), str):
                 new_msgs.append(msg.model_copy(update={"content": vault.tokenize(msg.content)}))
+            elif hasattr(msg, "model_copy") and isinstance(getattr(msg, "content", None), list):
+                new_parts = []
+                for part in msg.content:
+                    if hasattr(part, "model_copy") and getattr(part, "type", None) == "text":
+                        new_parts.append(
+                            part.model_copy(update={"text": vault.tokenize(part.text)})
+                        )
+                    elif (
+                        isinstance(part, dict)
+                        and part.get("type") == "text"
+                        and isinstance(part.get("text"), str)
+                    ):
+                        new_parts.append({**part, "text": vault.tokenize(part["text"])})
+                    else:
+                        new_parts.append(part)
+                new_msgs.append(msg.model_copy(update={"content": new_parts}))
             else:
                 new_msgs.append(msg)
         updates["messages"] = new_msgs

@@ -288,9 +288,9 @@ class OpenAIResponsesProvider(AIProvider):
         texts: list[str] = []
         for m in request.messages:
             if m.role == "system":
-                system = m.content
+                system = m.text_content()
             elif m.role in ("user", "assistant"):
-                texts.append(m.content)
+                texts.append(m.text_content())
         question = "\n\n".join(texts) or request.prompt or request.input_text or ""
         content: list[dict] = [{"type": "text", "text": question}]
         for image in request.images:

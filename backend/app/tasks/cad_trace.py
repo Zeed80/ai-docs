@@ -1970,6 +1970,224 @@ def run_cad_trace(self, generation_id: str) -> dict:
     return result
 
 
+async def _run_cad_agent_task(
+    generation_id: str,
+    celery_task_id: str | None = None,
+    *,
+    router_override: Any | None = None,
+    registry_override: Any | None = None,
+) -> dict:
+    """Execute or resume a checkpointed CAD agent digitization run inside Postgres + MinIO."""
+    import asyncio
+    import uuid as _uuid
+
+    from app.ai.agent_config import (
+        get_builtin_agent_config,
+        thinking_enabled_for,
+        thinking_level_for,
+    )
+    from app.ai.cad_agent.cancel import (
+        acquire_cad_agent_claim,
+        acquire_cad_agent_gpu_lock,
+        clear_cad_agent_cancel,
+        is_cad_agent_cancelled,
+        refresh_cad_agent_claim,
+        refresh_cad_agent_gpu_lock,
+        release_cad_agent_claim,
+        release_cad_agent_gpu_lock,
+    )
+    from app.ai.cad_agent.loop import run_cad_agent_loop
+    from app.ai.cad_agent.trace import CadAgentTracer
+    from app.ai.cad_agent.workspace import CadAgentWorkspace
+    from app.ai.router import ai_router
+    from app.db.models import ImageGeneration
+    from app.db.session import AsyncSessionLocal
+    from app.services.storage import download_file, upload_file
+
+    claim_token = acquire_cad_agent_claim(generation_id)
+    if claim_token is None:
+        logger.warning("cad_agent_duplicate_delivery_skipped", generation_id=generation_id)
+        return {"ok": False, "skipped": True, "reason": "already_running"}
+
+    gpu_token: str | None = None
+    try:
+        # Single-flight GPU wait across celery-worker slots (-c 4 on queue 'celery')
+        while gpu_token is None:
+            if is_cad_agent_cancelled(generation_id):
+                break
+            gpu_token = acquire_cad_agent_gpu_lock()
+            if gpu_token is None:
+                refresh_cad_agent_claim(generation_id, claim_token)
+                await asyncio.sleep(2.0)
+
+        gen_uuid = _uuid.UUID(generation_id)
+        async with AsyncSessionLocal() as db:
+            gen = await db.get(ImageGeneration, gen_uuid)
+            if gen is None:
+                return {"ok": False, "error": "generation_not_found"}
+            params = dict(gen.params or {})
+            owner_sub = gen.owner_sub
+            source_path = gen.source_image_path or params.get("source_image_path")
+            saved_state = params.get("cad_agent_state")
+            method = str(params.get("vectorize_method") or "cad_agent")
+            mode = "2d" if method == "cad_agent_2d" else "3d"
+            gen.status = "running"
+            if celery_task_id:
+                gen.celery_task_id = celery_task_id
+            await db.commit()
+
+        prepared_png: bytes | None = None
+        if source_path:
+            try:
+                prepared_png = download_file(str(source_path))
+            except Exception as dl_exc:  # noqa: BLE001
+                logger.warning("cad_agent_source_download_failed", error=str(dl_exc)[:160])
+
+        if isinstance(saved_state, dict) and saved_state.get("generation_id") == generation_id:
+            workspace = CadAgentWorkspace.from_state_dict(saved_state, prepared_png=prepared_png)
+        else:
+            workspace = CadAgentWorkspace(
+                generation_id=generation_id,
+                mode=mode,  # type: ignore[arg-type]
+                prepared_image_ref=str(source_path) if source_path else None,
+                digitization_type=params.get("digitization_type"),
+                prepared_png=prepared_png,
+            )
+
+        cfg = get_builtin_agent_config()
+
+        async def _persist_log(
+            stage: str, status: str, message: str, details: dict[str, Any] | None = None
+        ) -> None:
+            async with AsyncSessionLocal() as db:
+                row = await db.get(ImageGeneration, gen_uuid)
+                if row is None:
+                    return
+                p = dict(row.params or {})
+                log_list = list(p.get("cad_process_log") or [])
+                log_list.append(
+                    {
+                        "stage": stage,
+                        "status": status,
+                        "message": message,
+                        "details": details or {},
+                    }
+                )
+                p["cad_process_log"] = log_list[-200:]
+                row.params = p
+                await db.commit()
+
+        async def _on_checkpoint(ws: CadAgentWorkspace, trace_entry: dict[str, Any]) -> None:
+            refresh_cad_agent_claim(generation_id, claim_token)
+            if gpu_token:
+                refresh_cad_agent_gpu_lock(gpu_token)
+            async with AsyncSessionLocal() as db:
+                row = await db.get(ImageGeneration, gen_uuid)
+                if row is None:
+                    return
+                p = dict(row.params or {})
+                p["cad_agent_state"] = ws.to_state_dict()
+                trace_list = list(p.get("cad_agent_trace") or [])
+                trace_list.append(trace_entry)
+                p["cad_agent_trace"] = trace_list[-300:]
+                row.params = p
+                await db.commit()
+
+        async def _is_cancelled() -> bool:
+            return is_cad_agent_cancelled(generation_id)
+
+        tracer = CadAgentTracer(
+            generation_id=generation_id,
+            owner_sub=owner_sub,
+            record_fn=_persist_log,
+            upload_fn=upload_file,
+        )
+
+        run_result = await run_cad_agent_loop(
+            workspace,
+            router=router_override or ai_router,
+            registry=registry_override,
+            tracer=tracer,
+            tool_protocol=cfg.cad_agent_tool_protocol,
+            max_steps=cfg.cad_agent_max_steps,
+            budget_s=float(cfg.cad_agent_budget_s),
+            max_images=cfg.cad_agent_max_images,
+            compact_every=cfg.cad_agent_compact_every,
+            thinking=thinking_enabled_for(cfg, "cad_agent"),
+            thinking_level=thinking_level_for(cfg, "cad_agent"),  # type: ignore[arg-type]
+            on_checkpoint=_on_checkpoint,
+            is_cancelled=_is_cancelled,
+        )
+
+        verdict = run_result.verdict
+        async with AsyncSessionLocal() as db:
+            row = await db.get(ImageGeneration, gen_uuid)
+            if row is not None:
+                p = dict(row.params or {})
+                p["cad_agent_state"] = run_result.workspace.to_state_dict()
+                p["cad_agent_verdict"] = verdict.to_dict()
+                row.params = p
+                row.status = "done" if verdict.build_status not in ("blocked",) else "error"
+                if verdict.build_status == "blocked":
+                    row.error_message = verdict.summary_ru[:500]
+                await db.commit()
+
+        clear_cad_agent_cancel(generation_id)
+        return {
+            "ok": verdict.build_status not in ("blocked",),
+            "generation_id": generation_id,
+            "build_status": verdict.build_status,
+            "stop_reason": run_result.stop_reason,
+            "steps_executed": run_result.steps_executed_this_run,
+            "total_steps": run_result.total_steps,
+            "selected_build_id": verdict.selected_build_id,
+        }
+    finally:
+        if gpu_token:
+            release_cad_agent_gpu_lock(gpu_token)
+        release_cad_agent_claim(generation_id, claim_token)
+
+
+@celery_app.task(
+    bind=True,
+    name="cad_trace.run_cad_agent",
+    max_retries=0,
+    soft_time_limit=82800,
+    time_limit=86400,
+)
+def run_cad_agent(self, generation_id: str) -> dict:
+    """Long-running checkpointed Celery task for ``cad_agent`` / ``cad_agent_2d`` (P2.5)."""
+    import time as _time
+
+    from app.core import metrics
+
+    started = _time.monotonic()
+    try:
+        result = run_async(_run_cad_agent_task(generation_id, self.request.id))
+    except Exception as exc:
+        metrics.cad_digitize_total.labels(status="error").inc()
+        message = (
+            f"Агентная оцифровка остановлена по лимиту времени ({self.soft_time_limit or 82800} с). "
+            "Последний чекпоинт сохранён в cad_agent_state."
+            if type(exc).__name__ == "SoftTimeLimitExceeded"
+            else f"{type(exc).__name__}: {exc}"
+        )
+        try:
+            run_async(_finalize_cad_task_failure(generation_id, message))
+        except Exception as persist_exc:  # noqa: BLE001
+            logger.error(
+                "cad_agent_terminal_failure_not_persisted",
+                generation_id=generation_id,
+                error=str(persist_exc)[:200],
+            )
+        raise
+    finally:
+        metrics.cad_digitize_duration_seconds.observe(_time.monotonic() - started)
+    status = "error" if not result.get("ok") else "done"
+    metrics.cad_digitize_total.labels(status=status).inc()
+    return result
+
+
 # A global Otsu threshold assumes a roughly bimodal histogram (clean dark
 # ink on clean light paper) — it fails on foxed/stained/uneven-lit paper by
 # reading the mottled staining itself as "ink", inflating density well past

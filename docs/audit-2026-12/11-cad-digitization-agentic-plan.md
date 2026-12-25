@@ -492,7 +492,7 @@ flowchart LR
 
 ### P2. Мультимодальный роутер и каркас агента
 
-- [ ] **P2.1 Мультимодальные сообщения (A8).** `ChatMessage.content: str | list[ContentPart]`,
+- [x] **P2.1 Мультимодальные сообщения (A8).** `ChatMessage.content: str | list[ContentPart]`,
   `ContentPart = TextPart | ImagePart(b64|url)`; обратная совместимость (строка = один
   `TextPart`). Сообщения роли `tool` с изображением. Провайдеры: `openai_compatible.py`
   (Strata/vLLM/llama.cpp — `image_url` в любой позиции), Ollama (`images` на сообщение),
@@ -502,24 +502,24 @@ flowchart LR
   новый `backend/tests/test_multimodal_messages.py` по каждому провайдеру (моки HTTP).
   *Риск:* поддержка нескольких изображений в многоходовом контексте у Strata — проверить
   живьём (`/v1/chat/completions` с 3 изображениями в разных сообщениях) и записать лимит.
-- [ ] **P2.2 Протокол вызова инструментов для локальной модели.** Живой замер на
+- [x] **P2.2 Протокол вызова инструментов для локальной модели.** Живой замер на
   `qwen4-35b-a3b` (Strata): нативные `tool_calls` — надёжность на 50 синтетических шагах
   (валидный JSON, верное имя, схема). Если < 95 % — протокол «одно действие в ```json```
   блоке» с повтором при ошибке разбора (до 2 раз, с текстом ошибки). Оба пути в `loop.py`
   за флагом `cad_agent.tool_protocol = native|json`.
-- [ ] **P2.3 Каркас `backend/app/ai/cad_agent/`** (`workspace`, `tools`, `loop`, `budget`,
+- [x] **P2.3 Каркас `backend/app/ai/cad_agent/`** (`workspace`, `tools`, `loop`, `budget`,
   `context`, `trace`, `methods`, `arbiter`-заглушка) — раздел 4.2. Инструменты-заглушки
   `sheet.overview`, `finalize`, `refuse`. *Тесты:* `backend/tests/ai/test_cad_agent_loop.py` —
   скриптованная фейковая модель: шаги, бюджет (мягкий и жёсткий стоп), сжатие изображений,
   ошибка разбора → повтор, `best_so_far`.
-- [ ] **P2.4 Настройки.** `agent_config`/`ai_config`: `cad_agent_max_steps` (200),
+- [x] **P2.4 Настройки.** `agent_config`/`ai_config`: `cad_agent_max_steps` (200),
   `cad_agent_budget_s` (по умолчанию 7200; `0` = без лимита, только отмена оператором),
   `cad_agent_max_images` (3), `cad_agent_compact_every` (15), `cad_agent_tool_protocol`.
   Задача роутинга — существующая `CAD_SPEC_READ` (только локальная модель); рассуждение —
   через `thinking_enabled_for()`. Бюджет — страховка от зацикливания, а не ограничение
   качества: мягкое предупреждение модели только при явном зацикливании (повтор одинаковых
   вызовов/ошибок ≥ 3 раз подряд), а не по проценту времени.
-- [ ] **P2.5 Долгие задачи (обязательно до P6).** Сейчас `run_cad_trace`:
+- [x] **P2.5 Долгие задачи (обязательно до P6).** Сейчас `run_cad_trace`:
   `soft_time_limit=2400`, `time_limit=2520`, `max_retries=2`
   ([`cad_trace.py#L1925-L1936`](../../backend/app/tasks/cad_trace.py#L1925-L1936)) — агентный
   прогон на час убьётся на 40-й минуте, а повтор начнёт всё сначала.
@@ -696,6 +696,7 @@ flowchart LR
 | P1 (`cad_api`, срез 10 сложных dev-листов vs те же 10 в P0) | 2026-12-25 | P0(10) → P1(10): built `8/8 → 7/8` · IoU `0.6797 → 0.7777` (+0.0980) · bbox±1% `2/7 → 4/7` (`28.6% → 57.1%`) · labels@place `58.5% → 61.5%` (kcov `68.1% → 71.4%`) · reproj `62.5% → 66.6%` · honest `1/2 → 2/2 (100%)` · `783.0 → 833.1 с` (+6.4%) | — (по согласованию с владельцем holdout на P6.4/P9.1) | Замер P1.2 (3 листа): полное рассуждение Stage 1 дало `1211.8 с` против P0 `711.75 с` (`+70.3% > +40%`), поэтому включён `_STAGE1_THINKING_ZONES_ONLY = True` (`+6.4%` по времени). По сложным листам: `bearing_housing_section` `bbox NO→yes`, `labels@place 66.7%→100%`, `reproj 38.6%→63.1%`; `5c7d2ba9_p121` `bbox NO→yes`, `reproj 60.9%→69.2%`; `793539cc_p012` `labels@place 13.9%→61.8%`; `synth_housing_0/1` IoU `0.563→0.637` / `0.491→0.696`; `synth_plate_0_photo` `0.985→1.000`; `1c411279_p003` честно отклонён. Все листы с заполненным `LabelRegistry` (`8..114` записей) и детерминированным `build_status`. Артефакты: `data/cad-bench/p1_cad_api_dev/` |
 | P1 (`cad_native`, те же 10 сложных dev-листов vs P0) | 2026-12-25 | P0(10) → P1(10): built `8/8 → 7/8` · IoU `0.7711 → 0.6503` · bbox±1% `5/7 → 3/7` · labels@place `68.8% → 67.2%` (kcov `76.5% → 72.3%`) · reproj `68.9% → 66.1%` · honest `0/2 → 0/2` · `1055.2 → 1055.0 с` | — | Выросли `4264de9f_p009` (`labels@place 63.2%→75.0%`), `793539cc_p012` (`16.5%→50.0%`), `synth_plate_0_photo` (`IoU 0.985→1.000`). `5c7d2ba9_p121` словил `cad-kernel HTTP 500`; после снятия жёстких корпусных эвристик из промпта (`P1.1`) `synth_housing_0/1` и отказы `0/2` подтверждают потребность в библиотеке методик `cad_methods/` и живой сессии (P4–P5). Артефакты: `data/cad-bench/p1_cad_native_dev/` |
 | P1 (`flat_svg`, 10 dev-листов 2D vs P0) | 2026-12-25 | P0 → P1: `10/10` · labels exact `48.7% → 48.1%` · dim agree `1.1% → 1.1%` · line class `52.0% → 52.1%` · recall@4px `97.3% → 97.7%` · prec@4px `96.5% → 96.5%` · DXF `100%` · `247.7 → 144.4 с` | — | Аудит возвращает структурированные `problem_zones` (`synth_housing_1`, `synth_flange_0/1`, `synth_plate_0`); в прогоне пойман и сразу исправлен `UnboundLocalError: covered` в ветке `target_zones` (`engineer_constructor.py` + регрессионный тест). Артефакты: `data/cad-bench/p1_flat_svg_dev/` |
+| P2.1–P2.5 (роутер + пробы Strata + каркас `cad_agent` + Celery resume) | 2026-12-25 | Живая проба P2.1 (3 картинки в `user`+`tool` через `ai_router`): `3/3` цветов («Red, Green, Blue», `1.02 с`). Живая проба P2.2 (50 синтетических шагов `native` `tool_calls` на Strata `nemochonk`): **`50/50 (100.0%)`** валидных схем и точных имён инструментов (`57.53 с`, `0` ошибок) | — | Подтверждено нативное `tool_calls` по умолчанию (`cad_agent_tool_protocol = "native"`, JSON-блок сохранён резервом); `visibility_timeout = 86400`, `run_cad_agent` (`max_retries = 0`, пошаговые чекпоинты, резюм, отмена `POST /api/image-gen/{id}/cancel`). Юнит-тесты `180 passed`, `cad-kernel-smoke 60/60`, `cad-runner-smoke 10/10`. Артефакт: `data/cad-bench/p2_tool_protocol_probe.json` |
 
 ## 9. Решения владельца (2026-12-23)
 

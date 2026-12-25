@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl
 
@@ -93,9 +93,19 @@ class AITask(str, Enum):
     WEB_RESEARCH = "web_research"
 
 
-class ChatMessage(BaseModel):
-    role: Literal["system", "user", "assistant", "tool"]
-    content: str
+class TextPart(BaseModel):
+    type: Literal["text"] = "text"
+    text: str
+
+
+class ImagePart(BaseModel):
+    type: Literal["image"] = "image"
+    b64: str | None = None
+    url: str | None = None
+    media_type: str = "image/png"
+
+
+ContentPart = Annotated[TextPart | ImagePart, Field(discriminator="type")]
 
 
 class ToolSpec(BaseModel):
@@ -105,10 +115,34 @@ class ToolSpec(BaseModel):
 
 
 class ProposedToolCall(BaseModel):
+    id: str | None = None
     name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
     confidence: float | None = None
     rationale: str | None = None
+
+
+class ChatMessage(BaseModel):
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str | list[ContentPart] = ""
+    tool_call_id: str | None = None
+    name: str | None = None
+    tool_calls: list[ProposedToolCall] = Field(default_factory=list)
+
+    def text_content(self) -> str:
+        if isinstance(self.content, str):
+            return self.content
+        return "\n".join(
+            part.text for part in self.content if isinstance(part, TextPart) and part.text
+        )
+
+    def image_parts(self) -> list[ImagePart]:
+        if isinstance(self.content, str):
+            return []
+        return [part for part in self.content if isinstance(part, ImagePart)]
+
+    def has_images(self) -> bool:
+        return bool(self.image_parts())
 
 
 class AIRequest(BaseModel):

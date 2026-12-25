@@ -8,7 +8,7 @@ import httpx
 import structlog
 
 from app.ai.providers.base import AIProvider
-from app.ai.schemas import AIRequest, AIResponse, AIUsage, ProviderKind
+from app.ai.schemas import AIRequest, AIResponse, AIUsage, ProposedToolCall, ProviderKind
 from app.domain.work_budget_usage import observe_ollama_response
 
 logger = structlog.get_logger(__name__)
@@ -161,14 +161,55 @@ def _ollama_keep_alive(model: str) -> str | int:
     return keep_alive_for(model)
 
 
+def _build_ollama_messages(request: AIRequest) -> list[dict[str, Any]]:
+    if not request.messages:
+        return [{"role": "user", "content": request.prompt or request.input_text or ""}]
+    out: list[dict[str, Any]] = []
+    for msg in request.messages:
+        text = msg.text_content()
+        imgs = [
+            _ollama_image_payload((p.b64 or p.url or "").strip())
+            for p in msg.image_parts()
+            if (p.b64 or p.url or "").strip()
+        ]
+        if msg.role == "tool":
+            entry: dict[str, Any] = {"role": "tool", "content": text}
+            if msg.name:
+                entry["name"] = msg.name
+            out.append(entry)
+            if imgs:
+                label = msg.name or msg.tool_call_id or "tool"
+                out.append(
+                    {
+                        "role": "user",
+                        "content": f"[Изображение из результата инструмента {label}]",
+                        "images": imgs,
+                    }
+                )
+        elif msg.role == "assistant":
+            entry = {"role": "assistant", "content": text}
+            if msg.tool_calls:
+                entry["tool_calls"] = [
+                    {"function": {"name": tc.name, "arguments": tc.arguments}}
+                    for tc in msg.tool_calls
+                ]
+            if imgs:
+                entry["images"] = imgs
+            out.append(entry)
+        else:
+            entry = {"role": msg.role, "content": text}
+            if imgs:
+                entry["images"] = imgs
+            out.append(entry)
+    return out
+
+
 class OllamaProvider(AIProvider):
     kind = ProviderKind.OLLAMA
 
     async def chat(self, request: AIRequest, model: str) -> AIResponse:
         started = time.perf_counter()
-        messages = [message.model_dump() for message in request.messages]
-        if not messages:
-            messages = [{"role": "user", "content": request.prompt or request.input_text or ""}]
+        messages = _build_ollama_messages(request)
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -177,6 +218,18 @@ class OllamaProvider(AIProvider):
             "options": _inference_options(request, default_temperature=0.2),
             "keep_alive": _ollama_keep_alive(model),
         }
+        if request.tools:
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.input_schema,
+                    },
+                }
+                for tool in request.tools
+            ]
         async with httpx.AsyncClient(timeout=self.config.timeout_seconds) as client:
             response = await client.post(
                 f"{str(self.config.base_url).rstrip('/')}/api/chat",
@@ -190,11 +243,24 @@ class OllamaProvider(AIProvider):
             model=model,
             request=request,
         )
+        tool_calls: list[ProposedToolCall] = []
+        for idx, call in enumerate(message.get("tool_calls") or []):
+            fn = call.get("function") if isinstance(call, dict) else {}
+            if isinstance(fn, dict) and fn.get("name"):
+                args = fn.get("arguments")
+                tool_calls.append(
+                    ProposedToolCall(
+                        id=call.get("id") or f"ollama_call_{idx}",
+                        name=str(fn["name"]),
+                        arguments=args if isinstance(args, dict) else {},
+                    )
+                )
         return AIResponse(
             task=request.task,
             provider=self.kind,
             model=model,
             text=text,
+            proposed_tool_calls=tool_calls,
             usage=AIUsage(
                 input_tokens=_token_count(body.get("prompt_eval_count")),
                 output_tokens=_token_count(body.get("eval_count")),
@@ -212,9 +278,7 @@ class OllamaProvider(AIProvider):
         if request.response_schema is None:
             return await self.chat(request, model)
         started = time.perf_counter()
-        messages = [message.model_dump() for message in request.messages]
-        if not messages:
-            messages = [{"role": "user", "content": request.prompt or request.input_text or ""}]
+        messages = _build_ollama_messages(request)
         contract = contract_of(request)
         if contract is not None and contract.mechanism is FormatMechanism.JSON_MODE:
             fmt = "json"
@@ -279,9 +343,9 @@ class OllamaProvider(AIProvider):
         user_parts: list[str] = []
         for msg in request.messages:
             if msg.role == "system":
-                system_text = msg.content
+                system_text = msg.text_content()
             elif msg.role in ("user", "assistant"):
-                user_parts.append(msg.content)
+                user_parts.append(msg.text_content())
 
         # Fall back to legacy flat prompt if messages not structured
         if not user_parts:

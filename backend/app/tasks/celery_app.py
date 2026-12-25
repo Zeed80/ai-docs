@@ -27,7 +27,13 @@ celery_app.conf.update(
     # Short broker timeouts so dev/tests don't hang when Redis is unavailable
     broker_connection_timeout=2.0,
     broker_connection_retry=False,
-    broker_transport_options={"socket_timeout": 2, "socket_connect_timeout": 2},
+    broker_transport_options={
+        "socket_timeout": 2,
+        "socket_connect_timeout": 2,
+        # 24h visibility_timeout so task_acks_late=True never redelivers a long-running
+        # CAD agent digitization job (default budget 7200s, or unlimited) at 60 minutes.
+        "visibility_timeout": 86400,
+    },
     # When CELERY_TASK_ALWAYS_EAGER=true (tests), run tasks in-process without broker
     task_always_eager=os.getenv("CELERY_TASK_ALWAYS_EAGER", "false").lower() == "true",
     task_eager_propagates=False,  # swallow task errors in eager mode

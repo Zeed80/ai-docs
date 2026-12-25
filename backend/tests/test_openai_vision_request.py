@@ -181,3 +181,20 @@ def test_vision_retries_with_downscaled_image_on_cuda_oom(monkeypatch: pytest.Mo
     assert len(sent_sizes) == 2
     assert sent_sizes[0] == (2048, 1600)
     assert max(sent_sizes[1]) <= 1344
+
+
+def test_content_parts_in_vision_request_are_extracted(capture) -> None:
+    from app.ai.schemas import ImagePart, TextPart
+
+    request = AIRequest(
+        task=AITask.CAD_SPEC_READ,
+        messages=[
+            ChatMessage(
+                role="user",
+                content=[TextPart(text="Проверь диаметр"), ImagePart(b64=IMAGE)],
+            )
+        ],
+        images=[IMAGE],
+    )
+    asyncio.run(_provider().vision(request, "vendor/model"))
+    assert _text_parts(capture) == ["Проверь диаметр"]

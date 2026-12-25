@@ -726,7 +726,11 @@ async def generate(
     await db.refresh(gen)
     await db.refresh(job)
 
-    task_id = _enqueue(str(gen.id), body.operation)
+    task_id = _enqueue(
+        str(gen.id),
+        body.operation,
+        vectorize_method=(gen.params or {}).get("vectorize_method"),
+    )
     if task_id:
         job.celery_task_id = task_id
         gen.celery_task_id = task_id
@@ -736,7 +740,12 @@ async def generate(
     return out
 
 
-def _enqueue(generation_id: str, operation: str = "edit") -> str | None:
+def _enqueue(
+    generation_id: str,
+    operation: str = "edit",
+    *,
+    vectorize_method: str | None = None,
+) -> str | None:
     try:
         from app.config import settings
         from app.tasks.celery_app import celery_app
@@ -744,10 +753,15 @@ def _enqueue(generation_id: str, operation: str = "edit") -> str | None:
         if settings.app_env == "test" and celery_app.conf.task_always_eager:
             return None
         if operation == "vectorize":
-            # CPU-only deterministic trace — general queue, not the GPU studio lane.
-            from app.tasks.cad_trace import run_cad_trace
+            if vectorize_method in ("cad_agent", "cad_agent_2d"):
+                from app.tasks.cad_trace import run_cad_agent
 
-            task = run_cad_trace.apply_async(args=[generation_id], queue="celery")
+                task = run_cad_agent.apply_async(args=[generation_id], queue="celery")
+            else:
+                # CPU-only deterministic trace — general queue, not the GPU studio lane.
+                from app.tasks.cad_trace import run_cad_trace
+
+                task = run_cad_trace.apply_async(args=[generation_id], queue="celery")
         else:
             from app.tasks.image_generation import run_image_generation
 
@@ -805,6 +819,41 @@ async def get_generation(
     if not _owns(gen, user):
         raise HTTPException(404, "Не найдено")
     return _gen_out(gen)
+
+
+@router.post("/{generation_id}/cancel")
+async def cancel_generation(
+    generation_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    user: UserInfo = Depends(get_current_user),
+) -> dict:
+    """Request cooperative cancellation of a long-running CAD agent digitization job (P2.5)."""
+    from app.ai.cad_agent.cancel import request_cad_agent_cancel
+
+    gen = await db.get(ImageGeneration, generation_id)
+    if not _owns(gen, user):
+        raise HTTPException(404, "Не найдено")
+    flag_set = request_cad_agent_cancel(str(gen.id))
+    if gen.status in ("pending", "running"):
+        params = dict(gen.params or {})
+        log_list = list(params.get("cad_process_log") or [])
+        log_list.append(
+            {
+                "stage": "cad_agent.cancel_requested",
+                "status": "warning",
+                "message": "Запрошена остановка оператором — финализация лучшего результата...",
+                "details": {"by": user.sub},
+            }
+        )
+        params["cad_process_log"] = log_list[-200:]
+        gen.params = params
+        await db.commit()
+    return {
+        "ok": True,
+        "generation_id": str(gen.id),
+        "cancel_requested": bool(flag_set),
+        "status": gen.status,
+    }
 
 
 async def _owned_generation_graph(

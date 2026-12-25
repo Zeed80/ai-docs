@@ -88,9 +88,9 @@ def _system_and_question(request: AIRequest) -> tuple[str, str]:
     user_parts: list[str] = []
     for message in request.messages:
         if message.role == "system":
-            system_text = message.content
+            system_text = message.text_content()
         elif message.role in ("user", "assistant"):
-            user_parts.append(message.content)
+            user_parts.append(message.text_content())
     question = "\n\n".join(user_parts) or request.prompt or request.input_text or ""
     return system_text, question
 
@@ -228,6 +228,44 @@ class AnthropicProvider(AIProvider):
         return result
 
     @staticmethod
+    def _content_to_anthropic(content: Any) -> str | list[dict[str, Any]]:
+        if isinstance(content, str):
+            return content
+        if not isinstance(content, list):
+            return str(content or "")
+        blocks: list[dict[str, Any]] = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            if ptype == "text":
+                txt = str(part.get("text") or "")
+                if txt:
+                    blocks.append({"type": "text", "text": txt})
+            elif ptype == "image":
+                url = str(part.get("url") or "").strip()
+                b64 = str(part.get("b64") or "").strip()
+                media_type = str(part.get("media_type") or "image/png")
+                if url.startswith(("http://", "https://")):
+                    blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+                else:
+                    raw = b64 or url
+                    if raw.startswith("data:") and ";base64," in raw:
+                        head, raw = raw.split(";base64,", 1)
+                        media_type = head.split(":", 1)[1].split(";", 1)[0] or media_type
+                    blocks.append(
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": media_type,
+                                "data": raw,
+                            },
+                        }
+                    )
+        return blocks if blocks else ""
+
+    @staticmethod
     def _openai_msgs_to_anthropic(
         messages: list[Any],
     ) -> tuple[str, list[dict]]:
@@ -245,11 +283,19 @@ class AnthropicProvider(AIProvider):
 
         for msg in messages:
             role = msg.get("role", "")
-            content = msg.get("content", "") or ""
+            raw_content = msg.get("content", "")
+            content = AnthropicProvider._content_to_anthropic(raw_content)
             tool_calls = msg.get("tool_calls") or []
 
             if role == "system":
-                system_parts.append(content)
+                if isinstance(content, list):
+                    sys_txt = "\n".join(
+                        b.get("text", "") for b in content if b.get("type") == "text"
+                    )
+                    if sys_txt:
+                        system_parts.append(sys_txt)
+                elif content:
+                    system_parts.append(content)
                 continue
 
             if role in ("user", "assistant") and pending_results:
@@ -260,12 +306,14 @@ class AnthropicProvider(AIProvider):
             elif role == "assistant":
                 if tool_calls:
                     blocks: list[dict] = []
-                    if content:
+                    if isinstance(content, list):
+                        blocks.extend(content)
+                    elif content:
                         blocks.append({"type": "text", "text": content})
                     for i, tc in enumerate(tool_calls):
-                        fn = tc.get("function", {})
-                        name = fn.get("name", "unknown")
-                        args = fn.get("arguments", {})
+                        fn = tc.get("function") or {}
+                        name = fn.get("name") or tc.get("name") or "unknown"
+                        args = fn.get("arguments") if fn else tc.get("arguments", {})
                         tc_id = tc.get("id") or f"toolu_{name}_{i}"
                         pending_ids.append(tc_id)
                         blocks.append(
@@ -282,9 +330,17 @@ class AnthropicProvider(AIProvider):
                 elif content:
                     result.append({"role": "assistant", "content": content})
             elif role == "tool":
-                tc_id = (
-                    pending_ids.pop(0) if pending_ids else f"toolu_unknown_{len(pending_results)}"
-                )
+                explicit_id = msg.get("tool_call_id")
+                if explicit_id:
+                    if explicit_id in pending_ids:
+                        pending_ids.remove(explicit_id)
+                    tc_id = explicit_id
+                else:
+                    tc_id = (
+                        pending_ids.pop(0)
+                        if pending_ids
+                        else f"toolu_unknown_{len(pending_results)}"
+                    )
                 pending_results.append(
                     {
                         "type": "tool_result",
@@ -319,9 +375,13 @@ class AnthropicProvider(AIProvider):
             # прикреплённая к первому, она уезжает из внимания модели на длинном
             # диалоге ровно тогда, когда нужна больше всего.
             for message in reversed(anthropic_msgs):
-                if message.get("role") == "user" and isinstance(message.get("content"), str):
-                    message["content"] = f"{message['content']}{hint}"
-                    break
+                if message.get("role") == "user":
+                    if isinstance(message.get("content"), str):
+                        message["content"] = f"{message['content']}{hint}"
+                        break
+                    if isinstance(message.get("content"), list):
+                        message["content"].append({"type": "text", "text": hint})
+                        break
         # Extended thinking: enabled when the caller/catalog asks for CoT.
         # Which shape the model accepts depends on its generation — see
         # thinking_params.anthropic_thinking_payload.
@@ -380,6 +440,7 @@ class AnthropicProvider(AIProvider):
             elif block.get("type") == "tool_use":
                 tool_calls.append(
                     ProposedToolCall(
+                        id=block.get("id"),
                         name=block.get("name", ""),
                         arguments=block.get("input", {}),
                     )
