@@ -174,3 +174,167 @@ def test_p6_2_build_3d_from_ir_accepts_cad_agent() -> None:
     req = Build3dFromIrRequest(method="cad_agent", digitization_type="arbitrary_mechanical_part")
     assert req.method == "cad_agent"
     assert req.digitization_type == "arbitrary_mechanical_part"
+
+
+class _FakeGen:
+    def __init__(self, *, vectorize_method: str = "cad_agent") -> None:
+        self.owner_sub = "owner-1"
+        self.source_image_paths = ["image-gen-src/owner-1/sheet.png"]
+        self.params = {"vectorize_method": vectorize_method}
+        self.status: Any = "queued"
+        self.celery_task_id: str | None = None
+        self.error: str | None = None
+
+
+def _make_fake_session_factory(gen: _FakeGen):
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, _model: Any, _key: Any) -> _FakeGen:
+            return gen
+
+        async def commit(self) -> None:
+            return None
+
+    return lambda: _Session()
+
+
+@pytest.mark.asyncio
+async def test_run_cad_agent_task_forwards_cad_agent_2d_to_shared_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uuid
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.ai.cad_agent import cancel as cancel_mod
+    from app.ai.cad_agent import loop as loop_mod
+    from app.tasks import cad_trace
+
+    gen_id = str(uuid.uuid4())
+    fake_gen = _FakeGen(vectorize_method="cad_agent_2d")
+
+    monkeypatch.setattr(
+        "app.db.session._get_session_factory",
+        lambda: _make_fake_session_factory(fake_gen),
+    )
+
+    cleared: list[str] = []
+    released_claims: list[tuple[str, str]] = []
+    released_gpu: list[str] = []
+
+    monkeypatch.setattr(cancel_mod, "acquire_cad_agent_claim", lambda gid: "claim-1")
+    monkeypatch.setattr(cancel_mod, "is_cad_agent_cancelled", lambda gid: False)
+    monkeypatch.setattr(cancel_mod, "acquire_cad_agent_gpu_lock", lambda: "gpu-1")
+    monkeypatch.setattr(cancel_mod, "clear_cad_agent_cancel", lambda gid: cleared.append(gid))
+    monkeypatch.setattr(
+        cancel_mod,
+        "release_cad_agent_claim",
+        lambda gid, tok: released_claims.append((gid, tok)),
+    )
+    monkeypatch.setattr(
+        cancel_mod,
+        "release_cad_agent_gpu_lock",
+        lambda tok: released_gpu.append(tok),
+    )
+
+    mock_run = AsyncMock(return_value={"ok": True, "cad_agent_2d": True})
+    mock_loop = MagicMock(side_effect=AssertionError("run_cad_agent_loop must not be called"))
+    monkeypatch.setattr(cad_trace, "_run", mock_run)
+    monkeypatch.setattr(loop_mod, "run_cad_agent_loop", mock_loop)
+
+    out = await cad_trace._run_cad_agent_task(gen_id, "celery-task-2d")
+
+    assert out == {"ok": True, "cad_agent_2d": True}
+    mock_run.assert_awaited_once_with(gen_id, "celery-task-2d")
+    mock_loop.assert_not_called()
+    assert cleared == [gen_id]
+    assert released_gpu == ["gpu-1"]
+    assert released_claims == [(gen_id, "claim-1")]
+
+
+@pytest.mark.asyncio
+async def test_run_cad_agent_task_cancel_during_gpu_wait_stops_before_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import uuid
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.ai.cad_agent import cancel as cancel_mod
+    from app.ai.cad_agent import loop as loop_mod
+    from app.db.models import ImageGenStatus
+    from app.tasks import cad_trace
+
+    gen_id = str(uuid.uuid4())
+    fake_gen = _FakeGen(vectorize_method="cad_agent")
+
+    monkeypatch.setattr(
+        "app.db.session._get_session_factory",
+        lambda: _make_fake_session_factory(fake_gen),
+    )
+
+    cancel_checks = iter([False, True])
+    cleared: list[str] = []
+    refreshed: list[tuple[str, str]] = []
+    released_claims: list[tuple[str, str]] = []
+    released_gpu: list[str] = []
+
+    monkeypatch.setattr(cancel_mod, "acquire_cad_agent_claim", lambda gid: "claim-2")
+    monkeypatch.setattr(cancel_mod, "is_cad_agent_cancelled", lambda gid: next(cancel_checks))
+    monkeypatch.setattr(cancel_mod, "acquire_cad_agent_gpu_lock", lambda: None)
+    monkeypatch.setattr(
+        cancel_mod,
+        "refresh_cad_agent_claim",
+        lambda gid, tok: refreshed.append((gid, tok)),
+    )
+    monkeypatch.setattr(cancel_mod, "clear_cad_agent_cancel", lambda gid: cleared.append(gid))
+    monkeypatch.setattr(
+        cancel_mod,
+        "release_cad_agent_claim",
+        lambda gid, tok: released_claims.append((gid, tok)),
+    )
+    monkeypatch.setattr(
+        cancel_mod,
+        "release_cad_agent_gpu_lock",
+        lambda tok: released_gpu.append(tok),
+    )
+
+    async def _noop_sleep(_secs: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _noop_sleep)
+
+    from app.services import studio_queue
+
+    cancelled_jobs: list[str] = []
+
+    async def _fake_job_for_generation(_db, _gen_uuid):
+        return "job-1"
+
+    async def _fake_mark_job_cancelled(_db, job, *, error=None):
+        cancelled_jobs.append(job)
+
+    monkeypatch.setattr(studio_queue, "job_for_generation", _fake_job_for_generation)
+    monkeypatch.setattr(studio_queue, "mark_job_cancelled", _fake_mark_job_cancelled)
+
+    mock_run = AsyncMock(side_effect=AssertionError("_run must not be called"))
+    mock_loop = MagicMock(side_effect=AssertionError("run_cad_agent_loop must not be called"))
+    monkeypatch.setattr(cad_trace, "_run", mock_run)
+    monkeypatch.setattr(loop_mod, "run_cad_agent_loop", mock_loop)
+
+    out = await cad_trace._run_cad_agent_task(gen_id, "celery-task-cancel")
+
+    assert out == {"ok": False, "cancelled": True, "reason": "cancelled_before_start"}
+    assert fake_gen.status == ImageGenStatus.cancelled
+    assert fake_gen.error == "Агентная оцифровка отменена оператором до старта"
+    assert refreshed == [(gen_id, "claim-2")]
+    assert cleared == [gen_id]
+    assert released_gpu == []
+    assert released_claims == [(gen_id, "claim-2")]
+    assert cancelled_jobs == ["job-1"]
+    mock_run.assert_not_called()
+    mock_loop.assert_not_called()

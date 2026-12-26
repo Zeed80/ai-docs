@@ -2043,7 +2043,7 @@ async def _run_cad_agent_task(
     from app.ai.cad_agent.trace import CadAgentTracer
     from app.ai.cad_agent.workspace import CadAgentWorkspace
     from app.ai.router import ai_router
-    from app.db.models import ImageGeneration
+    from app.db.models import ImageGeneration, ImageGenStatus
     from app.db.session import _get_session_factory
     from app.storage import download_file, upload_file
 
@@ -2066,6 +2066,33 @@ async def _run_cad_agent_task(
                 await asyncio.sleep(2.0)
 
         gen_uuid = _uuid.UUID(generation_id)
+        if gpu_token is None:
+            cancel_msg = "Агентная оцифровка отменена оператором до старта"
+            async with factory() as db:
+                gen = await db.get(ImageGeneration, gen_uuid)
+                if gen is not None:
+                    gen.status = ImageGenStatus.cancelled
+                    gen.error = cancel_msg
+                    p = dict(gen.params or {})
+                    log_list = list(p.get("cad_process_log") or [])
+                    log_list.append(
+                        {
+                            "stage": "cad_agent.cancelled",
+                            "status": "warning",
+                            "message": cancel_msg,
+                            "details": {"reason": "cancelled_before_start"},
+                        }
+                    )
+                    p["cad_process_log"] = log_list[-200:]
+                    gen.params = p
+                from app.services import studio_queue
+
+                job = await studio_queue.job_for_generation(db, gen_uuid)
+                await studio_queue.mark_job_cancelled(db, job, error=cancel_msg)
+                await db.commit()
+            clear_cad_agent_cancel(generation_id)
+            return {"ok": False, "cancelled": True, "reason": "cancelled_before_start"}
+
         async with factory() as db:
             gen = await db.get(ImageGeneration, gen_uuid)
             if gen is None:
@@ -2083,12 +2110,17 @@ async def _run_cad_agent_task(
                 gen.celery_task_id = celery_task_id
             await db.commit()
 
-        # Production `cad_agent` runs use the full shared CAD pipeline (`_run`:
-        # PDF vector extract / dewarp / upscale → `_run_cad_agent_method` with
-        # per-step Postgres checkpoints → `_persist_direct_views_emg_and_sheet`
-        # → document sync), wrapped inside this task's 24h limits and single-flight
-        # Redis claim + GPU lock.
-        if router_override is None and registry_override is None and method == "cad_agent":
+        # Production `cad_agent` and `cad_agent_2d` runs use the full shared CAD
+        # pipeline (`_run`: PDF vector extract / dewarp / upscale →
+        # `_run_cad_agent_method` / `run_cad_agent_2d_pipeline` with per-step
+        # Postgres checkpoints → `_persist_direct_views_emg_and_sheet` / CadIR
+        # revision → document sync), wrapped inside this task's 24h limits and
+        # single-flight Redis claim + GPU lock.
+        if (
+            router_override is None
+            and registry_override is None
+            and method in ("cad_agent", "cad_agent_2d")
+        ):
             try:
                 return await _run(generation_id, celery_task_id)
             finally:
@@ -2185,9 +2217,13 @@ async def _run_cad_agent_task(
                 p["cad_agent_state"] = run_result.workspace.to_state_dict()
                 p["cad_agent_verdict"] = verdict.to_dict()
                 row.params = p
-                row.status = "done" if verdict.build_status not in ("blocked",) else "error"
+                row.status = (
+                    ImageGenStatus.done
+                    if verdict.build_status not in ("blocked",)
+                    else ImageGenStatus.failed
+                )
                 if verdict.build_status == "blocked":
-                    row.error_message = verdict.summary_ru[:500]
+                    row.error = verdict.summary_ru[:500]
                 await db.commit()
 
         clear_cad_agent_cancel(generation_id)
