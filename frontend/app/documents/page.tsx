@@ -2451,11 +2451,11 @@ function UploadPanel({
                   <option value="cad_agent">
                     3D-модель + параметры ТП (Агент CAD)
                   </option>
-                  <option value="cad_agent_2d">
-                    2D-чертёж по ЕСКД (Агент 2D)
-                  </option>
                   <option value="flat_svg">
                     Только быстрый 2D-контур (Копия листа DXF / SVG)
+                  </option>
+                  <option value="cad_agent_2d">
+                    2D-чертёж по ЕСКД (Агент 2D)
                   </option>
                 </select>
               </label>

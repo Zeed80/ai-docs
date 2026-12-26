@@ -2022,6 +2022,7 @@ async def _run_cad_agent_task(
 ) -> dict:
     """Execute or resume a checkpointed CAD agent digitization run inside Postgres + MinIO."""
     import asyncio
+    import contextlib
     import uuid as _uuid
 
     from app.ai.agent_config import (
@@ -2055,6 +2056,7 @@ async def _run_cad_agent_task(
         return {"ok": False, "skipped": True, "reason": "already_running"}
 
     gpu_token: str | None = None
+    heartbeat_task: asyncio.Task[None] | None = None
     try:
         # Single-flight GPU wait across celery-worker slots (-c 4 on queue 'celery')
         while gpu_token is None:
@@ -2092,6 +2094,15 @@ async def _run_cad_agent_task(
                 await db.commit()
             clear_cad_agent_cancel(generation_id)
             return {"ok": False, "cancelled": True, "reason": "cancelled_before_start"}
+
+        async def _heartbeat_locks() -> None:
+            while True:
+                await asyncio.sleep(60.0)
+                refresh_cad_agent_claim(generation_id, claim_token, ttl_s=600)
+                if gpu_token:
+                    refresh_cad_agent_gpu_lock(gpu_token, ttl_s=600)
+
+        heartbeat_task = asyncio.create_task(_heartbeat_locks())
 
         async with factory() as db:
             gen = await db.get(ImageGeneration, gen_uuid)
@@ -2237,6 +2248,10 @@ async def _run_cad_agent_task(
             "selected_build_id": verdict.selected_build_id,
         }
     finally:
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat_task
         if gpu_token:
             release_cad_agent_gpu_lock(gpu_token)
         release_cad_agent_claim(generation_id, claim_token)
@@ -2246,6 +2261,7 @@ async def _run_cad_agent_task(
     bind=True,
     name="cad_trace.run_cad_agent",
     max_retries=0,
+    acks_late=False,
     soft_time_limit=82800,
     time_limit=86400,
 )
@@ -2280,6 +2296,105 @@ def run_cad_agent(self, generation_id: str) -> dict:
     status = "error" if not result.get("ok") else "done"
     metrics.cad_digitize_total.labels(status=status).inc()
     return result
+
+
+async def _resume_stalled_cad_agents_async(*, stale_after_s: int = 180) -> dict[str, int]:
+    """Re-enqueue CAD agent runs left in ``running`` after a worker crash (R0.5).
+
+    ``run_cad_agent`` runs with ``acks_late=False`` so the global Redis
+    ``visibility_timeout`` stays at 1h for all other tasks. Active runs keep
+    their Redis claim alive via a 60s heartbeat; if a worker dies, the claim
+    expires and this watchdog resumes the run from ``params.cad_agent_state``.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import select
+
+    from app.ai.cad_agent.cancel import (
+        clear_cad_agent_cancel,
+        is_cad_agent_cancelled,
+        is_cad_agent_claimed,
+    )
+    from app.db.models import ImageGeneration, ImageGenStatus
+    from app.db.session import _get_session_factory
+    from app.services import studio_queue
+
+    cutoff = datetime.now(UTC) - timedelta(seconds=max(30, int(stale_after_s)))
+    checked = 0
+    active = 0
+    resumed = 0
+    cancelled = 0
+
+    factory = _get_session_factory()
+    async with factory() as db:
+        rows = (
+            (
+                await db.execute(
+                    select(ImageGeneration).where(
+                        ImageGeneration.operation == "vectorize",
+                        ImageGeneration.status == ImageGenStatus.running,
+                        ImageGeneration.updated_at <= cutoff,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for gen in rows:
+            params = dict(gen.params or {})
+            if params.get("vectorize_method") not in ("cad_agent", "cad_agent_2d"):
+                continue
+            checked += 1
+            gen_id = str(gen.id)
+            if is_cad_agent_claimed(gen_id):
+                active += 1
+                continue
+            if is_cad_agent_cancelled(gen_id):
+                cancel_msg = "Агентная оцифровка отменена оператором"
+                gen.status = ImageGenStatus.cancelled
+                gen.error = cancel_msg
+                job = await studio_queue.job_for_generation(db, gen.id)
+                await studio_queue.mark_job_cancelled(db, job, error=cancel_msg)
+                clear_cad_agent_cancel(gen_id)
+                cancelled += 1
+                continue
+
+            task = run_cad_agent.apply_async(args=[gen_id], queue="celery")
+            task_id = str(task.id) if task is not None else None
+            if task_id:
+                gen.celery_task_id = task_id
+            log_list = list(params.get("cad_process_log") or [])
+            log_list.append(
+                {
+                    "stage": "cad_agent.resumed_after_worker_loss",
+                    "status": "warning",
+                    "message": "Воркер оцифровки перезапустился; задача поставлена на продолжение с чекпоинта",
+                    "details": {"task_id": task_id},
+                }
+            )
+            params["cad_process_log"] = log_list[-200:]
+            gen.params = _json_sanitize(params)
+            logger.warning(
+                "cad_agent_stalled_resumed",
+                generation_id=gen_id,
+                task_id=task_id,
+            )
+            resumed += 1
+        if resumed or cancelled:
+            await db.commit()
+
+    return {
+        "checked": checked,
+        "active": active,
+        "resumed": resumed,
+        "cancelled": cancelled,
+    }
+
+
+@celery_app.task(name="cad_trace.resume_stalled_cad_agents")
+def resume_stalled_cad_agents() -> dict:
+    """Periodic beat watchdog that resumes CAD agent runs whose worker died."""
+    return run_async(_resume_stalled_cad_agents_async())
 
 
 # A global Otsu threshold assumes a roughly bimodal histogram (clean dark
@@ -6025,7 +6140,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             import cv2 as _cv2
             import numpy as _np
 
-            from app.ai.cad_agent.cancel import is_cad_agent_cancelled
+            from app.ai.cad_agent.cancel import clear_cad_agent_cancel, is_cad_agent_cancelled
             from app.ai.cad_agent.pipeline import run_cad_agent_2d_pipeline
             from app.ai.cad_agent.trace import CadAgentTracer
             from app.ai.cad_agent.workspace import CadAgentWorkspace
@@ -6033,12 +6148,13 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             from app.ai.gpu_auto_switch import precision_task_session
             from app.ai.router import ai_router
             from app.ai.schemas import AITask as _AITask
+            from app.ai.task_routing import get_routing_for as _get_routing_for
             from app.config import settings as _flat_settings
             from app.services import cad_ir_store
 
             # Step 1 (GPU-clean): Unlimited-SVG (ComfyUI) BEFORE entering Strata VLM session
             raw_svg_bytes: bytes | None = None
-            raw_svg_path: str | None = None
+            raw_svg_path: str | None = (params or {}).get("unlimited_raw_svg_path")
             saved_2d_state = (params or {}).get("cad_agent_state")
             resumed_2d_ws: CadAgentWorkspace | None = None
             if (
@@ -6077,19 +6193,23 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     )
 
             async def _checkpoint_2d(
-                ws_obj: CadAgentWorkspace, trace_list: list[dict[str, Any]]
+                ws_obj: CadAgentWorkspace, trace_entry: dict[str, Any]
             ) -> None:
                 async with factory() as _db:
                     _g = await _db.get(ImageGeneration, gen_uuid)
                     if _g is not None:
-                        _g.params = _json_sanitize(
-                            {
-                                **(_g.params or {}),
-                                "cad_agent_state": ws_obj.to_state_dict(),
-                                "cad_agent_trace": list(trace_list),
-                            }
-                        )
+                        _cp = dict(_g.params or {})
+                        _cp["cad_agent_state"] = ws_obj.to_state_dict()
+                        _tl = list(_cp.get("cad_agent_trace") or [])
+                        _tl.append(trace_entry)
+                        _cp["cad_agent_trace"] = _tl[-300:]
+                        if raw_svg_path and not _cp.get("unlimited_raw_svg_path"):
+                            _cp["unlimited_raw_svg_path"] = raw_svg_path
+                        _g.params = _json_sanitize(_cp)
                         await _db.commit()
+
+            async def _is_cancelled_2d() -> bool:
+                return is_cad_agent_cancelled(generation_id)
 
             tracer_2d = CadAgentTracer(
                 generation_id=generation_id,
@@ -6097,7 +6217,12 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 record_fn=_record,
                 upload_fn=upload_file,
             )
-            async with precision_task_session(_AITask.DRAWING_ANALYSIS_VLM, reason="cad_agent_2d"):
+            _agent_2d_task = (
+                _AITask.CAD_SPEC_READ
+                if _get_routing_for(_AITask.CAD_SPEC_READ).primary
+                else _AITask.DRAWING_ANALYSIS_VLM
+            )
+            async with precision_task_session(_agent_2d_task, reason="cad_agent_2d"):
                 res_2d = await run_cad_agent_2d_pipeline(
                     content,
                     raw_svg_bytes=raw_svg_bytes,
@@ -6107,14 +6232,44 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     tracer=tracer_2d,
                     workspace=resumed_2d_ws,
                     on_checkpoint=_checkpoint_2d,
-                    is_cancelled=lambda: is_cad_agent_cancelled(generation_id),
+                    is_cancelled=_is_cancelled_2d,
                 )
+
+            was_cancelled_2d = is_cad_agent_cancelled(generation_id)
+            if was_cancelled_2d and len(res_2d.ir.entities) == 0:
+                cancel_msg = "2D-оцифровка отменена оператором"
+                async with factory() as db:
+                    gen = await db.get(ImageGeneration, gen_uuid)
+                    if gen is not None:
+                        gen.status = ImageGenStatus.cancelled
+                        gen.error = cancel_msg
+                        gen.params = _json_sanitize(
+                            {
+                                **(gen.params or {}),
+                                "vectorize_method": "cad_agent_2d",
+                                "cad_agent_trace": list(res_2d.agent_trace),
+                            }
+                        )
+                    job = await studio_queue.job_for_generation(db, gen_uuid)
+                    await studio_queue.mark_job_cancelled(db, job, error=cancel_msg)
+                    await db.commit()
+                clear_cad_agent_cancel(generation_id)
+                await _record(
+                    "cad_agent_2d.cancelled",
+                    "warning",
+                    cancel_msg,
+                    {"terminal": True, "cancelled_by_operator": True},
+                )
+                return {"ok": False, "cancelled": True, "cad_agent_2d": True}
 
             _dec2 = _cv2.imdecode(_np.frombuffer(content, dtype=_np.uint8), _cv2.IMREAD_COLOR)
             _ih2, _iw2 = (_dec2.shape[0], _dec2.shape[1]) if _dec2 is not None else (1000, 1400)
             _thin2 = 1 if max(_iw2, _ih2) < 2000 else 2
             _thick2 = 2 if max(_iw2, _ih2) < 2000 else 3
             summary_2d = _json_sanitize(res_2d.summary_dict())
+            if was_cancelled_2d:
+                summary_2d["cancelled_by_operator"] = True
+                clear_cad_agent_cancel(generation_id)
             views_reading_2d = _json_sanitize(
                 {
                     "method": "cad_agent_2d",

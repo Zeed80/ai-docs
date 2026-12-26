@@ -23,11 +23,11 @@ description: "Редактирование 2D-чертежей ЕСКД и 3D-м
    - Откатить ошибку: `restore_revision` с `target_revision`.
    - Создать деталь с нуля: `create_blank_part` (`base_kind="extrude"|"revolve"`, габариты в мм, `title`).
    - Построить 3D-модель по уже импортированному векторному чертежу (DXF, DWG, векторный PDF / `CAD IR`): `build_3d_from_ir` (`generation_id`, опционально `method="cad_api"|"cad_native"|"cad_agent"`).
-   - Запустить новую оцифровку скана/фото: `image_studio(action="generate", operation="vectorize", source_document_ids=[...], params={"vectorize_method": "auto"|"cad_api"|"cad_native"|"cad_agent"|"cad_agent_2d"|"flat_svg"})` (по умолчанию в `auto` растр идёт на `cad_api`, а для 2D по ЕСКД используй `cad_agent_2d`).
+   - Запустить новую оцифровку скана/фото: `image_studio(action="generate", operation="vectorize", source_document_ids=[...], params={"vectorize_method": "auto"|"cad_api"|"cad_native"|"cad_agent"|"cad_agent_2d"|"flat_svg"})` (по умолчанию в `auto` растр идёт на `cad_api`; в 2D по умолчанию используется `flat_svg`, а для перечерчивания по ЕСКД можно явно выбрать `cad_agent_2d`).
 5. Ответ write-операций содержит `rebuild_task_id`. Дождись завершения пересборки через `cad_editor(action="get_task_status", task_id=...)` (до статуса `SUCCESS` или `FAILURE`), и только потом сообщай пользователю результат и ссылку `/cad/<generation_id>/editor`.
 
 ## 3. Порядок работы с 2D-чертежом (CAD IR)
-1. Для новой 2D-оцифровки доступны два подрежима: `cad_agent_2d` («Перечертить по ЕСКД (агент)», по умолчанию в UI) с ассоциативными размерами `DimensionEntity.refs` и детерминированным 2D-арбитром, и `flat_svg` («Копия листа») для быстрого контурного переноса.
+1. Для новой 2D-оцифровки доступны два подрежима: `flat_svg` («Копия листа», по умолчанию в UI до калибровки независимого 2D-арбитра R1.4/R5) для быстрого контурного переноса и `cad_agent_2d` («Перечертить по ЕСКД (агент)», явный выбор) с ассоциативными размерами `DimensionEntity.refs` и детерминированным 2D-арбитром.
 2. Прочитай текущие примитивы и слои: `cad_editor(action="get_ir", generation_id=...)`.
 3. Примени детерминированные патчи: `cad_editor(action="patch_ir", generation_id=..., ops=[...])` (`add`, `update`, `delete`, `move`, `copy`, `confirm`, `set_scale`, `set_sheet_format`, `resolve_region`); при правке геометрии ассоциативные размеры с `refs` пересчитывают точки привязки автоматически.
 4. При наличии ограничений можно проверить их (`evaluate_constraints`) или решить (`solve_constraints`).

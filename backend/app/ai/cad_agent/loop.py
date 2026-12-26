@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import time
@@ -151,9 +152,13 @@ async def run_cad_agent_loop(
 
     try:
         while True:
-            if is_cancelled is not None and await is_cancelled():
-                stop_reason = "cancelled_by_operator"
-                break
+            if is_cancelled is not None:
+                _cancel_flag = is_cancelled()
+                if inspect.isawaitable(_cancel_flag):
+                    _cancel_flag = await _cancel_flag
+                if _cancel_flag:
+                    stop_reason = "cancelled_by_operator"
+                    break
 
             exhausted, reason = budget.is_exhausted()
             if exhausted:

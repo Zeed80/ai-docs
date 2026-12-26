@@ -1341,8 +1341,8 @@ export default function StudioComposer({
                 className="mt-1 w-full rounded bg-zinc-900 border border-white/10 p-2 text-sm text-zinc-200"
               >
                 <option value="cad_api">{t("method_cad_api")}</option>
-                <option value="cad_agent_2d">{t("method_cad_agent_2d")}</option>
                 <option value="flat_svg">{t("method_flat_svg_copy")}</option>
+                <option value="cad_agent_2d">{t("method_cad_agent_2d")}</option>
               </select>
             </label>
           )}

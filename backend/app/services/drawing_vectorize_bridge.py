@@ -53,16 +53,25 @@ def parse_pdf_pages_spec(
     return sorted(pages)[:max_pages]
 
 
-def _enqueue_cad_trace_task(generation_id: str) -> str | None:
+def _enqueue_cad_trace_task(
+    generation_id: str,
+    *,
+    vectorize_method: str | None = None,
+) -> str | None:
     try:
         from app.config import settings
         from app.tasks.celery_app import celery_app
 
         if settings.app_env == "test" and celery_app.conf.task_always_eager:
             return None
-        from app.tasks.cad_trace import run_cad_trace
+        if vectorize_method in ("cad_agent", "cad_agent_2d"):
+            from app.tasks.cad_trace import run_cad_agent
 
-        task = run_cad_trace.apply_async(args=[generation_id], queue="celery")
+            task = run_cad_agent.apply_async(args=[generation_id], queue="celery")
+        else:
+            from app.tasks.cad_trace import run_cad_trace
+
+            task = run_cad_trace.apply_async(args=[generation_id], queue="celery")
         return str(task.id) if task else None
     except Exception as exc:  # noqa: BLE001
         logger.warning(
@@ -137,7 +146,7 @@ async def enqueue_drawing_vectorization_async(
         db.add(gen)
         await db.flush()
         job = await studio_queue.create_image_job(db, gen, title=title)
-        task_id = _enqueue_cad_trace_task(str(gen.id))
+        task_id = _enqueue_cad_trace_task(str(gen.id), vectorize_method=vectorize_method)
         if task_id:
             gen.celery_task_id = task_id
             job.celery_task_id = task_id
@@ -256,7 +265,7 @@ def enqueue_drawing_vectorization_sync(
         db.add(job)
         db.flush()
 
-        task_id = _enqueue_cad_trace_task(str(gen.id))
+        task_id = _enqueue_cad_trace_task(str(gen.id), vectorize_method=vectorize_method)
         if task_id:
             gen.celery_task_id = task_id
             job.celery_task_id = task_id

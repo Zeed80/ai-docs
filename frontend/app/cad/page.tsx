@@ -80,14 +80,14 @@ export default function CadListPage() {
     "" | SheetFormat
   >("");
   // 3D mode defaults to "cad_api" (Hermes-style FreeCAD API constructor),
-  // with "cad_native" and "cad_agent"; 2D defaults to "cad_agent_2d" (ESKD redraw)
-  // with "flat_svg" (sheet copy).
+  // with "cad_native" and "cad_agent"; 2D defaults to "flat_svg" (sheet copy),
+  // with explicit "cad_agent_2d" (ESKD redraw) per R0.4.
   const [build3d, setBuild3d] = useState(true);
   const [engine3d, setEngine3d] = useState<
     "cad_api" | "cad_native" | "cad_agent"
   >("cad_api");
   const [engine2d, setEngine2d] = useState<"flat_svg" | "cad_agent_2d">(
-    "cad_agent_2d",
+    "flat_svg",
   );
   const canBuild3d = supports3dDigitization(digitizationType);
   const effectiveMethod:
@@ -440,8 +440,8 @@ export default function CadListPage() {
               aria-label={t("vectorize_method")}
               className="rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200"
             >
-              <option value="cad_agent_2d">{t("method_cad_agent_2d")}</option>
               <option value="flat_svg">{t("method_flat_svg_copy")}</option>
+              <option value="cad_agent_2d">{t("method_cad_agent_2d")}</option>
             </select>
           )}
           {effectiveMethod !== "flat_svg" && upscaleRun !== null && (

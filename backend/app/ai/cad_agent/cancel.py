@@ -53,7 +53,7 @@ def clear_cad_agent_cancel(generation_id: str) -> None:
         pass
 
 
-def acquire_cad_agent_claim(generation_id: str, *, ttl_s: int = 3600) -> str | None:
+def acquire_cad_agent_claim(generation_id: str, *, ttl_s: int = 600) -> str | None:
     """Acquire an exclusive per-generation claim token so duplicate deliveries don't collide."""
     token = uuid.uuid4().hex
     try:
@@ -64,7 +64,20 @@ def acquire_cad_agent_claim(generation_id: str, *, ttl_s: int = 3600) -> str | N
         return token
 
 
-def refresh_cad_agent_claim(generation_id: str, token: str, *, ttl_s: int = 3600) -> None:
+def is_cad_agent_claimed(generation_id: str) -> bool:
+    """Return True if an active worker holds the per-generation claim key in Redis.
+
+    Fails safe (returns True) on transient Redis errors so the stalled-run
+    watchdog never triggers a duplicate enqueue during a Redis hiccup.
+    """
+    try:
+        r = _redis_client()
+        return bool(r.exists(f"{_CLAIM_KEY_PREFIX}{generation_id}"))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def refresh_cad_agent_claim(generation_id: str, token: str, *, ttl_s: int = 600) -> None:
     try:
         r = _redis_client()
         key = f"{_CLAIM_KEY_PREFIX}{generation_id}"
@@ -84,7 +97,7 @@ def release_cad_agent_claim(generation_id: str, token: str) -> None:
         pass
 
 
-def acquire_cad_agent_gpu_lock(*, ttl_s: int = 1800) -> str | None:
+def acquire_cad_agent_gpu_lock(*, ttl_s: int = 600) -> str | None:
     """Acquire single-flight GPU lock for CAD agent runs on multi-slot ``celery`` workers."""
     token = uuid.uuid4().hex
     try:
@@ -95,7 +108,7 @@ def acquire_cad_agent_gpu_lock(*, ttl_s: int = 1800) -> str | None:
         return token
 
 
-def refresh_cad_agent_gpu_lock(token: str, *, ttl_s: int = 1800) -> None:
+def refresh_cad_agent_gpu_lock(token: str, *, ttl_s: int = 600) -> None:
     try:
         r = _redis_client()
         if r.get(_GPU_LOCK_KEY) == token:

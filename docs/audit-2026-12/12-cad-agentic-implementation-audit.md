@@ -204,6 +204,13 @@ holdout (условие §9.3 плана не проверено).
   сейчас не проявилось (≈ 900 токенов/вызов), но риск обрезки кода.
 - `llm_calls_count` превышает число шагов на 10–25 % — повторы разбора ответа.
 
+### 3.13 [ВЫСОКО, ИСПРАВЛЕНО в R0] Дефекты живого запуска `cad_agent_2d` и блокировок `run_cad_agent` (`D-R0a..D-R0e`)
+- **D-R0a**: `_run` (`cad_trace.py#L6111`) передавал синхронную `lambda: is_cad_agent_cancelled(...)` в `run_cad_agent_2d_pipeline`, тогда как `loop.py#L154` делал `await is_cancelled()` → `TypeError: object bool can't be used in 'await' expression` на 1-м шаге живого прогона. Исправлено (`async def _is_cancelled_2d` + поддержка sync/async в `loop.py`).
+- **D-R0b**: `_checkpoint_2d` (`cad_trace.py#L6080`) ожидал `trace_list`, но получал `trace_entry: dict` и сохранял `list(trace_entry)` (строки ключей вместо шагов), а при resume терял `unlimited_raw_svg_path`. Исправлено на дозапись словаря `trace_entry` в `cad_agent_trace[-300:]`.
+- **D-R0c**: `cad_agent_2d` в `_run` жёстко использовал `precision_task_session(DRAWING_ANALYSIS_VLM)` вместо `CAD_SPEC_READ` и не обрабатывал операторскую отмену при пустом IR. Исправлено по аналогии с 3D `cad_agent`.
+- **D-R0d**: `_run_cad_agent_task` не продлевал `claim_token` и `gpu_token` во время выполнения `_run(...)`, из-за чего долгие прогоны (> 30–60 мин) теряли блокировку GPU и claim. Добавлен фоновый пульс каждые 60 с (`ttl_s=600`) и `is_cad_agent_claimed()`.
+- **D-R0e**: `drawing_vectorize_bridge._enqueue_cad_trace_task` всегда ставил `run_cad_trace` вместо `run_cad_agent` для `cad_agent` / `cad_agent_2d` при загрузке через `/documents` и `/api/drawings`. Исправлено.
+
 ---
 
 ## 4. План доработки (для агента-исполнителя)
@@ -215,14 +222,24 @@ holdout (условие §9.3 плана не проверено).
 ### R0. Срочно (до любых прогонов)
 - [x] **R0.1** Маршрут `cad_agent_2d` → `_run` в `_run_cad_agent_task` (§3.1) — сделано в аудите.
 - [x] **R0.2** Отмена во время ожидания GPU не запускает прогон (§3.6) — сделано в аудите.
-- [ ] **R0.3** Живой e2e `cad_agent_2d` через продукт (API → `run_cad_agent` → `_run` → ревизия CadIR
-  в редакторе) на 2 листах; Playwright без моков API хотя бы на одном листе.
-- [ ] **R0.4** Пока не сделаны R1–R2: вернуть `flat_svg` («Копия листа») режимом 2D по умолчанию,
+- [x] **R0.3** Живой e2e `cad_agent_2d` через продукт (API → `run_cad_agent` → `_run` → ревизия CadIR
+  в редакторе) на 2 листах; Playwright без моков API хотя бы на одном листе — выполнено
+  (`data/cad-bench/r0_3_live_cad_agent_2d_e2e.json`): Лист №1 `synth_plate_0.png` (unmocked Playwright
+  `frontend/tests/e2e/cad-agent-2d-live.spec.ts`, `60` шагов, `102` сущности `CadIR`, ревизия `0 → 1`,
+  `/cad/[id]/editor` SVG отрисован, `0` 5xx, `1076.5 с`, подтверждён дефолт `flat_svg`); Лист №2
+  `synth_flange_0.png` (боевой `https://localhost`, `backend/scripts/verify_r0_3_live_2d_e2e.py`,
+  `52` шага, `199` сущностей `CadIR`, DXF `85 604 Б` `dxf_reopens=True`, ревизия `0 → 1`, `852.7 с`).
+- [x] **R0.4** Пока не сделаны R1–R2: вернуть `flat_svg` («Копия листа») режимом 2D по умолчанию,
   `cad_agent_2d` — явным выбором (решение принималось на недостоверной метрике §3.5);
-  записать в журнал решений (раздел 5).
-- [ ] **R0.5** `visibility_timeout` — только для очереди/задачи CAD-агента (отдельная очередь
+  записать в журнал решений (раздел 5) — выполнено (`frontend/app/cad/page.tsx`,
+  `StudioComposer.tsx`, `documents/page.tsx`, `aiagent/procedures/cad-editing.md`,
+  `cad-agent-2d.spec.ts`).
+- [x] **R0.5** `visibility_timeout` — только для очереди/задачи CAD-агента (отдельная очередь
   `cad_agent` с собственным брокерным транспортом или `acks_late=False` + собственный claim для
-  `run_cad_agent`), глобальное значение вернуть.
+  `run_cad_agent`), глобальное значение вернуть — выполнено (`celery_app.py`: глобальный
+  `visibility_timeout` возвращён к 3600 с; `run_cad_agent` переведён на `acks_late=False` с
+  60-секундным пульсом Redis claim/GPU-блокировок и beat-сторожем `cad_trace.resume_stalled_cad_agents`
+  каждые 300 с; покрыто двусторонними тестами в `test_cad_agent_resume.py`).
 
 ### R1. Честная приёмка (главное)
 - [ ] **R1.1 Перепроекция по листу.** Масштаб вида — из `measure.scale`/штампа/надписей (общий
@@ -309,4 +326,5 @@ holdout (условие §9.3 плана не проверено).
 
 | Дата | Решение | Обоснование (цифры, файлы) |
 |---|---|---|
-| | | |
+| 2026-12-27 | **R0.4:** вернуть `flat_svg` («Копия листа») подрежимом 2D по умолчанию в UI (`/cad`, `StudioComposer`, `/documents`, `cad-editing.md`), оставив `cad_agent_2d` явным выбором до выполнения R1.4, R4.2 и R5. | Текущий 2D-арбитр тавтологичен (§3.5): даже в живом прогоне R0.3 на `synth_plate_0.png` `cad_agent_2d` упёрся в лимит 60 шагов и всё равно получил `built_verified`, а на `dxf_threaded_shaft` портил векторный исходник (`recall 0.97 → 0.61`). Файлы: `frontend/app/cad/page.tsx`, `frontend/components/studio/StudioComposer.tsx`, `frontend/app/documents/page.tsx`, `aiagent/procedures/cad-editing.md`. |
+| 2026-12-27 | **R0.5:** вернуть глобальный `visibility_timeout` Celery к штатному 1 ч (`3600 с`), а для `cad_trace.run_cad_agent` использовать `acks_late=False` + собственный Redis claim с 60-секундным heartbeat (`ttl=600 с`) и beat-сторож `cad_trace.resume_stalled_cad_agents` (каждые 300 с). | Глобальный `visibility_timeout=86400` задерживал передоставку любых других упавших задач стека на 24 ч (§3.10). Комбинация `acks_late=False` + heartbeat + beat-сторож исключает повторную доставку многочасовых CAD-прогонов через 1 ч и при этом автоматически возобновляет задачу с чекпоинта `params.cad_agent_state` при падении воркера. Файлы: `backend/app/tasks/celery_app.py`, `backend/app/tasks/cad_trace.py`, `backend/app/ai/cad_agent/cancel.py`, `backend/tests/ai/test_cad_agent_resume.py`. |

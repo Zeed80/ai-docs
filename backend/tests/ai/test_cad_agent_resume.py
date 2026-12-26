@@ -14,7 +14,7 @@ from app.ai.cad_agent import (
     run_cad_agent_loop,
 )
 from app.ai.schemas import AIRequest, AIResponse, AITask, ProposedToolCall, ProviderKind
-from app.tasks.cad_trace import run_cad_agent
+from app.tasks.cad_trace import run_cad_agent, run_cad_trace
 from app.tasks.celery_app import celery_app
 
 
@@ -40,10 +40,18 @@ class _SimulatedWorkerCrash(RuntimeError):
 
 
 def test_p2_5_celery_visibility_timeout_and_task_limits() -> None:
+    """R0.5 two-sided check: global visibility_timeout stays at 1h default for acks_late tasks,
+    while run_cad_agent uses acks_late=False + Redis claim + beat stalled-run watchdog."""
     opts = celery_app.conf.broker_transport_options or {}
-    assert int(opts.get("visibility_timeout", 0)) >= 14400
+    assert int(opts.get("visibility_timeout", 3600)) == 3600
+    assert celery_app.conf.task_acks_late is True
+    assert run_cad_trace.acks_late is not False
+    assert run_cad_agent.acks_late is False
     assert run_cad_agent.max_retries == 0
     assert int(run_cad_agent.soft_time_limit or 0) >= 7200
+    beat = celery_app.conf.beat_schedule or {}
+    assert "cad-agent-resume-stalled" in beat
+    assert beat["cad-agent-resume-stalled"]["task"] == "cad_trace.resume_stalled_cad_agents"
 
 
 @pytest.mark.asyncio
@@ -160,3 +168,141 @@ async def test_p2_5_operator_cancel_stops_loop_and_finalizes_best_so_far() -> No
     assert res.verdict.selected_build_id == "b_best"
     assert res.verdict.build_status == "preview_review_required"
     assert any(b["code"] == "CANCELLED_BY_OPERATOR" for b in res.verdict.blockers)
+
+
+@pytest.mark.asyncio
+async def test_r0_sync_and_async_is_cancelled_two_sided() -> None:
+    """D-R0a two-sided test: both sync and async is_cancelled work cleanly (False -> finishes, True -> stops)."""
+
+    class _FinRouter:
+        async def run(self, _req: AIRequest) -> AIResponse:
+            return _call_resp("c_fin", "finalize", {"summary": "done"})
+
+    # Side A: sync False -> reaches finalize cleanly
+    ws_sync_ok = CadAgentWorkspace(generation_id="gen-sync-ok", prepared_png=_dummy_png())
+    res_sync_ok = await run_cad_agent_loop(
+        ws_sync_ok,
+        router=_FinRouter(),
+        tool_protocol="native",
+        max_steps=5,
+        is_cancelled=lambda: False,
+    )
+    assert res_sync_ok.stop_reason == "finalize"
+
+    # Side B: sync True -> stops immediately without TypeError
+    ws_sync_cancel = CadAgentWorkspace(generation_id="gen-sync-cancel", prepared_png=_dummy_png())
+    res_sync_cancel = await run_cad_agent_loop(
+        ws_sync_cancel,
+        router=_FinRouter(),
+        tool_protocol="native",
+        max_steps=5,
+        is_cancelled=lambda: True,
+    )
+    assert res_sync_cancel.stop_reason == "cancelled_by_operator"
+    assert res_sync_cancel.steps_executed_this_run == 0
+
+
+@pytest.mark.asyncio
+async def test_r0_5_resume_stalled_cad_agents_two_sided(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R0.5 two-sided test: claimed active runs are untouched; unclaimed runs resume or cancel."""
+    import uuid
+    from types import SimpleNamespace
+
+    from app.ai.cad_agent import cancel as cancel_mod
+    from app.db.models import ImageGenStatus
+    from app.services import studio_queue
+    from app.tasks import cad_trace
+
+    gen_active = SimpleNamespace(
+        id=uuid.uuid4(),
+        status=ImageGenStatus.running,
+        error=None,
+        celery_task_id="old-1",
+        params={"vectorize_method": "cad_agent", "cad_process_log": []},
+    )
+    gen_crashed = SimpleNamespace(
+        id=uuid.uuid4(),
+        status=ImageGenStatus.running,
+        error=None,
+        celery_task_id="old-2",
+        params={"vectorize_method": "cad_agent_2d", "cad_process_log": []},
+    )
+    gen_cancelled = SimpleNamespace(
+        id=uuid.uuid4(),
+        status=ImageGenStatus.running,
+        error=None,
+        celery_task_id="old-3",
+        params={"vectorize_method": "cad_agent", "cad_process_log": []},
+    )
+    rows = [gen_active, gen_crashed, gen_cancelled]
+
+    class _FakeResult:
+        def scalars(self) -> Any:
+            return SimpleNamespace(all=lambda: list(rows))
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.committed = False
+
+        async def __aenter__(self) -> _FakeSession:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        async def execute(self, _stmt: Any) -> _FakeResult:
+            return _FakeResult()
+
+        async def commit(self) -> None:
+            self.committed = True
+
+    fake_db = _FakeSession()
+    monkeypatch.setattr("app.db.session._get_session_factory", lambda: lambda: fake_db)
+    monkeypatch.setattr(
+        cancel_mod,
+        "is_cad_agent_claimed",
+        lambda gid: gid == str(gen_active.id),
+    )
+    monkeypatch.setattr(
+        cancel_mod,
+        "is_cad_agent_cancelled",
+        lambda gid: gid == str(gen_cancelled.id),
+    )
+    cleared: list[str] = []
+    monkeypatch.setattr(cancel_mod, "clear_cad_agent_cancel", lambda gid: cleared.append(gid))
+
+    enqueued: list[list[str]] = []
+    monkeypatch.setattr(
+        cad_trace.run_cad_agent,
+        "apply_async",
+        lambda args, queue="celery": (
+            enqueued.append(list(args)) or SimpleNamespace(id="resumed-task-1")
+        ),
+    )
+
+    cancelled_jobs: list[str] = []
+
+    async def _fake_job_for_gen(_db: Any, gid: Any) -> str:
+        return f"job-{gid}"
+
+    async def _fake_mark_cancelled(_db: Any, job: Any, *, error: str | None = None) -> None:
+        cancelled_jobs.append(str(job))
+
+    monkeypatch.setattr(studio_queue, "job_for_generation", _fake_job_for_gen)
+    monkeypatch.setattr(studio_queue, "mark_job_cancelled", _fake_mark_cancelled)
+
+    stats = await cad_trace._resume_stalled_cad_agents_async(stale_after_s=60)
+
+    assert stats == {"checked": 3, "active": 1, "resumed": 1, "cancelled": 1}
+    # Side A: active claimed run untouched
+    assert gen_active.celery_task_id == "old-1"
+    # Side B1: crashed unclaimed run re-enqueued
+    assert enqueued == [[str(gen_crashed.id)]]
+    assert gen_crashed.celery_task_id == "resumed-task-1"
+    # Side B2: unclaimed + operator-cancelled run marked cancelled, not re-enqueued
+    assert gen_cancelled.status == ImageGenStatus.cancelled
+    assert cleared == [str(gen_cancelled.id)]
+    assert cancelled_jobs == [f"job-{gen_cancelled.id}"]
+    assert fake_db.committed is True

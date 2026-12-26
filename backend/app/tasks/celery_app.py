@@ -27,13 +27,7 @@ celery_app.conf.update(
     # Short broker timeouts so dev/tests don't hang when Redis is unavailable
     broker_connection_timeout=2.0,
     broker_connection_retry=False,
-    broker_transport_options={
-        "socket_timeout": 2,
-        "socket_connect_timeout": 2,
-        # 24h visibility_timeout so task_acks_late=True never redelivers a long-running
-        # CAD agent digitization job (default budget 7200s, or unlimited) at 60 minutes.
-        "visibility_timeout": 86400,
-    },
+    broker_transport_options={"socket_timeout": 2, "socket_connect_timeout": 2},
     # When CELERY_TASK_ALWAYS_EAGER=true (tests), run tasks in-process without broker
     task_always_eager=os.getenv("CELERY_TASK_ALWAYS_EAGER", "false").lower() == "true",
     task_eager_propagates=False,  # swallow task errors in eager mode
@@ -273,6 +267,12 @@ celery_app.conf.beat_schedule = {
     # memory-graph-analytics above), most ticks are a cheap no-op.
     "catalog-resume-stalled": {
         "task": "catalog.resume_stalled",
+        "schedule": 300.0,
+    },
+    # R0.5: run_cad_agent uses acks_late=False + Redis claim heartbeat so global
+    # visibility_timeout stays at the 1h default; resume any run whose worker died.
+    "cad-agent-resume-stalled": {
+        "task": "cad_trace.resume_stalled_cad_agents",
         "schedule": 300.0,
     },
     "idle-reflection": {
