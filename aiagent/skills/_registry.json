@@ -377,7 +377,120 @@
       "category": "documents",
       "method": "GET",
       "path": "/api/documents/{document_id}",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "doc.read",
@@ -385,7 +498,120 @@
       "category": "documents",
       "method": "GET",
       "path": "/api/documents/{document_id}/text",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "doc.bulk_delete",
@@ -645,7 +871,120 @@
       "category": "documents",
       "method": "GET",
       "path": "/api/documents/{document_id}/management",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "doc.update",
@@ -745,6 +1084,18 @@
             "default": null,
             "title": "Manual Doc Type Override"
           },
+          "reject_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reject Reason"
+          },
           "metadata_": {
             "anyOf": [
               {
@@ -785,6 +1136,11 @@
             "default": "related",
             "title": "Link Type",
             "type": "string"
+          },
+          "allow_duplicate": {
+            "default": false,
+            "title": "Allow Duplicate",
+            "type": "boolean"
           }
         },
         "required": [
@@ -860,7 +1216,120 @@
       "category": "documents",
       "method": "GET",
       "path": "/api/documents/{document_id}/dependencies",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "doc.classify",
@@ -876,7 +1345,120 @@
       "category": "documents",
       "method": "POST",
       "path": "/api/documents/{document_id}/extract",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "doc.memory_rebuild",
@@ -926,7 +1508,120 @@
       "category": "documents",
       "method": "POST",
       "path": "/api/documents/{document_id}/summarize",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "invoice.list",
@@ -1081,6 +1776,7 @@
       "path": "/api/invoices/{invoice_id}",
       "approval_required": false,
       "parameters": {
+        "additionalProperties": false,
         "description": "Update specific invoice fields after review.",
         "properties": {
           "invoice_number": {
@@ -4163,7 +4859,120 @@
       "category": "search",
       "method": "POST",
       "path": "/api/search/documents",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "search.nl_to_query",
@@ -4219,7 +5028,7 @@
     },
     {
       "name": "search.hybrid",
-      "description": "Skill: search.hybrid — Vector similarity search via Qdrant + SQL filter fallback.",
+      "description": "Skill: search.hybrid — True hybrid search: RRF fusion of Qdrant vector + Postgres FTS.",
       "category": "search",
       "method": "POST",
       "path": "/api/search/hybrid",
@@ -4273,7 +5082,120 @@
       "category": "search",
       "method": "GET",
       "path": "/api/search/similar/{entity_type}/{entity_id}",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "norm.list_rules",
@@ -4731,6 +5653,7 @@
             "type": "object"
           }
         },
+        "additionalProperties": false,
         "properties": {
           "table": {
             "default": "invoices",
@@ -5287,7 +6210,120 @@
       "category": "suppliers",
       "method": "GET",
       "path": "/api/suppliers/{supplier_id}",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "supplier.list",
@@ -5330,7 +6366,120 @@
       "category": "suppliers",
       "method": "GET",
       "path": "/api/suppliers/{supplier_id}/price-history",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "supplier.check_requisites",
@@ -5354,7 +6503,120 @@
       "category": "suppliers",
       "method": "GET",
       "path": "/api/suppliers/{supplier_id}/alerts",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "supplier.update",
@@ -5364,6 +6626,7 @@
       "path": "/api/suppliers/{supplier_id}",
       "approval_required": false,
       "parameters": {
+        "additionalProperties": false,
         "properties": {
           "name": {
             "anyOf": [
@@ -6024,7 +7287,120 @@
       "category": "calendar",
       "method": "GET",
       "path": "/api/calendar/upcoming",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "calendar.create_reminder",
@@ -6081,6 +7457,11 @@
             ],
             "default": null,
             "title": "Calendar Event Id"
+          },
+          "allow_duplicate": {
+            "default": false,
+            "title": "Allow Duplicate",
+            "type": "boolean"
           }
         },
         "required": [
@@ -6097,7 +7478,120 @@
       "category": "calendar",
       "method": "GET",
       "path": "/api/calendar/reminders",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "calendar.generate_followup",
@@ -6226,7 +7720,120 @@
       "category": "calendar",
       "method": "POST",
       "path": "/api/calendar/reminders/{reminder_id}/mark-sent",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "dashboard.today",
@@ -6351,12 +7958,246 @@
       }
     },
     {
+      "name": "graph.find_nodes",
+      "description": "Skill: graph.find_nodes — Resolve entity/name to KnowledgeNode IDs for neighborhood/path.",
+      "category": "graph",
+      "method": "GET",
+      "path": "/api/graph/nodes",
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
+    },
+    {
       "name": "graph.node_get",
       "description": "Skill: graph.node_get — Get a graph memory node.",
       "category": "graph",
       "method": "GET",
       "path": "/api/graph/nodes/{node_id}",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "graph.edge_create",
@@ -6470,7 +8311,120 @@
       "category": "graph",
       "method": "GET",
       "path": "/api/graph/nodes/{node_id}/neighborhood",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "graph.path",
@@ -6478,7 +8432,120 @@
       "category": "graph",
       "method": "GET",
       "path": "/api/graph/path",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "graph.chunk_create",
@@ -6843,7 +8910,120 @@
       "category": "graph",
       "method": "GET",
       "path": "/api/graph/review",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "graph.review_decide",
@@ -7020,6 +9200,11 @@
             "default": true,
             "title": "Include Explain",
             "type": "boolean"
+          },
+          "rerank": {
+            "default": true,
+            "title": "Rerank",
+            "type": "boolean"
           }
         },
         "required": [
@@ -7170,6 +9355,11 @@
           "include_explain": {
             "default": true,
             "title": "Include Explain",
+            "type": "boolean"
+          },
+          "rerank": {
+            "default": true,
+            "title": "Rerank",
             "type": "boolean"
           }
         },
@@ -8671,6 +10861,14 @@
       }
     },
     {
+      "name": "tech.analyze_drawing_document",
+      "description": "Skill: tech.analyze_drawing_document — Visually read an attached drawing image/PDF",
+      "category": "technology",
+      "method": "POST",
+      "path": "/api/technology/process-plans/analyze-drawing-document",
+      "approval_required": false
+    },
+    {
       "name": "tech.generate_tp_from_drawing",
       "description": "Skill: tech.generate_tp_from_drawing — Full agent-driven TP generation from drawing.",
       "category": "technology",
@@ -8740,7 +10938,120 @@
       "category": "technology",
       "method": "POST",
       "path": "/api/technology/process-plans/{plan_id}/export-gost",
-      "approval_required": false
+      "approval_required": false,
+      "parameters": {
+        "$defs": {
+          "UserRole": {
+            "enum": [
+              "admin",
+              "manager",
+              "accountant",
+              "buyer",
+              "engineer",
+              "technologist",
+              "normcontroller",
+              "calculator",
+              "viewer"
+            ],
+            "title": "UserRole",
+            "type": "string"
+          }
+        },
+        "properties": {
+          "sub": {
+            "title": "Sub",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preferred_username": {
+            "title": "Preferred Username",
+            "type": "string"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/UserRole"
+            },
+            "title": "Roles",
+            "type": "array"
+          },
+          "groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "section_access": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Section Access"
+          },
+          "sections": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "department_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Department Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timezone"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sub",
+          "email",
+          "name",
+          "preferred_username"
+        ],
+        "title": "UserInfo",
+        "type": "object"
+      }
     },
     {
       "name": "quarantine.list",
@@ -9244,14 +11555,6 @@
       "category": "workspace",
       "method": "POST",
       "path": "/api/workspace/agent/compare-table-data",
-      "approval_required": false
-    },
-    {
-      "name": "workspace.sql_table",
-      "description": "Skill: workspace.sql_table — Build and publish a table using SQL-first pipeline.",
-      "category": "workspace",
-      "method": "POST",
-      "path": "/api/workspace/agent/generated/sql-table",
       "approval_required": false
     },
     {

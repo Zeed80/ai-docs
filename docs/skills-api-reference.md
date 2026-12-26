@@ -1,12 +1,12 @@
 # AiAgent Skills API Reference
 
-*Auto-generated from FastAPI Pydantic schemas. Version 2. Total: 260 skills.*
+*Auto-generated from FastAPI Pydantic schemas. Version 2. Total: 261 skills.*
 
 > **Usage**: agent calls `POST /api/agent/cap/{capability}` with `{"action": "..."}`. See [ADR 001](adrs/001-capability-routing.md).
 
 ## Table of Contents
 
-- [Agent Control Plane (6)](#agent-control-plane)
+- [Agent Control Plane (5)](#agent-control-plane)
 - [Anomalies (5)](#anomalies)
 - [Approvals (3)](#approvals)
 - [BOMs (9)](#boms)
@@ -15,10 +15,10 @@
 - [Collections (7)](#collections)
 - [Compare (КП) (6)](#compare-кп)
 - [Dashboard (1)](#dashboard)
-- [Documents (22)](#documents)
+- [Documents (23)](#documents)
 - [Email (26)](#email)
 - [Email Templates (7)](#email-templates)
-- [Graph (10)](#graph)
+- [Graph (11)](#graph)
 - [Invoices (13)](#invoices)
 - [Mailboxes (9)](#mailboxes)
 - [Memory (8)](#memory)
@@ -30,9 +30,9 @@
 - [Search & NL (5)](#search--nl)
 - [Suppliers (9)](#suppliers)
 - [Tables & Export (10)](#tables--export)
-- [Technology Cards (29)](#technology-cards)
+- [Technology Cards (30)](#technology-cards)
 - [Warehouse (15)](#warehouse)
-- [Workspace (9)](#workspace)
+- [Workspace (8)](#workspace)
 
 ## Agent Control Plane
 
@@ -41,12 +41,6 @@
 capability.propose
 
 **`POST /api/agent/capabilities/propose`**
-
-### `capability.sandbox_apply`
-
-capability.sandbox_apply
-
-**`POST /api/agent/capabilities/{proposal_id}/sandbox-apply`**
 
 ### `capability.status`
 
@@ -267,6 +261,7 @@ calendar.create_reminder
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
+| `allow_duplicate` | `boolean` |  | Allow Duplicate |
 | `calendar_event_id` | `string` |  | Calendar Event Id |
 | `entity_id` | `string` |  | Entity Id |
 | `entity_type` | `string` |  | Entity Type |
@@ -319,17 +314,65 @@ calendar.list_reminders
 
 **`GET /api/calendar/reminders`**
 
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
+
 ### `calendar.mark_sent`
 
 calendar.mark_sent
 
 **`POST /api/calendar/reminders/{reminder_id}/mark-sent`**
 
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
+
 ### `calendar.upcoming`
 
 calendar.upcoming
 
 **`GET /api/calendar/upcoming`**
+
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
 
 
 ## Canvas
@@ -579,17 +622,65 @@ doc.dependencies
 
 **`GET /api/documents/{document_id}/dependencies`**
 
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
+
 ### `doc.extract`
 
 doc.extract
 
 **`POST /api/documents/{document_id}/extract`**
 
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
+
 ### `doc.get`
 
 doc.get
 
 **`GET /api/documents/{document_id}`**
+
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
 
 ### `doc.ingest`
 
@@ -623,6 +714,7 @@ doc.link
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
+| `allow_duplicate` | `boolean` |  | Allow Duplicate |
 | `link_type` | `string` |  | Link Type |
 | `linked_entity_id` | `string` | ✓ | Linked Entity Id |
 | `linked_entity_type` | `string` | ✓ | Linked Entity Type |
@@ -675,17 +767,71 @@ doc.management
 
 **`GET /api/documents/{document_id}/management`**
 
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
+
 ### `doc.memory_rebuild`
 
 doc.memory_rebuild
 
 **`POST /api/documents/{document_id}/memory/rebuild`**
 
+### `doc.read`
+
+doc.read
+
+**`GET /api/documents/{document_id}/text`**
+
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
+
 ### `doc.summarize`
 
 doc.summarize
 
 **`POST /api/documents/{document_id}/summarize`**
+
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
 
 ### `doc.update`
 
@@ -701,6 +847,7 @@ doc.update
 | `file_name` | `string` |  | File Name |
 | `manual_doc_type_override` | `boolean` |  | Manual Doc Type Override |
 | `metadata_` | `object` |  | Metadata |
+| `reject_reason` | `string` |  | Reject Reason |
 | `source_channel` | `string` |  | Source Channel |
 | `status` | `any` |  |  |
 
@@ -1326,6 +1473,28 @@ graph.evidence_create
 | `page_number` | `integer` |  | Page Number |
 | `text` | `string` | ✓ | Text |
 
+### `graph.find_nodes`
+
+graph.find_nodes
+
+**`GET /api/graph/nodes`**
+
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
+
 ### `graph.mention_create`
 
 graph.mention_create
@@ -1355,6 +1524,22 @@ graph.neighborhood
 
 **`GET /api/graph/nodes/{node_id}/neighborhood`**
 
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
+
 ### `graph.node_create`
 
 graph.node_create
@@ -1381,11 +1566,43 @@ graph.node_get
 
 **`GET /api/graph/nodes/{node_id}`**
 
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
+
 ### `graph.path`
 
 graph.path
 
 **`GET /api/graph/path`**
+
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
 
 ### `graph.review_decide`
 
@@ -1406,6 +1623,22 @@ graph.review_decide
 graph.review_list
 
 **`GET /api/graph/review`**
+
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
 
 
 ## Invoices
@@ -1687,6 +1920,7 @@ memory.explain
 | `neighborhood_depth` | `integer` |  | Neighborhood Depth |
 | `node_types` | `array` |  | Node Types |
 | `query` | `string` | ✓ | Query |
+| `rerank` | `boolean` |  | Rerank |
 | `retrieval_mode` | `string` |  | Retrieval Mode |
 | `scope` | `string` |  | Scope |
 | `session_id` | `string` |  | Session Id |
@@ -1739,6 +1973,7 @@ memory.search
 | `need_full_coverage` | `boolean` |  | Need Full Coverage |
 | `node_types` | `array` |  | Node Types |
 | `query` | `string` | ✓ | Query |
+| `rerank` | `boolean` |  | Rerank |
 | `retrieval_mode` | `string` |  | Retrieval Mode |
 | `scope` | `string` |  | Scope |
 | `session_id` | `string` |  | Session Id |
@@ -2074,6 +2309,22 @@ doc.search
 
 **`POST /api/search/documents`**
 
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
+
 ### `search.hybrid`
 
 search.hybrid
@@ -2121,6 +2372,22 @@ search.similar
 
 **`GET /api/search/similar/{entity_type}/{entity_id}`**
 
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
+
 
 ## Suppliers
 
@@ -2129,6 +2396,22 @@ search.similar
 supplier.alerts
 
 **`GET /api/suppliers/{supplier_id}/alerts`**
+
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
 
 ### `supplier.check_requisites`
 
@@ -2141,6 +2424,22 @@ supplier.check_requisites
 supplier.get
 
 **`GET /api/suppliers/{supplier_id}`**
+
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
 
 ### `supplier.list`
 
@@ -2159,6 +2458,22 @@ supplier.list
 supplier.price_history
 
 **`GET /api/suppliers/{supplier_id}/price-history`**
+
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
 
 ### `supplier.search`
 
@@ -2334,6 +2649,12 @@ table.query
 
 ## Technology Cards
 
+### `tech.analyze_drawing_document`
+
+tech.analyze_drawing_document
+
+**`POST /api/technology/process-plans/analyze-drawing-document`**
+
 ### `tech.analyze_surfaces`
 
 tech.analyze_surfaces
@@ -2380,6 +2701,22 @@ tech.correction_record
 tech.export_gost_forms
 
 **`POST /api/technology/process-plans/{plan_id}/export-gost`**
+
+**Parameters:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `department_id` | `string` |  | Department Id |
+| `email` | `string` | ✓ | Email |
+| `groups` | `array` |  | Groups |
+| `name` | `string` | ✓ | Name |
+| `preferred_username` | `string` | ✓ | Preferred Username |
+| `roles` | `array` |  | Roles |
+| `section_access` | `array` |  | Section Access |
+| `sections` | `array` |  | Sections |
+| `sub` | `string` | ✓ | Sub |
+| `timezone` | `string` |  | Timezone |
+| `via_agent` | `boolean` |  | Via Agent |
 
 ### `tech.generate_tp_from_drawing`
 
@@ -2812,15 +3149,8 @@ workspace.invoice_table
 
 **`POST /api/workspace/agent/invoices/table`**
 
-### `workspace.sql_table`
-
-workspace.sql_table
-
-**`POST /api/workspace/agent/generated/sql-table`**
-
 ### `workspace.verify_block`
 
 workspace.verify_block
 
 **`POST /api/workspace/agent/verify-block`**
-

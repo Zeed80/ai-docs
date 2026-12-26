@@ -1399,11 +1399,13 @@ capabilities:
       approval-gated (нужно подтверждение человека), используй ТОЛЬКО для
       результатов operation=techdraw, не путай с обычным accept.
       action=vectorize (operation=vectorize через generate): оцифровать
-      скан/фото чертежа в РЕДАКТИРУЕМЫЙ CAD-формат (DXF/DWG + структура
-      примитивов CAD IR) — детерминированное распознавание линий/окружностей/
-      дуг/текста, БЕЗ диффузии. Используй для запросов «оцифруй чертёж»,
-      «переведи в DXF/DWG», «сделай редактируемый чертёж из фото»: передай
-      operation="vectorize" и source_document_ids/source_image_paths.
+      скан/фото чертежа в РЕДАКТИРУЕМЫЙ CAD-формат (3D-модель + чертёж ЕСКД или
+      2D DXF/DWG + CAD IR) — БЕЗ диффузии. Передай operation="vectorize",
+      source_document_ids/source_image_paths и опционально params.vectorize_method:
+      "auto" (PDF-вектор → pdf_vector, растр → cad_api), 3D ("cad_api",
+      "cad_native", "cad_agent" — пошаговый агент с живой сессией FreeCAD и
+      детерминированным арбитром) или 2D ("cad_agent_2d" — перечерчивание по
+      ЕСКД с ассоциативными размерами, "flat_svg" — быстрая копия листа).
       Асинхронно — проверяй get. Спорные места попадают в очередь review,
       человек правит их в студии; результат содержит отчёт валидации.
       action=get_ir: получить распознанную структуру (CAD IR) по generation_id
@@ -1451,7 +1453,7 @@ capabilities:
           description: "ID генерации (для get, accept, iterate)"
         params:
           type: object
-          description: "Параметры: seed, steps, cfg, denoise, width, height"
+          description: "Параметры: для generate/edit — seed, steps, cfg, denoise, width, height; для vectorize — vectorize_method ('auto'|'cad_api'|'cad_native'|'cad_agent'|'cad_agent_2d'|'flat_svg'|'pdf_vector'), digitization_type, sheet_format, sheet_orientation"
         source_document_id:
           type: string
           description: "Опционально: ID документа, к которому относится результат (трассируемость, не источник изображения)"
@@ -1498,11 +1500,13 @@ capabilities:
       с полной историей и откатом (draft-first, без потери исходного чтения).
       Если в активном контексте редактора указан generation_id, используй его
       напрямую, не переспрашивая ID.
-      3D: get_model_graph, get_design_history, create_blank_part, build_3d_from_ir,
-      add_feature, update_feature, delete_feature, pattern_feature,
-      correct_assertions, restore_revision, rebuild, get_task_status.
-      2D: create_blank_sheet, get_ir, patch_ir, revert_ir, evaluate_constraints,
-      solve_constraints.
+      3D: get_model_graph, get_design_history, create_blank_part, build_3d_from_ir
+      (движки cad_api, cad_native, cad_agent), add_feature, update_feature
+      (в т.ч. узлы brep_step с кодом шага STEP("имя") для cad_native/cad_agent),
+      delete_feature, pattern_feature, correct_assertions, restore_revision,
+      rebuild, get_task_status.
+      2D: create_blank_sheet, get_ir, patch_ir (включая ассоциативные размеры
+      DimensionEntity.refs), revert_ir, evaluate_constraints, solve_constraints.
     path: /api/agent/cap/cad_editor
     method: POST
     gate_actions: [delete_feature]
@@ -1610,8 +1614,8 @@ capabilities:
           description: "Опционально: ID дела (WorkCase)"
         method:
           type: string
-          enum: [cad_api, cad_native]
-          description: "Для build_3d_from_ir: движок построения 3D ('cad_api' или 'cad_native')"
+          enum: [cad_api, cad_native, cad_agent]
+          description: "Для build_3d_from_ir: движок построения 3D ('cad_api', 'cad_native' или 'cad_agent')"
         digitization_type:
           type: string
           description: "Для build_3d_from_ir: тип детали ('mechanical' и др., опционально)"
