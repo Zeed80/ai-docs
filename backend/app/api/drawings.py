@@ -83,7 +83,10 @@ async def upload_drawing(
     vectorize: bool = Query(
         False, description="Векторизовать растровый/PDF чертёж в CAD (DXF / 3D по видам)"
     ),
-    vectorize_method: str = Query("auto", description="auto | flat_svg | views | trace"),
+    vectorize_method: str = Query(
+        "auto",
+        description="auto | cad_api | cad_native | cad_agent | cad_agent_2d | flat_svg",
+    ),
     sheet_format: str | None = Query(None),
     pdf_dpi: int = Query(300, ge=72, le=600),
     db: AsyncSession = Depends(get_db),

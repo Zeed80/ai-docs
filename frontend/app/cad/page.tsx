@@ -80,19 +80,19 @@ export default function CadListPage() {
     "" | SheetFormat
   >("");
   // 3D mode defaults to "cad_api" (Hermes-style FreeCAD API constructor),
-  // with optional "views" (CV sheet-views), plus 2D drawing mode ("flat_svg").
+  // with "cad_native" and "cad_agent"; 2D defaults to "cad_agent_2d" (ESKD redraw)
+  // with "flat_svg" (sheet copy).
   const [build3d, setBuild3d] = useState(true);
   const [engine3d, setEngine3d] = useState<
-    "cad_api" | "cad_native" | "cad_agent" | "views"
+    "cad_api" | "cad_native" | "cad_agent"
   >("cad_api");
   const [engine2d, setEngine2d] = useState<"flat_svg" | "cad_agent_2d">(
-    "flat_svg",
+    "cad_agent_2d",
   );
   const canBuild3d = supports3dDigitization(digitizationType);
   const effectiveMethod:
     | "flat_svg"
     | "cad_agent_2d"
-    | "views"
     | "cad_api"
     | "cad_native"
     | "cad_agent" = build3d && canBuild3d ? engine3d : engine2d;
@@ -420,7 +420,7 @@ export default function CadListPage() {
               value={engine3d}
               onChange={(e) =>
                 setEngine3d(
-                  e.target.value as "cad_api" | "cad_native" | "cad_agent" | "views",
+                  e.target.value as "cad_api" | "cad_native" | "cad_agent",
                 )
               }
               aria-label={t("vectorize_method")}
@@ -429,7 +429,6 @@ export default function CadListPage() {
               <option value="cad_api">{t("method_cad_api")}</option>
               <option value="cad_native">{t("method_cad_native")}</option>
               <option value="cad_agent">{t("method_cad_agent")}</option>
-              <option value="views">{t("method_views")}</option>
             </select>
           ) : (
             <select
@@ -441,8 +440,8 @@ export default function CadListPage() {
               aria-label={t("vectorize_method")}
               className="rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200"
             >
-              <option value="flat_svg">{t("method_flat_svg_copy")}</option>
               <option value="cad_agent_2d">{t("method_cad_agent_2d")}</option>
+              <option value="flat_svg">{t("method_flat_svg_copy")}</option>
             </select>
           )}
           {effectiveMethod !== "flat_svg" && upscaleRun !== null && (

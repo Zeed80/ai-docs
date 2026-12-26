@@ -2443,13 +2443,19 @@ function UploadPanel({
                   className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
                 >
                   <option value="auto">
-                    Авто (PDF-вектор → 2D DXF · Растр → Виды + ТП + 3D)
+                    Авто (PDF-вектор → 2D DXF · Растр → CAD API 3D + ТП)
+                  </option>
+                  <option value="cad_api">
+                    3D-модель + параметры ТП (CAD API)
+                  </option>
+                  <option value="cad_agent">
+                    3D-модель + параметры ТП (Агент CAD)
+                  </option>
+                  <option value="cad_agent_2d">
+                    2D-чертёж по ЕСКД (Агент 2D)
                   </option>
                   <option value="flat_svg">
-                    Только быстрый 2D-контур (DXF / SVG)
-                  </option>
-                  <option value="views">
-                    Разбор по видам + параметры ТП + 3D-модель
+                    Только быстрый 2D-контур (Копия листа DXF / SVG)
                   </option>
                 </select>
               </label>

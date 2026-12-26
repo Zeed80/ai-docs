@@ -753,11 +753,26 @@ async def test_graph_description_method_requires_source_sheet(client):
         json={
             "operation": "vectorize",
             "prompt": "",
-            "params": {"vectorize_method": "spec", "sheet_format": "A3"},
+            "params": {"vectorize_method": "graph", "sheet_format": "A3"},
             "source_image_paths": [],
         },
     )
     assert resp.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_retired_spec_vectorize_method_is_rejected_with_422(client):
+    resp = await client.post(
+        "/api/image-gen/generate",
+        json={
+            "operation": "vectorize",
+            "prompt": "",
+            "params": {"vectorize_method": "spec", "sheet_format": "A3"},
+            "source_image_paths": [],
+        },
+    )
+    assert resp.status_code == 422
+    assert "spec" in resp.text
 
 
 @pytest.mark.asyncio

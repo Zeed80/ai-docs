@@ -198,10 +198,13 @@ test("selects 2D sub-mode cad_agent_2d (Перечертить по ЕСКД) on
 
   const select2d = page.getByTestId("engine-2d-select");
   await expect(select2d).toBeVisible();
+  await expect(select2d).toHaveValue("cad_agent_2d");
   await expect(select2d.locator('option[value="flat_svg"]')).toHaveText("Копия листа");
   await expect(select2d.locator('option[value="cad_agent_2d"]')).toContainText(
     "Перечертить по ЕСКД",
   );
+  await select2d.selectOption("flat_svg");
+  await expect(select2d).toHaveValue("flat_svg");
   await select2d.selectOption("cad_agent_2d");
   await expect(select2d).toHaveValue("cad_agent_2d");
 

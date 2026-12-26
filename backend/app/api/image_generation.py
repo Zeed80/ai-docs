@@ -678,7 +678,6 @@ async def generate(
             "trace",
             "flat_svg",
             "pdf_vector",
-            "spec",
             "views",
             "graph",
             "text_spec",

@@ -58,7 +58,7 @@ type StudioComposerPrefs = {
   techMode?: boolean;
   mode?: "image" | "tech" | "vector";
   vectorSheetFormat?: "" | "A4" | "A3" | "A2" | "A1" | "A0";
-  vectorMethod?: "flat_svg" | "views";
+  vectorMethod?: "cad_api" | "cad_agent_2d" | "flat_svg" | "views";
   digitizationType?: DigitizationType;
   vectorDescription?: string;
   vectorLandscape?: boolean;
@@ -153,10 +153,16 @@ export default function StudioComposer({
   const [vectorSheetFormat, setVectorSheetFormat] = useState<
     "" | "A4" | "A3" | "A2" | "A1" | "A0"
   >(prefs.vectorSheetFormat ?? "");
-  // Migrate any legacy saved method ("spec", "trace", "graph") into the single
-  // unified 3D mode ("views"); keep explicit "flat_svg" for 2D mode.
-  const [vectorMethod, setVectorMethod] = useState<"flat_svg" | "views">(
-    prefs.vectorMethod === "flat_svg" ? "flat_svg" : "views",
+  // Migrate any legacy saved method ("spec", "trace", "graph", "views") into
+  // "cad_api"; keep explicit 2D methods ("cad_agent_2d", "flat_svg").
+  const [vectorMethod, setVectorMethod] = useState<
+    "cad_api" | "cad_agent_2d" | "flat_svg"
+  >(
+    prefs.vectorMethod === "flat_svg"
+      ? "flat_svg"
+      : prefs.vectorMethod === "cad_agent_2d"
+        ? "cad_agent_2d"
+        : "cad_api",
   );
   const [digitizationType, setDigitizationType] = useState<DigitizationType>(
     DIGITIZATION_TYPE_OPTIONS.some(
@@ -656,7 +662,7 @@ export default function StudioComposer({
         (input.params as Record<string, unknown>).vlm_dimensions = true;
         (input.params as Record<string, unknown>).vlm_lines = true;
       }
-      if (hasSource && method === "views" && vectorAutoUpscale !== null) {
+      if (hasSource && method === "cad_api" && vectorAutoUpscale !== null) {
         (input.params as Record<string, unknown>).auto_upscale =
           vectorAutoUpscale;
       }
@@ -1319,7 +1325,7 @@ export default function StudioComposer({
           )}
           <p className="text-[11px] text-zinc-400">{t("vector_cleanup_tip")}</p>
 
-          {/* Unified digitization mode: 3D model ("views") or flat 2D drawing ("flat_svg"). */}
+          {/* Unified digitization mode: 3D ("cad_api") or 2D ("cad_agent_2d" / "flat_svg"). */}
           {(sourceFile || sourceGenerationId) && (
             <label className="block">
               <span className="text-xs text-zinc-400">
@@ -1328,17 +1334,20 @@ export default function StudioComposer({
               <select
                 value={vectorMethod}
                 onChange={(e) =>
-                  setVectorMethod(e.target.value as "flat_svg" | "views")
+                  setVectorMethod(
+                    e.target.value as "cad_api" | "cad_agent_2d" | "flat_svg",
+                  )
                 }
                 className="mt-1 w-full rounded bg-zinc-900 border border-white/10 p-2 text-sm text-zinc-200"
               >
-                <option value="views">{t("method_views")}</option>
-                <option value="flat_svg">{t("method_flat_svg")}</option>
+                <option value="cad_api">{t("method_cad_api")}</option>
+                <option value="cad_agent_2d">{t("method_cad_agent_2d")}</option>
+                <option value="flat_svg">{t("method_flat_svg_copy")}</option>
               </select>
             </label>
           )}
 
-          {(sourceFile || sourceGenerationId) && vectorMethod === "views" && (
+          {(sourceFile || sourceGenerationId) && vectorMethod === "cad_api" && (
             <label className="block">
               <span className="text-xs text-zinc-400">
                 {t("digitization_type")}
@@ -1453,7 +1462,7 @@ export default function StudioComposer({
           )}
 
           {(sourceFile || sourceGenerationId) &&
-            vectorMethod === "views" &&
+            vectorMethod === "cad_api" &&
             vectorAutoUpscale !== null && (
               <label className="flex items-center gap-2 text-xs text-zinc-300">
                 <input
