@@ -101,8 +101,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--budget-s",
         type=float,
-        default=1800.0,
-        help="Per-sheet budget in seconds for 3D pipelines",
+        default=None,
+        help="Per-sheet budget in seconds (defaults to 7200 for cad_agent*, 1800 otherwise)",
     )
     parser.add_argument(
         "--resume",
@@ -1105,6 +1105,11 @@ async def _main_async(args: argparse.Namespace) -> int:
                 flush=True,
             )
             prep_png, prep_sha = prepared[entry.id]
+            eff_budget_s = (
+                float(args.budget_s)
+                if args.budget_s is not None
+                else (7200.0 if method in ("cad_agent", "cad_agent_2d") else 1800.0)
+            )
             rec = await _eval_3d_entry(
                 entry,
                 prep_png,
@@ -1114,7 +1119,7 @@ async def _main_async(args: argparse.Namespace) -> int:
                 cache_dir=cache_dir,
                 reading_fp=reading_fp,
                 use_reading_cache=not bool(args.no_reading_cache),
-                budget_s=float(args.budget_s),
+                budget_s=eff_budget_s,
             )
             records.append(rec)
             rec_path.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -94,7 +94,6 @@ async def test_build_api_help_and_cad_api_cumulative_exec_undo_inspect_render(
 
     monkeypatch.setattr(cad_kernel, "compile_candidate", fake_compile)
     monkeypatch.setattr(cad_kernel, "project_candidate", fake_project)
-    monkeypatch.setattr(cad_inspection, "is_z_rotational_part", lambda *a, **kw: False)
     monkeypatch.setattr(
         cad_inspection, "render_model_inspection_panel", lambda *a, **kw: dummy_png_bytes
     )

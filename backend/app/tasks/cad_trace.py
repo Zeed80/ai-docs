@@ -2001,8 +2001,10 @@ async def _run_cad_agent_task(
     from app.ai.cad_agent.workspace import CadAgentWorkspace
     from app.ai.router import ai_router
     from app.db.models import ImageGeneration
-    from app.db.session import AsyncSessionLocal
-    from app.services.storage import download_file, upload_file
+    from app.db.session import _get_session_factory
+    from app.storage import download_file, upload_file
+
+    factory = _get_session_factory()
 
     claim_token = acquire_cad_agent_claim(generation_id)
     if claim_token is None:
@@ -2021,13 +2023,15 @@ async def _run_cad_agent_task(
                 await asyncio.sleep(2.0)
 
         gen_uuid = _uuid.UUID(generation_id)
-        async with AsyncSessionLocal() as db:
+        async with factory() as db:
             gen = await db.get(ImageGeneration, gen_uuid)
             if gen is None:
                 return {"ok": False, "error": "generation_not_found"}
             params = dict(gen.params or {})
             owner_sub = gen.owner_sub
-            source_path = gen.source_image_path or params.get("source_image_path")
+            source_path = (
+                gen.source_image_paths[0] if gen.source_image_paths else None
+            ) or params.get("source_image_path")
             saved_state = params.get("cad_agent_state")
             method = str(params.get("vectorize_method") or "cad_agent")
             mode = "2d" if method == "cad_agent_2d" else "3d"
@@ -2035,6 +2039,17 @@ async def _run_cad_agent_task(
             if celery_task_id:
                 gen.celery_task_id = celery_task_id
             await db.commit()
+
+        # Production `cad_agent` runs use the full shared CAD pipeline (`_run`:
+        # PDF vector extract / dewarp / upscale → `_run_cad_agent_method` with
+        # per-step Postgres checkpoints → `_persist_direct_views_emg_and_sheet`
+        # → document sync), wrapped inside this task's 24h limits and single-flight
+        # Redis claim + GPU lock.
+        if router_override is None and registry_override is None and method == "cad_agent":
+            try:
+                return await _run(generation_id, celery_task_id)
+            finally:
+                clear_cad_agent_cancel(generation_id)
 
         prepared_png: bytes | None = None
         if source_path:
@@ -2059,7 +2074,7 @@ async def _run_cad_agent_task(
         async def _persist_log(
             stage: str, status: str, message: str, details: dict[str, Any] | None = None
         ) -> None:
-            async with AsyncSessionLocal() as db:
+            async with factory() as db:
                 row = await db.get(ImageGeneration, gen_uuid)
                 if row is None:
                     return
@@ -2081,7 +2096,7 @@ async def _run_cad_agent_task(
             refresh_cad_agent_claim(generation_id, claim_token)
             if gpu_token:
                 refresh_cad_agent_gpu_lock(gpu_token)
-            async with AsyncSessionLocal() as db:
+            async with factory() as db:
                 row = await db.get(ImageGeneration, gen_uuid)
                 if row is None:
                     return
@@ -2120,7 +2135,7 @@ async def _run_cad_agent_task(
         )
 
         verdict = run_result.verdict
-        async with AsyncSessionLocal() as db:
+        async with factory() as db:
             row = await db.get(ImageGeneration, gen_uuid)
             if row is not None:
                 p = dict(row.params or {})
@@ -3728,6 +3743,344 @@ async def _run_cad_native_method(
     }
 
 
+async def _run_cad_agent_method(
+    content: bytes,
+    generation_id: str,
+    owner_sub: str | None,
+    record,
+    *,
+    seed_passport: dict[str, Any] | None = None,
+    digitization_type: str | None = None,
+    precomputed_reading: Any | None = None,
+    saved_state: dict[str, Any] | None = None,
+    on_checkpoint: Any | None = None,
+    is_cancelled: Any | None = None,
+    budget_s: float | None = None,
+    router_override: Any | None = None,
+    registry_override: Any | None = None,
+) -> dict:
+    """Agentic CAD digitization engine (`cad_agent`, P6.1).
+
+    Reuses shared sheet preparation and optional Stage-1 reading cache, runs the
+    multimodal tool-calling loop with per-step checkpoints and deterministic
+    arbiter, uploads STEP/IGES/STL/topology/(BREP) to MinIO (never persisting
+    ``brep_zlib_b64``), and returns the unified ``views_reading`` + ``solid_3d``
+    payload for ``_persist_direct_views_emg_and_sheet``.
+    """
+    import base64
+    import hashlib
+    import json
+    import zlib
+
+    import numpy as np
+
+    from app.ai.agent_config import get_builtin_agent_config
+    from app.ai.cad_agent.pipeline import run_cad_agent_pipeline
+    from app.ai.cad_agent.trace import CadAgentTracer
+    from app.ai.cad_agent.workspace import CadAgentWorkspace
+    from app.ai.router import ai_router
+    from app.storage import upload_file
+
+    gray = np.asarray(_gray_sheet(content))
+    resumed_ws: CadAgentWorkspace | None = None
+    if isinstance(saved_state, dict) and saved_state.get("generation_id") == generation_id:
+        resumed_ws = CadAgentWorkspace.from_state_dict(saved_state, prepared_png=content)
+
+    stage1_reading = precomputed_reading
+    if resumed_ws is None and stage1_reading is None and router_override is None:
+        from app.ai.cad_api_constructor import pipeline as _cad_api_pmod
+
+        try:
+            stage1_reading = await _cad_api_pmod.read_drawing_sheet(
+                gray,
+                router=ai_router,
+                confidential=True,
+                stage_prefix="cad_agent",
+                vlm_model_name=_cad_api_pmod._resolve_cad_vlm_model(),
+            )
+            await record(
+                "cad_agent.stage1",
+                "completed",
+                f"Предварительное чтение листа: надписей={len(stage1_reading.extracted_labels or [])}",
+                {
+                    "labels": len(stage1_reading.extracted_labels or []),
+                    "regions": len(stage1_reading.detected_regions or []),
+                },
+            )
+        except Exception as s1_exc:  # noqa: BLE001 — agent can still read via tools
+            logger.warning("cad_agent_stage1_failed", error=str(s1_exc)[:200])
+            await record(
+                "cad_agent.stage1",
+                "warning",
+                f"Предварительное чтение пропущено ({type(s1_exc).__name__}); агент читает лист сам",
+                {"error": str(s1_exc)[:200]},
+            )
+
+    cfg = get_builtin_agent_config()
+    if budget_s is not None:
+        eff_budget_s = min(float(budget_s), 80000.0)
+    elif int(cfg.cad_agent_budget_s or 0) > 0:
+        eff_budget_s = min(float(cfg.cad_agent_budget_s), 80000.0)
+    else:
+        eff_budget_s = 80000.0
+
+    tracer = CadAgentTracer(
+        generation_id=generation_id,
+        owner_sub=owner_sub,
+        record_fn=record,
+        upload_fn=upload_file,
+    )
+    res = await run_cad_agent_pipeline(
+        content,
+        router=router_override or ai_router,
+        budget_s=eff_budget_s,
+        precomputed_reading=stage1_reading,
+        digitization_type=digitization_type,
+        generation_id=generation_id,
+        registry=registry_override,
+        tracer=tracer,
+        workspace=resumed_ws,
+        on_checkpoint=on_checkpoint,
+        is_cancelled=is_cancelled,
+    )
+
+    if seed_passport and res.workspace is not None:
+        res.workspace.seed_passport = {**seed_passport, **(res.workspace.seed_passport or {})}
+
+    verdict_dict = res.verdict.to_dict() if res.verdict is not None else None
+    ws_state = res.workspace.to_state_dict() if res.workspace is not None else None
+
+    await record(
+        "cad_agent.synthesis",
+        "completed" if res.ok else "warning",
+        res.reason or ("3D-модель собрана агентом" if res.ok else "Агент завершил без 3D-модели"),
+        {
+            "engine": res.engine,
+            "build_status": res.build_status,
+            "turns": res.turns,
+            "methods_read": res.methods_read,
+            "_model_output": {
+                "role": "cad_agent",
+                "text": res.code or res.reason or "",
+                "summary": res.reason or "",
+                "engine": res.engine,
+                "build_status": res.build_status,
+            },
+        },
+    )
+
+    selected_rec = (
+        res.workspace.get_build(res.verdict.selected_build_id)
+        if (res.workspace is not None and res.verdict and res.verdict.selected_build_id)
+        else None
+    )
+    sel_ks = dict(selected_rec.kernel_summary or {}) if selected_rec is not None else {}
+    lv = (
+        sel_ks.get("label_verification")
+        if isinstance(sel_ks.get("label_verification"), dict)
+        else {}
+    )
+    coverage = {
+        "explained": [
+            m.get("text")
+            for m in (lv.get("matched") or [])
+            if isinstance(m, dict) and m.get("text")
+        ],
+        "missing": [
+            m.get("text") for m in (lv.get("missed") or []) if isinstance(m, dict) and m.get("text")
+        ],
+        "share": lv.get("label_share"),
+    }
+    reproj_map = (
+        sel_ks.get("reprojection_by_view")
+        if isinstance(sel_ks.get("reprojection_by_view"), dict)
+        else {}
+    )
+    reproj_summary: dict[str, Any] = {}
+    valid_reprojs = [v for v in reproj_map.values() if isinstance(v, dict) and v.get("ok")]
+    if valid_reprojs:
+        best_r = max(valid_reprojs, key=lambda r: float(r.get("f1") or 0.0))
+        reproj_summary = {
+            "ok": True,
+            "status": "passed",
+            "body_supported": best_r.get("body_supported"),
+            "sheet_explained": best_r.get("sheet_explained"),
+            "f1": best_r.get("f1"),
+        }
+
+    part_name = (
+        str(
+            (seed_passport or {}).get("part_name")
+            or (seed_passport or {}).get("name")
+            or (res.candidate.label if res.candidate is not None else "")
+            or "Деталь"
+        ).strip()
+        or "Деталь"
+    )
+
+    report: dict[str, Any] = {
+        "method": "cad_agent",
+        "engine": res.engine,
+        "ok": res.ok,
+        "reason": res.reason,
+        "profile": {
+            "kind": res.engine,
+            "part_name": part_name,
+            "bounds_mm": _normalize_bounds_mm_list(res.kernel_report.get("bounds_mm")),
+        },
+        "features": [],
+        "scales": {},
+        "notes": [f"Методики: {', '.join(res.methods_read)}"] if res.methods_read else [],
+        "regions": res.regions,
+        "labels": res.labels,
+        "label_registry": list(res.label_registry or []),
+        "sheet_kind": res.sheet_kind,
+        "coverage": coverage,
+        **({"reprojection": reproj_summary} if reproj_summary else {}),
+        "cad_api_code": res.code,
+        "degraded": res.degraded,
+        "build_status": res.build_status
+        or ("preview_review_required" if res.degraded else "built_unverified"),
+        "review_reasons": list(res.review_reasons),
+        "turns": res.turns,
+        "agent_trace": list(res.agent_trace),
+        "methods_read": list(res.methods_read),
+        "assumptions": list(res.assumptions),
+        "operator_questions": list(res.operator_questions),
+        "verdict": verdict_dict,
+    }
+
+    if not res.ok or res.candidate is None or res.artifacts is None:
+        return {
+            "views_reading": report,
+            "cad_agent_trace": list(res.agent_trace),
+            "cad_agent_verdict": verdict_dict,
+            "cad_agent_state": ws_state,
+            "solid_3d": {
+                "built": False,
+                "build_status": res.build_status or "blocked",
+                "error": res.reason or "ИИ-агент CAD: тело не построено",
+                "method": "cad_agent",
+                "engine": res.engine,
+            },
+        }
+
+    artifacts = res.artifacts
+    candidate = res.candidate
+    kernel_report = res.kernel_report or {}
+    prefix = f"image-gen/{owner_sub or 'shared'}/{generation_id}_cad_agent"
+    paths: dict[str, str] = {}
+
+    ft = candidate.model_dump(mode="json")
+    has_brep_feat = any(
+        isinstance(f, dict) and f.get("kind") == "brep" for f in (ft.get("features") or [])
+    )
+    if has_brep_feat:
+        rt_payload = (
+            res.workspace.runtime_builds.get(res.verdict.selected_build_id)
+            if (res.workspace is not None and res.verdict and res.verdict.selected_build_id)
+            else None
+        ) or {}
+        brep_bytes: bytes | None = rt_payload.get("brep_bytes")
+        for feat in ft.get("features") or []:
+            if isinstance(feat, dict) and feat.get("kind") == "brep":
+                f_params = feat.get("params")
+                if isinstance(f_params, dict):
+                    raw_b64 = f_params.pop("brep_zlib_b64", None)
+                    if brep_bytes is None and isinstance(raw_b64, str) and raw_b64:
+                        try:
+                            brep_bytes = zlib.decompress(base64.b64decode(raw_b64))
+                        except Exception:  # noqa: BLE001
+                            brep_bytes = base64.b64decode(raw_b64)
+        if brep_bytes:
+            brep_path = f"{prefix}.brep"
+            brep_sha256 = hashlib.sha256(brep_bytes).hexdigest()
+            upload_file(brep_bytes, brep_path, "application/octet-stream")
+            paths["brep"] = brep_path
+            for feat in ft.get("features") or []:
+                if isinstance(feat, dict) and feat.get("kind") == "brep":
+                    f_params = feat.get("params")
+                    if isinstance(f_params, dict):
+                        f_params["brep_ref"] = {"path": brep_path, "sha256": brep_sha256}
+        assert "brep_zlib_b64" not in json.dumps(ft)
+
+    report["features"] = list(ft.get("features") or [])
+
+    for suffix, extension, payload, content_type in (
+        ("step", "step", getattr(artifacts, "step", None), "application/step"),
+        ("iges", "iges", getattr(artifacts, "iges", None), "application/iges"),
+        ("stl", "stl", getattr(artifacts, "stl", None), "model/stl"),
+        ("topology", "topology.json", getattr(artifacts, "topology", None), "application/json"),
+    ):
+        if payload:
+            raw_bytes = (
+                json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                if isinstance(payload, (dict, list))
+                else payload
+            )
+            path = f"{prefix}.{extension}"
+            upload_file(raw_bytes, path, content_type)
+            paths[suffix] = path
+
+    compat_spec: dict[str, Any] | None = None
+    if has_brep_feat or res.engine == "cad_native":
+        tb: dict[str, Any] = {"name": part_name}
+        if isinstance(seed_passport, dict):
+            for src_k, dst_k in (
+                ("designation", "designation"),
+                ("material", "material"),
+                ("scale", "scale"),
+            ):
+                val = str(seed_passport.get(src_k) or "").strip()
+                if val:
+                    tb[dst_k] = val
+        compat_spec = {
+            "schema_version": 1,
+            "engine": "cad_native",
+            "part": part_name,
+            "title_block": tb,
+            "views": [
+                {"kind": "front", "view_id": "views-front", "relation": "primary"},
+                {"kind": "top", "view_id": "views-top"},
+                {"kind": "side", "view_id": "views-side"},
+            ],
+            "unresolved": [],
+        }
+
+    return {
+        "views_reading": report,
+        **({"views_spec": compat_spec} if compat_spec else {}),
+        "cad_agent_trace": list(res.agent_trace),
+        "cad_agent_verdict": verdict_dict,
+        "cad_agent_state": ws_state,
+        "solid_3d": {
+            "built": True,
+            "build_status": res.build_status
+            or ("preview_review_required" if res.degraded else "built_unverified"),
+            "complete": not res.degraded,
+            "method": "cad_agent",
+            "engine": res.engine,
+            "label": candidate.label,
+            "paths": paths,
+            "volume_mm3": kernel_report.get("volume_mm3"),
+            "bounds_mm": kernel_report.get("bounds_mm"),
+            "kernel_report": {
+                "bounds_mm": kernel_report.get("bounds_mm"),
+                "volume_mm3": kernel_report.get("volume_mm3"),
+                "surface_area_mm2": kernel_report.get("surface_area_mm2"),
+                "solid_count": kernel_report.get("solid_count"),
+                "bodies": kernel_report.get("bodies") or [],
+                "edges": kernel_report.get("edges") or [],
+                "faces": kernel_report.get("faces") or [],
+                "feature_results": kernel_report.get("feature_results") or [],
+                "cosmetic_threads": kernel_report.get("cosmetic_threads") or [],
+            },
+            "feature_tree": ft,
+            "blockers": list(res.review_reasons),
+        },
+    }
+
+
 async def _run_views_method(
     content: bytes,
     generation_id: str,
@@ -5062,7 +5415,9 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
         _precomputed_vector_reading: Any | None = None
         _pdf_vec_report_for_3d: dict[str, Any] | None = None
         _skip_vector_raster_prep = False
-        if vectorize_method in ("cad_api", "cad_native") and raw_source.startswith(b"%PDF"):
+        if vectorize_method in ("cad_api", "cad_native", "cad_agent") and raw_source.startswith(
+            b"%PDF"
+        ):
             from app.ai.cad_api_constructor.vector_context import reading_from_cad_ir
             from app.ai.cad_recognize.pdf_vector_extractor import (
                 extract_cad_ir_from_vector_pdf,
@@ -5133,7 +5488,13 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 "Исходник рендерится напрямую из векторного PDF — апскейл не требуется",
                 {"vector_pdf": True},
             )
-        elif content and vectorize_method in ("spec", "views", "cad_api", "cad_native"):
+        elif content and vectorize_method in (
+            "spec",
+            "views",
+            "cad_api",
+            "cad_native",
+            "cad_agent",
+        ):
             import asyncio as _asyncio
 
             from app.ai.cad_recognize.sheet_upscale import upscale_options, upscale_sheet
@@ -5161,7 +5522,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             else:
                 _skip_cad_api_highres = False
                 _src_w, _src_h = 0, 0
-                if vectorize_method in ("cad_api", "cad_native"):
+                if vectorize_method in ("cad_api", "cad_native", "cad_agent"):
                     try:
                         import io as _io
 
@@ -5776,7 +6137,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             )
             await _record("pipeline", "completed", summary, {"terminal": True})
             return {"domain_model": domain_reader[0]}
-        if vectorize_method in ("views", "cad_api", "cad_native"):
+        if vectorize_method in ("views", "cad_api", "cad_native", "cad_agent"):
             from app.ai.gpu_auto_switch import precision_task_session
             from app.ai.gpu_runtime import GpuRuntimeUnavailable
             from app.ai.router import AIConfidentialityPolicyError, AIGpuBusyError
@@ -5794,9 +6155,15 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 else None
             )
             _method_label = (
-                "FreeCAD Python (нативный)"
-                if vectorize_method == "cad_native"
-                else ("CAD API (FreeCAD)" if vectorize_method == "cad_api" else "Метод «по видам»")
+                "Агент CAD (экспериментально)"
+                if vectorize_method == "cad_agent"
+                else (
+                    "FreeCAD Python (нативный)"
+                    if vectorize_method == "cad_native"
+                    else (
+                        "CAD API (FreeCAD)" if vectorize_method == "cad_api" else "Метод «по видам»"
+                    )
+                )
             )
             try:
                 async with precision_task_session(_views_task, reason=f"cad_{vectorize_method}"):
@@ -5819,6 +6186,41 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                             seed_passport=_seed_passport,
                             digitization_type=digitization_type.normalized,
                             precomputed_reading=_precomputed_vector_reading,
+                        )
+                    elif vectorize_method == "cad_agent":
+                        from app.ai.cad_agent.cancel import is_cad_agent_cancelled
+
+                        async def _agent_ckpt(ws_obj: Any, trace_entry: dict[str, Any]) -> None:
+                            async with factory() as _cdb:
+                                _crow = await _cdb.get(ImageGeneration, gen_uuid)
+                                if _crow is None:
+                                    return
+                                _cp = dict(_crow.params or {})
+                                _cp["cad_agent_state"] = ws_obj.to_state_dict()
+                                _tl = list(_cp.get("cad_agent_trace") or [])
+                                _tl.append(trace_entry)
+                                _cp["cad_agent_trace"] = _tl[-300:]
+                                _crow.params = _json_sanitize(_cp)
+                                await _cdb.commit()
+
+                        async def _agent_is_cancelled() -> bool:
+                            return is_cad_agent_cancelled(generation_id)
+
+                        views_result = await _run_cad_agent_method(
+                            content,
+                            generation_id,
+                            owner_sub,
+                            _record,
+                            seed_passport=_seed_passport,
+                            digitization_type=digitization_type.normalized,
+                            precomputed_reading=_precomputed_vector_reading,
+                            saved_state=(
+                                params.get("cad_agent_state")
+                                if isinstance(params.get("cad_agent_state"), dict)
+                                else None
+                            ),
+                            on_checkpoint=_agent_ckpt,
+                            is_cancelled=_agent_is_cancelled,
                         )
                     else:
                         views_result = await _run_views_method(
@@ -8127,7 +8529,7 @@ async def _build_3d_from_ir(
 
     factory = _get_session_factory()
     gen_uuid = _uuid.UUID(generation_id)
-    chosen_method = "cad_native" if method == "cad_native" else "cad_api"
+    chosen_method = method if method in ("cad_native", "cad_agent") else "cad_api"
 
     async with factory() as db:
         gen = await db.get(ImageGeneration, gen_uuid)
@@ -8189,6 +8591,16 @@ async def _build_3d_from_ir(
         async with precision_task_session(_views_task, reason=f"vector_to_3d_{chosen_method}"):
             if chosen_method == "cad_native":
                 views_result = await _run_cad_native_method(
+                    rendered_png,
+                    generation_id,
+                    owner_sub,
+                    _record,
+                    seed_passport=_seed_passport,
+                    digitization_type=digitization_type or gen_params.get("digitization_type"),
+                    precomputed_reading=precomputed_reading,
+                )
+            elif chosen_method == "cad_agent":
+                views_result = await _run_cad_agent_method(
                     rendered_png,
                     generation_id,
                     owner_sub,

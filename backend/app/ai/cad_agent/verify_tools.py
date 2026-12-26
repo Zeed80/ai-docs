@@ -323,42 +323,46 @@ async def run_verify_reproject(
                 pw = max(1e-3, umax - umin)
                 ph = max(1e-3, vmax - vmin)
                 if view.scale and view.scale > 0:
-                    px_per_mm = 1.0 / float(view.scale)
+                    base_px_per_mm = 1.0 / float(view.scale)
+                    scale_mults: tuple[float, ...] = (1.0,)
                 else:
-                    px_per_mm = min(sheet_w / pw, sheet_h / ph)
-                if px_per_mm <= 0:
+                    base_px_per_mm = min(sheet_w / pw, sheet_h / ph)
+                    scale_mults = (0.60, 0.70, 0.80, 0.90, 1.00)
+                if base_px_per_mm <= 0:
                     continue
 
                 # Center projected bbox on sheet_main bbox
                 proj_cx = 0.5 * (umin + umax)
                 proj_cy = 0.5 * (vmin + vmax)
-                base_mask = _rasterize_polylines(
-                    crop.shape,
-                    polylines,
-                    origin_uv=(proj_cx, proj_cy),
-                    origin_xy=(sheet_cx, sheet_cy),
-                    px_per_mm=px_per_mm,
-                    thickness=thickness,
-                )
-                pts = base_mask > 0
-                if not pts.any():
-                    continue
-                supp = float((dist_to_sheet[pts] <= tol_px).mean())
-                # Aspect ratio agreement bonus to break ties between orthogonal views
                 ar_sheet = sheet_w / sheet_h
                 ar_proj = pw / ph
                 ar_ratio = min(ar_sheet / ar_proj, ar_proj / ar_sheet)
-                rough = supp * (0.75 + 0.25 * ar_ratio)
-                if best_cfg is None or rough > best_cfg["rough"]:
-                    best_cfg = {
-                        "rough": rough,
-                        "pname": pname,
-                        "rot90": rot90,
-                        "flip_v": flip_v,
-                        "polylines": polylines,
-                        "proj_c": (proj_cx, proj_cy),
-                        "px_per_mm": px_per_mm,
-                    }
+                for sm in scale_mults:
+                    px_per_mm = base_px_per_mm * sm
+                    base_mask = _rasterize_polylines(
+                        crop.shape,
+                        polylines,
+                        origin_uv=(proj_cx, proj_cy),
+                        origin_xy=(sheet_cx, sheet_cy),
+                        px_per_mm=px_per_mm,
+                        thickness=thickness,
+                    )
+                    pts = base_mask > 0
+                    if not pts.any():
+                        continue
+                    supp = float((dist_to_sheet[pts] <= tol_px).mean())
+                    # Aspect ratio agreement bonus to break ties between orthogonal views
+                    rough = supp * (0.75 + 0.25 * ar_ratio)
+                    if best_cfg is None or rough > best_cfg["rough"]:
+                        best_cfg = {
+                            "rough": rough,
+                            "pname": pname,
+                            "rot90": rot90,
+                            "flip_v": flip_v,
+                            "polylines": polylines,
+                            "proj_c": (proj_cx, proj_cy),
+                            "px_per_mm": px_per_mm,
+                        }
 
     if best_cfg is None:
         return ToolEnvelope(

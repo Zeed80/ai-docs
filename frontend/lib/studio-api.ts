@@ -505,7 +505,7 @@ export type ImportDxfOptions = {
   title?: string;
   caseId?: string;
   build3d?: boolean;
-  method?: "cad_api" | "cad_native";
+  method?: "cad_api" | "cad_native" | "cad_agent";
   digitizationType?: string;
 };
 
@@ -533,7 +533,7 @@ export async function importDxf(
 
 export async function build3dFromIr(
   generationId: string,
-  opts?: { method?: "cad_api" | "cad_native"; digitization_type?: string | null },
+  opts?: { method?: "cad_api" | "cad_native" | "cad_agent"; digitization_type?: string | null },
 ): Promise<{ generation_id: string; rebuild_task_id: string; method: string }> {
   const res = await mutFetch(`${BASE}/${generationId}/build-3d-from-ir`, {
     method: "POST",
@@ -1013,6 +1013,17 @@ export function solidPreviewUrl(
   kind: "stl" | "step" | "iges" | "topology" | "overlay" | "dxf" | "pdf" = "stl",
 ): string {
   return `${BASE}/${id}/solid-preview?kind=${encodeURIComponent(kind)}`;
+}
+
+export function agentStepThumbnailUrl(id: string, step: number): string {
+  return `${BASE}/${id}/agent-step-thumbnail?step=${encodeURIComponent(String(step))}`;
+}
+
+export async function cancelCadAgentRun(
+  id: string,
+): Promise<{ ok: boolean; status?: string }> {
+  const res = await mutFetch(`${BASE}/${id}/cancel`, { method: "POST" });
+  return jsonOrThrow<{ ok: boolean; status?: string }>(res);
 }
 
 export function workingExportUrl(

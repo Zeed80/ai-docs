@@ -6,6 +6,8 @@ import { useTranslations } from "next-intl";
 
 import CadModelViewer from "@/components/studio/CadModelViewer";
 import {
+  agentStepThumbnailUrl,
+  cancelCadAgentRun,
   generate,
   resolveDisputedLabel,
   solidPreviewUrl,
@@ -21,13 +23,42 @@ import {
  * (E1), перечисляются поимённо.
  */
 
+export type CadAgentTraceEntry = {
+  step: number;
+  tool: string;
+  label?: string;
+  ok?: boolean;
+  summary?: string;
+  warnings?: string[];
+  thumbnail_ref?: string | null;
+  elapsed_s?: number;
+};
+
+export type CadAgentVerdict = {
+  build_status?: string;
+  degraded?: boolean;
+  selected_build_id?: string | null;
+  review_reasons?: string[];
+  blockers?: Array<{
+    code?: string;
+    subject?: string;
+    view_id?: string | null;
+    label_id?: string | null;
+    detail?: string;
+  }>;
+  summary_ru?: string;
+};
+
 export type ViewsReading = {
-  method?: "views" | "cad_api" | "cad_native";
+  method?: "views" | "cad_api" | "cad_native" | "cad_agent";
+  engine?: string;
   ok?: boolean;
   degraded?: boolean;
+  build_status?: string;
   reason?: string;
+  review_reasons?: string[];
   profile?: {
-    kind?: "extrude" | "prismatic" | "cad_api" | "cad_native";
+    kind?: "extrude" | "prismatic" | "cad_api" | "cad_native" | "cad_agent";
     part_name?: string;
     archetype?: string;
     main_view?: string | number;
@@ -40,6 +71,19 @@ export type ViewsReading = {
   notes?: string[];
   cad_api_code?: string;
   turns?: number;
+  agent_trace?: CadAgentTraceEntry[];
+  methods_read?: string[];
+  assumptions?: Array<{
+    parameter?: string;
+    value?: string | number;
+    reason?: string;
+    origin?: string;
+  }>;
+  operator_questions?: Array<{
+    question?: string;
+    bbox_px?: number[] | null;
+  }>;
+  verdict?: CadAgentVerdict | null;
   part_info?: {
     name?: string | null;
     designation?: string | null;
@@ -93,11 +137,14 @@ export default function ViewsReadingPanel({
     !reading ||
     (reading.method !== "views" &&
       reading.method !== "cad_api" &&
-      reading.method !== "cad_native")
+      reading.method !== "cad_native" &&
+      reading.method !== "cad_agent")
   )
     return null;
   const isCadApi =
-    reading.method === "cad_api" || reading.method === "cad_native";
+    reading.method === "cad_api" ||
+    reading.method === "cad_native" ||
+    reading.method === "cad_agent";
   const coverage = reading.coverage ?? {};
   const found = coverage.explained?.length ?? 0;
   const missing = coverage.missing ?? [];
@@ -387,6 +434,18 @@ export default function ViewsReadingPanel({
           </pre>
         </details>
       ) : null}
+      {reading.method === "cad_agent" || (reading.agent_trace?.length ?? 0) > 0 ? (
+        <CadAgentTracePanel
+          generationId={generationId}
+          trace={reading.agent_trace ?? []}
+          verdict={reading.verdict ?? null}
+          methodsRead={reading.methods_read ?? []}
+          assumptions={reading.assumptions ?? []}
+          operatorQuestions={reading.operator_questions ?? []}
+          engine={reading.engine}
+          t={t}
+        />
+      ) : null}
       {reading.notes?.length ? (
         <details className="mt-1 text-zinc-500">
           <summary className="cursor-pointer">
@@ -402,6 +461,239 @@ export default function ViewsReadingPanel({
         </details>
       ) : null}
     </section>
+  );
+}
+
+export function CadAgentTracePanel({
+  generationId,
+  trace,
+  verdict,
+  methodsRead = [],
+  assumptions = [],
+  operatorQuestions = [],
+  engine,
+  running = false,
+  t,
+}: {
+  generationId?: string;
+  trace: CadAgentTraceEntry[];
+  verdict?: CadAgentVerdict | null;
+  methodsRead?: string[];
+  assumptions?: Array<{
+    parameter?: string;
+    value?: string | number;
+    reason?: string;
+  }>;
+  operatorQuestions?: Array<{
+    question?: string;
+    bbox_px?: number[] | null;
+  }>;
+  engine?: string;
+  running?: boolean;
+  t: (k: string, v?: Record<string, string | number>) => string;
+}) {
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelDone, setCancelDone] = useState(false);
+
+  const handleCancel = async () => {
+    if (!generationId || cancelling) return;
+    setCancelling(true);
+    try {
+      await cancelCadAgentRun(generationId);
+      setCancelDone(true);
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  const verdictStatus = verdict?.build_status || "";
+  const verdictTone =
+    verdictStatus === "built_verified"
+      ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-200"
+      : verdictStatus === "preview_review_required" || verdictStatus === "built_unverified"
+        ? "border-amber-500/40 bg-amber-950/30 text-amber-200"
+        : verdictStatus === "refused" || verdictStatus === "blocked"
+          ? "border-red-500/40 bg-red-950/30 text-red-200"
+          : "border-white/10 bg-zinc-900/50 text-zinc-200";
+
+  const verdictTitle =
+    verdictStatus === "built_verified"
+      ? t("vector.agent_verdict_verified")
+      : verdictStatus === "refused"
+        ? t("vector.agent_verdict_refused")
+        : verdictStatus === "blocked"
+          ? t("vector.agent_verdict_blocked")
+          : t("vector.agent_verdict_review");
+
+  return (
+    <div
+      data-testid="cad-agent-trace-panel"
+      className="mt-2 flex min-w-0 flex-col gap-2 rounded border border-white/10 bg-zinc-950/70 p-2.5 text-xs"
+    >
+      {running && generationId ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-medium text-amber-300">
+            {t("vector.agent_trace_title", { count: trace.length })}
+          </span>
+          <button
+            type="button"
+            disabled={cancelling || cancelDone}
+            onClick={() => void handleCancel()}
+            className="rounded border border-amber-400/40 bg-amber-950/50 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-900/60 disabled:opacity-50"
+          >
+            {cancelling || cancelDone
+              ? t("vector.agent_cancelling")
+              : t("vector.agent_cancel_btn")}
+          </button>
+        </div>
+      ) : null}
+
+      {verdict ? (
+        <div
+          data-testid="cad-agent-verdict"
+          className={`min-w-0 rounded border px-2.5 py-2 ${verdictTone}`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium">{verdictTitle}</span>
+            {engine ? (
+              <span className="rounded bg-black/30 px-1.5 py-0.5 font-mono text-[10px]">
+                {engine}
+              </span>
+            ) : null}
+          </div>
+          {verdict.summary_ru ? (
+            <p className="mt-1 break-words text-[11px] opacity-90">
+              {verdict.summary_ru}
+            </p>
+          ) : null}
+          {verdict.review_reasons?.length ? (
+            <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px]">
+              {verdict.review_reasons.map((r, i) => (
+                <li key={i} className="break-words">
+                  {r}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      ) : null}
+
+      {methodsRead.length > 0 ? (
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className="text-[11px] text-zinc-400">
+            {t("vector.agent_methods_used")}:
+          </span>
+          {methodsRead.map((m) => (
+            <span
+              key={m}
+              className="rounded border border-sky-500/30 bg-sky-950/40 px-1.5 py-0.5 font-mono text-[10px] text-sky-200"
+            >
+              {m}
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      {assumptions.length > 0 ? (
+        <div
+          data-testid="cad-agent-assumptions"
+          className="min-w-0 rounded border border-amber-500/25 bg-amber-950/20 px-2.5 py-1.5"
+        >
+          <div className="font-medium text-amber-200">
+            {t("vector.agent_assumptions_title")}
+          </div>
+          <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-amber-100/90">
+            {assumptions.map((a, i) => (
+              <li key={i} className="break-words">
+                <span className="font-mono">{a.parameter}</span> ={" "}
+                <span className="font-mono">{String(a.value ?? "")}</span>
+                {a.reason ? ` — ${a.reason}` : ""}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {operatorQuestions.length > 0 ? (
+        <div
+          data-testid="cad-agent-questions"
+          className="min-w-0 rounded border border-violet-500/25 bg-violet-950/20 px-2.5 py-1.5"
+        >
+          <div className="font-medium text-violet-200">
+            {t("vector.agent_questions_title")}
+          </div>
+          <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-violet-100/90">
+            {operatorQuestions.map((q, i) => (
+              <li key={i} className="break-words">
+                {q.question}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {trace.length > 0 ? (
+        <details open className="min-w-0">
+          <summary className="cursor-pointer font-medium text-zinc-200">
+            {t("vector.agent_trace_title", { count: trace.length })}
+          </summary>
+          <ol className="mt-1.5 max-h-80 space-y-1.5 overflow-y-auto pr-1">
+            {trace.map((entry) => (
+              <li
+                key={`${entry.step}-${entry.tool}`}
+                data-testid="cad-agent-trace-step"
+                className="flex min-w-0 flex-col gap-1.5 rounded border border-white/10 bg-zinc-900/60 p-2 sm:flex-row sm:items-start sm:justify-between"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                      #{entry.step}
+                    </span>
+                    <span className="font-medium text-zinc-100">
+                      {entry.label || entry.tool}
+                    </span>
+                    <span
+                      className={`rounded px-1 py-0.5 text-[10px] ${
+                        entry.ok !== false
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : "bg-red-500/20 text-red-300"
+                      }`}
+                    >
+                      {entry.ok !== false ? "OK" : "ERR"}
+                    </span>
+                    {typeof entry.elapsed_s === "number" ? (
+                      <span className="text-[10px] text-zinc-500">
+                        {entry.elapsed_s.toFixed(1)}s
+                      </span>
+                    ) : null}
+                  </div>
+                  {entry.summary ? (
+                    <p className="mt-0.5 break-words text-[11px] text-zinc-300">
+                      {entry.summary}
+                    </p>
+                  ) : null}
+                </div>
+                {entry.thumbnail_ref && generationId ? (
+                  <a
+                    href={agentStepThumbnailUrl(generationId, entry.step)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="shrink-0"
+                  >
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={agentStepThumbnailUrl(generationId, entry.step)}
+                      alt={entry.label || entry.tool}
+                      className="h-14 w-20 rounded border border-white/15 bg-black/40 object-contain"
+                    />
+                  </a>
+                ) : null}
+              </li>
+            ))}
+          </ol>
+        </details>
+      ) : null}
+    </div>
   );
 }
 
@@ -434,7 +726,7 @@ export function ViewsResultView({
   );
 
   const handleRetryMethod = async (
-    targetMethod: "flat_svg" | "cad_api" | "cad_native",
+    targetMethod: "flat_svg" | "cad_api" | "cad_native" | "cad_agent",
   ) => {
     if (!gen?.source_image_paths?.length || fallbackBusy) return;
     setFallbackBusy(true);
@@ -446,7 +738,9 @@ export function ViewsResultView({
           ? "3D CAD API"
           : targetMethod === "cad_native"
             ? "3D FreeCAD Python"
-            : "2D-чертёж";
+            : targetMethod === "cad_agent"
+              ? "3D CAD Agent"
+              : "2D-чертёж";
       const nextGen = await generate({
         operation: "vectorize",
         prompt:

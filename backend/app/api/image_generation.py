@@ -672,6 +672,30 @@ async def generate(
         if not _can_access_document(doc, user):
             raise HTTPException(404, "Документ для связи не найден")
 
+    _ALLOWED_VECTORIZE_METHODS = frozenset(
+        {
+            "auto",
+            "trace",
+            "flat_svg",
+            "pdf_vector",
+            "spec",
+            "views",
+            "graph",
+            "text_spec",
+            "cad_api",
+            "cad_native",
+            "cad_agent",
+            "cad_agent_2d",
+        }
+    )
+    if body.operation == "vectorize":
+        raw_vm = (body.params or {}).get("vectorize_method")
+        if raw_vm is not None and str(raw_vm) not in _ALLOWED_VECTORIZE_METHODS:
+            raise HTTPException(
+                422,
+                f"Недопустимый vectorize_method: {raw_vm!r}",
+            )
+
     description_vector = (
         body.operation == "vectorize"
         and str((body.params or {}).get("vectorize_method") or "trace") == "text_spec"
@@ -4770,7 +4794,7 @@ async def import_dxf(
     title: str | None = Form(None),
     case_id: str | None = Form(None),
     build_3d: bool = Form(False),
-    method: Literal["cad_api", "cad_native"] = Form("cad_api"),
+    method: Literal["cad_api", "cad_native", "cad_agent"] = Form("cad_api"),
     digitization_type: str | None = Form(None),
     db: AsyncSession = Depends(get_db),
     user: UserInfo = Depends(get_current_user),
@@ -4840,8 +4864,41 @@ async def import_dxf(
 
 
 class Build3dFromIrRequest(BaseModel):
-    method: Literal["cad_api", "cad_native"] = "cad_api"
+    method: Literal["cad_api", "cad_native", "cad_agent"] = "cad_api"
     digitization_type: str | None = None
+
+
+@router.get("/{generation_id}/agent-step-thumbnail")
+async def get_agent_step_thumbnail(
+    generation_id: uuid.UUID,
+    step: int = Query(..., ge=1),
+    db: AsyncSession = Depends(get_db),
+    user: UserInfo = Depends(get_current_user),
+) -> Response:
+    """Serve owner-scoped PNG thumbnail uploaded for a CAD agent trace step."""
+    if not _can_use_studio(user):
+        raise HTTPException(403, "Недостаточно прав для графической студии")
+    gen = await db.get(ImageGeneration, generation_id)
+    if not _owns(gen, user):
+        raise HTTPException(404, "Не найдено")
+    params = dict(gen.params or {})
+    trace = list(params.get("cad_agent_trace") or [])
+    if not trace and isinstance(params.get("views_reading"), dict):
+        trace = list(params["views_reading"].get("agent_trace") or [])
+    thumb_ref: str | None = None
+    for entry in trace:
+        if isinstance(entry, dict) and int(entry.get("step") or 0) == step:
+            ref = entry.get("thumbnail_ref")
+            if isinstance(ref, str) and ref.startswith("image-gen/"):
+                thumb_ref = ref
+                break
+    if not thumb_ref:
+        raise HTTPException(404, "Миниатюра шага не найдена")
+    try:
+        raw = download_file(thumb_ref)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(404, "Файл миниатюры недоступен") from exc
+    return Response(content=raw, media_type="image/png")
 
 
 @router.post("/{generation_id}/build-3d-from-ir")

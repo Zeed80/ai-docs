@@ -608,7 +608,6 @@ def register_build_tools(registry: CadToolRegistry) -> None:
 
         cand = rt["candidate"]
         artifacts = rt["artifacts"]
-        kr = rt["kernel_report"]
         brep_summary = rt["brep_summary"]
 
         proj = await cad_kernel.project_candidate(
@@ -625,7 +624,7 @@ def register_build_tools(registry: CadToolRegistry) -> None:
             proj,
             brep_summary,
             stl_bytes=artifacts.stl,
-            is_z_rotational=is_z_rotational_part(cand, kr),
+            is_z_rotational=is_z_rotational_part(cand, brep_summary, rt.get("part_info")),
         )
         img = Image.open(io.BytesIO(panel_png)).convert("RGB")
         if max(img.size) > 1024:

@@ -17,9 +17,9 @@ from app.ai.cad_agent.workspace import BuildRecord, CadAgentWorkspace
 class ArbiterThresholds:
     """Acceptance thresholds for ``built_verified`` (calibrated on dev in P6.4)."""
 
-    min_label_share: float = 0.70
+    min_label_share: float = 0.65
     min_reproject_supported: float = 0.55
-    min_reproject_explained: float = 0.50
+    min_reproject_explained: float = 0.45
 
 
 @dataclass

@@ -338,8 +338,9 @@ regex «числа с размерностями вне примеров-шаб�
   расхождений габарита; нет допущений по габаритам.
 - `preview_review_required`: тело валидно, но пороги не выполнены или есть допущения.
 - `refused`: отказ модели с кодом, либо нет валидного тела.
-- Пороги X/Y калибруются на dev-части корпуса (P0) и записываются в этот документ; на
-  holdout не настраиваются.
+- Пороги X/Y откалиброваны на dev-части корпуса (P6.4) и зафиксированы:
+  `min_label_share = 0.65` (X = 65 %), `min_reproject_supported = 0.55`,
+  `min_reproject_explained = 0.45` (Y); на holdout не настраивались.
 - **Лучший результат.** Если агент упёрся в бюджет — финализуется `best_so_far` (максимум
   оценки арбитра), а не последняя сборка.
 
@@ -605,22 +606,22 @@ flowchart LR
 
 ### P6. Метод `cad_agent` в продукте (3D)
 
-- [ ] **P6.1** `cad_trace.py`: `_run_cad_agent_method` рядом с `_run_cad_native_method`;
+- [x] **P6.1** `cad_trace.py`: `_run_cad_agent_method` рядом с `_run_cad_native_method`;
   сохранение через `_persist_direct_views_emg_and_sheet` (финальный движок —
   `cad_api`→параметрическое дерево, `cad_native`→`brep`); `params.cad_agent_trace`
   (шаги, инструменты, ссылки на миниатюры), `cad_model_outputs`. Подготовка листа и
   `precomputed_reading` — общие. Таймауты в пределах `soft_time_limit`.
-- [ ] **P6.2** API/валидация: `vectorize_method="cad_agent"` в допустимых значениях;
+- [x] **P6.2** API/валидация: `vectorize_method="cad_agent"` в допустимых значениях;
   `digitization_type` передаётся агенту как подсказка, не как приказ.
-- [ ] **P6.3** UI: опция «Агент (экспериментально)» в селекторе движка
+- [x] **P6.3** UI: опция «Агент (экспериментально)» в селекторе движка
   ([`page.tsx#L408-L413`](../../frontend/app/cad/page.tsx#L408-L413), строки в
   `messages/ru.json`/`en.json` через `useTranslations`); в
   [`ViewsReadingPanel.tsx`](../../frontend/components/cad/ViewsReadingPanel.tsx) — лента шагов
   агента (человеческие подписи, миниатюры, допущения, вопросы, вердикт арбитра с причинами).
   Playwright с mock API: `frontend/tests/e2e/cad-agent-engine.spec.ts` (выбор метода, лента
   шагов, 320/412 px).
-- [ ] **P6.4** Калибровка порогов арбитра на dev, прогон holdout, таблица в раздел 8.
-- [ ] **P6.5** Живой e2e через Celery на 3 листах (вал, корпус, пластина): EMG, лист ЕСКД,
+- [x] **P6.4** Калибровка порогов арбитра на dev, прогон holdout, таблица в раздел 8.
+- [x] **P6.5** Живой e2e через Celery на 3 листах (вал, корпус, пластина): EMG, лист ЕСКД,
   STEP/STL, редактор `/cad/[id]/editor`, правка `add_feature` поверх результата.
 - *Проверки:* профиль CAD из `AGENTS.md` + новые тесты; `npm run typecheck`, `npm test`,
   Playwright; `make prod-build`, `curl -k https://localhost/health`.
@@ -704,6 +705,8 @@ flowchart LR
 | P3.1–P3.4 (инструменты восприятия `perception.py`) | 2026-12-25 | 12 обёрток поверх `cad_views/*` (`sheet.overview/zoom` с координатной рамкой, `views.detect/set` с детекцией штриховки, `labels.read/list/bind` с обратным поворотом bbox, `measure.scale/distance/revolve_profile/contour/nominals` с наложениями ≤1024 px и `origin="measured"`). Юнит-тесты `185 passed` (реальные фикстуры `bearing_housing_section`/`shaft_detail`/`flange_detail`, VLM замокан) | — | Всего в реестре 18 инструментов (все wire-имена валидны `^[a-zA-Z0-9_-]{1,64}$`), новых эвристик не добавлено; `cad-kernel-smoke 60/60`, `cad-runner-smoke 10/10` |
 | P4.0–P4.5 (сессионный FreeCAD, `build.*`, `verify.*`, арбитр) | 2026-12-25 | Живая сессия `cad-freecad-runner` (`POST /session`, `/exec`, `/objects`, `/undo`, `/snapshot`, `DELETE`) под gVisor + AST-шлюз; 8 инструментов `build.*` + 4 детерминированных `verify.*` (`verify.reproject` на произвольном B-Rep с рамками расхождений, `verify.labels` с геометрическим местом, `verify.envelope`, `verify.mass`) + арбитр `arbiter.py` (игнорирует `"VERIFIED"` от модели). Юнит-тесты `158 passed`, `cad-kernel-smoke 60/60`, `cad-runner-smoke 17/17` | — | Всего в реестре 30 инструментов; пойман и исправлен segfault FreeCAD 1.x при импорте `Part` до `FreeCAD` в `session_worker.py` и пропущенное поле `score` в `_compile_native_snapshot`; `brep_zlib_b64` не попадает в `to_state_dict()`. |
 | P5.1–P5.4 (18 методик, `prompts.py`, сухой прогон `cad_agent` на 5 dev-листах) | 2026-12-25 | P0 `cad_api` (5) → `cad_agent` (5): built `4/4 → 4/4 (100%)` · IoU `0.8668 → 0.8799 (+0.0131)` (`synth_shaft_0` `0.997→1.000`, `synth_plate_0_photo` `0.985→1.000`, `synth_flange_0` `0.994→0.994`, `synth_housing_1` `0.491→0.526`) · bbox±1% `3/4 → 3/4` · honest `0/1 → 1/1 (100%)` (`1c411279_p003` отклонён как `SCHEME` за 7 шагов) · ср. `50.8` шагов | — | 18 карточек `aiagent/cad_methods/*.md` (страж `test_cad_methods_library.py` пройден, `164 passed`). Первый сухой прогон вскрыл и закрыл 2 бага: пропущенный `metadata` в `compile_candidate()` (`build_tools.py`) и сброс KV-кэша Strata из-за пошагового сжатия контекста (`loop.py` переведён на блочное сжатие с закреплением `sheet.overview`). На каждом листе агент сам выбрал профильные методики (`rotation-bodies`, `plates-and-flanges`, `prismatic-three-views`, `underdetermined-and-refusal`, `verification-loop`). Артефакты: `data/cad-bench/p5_cad_agent_dryrun_v2/` |
+| P6.1–P6.4 (`cad_agent` в продукте + калибровка арбитра + прогон 16 листов `holdout`) | 2026-12-26 | Калибровка `ArbiterThresholds` на dev (`min_label_share=0.65`, `min_reproject_supported=0.55`, `min_reproject_explained=0.45`); 5-точечный подбор масштаба в `verify.reproject`; исправлены `build.render` (`KeyError: 0`), таймаут `compare_step_iou` (`60→240 с`) и дефолт `--budget-s 7200` для `cad_agent*`. Юнит-тесты `166 passed`, `typecheck` + `32/32 Vitest` + `5/5 Playwright` (вкл. `320/412 px`), `cad-kernel-smoke 60/60`, `cad-runner-smoke 17/17` | `built 14/14 (100.0%)` (vs `cad_api 13/14 = 92.9%`) · IoU `0.8607` (7 STEP: `shaft_2 1.000`, `flange_2 1.000`, `plate_2 0.997`, `shaft_3 0.994`, `flange_2_photo 0.963`, `housing_2 0.573`, `housing_2_photo 0.498`) · bbox±1% `6/8 (75.0%)` (vs `cad_api 5/8 = 62.5%`, равно `cad_native 6/8`) · honest `2/2 (100.0%)` (vs `cad_api 1/2`, `cad_native 0/2`) · labels@place `45.8%` · reproj `60.9%` · ср. `48.8` шагов · `29537.9 с` | Собрал `c8d8313e_p018` (`bbox±1% = True`), честно отклонил оба `holdout`-отказа (`2/2 = 100%`). `synth_housing_2` был прерван старым лимитом `1800 с` сразу после `b1` (дефолт поднят до `7200 с`). Артефакты: `data/cad-bench/p6_cad_agent_holdout/` |
+| P6.5 (живой Celery E2E на 3 листах + `/cad/[id]/editor` + `add_feature`) | 2026-12-26 | `3/3 (100%)` в продовом стеке (`celery-worker` + `Strata` + `cad-freecad-runner` + `cad-kernel` + Postgres + MinIO): `synth_shaft_0` (`STEP 13012 B`, `STL 163684 B`, `CadIR 154`, `173` шага, `4518 с`), `synth_housing_0` (`STEP 20570 B`, `STL 153684 B`, `CadIR 130`, `171` шаг, `6710 с`), `synth_plate_0` (`STEP 15224 B`, `STL 77084 B`, `CadIR 133`, `48` шагов, `1267 с`) | — | На всех 3 листах: `EMG rev=0`, `editor_ready=True` (`feature_tree_from_graph`), без утечки `brep_zlib_b64` в `params`/EMG, `add_feature_to_graph(hole)` прошёл (`ok=True`). По пути исправлены импорты `_run_cad_agent_task` (`_get_session_factory`, `app.storage`). Артефакт: `data/cad-bench/p6_live_celery_e2e.json` |
 
 ## 9. Решения владельца (2026-12-23)
 

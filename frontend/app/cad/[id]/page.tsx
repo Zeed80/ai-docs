@@ -8,7 +8,9 @@ import { useTranslations } from "next-intl";
 import CadWorkspace from "@/components/cad/CadWorkspace";
 import FlatCadEditor from "@/components/cad/FlatCadEditor";
 import {
+  CadAgentTracePanel,
   ViewsResultView,
+  type CadAgentTraceEntry,
   type ViewsReading,
 } from "@/components/cad/ViewsReadingPanel";
 import EngineeringModelGraphPanel from "@/components/engineering/EngineeringModelGraphPanel";
@@ -211,6 +213,7 @@ const API = getApiBaseUrl();
 
 export default function CadEditorPage() {
   const t = useTranslations("cad");
+  const tStudio = useTranslations("studio");
   const params = useParams<{ id: string }>();
   const id = params?.id;
   const [gen, setGen] = useState<Generation | null>(null);
@@ -293,7 +296,11 @@ export default function CadEditorPage() {
     setError(null);
     try {
       const vecMethod =
-        gen.params?.vectorize_method === "cad_native" ? "cad_native" : "cad_api";
+        gen.params?.vectorize_method === "cad_native"
+          ? "cad_native"
+          : gen.params?.vectorize_method === "cad_agent"
+            ? "cad_agent"
+            : "cad_api";
       const res = await build3dFromIr(gen.id, {
         method: vecMethod,
         digitization_type:
@@ -517,9 +524,24 @@ export default function CadEditorPage() {
         </div>
       )}
       {gen && processing && (
-        <p className="py-12 text-center text-sm text-amber-300">
-          {t("status_processing")}
-        </p>
+        <div className="flex flex-col gap-3 py-6">
+          <p className="text-center text-sm text-amber-300">
+            {t("status_processing")}
+          </p>
+          {(gen.params?.vectorize_method === "cad_agent" ||
+            gen.params?.vectorize_method === "cad_agent_2d") && (
+            <div className="mx-auto w-full max-w-3xl">
+              <CadAgentTracePanel
+                generationId={gen.id}
+                trace={
+                  ((gen.params?.cad_agent_trace as CadAgentTraceEntry[]) ?? [])
+                }
+                running
+                t={tStudio}
+              />
+            </div>
+          )}
+        </div>
       )}
       {gen &&
         gen.status === "done" &&

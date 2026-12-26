@@ -350,7 +350,7 @@ async def compare_step_iou(
     truth_step: bytes,
     pred_step: bytes,
     *,
-    timeout_s: float = 60.0,
+    timeout_s: float = 240.0,
 ) -> dict[str, Any]:
     """Compare two STEP solids in cad-kernel by aligned volumetric 3D IoU."""
     payload = {
