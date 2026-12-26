@@ -1125,6 +1125,56 @@ def update_operation_in_graph(
     )
 
 
+async def _rebuild_native_brep_from_steps(
+    candidate: Any,
+    *,
+    generation_id: str,
+    owner_sub: str | None,
+) -> tuple[bool, str]:
+    """Re-execute ordered `brep_step` fragments via cad-freecad-runner and update `brep_ref` (P7.1)."""
+    import hashlib
+
+    from app.ai.cad_ir.feature_tree import ParamProvenance
+    from app.ai.cad_native.steps import execute_native_steps_in_session
+    from app.storage import upload_file
+
+    brep_feat = next((f for f in candidate.features if f.kind == "brep"), None)
+    step_feats = [f for f in candidate.features if f.kind == "brep_step"]
+    if brep_feat is None or not step_feats:
+        return False, "в графе отсутствует базовое тело brep или шаги brep_step"
+
+    ordered_steps = [
+        (
+            str((f.params or {}).get("step_name") or f"step_{idx + 1}"),
+            str((f.params or {}).get("code_fragment") or ""),
+        )
+        for idx, f in enumerate(step_feats)
+    ]
+    steps_res = await execute_native_steps_in_session(ordered_steps)
+    if not steps_res.ok or steps_res.run_res is None or not steps_res.run_res.brep_bytes:
+        return False, str(steps_res.error or "не удалось пересобрать шаги cad_native")
+
+    raw_brep = steps_res.run_res.brep_bytes
+    sha = hashlib.sha256(raw_brep).hexdigest()
+    brep_path = f"image-gen/{owner_sub or 'shared'}/{generation_id}_step_{sha[:16]}.brep"
+    upload_file(raw_brep, brep_path, "application/octet-stream")
+
+    brep_feat.params.pop("brep_zlib_b64", None)
+    brep_feat.params["brep_ref"] = {"path": brep_path, "sha256": sha}
+    brep_feat.params["measurements"] = dict(steps_res.run_res.measurements or {})
+    brep_feat.param_provenance["brep_ref"] = ParamProvenance(
+        origin="human", detail="пересобрано через cad-freecad-runner из шагов brep_step"
+    )
+    for idx, (feat, rec) in enumerate(zip(step_feats, steps_res.steps, strict=False)):
+        feat.params["step_index"] = idx
+        feat.params["step_name"] = rec.step_name
+        if rec.volume_after_mm3 is not None:
+            feat.params["volume_after_mm3"] = rec.volume_after_mm3
+        if rec.volume_delta_mm3 is not None:
+            feat.params["volume_delta_mm3"] = rec.volume_delta_mm3
+    return True, ""
+
+
 async def _update_operation_in_graph(
     generation_id: str,
     operation_id: str,
@@ -1195,6 +1245,12 @@ async def _update_operation_in_graph(
                 origin="human", detail="изменено инженером в 3D-редакторе"
             )
     updated_candidate.label = f"{updated_candidate.label}; правка {target.kind}"
+    if target.kind == "brep_step":
+        ok_rb, err_rb = await _rebuild_native_brep_from_steps(
+            updated_candidate, generation_id=generation_id, owner_sub=owner_sub
+        )
+        if not ok_rb:
+            return {"error": f"Ошибка пересборки шагов cad_native: {err_rb}", "built": False}
 
     async with factory() as db:
         engineering_graph_row = await _persist_editor_candidate(
@@ -1386,6 +1442,18 @@ async def _remove_feature_from_graph(
     updated_candidate = base_candidate.model_copy(deep=True)
     removed = updated_candidate.features.pop(index)
     updated_candidate.label = f"{updated_candidate.label}; удалена операция: {removed.kind}"
+    if removed.kind == "brep_step":
+        remaining_steps = [f for f in updated_candidate.features if f.kind == "brep_step"]
+        if not remaining_steps:
+            return {
+                "error": "Нельзя удалить единственный шаг построения cad_native",
+                "built": False,
+            }
+        ok_rb, err_rb = await _rebuild_native_brep_from_steps(
+            updated_candidate, generation_id=generation_id, owner_sub=owner_sub
+        )
+        if not ok_rb:
+            return {"error": f"Ошибка пересборки шагов cad_native: {err_rb}", "built": False}
 
     async with factory() as db:
         engineering_graph_row = await _persist_editor_candidate(
@@ -3934,6 +4002,7 @@ async def _run_cad_agent_method(
         "regions": res.regions,
         "labels": res.labels,
         "label_registry": list(res.label_registry or []),
+        "label_verification": lv,
         "sheet_kind": res.sheet_kind,
         "coverage": coverage,
         **({"reprojection": reproj_summary} if reproj_summary else {}),
@@ -4442,6 +4511,13 @@ async def _persist_direct_views_emg_and_sheet(
             ],
             "unresolved": [],
         }
+    if isinstance(views_reading, dict):
+        if views_reading.get("label_registry") and not active_spec.get("label_registry"):
+            active_spec["label_registry"] = list(views_reading["label_registry"])
+        if views_reading.get("label_verification") and not active_spec.get("label_verification"):
+            active_spec["label_verification"] = dict(views_reading["label_verification"])
+        if views_reading.get("regions") and not active_spec.get("regions"):
+            active_spec["regions"] = list(views_reading["regions"])
     kernel_report = {
         "bounds_mm": {"x": bx, "y": by, "z": bz},
         "volume_mm3": solid_summary.get("volume_mm3"),
@@ -4521,9 +4597,28 @@ async def _persist_direct_views_emg_and_sheet(
             if paths.get(kind)
         }
         if sheet is not None:
+            from app.ai.cad_agent.verify_tools import compare_generated_sheet_to_source
+
             sheet.ir.source.generation_id = str(gen_uuid)
             validate_ir(sheet.ir)
             sheet.ir.digitization_status = "review_required"
+            sheet_compare = compare_generated_sheet_to_source(
+                sheet.ir,
+                label_registry=active_spec.get("label_registry")
+                or (
+                    (views_reading or {}).get("label_registry")
+                    if isinstance(views_reading, dict)
+                    else []
+                )
+                or [],
+                source_views=active_spec.get("regions")
+                or ((views_reading or {}).get("regions") if isinstance(views_reading, dict) else [])
+                or [],
+                built_views=list(sheet.plan.views or []),
+            )
+            updated_solid["sheet_compare"] = sheet_compare
+            if isinstance(views_reading, dict):
+                views_reading["sheet_compare"] = sheet_compare
             updated_solid["sheet"] = {
                 "part_class": sheet.plan.part_class,
                 "views": [v["kind"] for v in sheet.plan.views],

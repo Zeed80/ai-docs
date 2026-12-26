@@ -1999,6 +1999,50 @@ def _check_brep_base() -> None:
         f"compile={status_post} valid={post_rep.get('valid')} built={built_kinds}",
     )
 
+    step_cand = _candidate(
+        brep_base_feat,
+        _feature(
+            "brep_step",
+            step_index=0,
+            step_name="base_box",
+            code_fragment="result = Part.makeBox(80, 60, 20)",
+            volume_after_mm3=96000.0,
+            volume_delta_mm3=96000.0,
+        ),
+        _feature(
+            "brep_step",
+            step_index=1,
+            step_name="cut_hole",
+            code_fragment="result = result.cut(Part.makeCylinder(5, 20, Vector(40, 30, 0)))",
+            volume_after_mm3=94429.2,
+            volume_delta_mm3=-1570.8,
+        ),
+    )
+    status_step, compiled_step = _post(
+        "/compile",
+        {"candidate": step_cand, "confirm_assumptions": True, "metadata": {"source": "smoke"}},
+    )
+    step_rep = (
+        _report_from_zip(compiled_step)
+        if status_step == 200 and isinstance(compiled_step, bytes)
+        else {}
+    )
+    step_ops = [
+        item.get("localization_kind")
+        for item in (step_rep.get("feature_results") or [])
+        if item.get("kind") == "brep_step" and item.get("status") == "built"
+    ]
+    step_ok = (
+        status_step == 200
+        and step_rep.get("valid") is True
+        and step_ops == ["brep_step_trace", "brep_step_trace"]
+    )
+    check(
+        "brep + brep_step trace nodes (P7.1)",
+        step_ok,
+        f"compile={status_step} valid={step_rep.get('valid')} ops={step_ops}",
+    )
+
 
 def _check_step_iou() -> None:
     """Verify exact 3D STEP volumetric IoU endpoint on identical, rotated, and scaled boxes."""

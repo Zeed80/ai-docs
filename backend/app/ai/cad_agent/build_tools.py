@@ -80,26 +80,77 @@ async def _compile_cad_api_code(code: str) -> tuple[bool, str, dict[str, Any]]:
 
 async def _compile_native_snapshot(
     run_res: Any,
+    *,
+    accepted_steps: list[dict[str, Any]] | None = None,
+    step_records: list[Any] | None = None,
+    full_code: str = "",
 ) -> tuple[bool, str, dict[str, Any]]:
     from app.ai.cad_ir.feature_tree import Feature3D, FeatureTreeCandidate
+    from app.ai.cad_native.steps import (
+        BrepStepRecord,
+        make_brep_step_features,
+        parse_native_script_steps,
+    )
     from app.services import cad_kernel
 
     if not run_res.ok or not run_res.brep_zlib_b64:
         return False, str(run_res.error or "Не удалось получить B-Rep от cad-freecad-runner"), {}
 
+    features: list[Feature3D] = [
+        Feature3D(
+            kind="brep",
+            params={
+                "brep_zlib_b64": run_res.brep_zlib_b64,
+                "brep_ref": {"sha256": getattr(run_res, "brep_sha256", "") or ""},
+                "measurements": dict(run_res.measurements or {}),
+            },
+        )
+    ]
+    if step_records:
+        features.extend(make_brep_step_features(list(step_records), body_index=0))
+    elif accepted_steps:
+        native_steps = [
+            s for s in accepted_steps if s.get("engine") == "cad_native" and s.get("code")
+        ]
+        recs = [
+            BrepStepRecord(
+                step_index=idx,
+                step_name=str(s.get("step_name") or f"step_{idx + 1}"),
+                code_fragment=str(s.get("code") or ""),
+                volume_after_mm3=(
+                    float(s["volume_after_mm3"])
+                    if isinstance(s.get("volume_after_mm3"), (int, float))
+                    else None
+                ),
+                volume_delta_mm3=(
+                    float(s["volume_delta_mm3"])
+                    if isinstance(s.get("volume_delta_mm3"), (int, float))
+                    else None
+                ),
+            )
+            for idx, s in enumerate(native_steps)
+        ]
+        features.extend(make_brep_step_features(recs, body_index=0))
+    elif full_code.strip():
+        parsed = parse_native_script_steps(full_code)
+        total_vol = (run_res.measurements or {}).get("volume_mm3")
+        total_vol_f = float(total_vol) if isinstance(total_vol, (int, float)) else None
+        recs = [
+            BrepStepRecord(
+                step_index=idx,
+                step_name=name,
+                code_fragment=frag,
+                volume_after_mm3=(total_vol_f if idx == len(parsed) - 1 else None),
+                volume_delta_mm3=(total_vol_f if len(parsed) == 1 else None),
+            )
+            for idx, (name, frag) in enumerate(parsed)
+        ]
+        features.extend(make_brep_step_features(recs, body_index=0))
+
     cand = FeatureTreeCandidate(
         label=(run_res.part_meta or {}).get("name") or "Деталь (cad_native)",
         score=0.92,
-        features=[
-            Feature3D(
-                kind="brep",
-                params={
-                    "brep_zlib_b64": run_res.brep_zlib_b64,
-                    "brep_ref": {"sha256": getattr(run_res, "brep_sha256", "") or ""},
-                    "measurements": dict(run_res.measurements or {}),
-                },
-            )
-        ],
+        features=features,
     )
     meta: dict[str, str | int | float | bool | None] = {
         k: v
@@ -170,7 +221,7 @@ async def ensure_runtime_build(
         from app.ai.cad_native.runner_client import execute_freecad_script
 
         run_res = await execute_freecad_script(rec.code)
-        ok, err, payload = await _compile_native_snapshot(run_res)
+        ok, err, payload = await _compile_native_snapshot(run_res, full_code=rec.code)
     else:
         ok, err, payload = await _compile_cad_api_code(rec.code)
     if not ok:
@@ -360,11 +411,34 @@ def register_build_tools(registry: CadToolRegistry) -> None:
                     warnings=["exec_failed"],
                 )
 
+            from app.ai.cad_native.steps import extract_step_name
+
+            prev_vol = 0.0
+            for prev_st in reversed(ws.accepted_steps):
+                if prev_st.get("engine") == "cad_native" and isinstance(
+                    prev_st.get("volume_after_mm3"), (int, float)
+                ):
+                    prev_vol = float(prev_st["volume_after_mm3"])
+                    break
+            rmeas = res.get("result_measurements")
+            vol_after: float | None = (
+                round(float(rmeas["volume_mm3"]), 3)
+                if isinstance(rmeas, dict) and isinstance(rmeas.get("volume_mm3"), (int, float))
+                else None
+            )
+            vol_delta: float | None = (
+                round(vol_after - prev_vol, 3) if vol_after is not None else None
+            )
+            resolved_name = extract_step_name(
+                args.code, args.step_name or f"step_{len(ws.accepted_steps) + 1}"
+            )
             ws.accepted_steps.append(
                 {
                     "engine": "cad_native",
-                    "step_name": args.step_name or f"step_{len(ws.accepted_steps) + 1}",
+                    "step_name": resolved_name,
                     "code": args.code,
+                    "volume_after_mm3": vol_after,
+                    "volume_delta_mm3": vol_delta,
                 }
             )
             objects = res.get("objects") or []
@@ -372,7 +446,12 @@ def register_build_tools(registry: CadToolRegistry) -> None:
             if res.get("result_measurements"):
                 snap_res, assembled = await snapshot_freecad_session(sid, target="result")
                 if snap_res.ok:
-                    ok_c, err_c, payload = await _compile_native_snapshot(snap_res)
+                    ok_c, err_c, payload = await _compile_native_snapshot(
+                        snap_res,
+                        accepted_steps=ws.accepted_steps,
+                        full_code=assembled
+                        or _assemble_steps_code(ws.accepted_steps, "cad_native"),
+                    )
                     if ok_c:
                         rec = _register_compiled_build(
                             ws,
@@ -558,9 +637,37 @@ def register_build_tools(registry: CadToolRegistry) -> None:
 
         if args.engine == "cad_native":
             from app.ai.cad_native.runner_client import execute_freecad_script
+            from app.ai.cad_native.steps import (
+                execute_native_steps_in_session,
+                parse_native_script_steps,
+            )
 
-            run_res = await execute_freecad_script(args.script)
-            ok_c, err_c, payload = await _compile_native_snapshot(run_res)
+            parsed_steps = parse_native_script_steps(args.script)
+            if len(parsed_steps) > 1:
+                steps_res = await execute_native_steps_in_session(parsed_steps)
+                if steps_res.ok and steps_res.run_res is not None:
+                    ws.accepted_steps = [
+                        {
+                            "engine": "cad_native",
+                            "step_name": sr.step_name,
+                            "code": sr.code_fragment,
+                            "volume_after_mm3": sr.volume_after_mm3,
+                            "volume_delta_mm3": sr.volume_delta_mm3,
+                        }
+                        for sr in steps_res.steps
+                    ]
+                    ok_c, err_c, payload = await _compile_native_snapshot(
+                        steps_res.run_res,
+                        step_records=steps_res.steps,
+                        full_code=args.script,
+                    )
+                else:
+                    ok_c, err_c, payload = False, steps_res.error, {}
+            else:
+                run_res = await execute_freecad_script(args.script)
+                ok_c, err_c, payload = await _compile_native_snapshot(
+                    run_res, full_code=args.script
+                )
         else:
             ok_c, err_c, payload = await _compile_cad_api_code(args.script)
 

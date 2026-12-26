@@ -89,6 +89,8 @@ class Feature3D(BaseModel):
         "boolean",
         # Pre-built OpenCascade B-Rep solid from sandboxed FreeCAD Python (`cad_native`).
         "brep",
+        # Editable step fragment of a `cad_native` FreeCAD script (P7.1 / A6).
+        "brep_step",
     ]
     source_entity_ids: list[str] = Field(default_factory=list)
     # Ф2.6c: which native EMG Feature node(s) (cad_emg_compat.py, ids from

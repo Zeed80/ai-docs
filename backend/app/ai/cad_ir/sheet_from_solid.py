@@ -3381,6 +3381,211 @@ def _match_linear_span(
     return None
 
 
+def _place_label_registry_dimensions(
+    spec: dict[str, Any],
+    dims: list[dict[str, Any]],
+    sheet_seen: set[tuple[str, float]],
+    view_seen: dict[int, set[float]],
+    concentric_by_view: dict[int, int],
+    non_scaffold: list[tuple[int, dict[str, Any]]],
+    geom_cache: dict[int, Any],
+    ratio: float,
+) -> tuple[list[str], list[float]]:
+    """Place verified/stated `LabelRegistry` dimensions on projected 2D views for any part class (P7.2)."""
+    registry = [e for e in (spec.get("label_registry") or []) if isinstance(e, dict)]
+    lv = spec.get("label_verification") if isinstance(spec.get("label_verification"), dict) else {}
+    matched_raw = [m for m in (lv.get("matched") or []) if isinstance(m, dict)]
+    if not registry and not matched_raw:
+        return [], []
+
+    matched_ids = {str(m.get("id") or "") for m in matched_raw if m.get("id")}
+    matched_texts = {str(m.get("text") or "").strip().lower() for m in matched_raw if m.get("text")}
+
+    # Map source region view_id -> normalized role for preferred view placement
+    role_by_view_id: dict[str, str] = {}
+    for reg in spec.get("regions") or []:
+        if isinstance(reg, dict) and reg.get("id"):
+            role_by_view_id[str(reg["id"])] = str(reg.get("role") or "").lower()
+
+    def _preferred_views(view_id: str | None) -> list[tuple[int, dict[str, Any]]]:
+        if not view_id:
+            return non_scaffold
+        role = role_by_view_id.get(str(view_id), "")
+        if not role:
+            return non_scaffold
+        want_kinds: set[str] = set()
+        if role in ("front", "main"):
+            want_kinds = {"front", "main", "front_section"}
+        elif role == "top":
+            want_kinds = {"top", "top_section"}
+        elif role in ("side", "left", "right"):
+            want_kinds = {"side", "left", "right", "side_section"}
+        elif "section" in role:
+            want_kinds = {"section", "front_section", "side_section", "top_section"}
+        if not want_kinds:
+            return non_scaffold
+        preferred = [
+            (vi, v)
+            for vi, v in non_scaffold
+            if str(v.get("kind") or "").lower() in want_kinds
+            or ("section" in want_kinds and bool(v.get("is_section")))
+        ]
+        if not preferred:
+            return non_scaffold
+        pref_ids = {vi for vi, _ in preferred}
+        return preferred + [(vi, v) for vi, v in non_scaffold if vi not in pref_ids]
+
+    # Build deduplicated priority queue: verify.labels matched first, then stated origin=="label"
+    ordered: list[dict[str, Any]] = []
+    seen_entry_keys: set[tuple[str, str]] = set()
+    for bucket in (
+        matched_raw,
+        [
+            e
+            for e in registry
+            if (str(e.get("id") or "") in matched_ids)
+            or (str(e.get("text") or "").strip().lower() in matched_texts)
+        ],
+        [e for e in registry if str(e.get("origin") or "label") == "label"],
+    ):
+        for entry in bucket:
+            d_kind = str(entry.get("kind") or "").lower()
+            raw_val = (
+                entry.get("value_mm") if entry.get("value_mm") is not None else entry.get("value")
+            )
+            if not d_kind or not isinstance(raw_val, (int, float)) or float(raw_val) <= 0:
+                continue
+            raw_text = str(entry.get("text") or f"{float(raw_val):g}").strip()
+            ekey = (d_kind, raw_text.lower())
+            if ekey in seen_entry_keys:
+                continue
+            seen_entry_keys.add(ekey)
+            ordered.append(
+                {
+                    "kind": d_kind,
+                    "value_mm": float(raw_val),
+                    "text": raw_text,
+                    "view_id": entry.get("view_id"),
+                }
+            )
+
+    diameter_marks = ("Ø", "ø", "Φ", "φ", "Ф", "⌀")
+    chamfer_notes: list[str] = []
+    radius_notes: list[float] = []
+    placed = 0
+
+    for item in ordered:
+        d_kind = item["kind"]
+        val_mm = item["value_mm"]
+        raw_label = item["text"]
+        if d_kind == "chamfer":
+            clean_lbl = raw_label.replace("x", "×")
+            chamfer_notes.append(clean_lbl if "фаск" in clean_lbl.lower() else f"Фаски {clean_lbl}")
+            continue
+        if placed >= 20:
+            continue
+
+        cand_views = _preferred_views(item.get("view_id"))
+        if d_kind in ("diameter", "thread", "pcd"):
+            ir_kind = "diameter"
+            if (ir_kind, round(val_mm, 1)) in sheet_seen:
+                continue
+            targets = [val_mm]
+            if d_kind == "thread":
+                from app.ai.cad_solid import metric_thread_geometry
+
+                t_geom = metric_thread_geometry({"designation": raw_label})
+                if t_geom and isinstance(t_geom.get("minor_diameter_mm"), (int, float)):
+                    targets.append(float(t_geom["minor_diameter_mm"]))
+            diam_label = (
+                raw_label
+                if d_kind != "diameter" or any(m in raw_label for m in diameter_marks)
+                else f"Ø{raw_label}"
+            )
+            line_hit = _match_parallel_line_diameter(cand_views, geom_cache, targets, ratio)
+            if line_hit is not None:
+                v_idx = int(line_hit["view_index"])
+                dims.append(
+                    {
+                        **line_hit,
+                        "value_mm": round(val_mm, 3),
+                        "label": diam_label,
+                        "measured_by": "label_registry",
+                        "ir_kind": "diameter",
+                    }
+                )
+                sheet_seen.add((ir_kind, round(val_mm, 1)))
+                view_seen.setdefault(v_idx, set()).add(val_mm)
+                placed += 1
+                continue
+            circle_hit = _match_circle_diameter(
+                cand_views, geom_cache, targets, ratio, concentric_by_view
+            )
+            if circle_hit is not None:
+                v_idx, anchors = circle_hit
+                dims.append(
+                    {
+                        "view_index": v_idx,
+                        "kind": "Diameter",
+                        "anchors_mm": anchors,
+                        "value_mm": round(val_mm, 3),
+                        "label": diam_label,
+                        "measured_by": "label_registry",
+                        "ir_kind": "diameter",
+                    }
+                )
+                sheet_seen.add((ir_kind, round(val_mm, 1)))
+                view_seen.setdefault(v_idx, set()).add(val_mm)
+                placed += 1
+        elif d_kind in ("linear", "thickness", "square"):
+            ir_kind = "linear"
+            if (ir_kind, round(val_mm, 1)) in sheet_seen:
+                continue
+            span_hit = _match_linear_span(cand_views, geom_cache, val_mm, ratio)
+            if span_hit is not None:
+                v_idx = int(span_hit["view_index"])
+                dims.append(
+                    {
+                        **span_hit,
+                        "value_mm": round(val_mm, 3),
+                        "label": raw_label,
+                        "measured_by": "label_registry",
+                        "ir_kind": "linear",
+                    }
+                )
+                sheet_seen.add((ir_kind, round(val_mm, 1)))
+                view_seen.setdefault(v_idx, set()).add(val_mm)
+                placed += 1
+        elif d_kind == "radius":
+            ir_kind = "radius"
+            if (ir_kind, round(val_mm, 1)) in sheet_seen:
+                continue
+            rad_label = raw_label if raw_label.upper().startswith("R") else f"R{raw_label}"
+            circle_hit = _match_circle_diameter(
+                cand_views, geom_cache, [2.0 * val_mm], ratio, concentric_by_view
+            )
+            if circle_hit is not None:
+                v_idx, anchors = circle_hit
+                dims.append(
+                    {
+                        "view_index": v_idx,
+                        "kind": "Radius",
+                        "anchors_mm": anchors,
+                        "value_mm": round(val_mm, 3),
+                        "label": rad_label,
+                        "measured_by": "label_registry",
+                        "ir_kind": "radius",
+                    }
+                )
+                sheet_seen.add((ir_kind, round(val_mm, 1)))
+                view_seen.setdefault(v_idx, set()).add(val_mm)
+                placed += 1
+            else:
+                radius_notes.append(round(val_mm, 2))
+
+    return chamfer_notes, radius_notes
+
+
 def _candidate_feature_dimensions(
     drawing: dict[str, Any],
     candidate: Any,
@@ -3389,8 +3594,8 @@ def _candidate_feature_dimensions(
     plan: SheetPlan,
 ) -> None:
     """Synthesize missing ESKD ГОСТ 2.307 overall and feature dimensions directly
-    from the compiled FeatureTreeCandidate + kernel_report, plus auto-fill ГОСТ
-    2.104 mass in the title block.
+    from the compiled FeatureTreeCandidate + kernel_report + LabelRegistry, plus
+    auto-fill ГОСТ 2.104 mass in the title block.
     """
     if not plan.geometry_only:
         from app.ai.cad_solid import estimate_mass_kg
@@ -3405,44 +3610,6 @@ def _candidate_feature_dimensions(
     views = drawing.get("views") or []
     ratio = float(plan.ratio or 1.0)
     if not views or ratio <= 0:
-        return
-
-    # Dedicated GOST 2.307 turned-part dimensioners already handle solid/hollow
-    # rotation views; avoid slapping non-GOST linear bounding-box spans onto
-    # circular end views, while still appending chamfer/fillet TR notes.
-    if plan.part_class in ("solid_rotation", "hollow_rotation") and spec.get("engine") not in (
-        "cad_native",
-        "cad_api_csg",
-    ):
-        feats_rot = getattr(candidate, "features", None) or []
-        chamfer_sizes_rot: set[float] = set()
-        fillet_sizes_rot: set[float] = set()
-        for feat in feats_rot:
-            fkind = getattr(feat, "kind", None)
-            fparams = getattr(feat, "params", None) or {}
-            if fkind == "chamfer" and isinstance(fparams.get("size_mm"), (int, float)):
-                chamfer_sizes_rot.add(round(float(fparams["size_mm"]), 2))
-            elif fkind == "fillet" and isinstance(fparams.get("size_mm"), (int, float)):
-                fillet_sizes_rot.add(round(float(fparams["size_mm"]), 2))
-        if chamfer_sizes_rot or fillet_sizes_rot:
-            notes = list(spec.get("annotations") or [])
-            existing_reqs_low = " ".join(
-                [
-                    *(str(r) for r in (spec.get("technical_requirements") or [])),
-                    *(str(a.get("text") or "") for a in notes if isinstance(a, dict)),
-                ]
-            ).lower()
-            if len(chamfer_sizes_rot) == 1 and "фаск" not in existing_reqs_low:
-                c = next(iter(chamfer_sizes_rot))
-                notes.append({"text": f"Фаски {c:g}×45°"})
-            if (
-                len(fillet_sizes_rot) == 1
-                and "радиус" not in existing_reqs_low
-                and "скругл" not in existing_reqs_low
-            ):
-                r = next(iter(fillet_sizes_rot))
-                notes.append({"text": f"Неуказанные радиусы скруглений R{r:g}"})
-            spec["annotations"] = notes
         return
 
     sheet_seen: set[tuple[str, float]] = set()
@@ -3471,10 +3638,63 @@ def _candidate_feature_dimensions(
     ]
     geom_cache = {v_idx: _collect_view_geometry(view) for v_idx, view in non_scaffold}
 
+    # P7.2 (A9): place verified/stated LabelRegistry dimensions for ANY part class first;
+    # existing class rules below only fill what is still missing in `sheet_seen`.
+    reg_chamfer_notes, reg_radius_notes = _place_label_registry_dimensions(
+        spec,
+        dims,
+        sheet_seen,
+        view_seen,
+        concentric_by_view,
+        non_scaffold,
+        geom_cache,
+        ratio,
+    )
+
+    # Dedicated GOST 2.307 turned-part dimensioners already handle solid/hollow
+    # rotation views; avoid slapping non-GOST linear bounding-box spans onto
+    # circular end views, while still appending chamfer/fillet TR notes.
+    if plan.part_class in ("solid_rotation", "hollow_rotation") and spec.get("engine") not in (
+        "cad_native",
+        "cad_api_csg",
+    ):
+        feats_rot = getattr(candidate, "features", None) or []
+        chamfer_sizes_rot: set[float] = set()
+        fillet_sizes_rot: set[float] = set(reg_radius_notes)
+        for feat in feats_rot:
+            fkind = getattr(feat, "kind", None)
+            fparams = getattr(feat, "params", None) or {}
+            if fkind == "chamfer" and isinstance(fparams.get("size_mm"), (int, float)):
+                chamfer_sizes_rot.add(round(float(fparams["size_mm"]), 2))
+            elif fkind == "fillet" and isinstance(fparams.get("size_mm"), (int, float)):
+                fillet_sizes_rot.add(round(float(fparams["size_mm"]), 2))
+        if chamfer_sizes_rot or fillet_sizes_rot or reg_chamfer_notes:
+            notes = list(spec.get("annotations") or [])
+            existing_reqs_low = " ".join(
+                [
+                    *(str(r) for r in (spec.get("technical_requirements") or [])),
+                    *(str(a.get("text") or "") for a in notes if isinstance(a, dict)),
+                ]
+            ).lower()
+            if reg_chamfer_notes and "фаск" not in existing_reqs_low:
+                notes.append({"text": reg_chamfer_notes[0]})
+            elif len(chamfer_sizes_rot) == 1 and "фаск" not in existing_reqs_low:
+                c = next(iter(chamfer_sizes_rot))
+                notes.append({"text": f"Фаски {c:g}×45°"})
+            if (
+                len(fillet_sizes_rot) == 1
+                and "радиус" not in existing_reqs_low
+                and "скругл" not in existing_reqs_low
+            ):
+                r = next(iter(fillet_sizes_rot))
+                notes.append({"text": f"Неуказанные радиусы скруглений R{r:g}"})
+            spec["annotations"] = notes
+        return
+
     # 1. Bind structured spec dimensions (e.g. from cad_native) onto projected geometry.
     spec_bound_added = 0
-    chamfer_notes: list[str] = []
-    radius_notes: list[float] = []
+    chamfer_notes: list[str] = list(reg_chamfer_notes)
+    radius_notes: list[float] = list(reg_radius_notes)
     diameter_marks = ("Ø", "ø", "Φ", "φ", "Ф", "⌀")
     for item in spec.get("dimensions") or []:
         if not isinstance(item, dict):

@@ -1146,7 +1146,12 @@
       "agent_assumptions_title": "Принятые допущения (origin=guessed)",
       "agent_questions_title": "Вопросы оператору",
       "agent_cancel_btn": "Остановить и сохранить лучший результат",
-      "agent_cancelling": "Остановка…"
+      "agent_cancelling": "Остановка…",
+      "sheet_compare_title": "Сравнение листа ЕСКД с исходником",
+      "sheet_compare_all_ok": "Все надписи и виды исходного чертежа перенесены на лист ЕСКД",
+      "sheet_compare_coverage": "Надписи: {matched}/{total} ({pct}%), виды: {vMatched}/{vTotal}",
+      "sheet_compare_missing_labels": "Отсутствуют на листе ЕСКД ({count})",
+      "sheet_compare_missing_views": "Виды/разрезы без аналога ({count})"
     },
     "workflow": {
       "loading": "Загрузка воркфлоу…",

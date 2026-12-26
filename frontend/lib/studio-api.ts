@@ -1572,6 +1572,28 @@ export interface Solid3dSummary {
       reason?: string;
     }>;
   };
+  sheet_compare?: {
+    ok: boolean;
+    matched_labels_count: number;
+    total_source_labels: number;
+    label_coverage_share: number;
+    missing_labels: Array<{
+      id?: string;
+      text: string;
+      kind?: string;
+      value?: number | null;
+      view_id?: string | null;
+    }>;
+    matched_views_count: number;
+    total_source_views: number;
+    missing_views: Array<{
+      view_id?: string;
+      role: string;
+      has_hatch?: boolean;
+      reason?: string;
+    }>;
+    built_view_roles?: string[];
+  };
 }
 
 export interface Feature3D {

@@ -68,6 +68,28 @@ export type ViewsReading = {
   };
   features?: unknown[];
   scales?: Record<string, number>;
+  sheet_compare?: {
+    ok: boolean;
+    matched_labels_count: number;
+    total_source_labels: number;
+    label_coverage_share: number;
+    missing_labels: Array<{
+      id?: string;
+      text: string;
+      kind?: string;
+      value?: number | null;
+      view_id?: string | null;
+    }>;
+    matched_views_count: number;
+    total_source_views: number;
+    missing_views: Array<{
+      view_id?: string;
+      role: string;
+      has_hatch?: boolean;
+      reason?: string;
+    }>;
+    built_view_roles?: string[];
+  } | null;
   notes?: string[];
   cad_api_code?: string;
   turns?: number;
@@ -445,6 +467,78 @@ export default function ViewsReadingPanel({
           engine={reading.engine}
           t={t}
         />
+      ) : null}
+      {reading.sheet_compare ? (
+        <div
+          data-testid="sheet-compare-panel"
+          className="mt-2 rounded border border-white/10 bg-black/30 p-2 text-[11px]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-zinc-200">
+              {t("vector.sheet_compare_title")}
+            </span>
+            <span
+              className={
+                reading.sheet_compare.ok ? "text-emerald-300" : "text-amber-300"
+              }
+            >
+              {t("vector.sheet_compare_coverage", {
+                matched: reading.sheet_compare.matched_labels_count,
+                total: reading.sheet_compare.total_source_labels,
+                pct: Math.round(
+                  (reading.sheet_compare.label_coverage_share ?? 0) * 100,
+                ),
+                vMatched: reading.sheet_compare.matched_views_count,
+                vTotal: reading.sheet_compare.total_source_views,
+              })}
+            </span>
+          </div>
+          {reading.sheet_compare.ok ? (
+            <p className="mt-1 text-emerald-300/90">
+              {t("vector.sheet_compare_all_ok")}
+            </p>
+          ) : (
+            <div className="mt-1.5 space-y-1.5">
+              {reading.sheet_compare.missing_labels.length > 0 ? (
+                <div>
+                  <div className="text-amber-300">
+                    {t("vector.sheet_compare_missing_labels", {
+                      count: reading.sheet_compare.missing_labels.length,
+                    })}
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {reading.sheet_compare.missing_labels
+                      .slice(0, 12)
+                      .map((item, i) => (
+                        <span
+                          key={`${item.id ?? item.text}-${i}`}
+                          className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200"
+                        >
+                          {item.text}
+                        </span>
+                      ))}
+                  </div>
+                </div>
+              ) : null}
+              {reading.sheet_compare.missing_views.length > 0 ? (
+                <div>
+                  <div className="text-amber-300">
+                    {t("vector.sheet_compare_missing_views", {
+                      count: reading.sheet_compare.missing_views.length,
+                    })}
+                  </div>
+                  <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-zinc-300">
+                    {reading.sheet_compare.missing_views.map((mv, i) => (
+                      <li key={`${mv.view_id ?? mv.role}-${i}`}>
+                        {mv.reason || mv.role}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+            </div>
+          )}
+        </div>
       ) : null}
       {reading.notes?.length ? (
         <details className="mt-1 text-zinc-500">

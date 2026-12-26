@@ -462,6 +462,9 @@ def main() -> int:
     script_path = Path(sys.argv[1])
     code = script_path.read_text(encoding="utf-8")
 
+    def _step_marker(name: str = "") -> None:
+        return None
+
     ns: dict[str, Any] = {
         "__builtins__": _safe_builtins(),
         "App": _SAFE_APP,
@@ -473,6 +476,7 @@ def main() -> int:
         "Placement": Placement,
         "Rotation": Rotation,
         "Matrix": Matrix,
+        "STEP": _step_marker,
     }
 
     try:

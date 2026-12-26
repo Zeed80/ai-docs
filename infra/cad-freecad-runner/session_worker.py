@@ -21,6 +21,7 @@ import zlib
 from typing import Any
 
 import FreeCAD  # noqa: F401 — MUST precede `import Part` (FreeCAD 1.x segfaults otherwise)
+
 import Part  # isort: skip
 from FreeCAD import Matrix, Placement, Rotation, Vector  # isort: skip
 from harness import (
@@ -52,8 +53,13 @@ _BASE_KEYS = frozenset(
         "Placement",
         "Rotation",
         "Matrix",
+        "STEP",
     }
 )
+
+
+def _step_marker(name: str = "") -> None:
+    return None
 
 
 def _fresh_ns() -> dict[str, Any]:
@@ -68,6 +74,7 @@ def _fresh_ns() -> dict[str, Any]:
         "Placement": Placement,
         "Rotation": Rotation,
         "Matrix": Matrix,
+        "STEP": _step_marker,
     }
 
 

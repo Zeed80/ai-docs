@@ -1146,7 +1146,12 @@
       "agent_assumptions_title": "Recorded assumptions (origin=guessed)",
       "agent_questions_title": "Questions for operator",
       "agent_cancel_btn": "Stop and keep best build",
-      "agent_cancelling": "Stopping…"
+      "agent_cancelling": "Stopping…",
+      "sheet_compare_title": "Generated ESKD sheet vs source",
+      "sheet_compare_all_ok": "All source labels and views are present on the generated ESKD sheet",
+      "sheet_compare_coverage": "Labels: {matched}/{total} ({pct}%), views: {vMatched}/{vTotal}",
+      "sheet_compare_missing_labels": "Missing on generated sheet ({count})",
+      "sheet_compare_missing_views": "Source views/sections without analogue ({count})"
     },
     "workflow": {
       "loading": "Loading workflows…",

@@ -64,6 +64,8 @@ class Feature(BaseModel):
         "boolean",
         # Pre-built OpenCascade B-Rep solid from sandboxed FreeCAD Python (`cad_native`).
         "brep",
+        # Editable step fragment of a `cad_native` FreeCAD script (P7.1 / A6).
+        "brep_step",
     ]
     source_entity_ids: list[str] = Field(default_factory=list, max_length=500)
     # Ф2.6c: native EMG Feature node id(s) this operation realizes — a
@@ -843,7 +845,7 @@ def _operation_checkpoint_plan(
         ],
         "annotations": [
             (index, feature) for index, feature in body_features
-            if feature.kind == "thread"
+            if feature.kind in ("thread", "brep_step")
         ],
     }
     base = next(feature for index, feature in body_features if index == base_index)
@@ -2861,6 +2863,20 @@ def _build_one_body(
                 "localization_kind": "cosmetic_annotation",
                 "localization_ok": True,
                 "changed_volume_mm3": 0.0,
+                "changed_bounds_mm": None,
+            })
+            save_checkpoint("annotations", feature_index, already_validated=True)
+        elif feature.kind == "brep_step":
+            if feature_index in reused_index_set:
+                continue
+            raw_delta = feature.params.get("volume_delta_mm3")
+            delta_vol = float(raw_delta) if isinstance(raw_delta, (int, float)) else 0.0
+            operation_audit.append({
+                "feature_index": feature_index,
+                "kind": feature.kind,
+                "localization_kind": "brep_step_trace",
+                "localization_ok": True,
+                "changed_volume_mm3": delta_vol,
                 "changed_bounds_mm": None,
             })
             save_checkpoint("annotations", feature_index, already_validated=True)

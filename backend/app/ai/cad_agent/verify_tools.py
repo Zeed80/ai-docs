@@ -899,6 +899,280 @@ async def _handle_verify_envelope(ws: CadAgentWorkspace, args: BaseModel) -> Too
     return await run_verify_envelope(ws, build_id=args.build_id)
 
 
+def _norm_sheet_token(text: str) -> str:
+    s = " ".join(str(text or "").split())
+    for ch in ("⌀", "Ф", "ф", "Φ", "φ", "ø", "Ø"):
+        s = s.replace(ch, "Ø")
+    s = s.replace(",", ".").replace("×", "x").replace("Х", "x").replace("х", "x")
+    return s.lower()
+
+
+def _extract_numeric_tokens(text: str) -> list[float]:
+    import re
+
+    out: list[float] = []
+    norm = _norm_sheet_token(text)
+    for m in re.finditer(r"(?<![a-z0-9_])(\d+(?:\.\d+)?)(?![a-z0-9_])", norm):
+        try:
+            v = float(m.group(1))
+            if v > 0:
+                out.append(v)
+        except ValueError:
+            pass
+    return out
+
+
+def _canonical_view_role(
+    role: str | None, *, has_hatch: bool = False, is_section: bool = False
+) -> str | None:
+    r = str(role or "").strip().lower()
+    if is_section or has_hatch or "section" in r or r in ("cut", "разрез", "сечение"):
+        return "section"
+    if r in ("front", "main", "главный", "ortho_xz"):
+        return "front"
+    if r in ("top", "plan", "сверху", "ortho_xy"):
+        return "top"
+    if r in ("side", "left", "right", "сбоку", "слева", "справа", "ortho_yz"):
+        return "side"
+    if r in ("iso", "isometric", "axonometric"):
+        return "iso"
+    if r in ("auxiliary", "local", "detail", "выносной"):
+        return "auxiliary"
+    return None
+
+
+def compare_generated_sheet_to_source(
+    sheet_ir: Any,
+    *,
+    label_registry: list[dict[str, Any]],
+    source_views: list[dict[str, Any]],
+    built_views: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compare a generated ESKD `CadIR` sheet against the source drawing (P7.3 / B6).
+
+    Returns:
+      - missing source labels (from ``LabelRegistry`` with ``origin == "label"``)
+      - missing source views / sections (orthographic & section views without an analogue)
+    """
+    entities = list(getattr(sheet_ir, "entities", None) or [])
+    built_texts_norm: list[str] = []
+    built_numbers: list[float] = []
+    for ent in entities:
+        ekind = getattr(ent, "type", None) or getattr(ent, "kind", None)
+        if ekind == "dimension":
+            lbl = getattr(ent, "text", None) or getattr(ent, "label", None) or ""
+            val = (
+                getattr(ent, "value_mm", None)
+                if getattr(ent, "value_mm", None) is not None
+                else getattr(ent, "value", None)
+            )
+            if lbl:
+                built_texts_norm.append(_norm_sheet_token(lbl))
+                built_numbers.extend(_extract_numeric_tokens(lbl))
+            if isinstance(val, (int, float)) and val > 0:
+                built_numbers.append(float(val))
+                built_texts_norm.append(f"{float(val):g}")
+        elif ekind == "text":
+            txt = getattr(ent, "text", None) or ""
+            if txt:
+                built_texts_norm.append(_norm_sheet_token(txt))
+                built_numbers.extend(_extract_numeric_tokens(txt))
+
+    joined_built = "\n".join(built_texts_norm)
+
+    # 1. Source labels check
+    checkable_kinds = {
+        "diameter",
+        "linear",
+        "thickness",
+        "square",
+        "radius",
+        "chamfer",
+        "thread",
+        "pcd",
+        "angle",
+        "roughness",
+        "tolerance",
+    }
+    matched_labels: list[str] = []
+    missing_labels: list[dict[str, Any]] = []
+    seen_lbl: set[str] = set()
+    for entry in label_registry or []:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("origin") or "label") != "label":
+            continue
+        raw_text = str(entry.get("text") or "").strip()
+        if not raw_text:
+            continue
+        kind = str(entry.get("kind") or "").lower()
+        val_raw = entry.get("value_mm") if entry.get("value_mm") is not None else entry.get("value")
+        val_f = float(val_raw) if isinstance(val_raw, (int, float)) and float(val_raw) > 0 else None
+        if kind and kind not in checkable_kinds and val_f is None:
+            continue
+        norm = _norm_sheet_token(raw_text)
+        if norm in seen_lbl:
+            continue
+        seen_lbl.add(norm)
+
+        found = norm in joined_built
+        if not found and val_f is not None:
+            tol = max(0.25, 0.015 * val_f)
+            found = any(abs(bn - val_f) <= tol for bn in built_numbers)
+        if found:
+            matched_labels.append(raw_text)
+        else:
+            missing_labels.append(
+                {
+                    "id": str(entry.get("id") or ""),
+                    "text": raw_text,
+                    "kind": kind or "unknown",
+                    "value": val_f,
+                    "view_id": entry.get("view_id"),
+                }
+            )
+
+    total_labels = len(matched_labels) + len(missing_labels)
+    label_cov = round(len(matched_labels) / total_labels, 4) if total_labels > 0 else 1.0
+
+    # 2. Source views / sections check
+    built_roles: set[str] = set()
+    for bv in built_views or []:
+        if isinstance(bv, dict):
+            cr = _canonical_view_role(
+                bv.get("kind") or bv.get("role"),
+                has_hatch=bool(bv.get("has_hatch")),
+                is_section=bool(bv.get("is_section")),
+            )
+            if cr:
+                built_roles.add(cr)
+        elif isinstance(bv, str):
+            cr = _canonical_view_role(bv)
+            if cr:
+                built_roles.add(cr)
+    if not built_roles:
+        # Fallback: infer from CadIR view_id / hatch entities
+        has_hatch_ir = any(
+            (getattr(e, "type", None) or getattr(e, "kind", None)) == "hatch" for e in entities
+        )
+        if has_hatch_ir:
+            built_roles.add("section")
+        if entities:
+            built_roles.add("front")
+
+    missing_views: list[dict[str, Any]] = []
+    matched_views = 0
+    seen_src_roles: set[tuple[str, str]] = set()
+    for idx, sv in enumerate(source_views or [], start=1):
+        if not isinstance(sv, dict):
+            continue
+        vid = str(sv.get("view_id") or sv.get("id") or f"v{idx}")
+        has_hatch = bool(sv.get("has_hatch"))
+        cr = _canonical_view_role(sv.get("role") or sv.get("kind"), has_hatch=has_hatch)
+        if cr is None:
+            continue
+        rkey = (vid, cr)
+        if rkey in seen_src_roles:
+            continue
+        seen_src_roles.add(rkey)
+        if cr in built_roles or (cr == "front" and "section" in built_roles):
+            matched_views += 1
+        else:
+            missing_views.append(
+                {
+                    "view_id": vid,
+                    "role": cr,
+                    "has_hatch": has_hatch,
+                    "reason": (
+                        "На исходном листе есть разрез/сечение, на построенном листе аналог отсутствует"
+                        if cr == "section"
+                        else f"На исходном листе есть вид ({cr}), на построенном листе аналог отсутствует"
+                    ),
+                }
+            )
+
+    total_views = matched_views + len(missing_views)
+    return {
+        "ok": len(missing_labels) == 0 and len(missing_views) == 0,
+        "matched_labels_count": len(matched_labels),
+        "total_source_labels": total_labels,
+        "label_coverage_share": label_cov,
+        "missing_labels": missing_labels[:40],
+        "matched_views_count": matched_views,
+        "total_source_views": total_views,
+        "missing_views": missing_views,
+        "built_view_roles": sorted(built_roles),
+    }
+
+
+async def run_verify_sheet_compare(
+    ws: CadAgentWorkspace,
+    *,
+    build_id: str | None = None,
+) -> ToolEnvelope:
+    """Build ESKD sheet from the current 3D solid and compare its labels/views with the source."""
+    rec, rt, err = await ensure_runtime_build(ws, build_id)
+    if rec is None or rt is None:
+        return ToolEnvelope(ok=False, summary=err, warnings=["missing_build"])
+
+    cand = rt.get("candidate")
+    kr = dict(rt.get("kernel_report") or {})
+    if cand is None:
+        return ToolEnvelope(
+            ok=False,
+            summary="Нет скомпилированного FeatureTreeCandidate",
+            warnings=["missing_candidate"],
+        )
+
+    from app.ai.cad_ir.sheet_from_solid import build_sheet_from_solid
+
+    spec: dict[str, Any] = {
+        "schema_version": 1,
+        "part": str(
+            (rt.get("part_info") or {}).get("name") or ws.seed_passport.get("name") or "Деталь"
+        ),
+        "engine": rec.engine,
+        "label_registry": list(ws.label_registry or []),
+        "label_verification": dict(rec.kernel_summary.get("label_verification") or {}),
+        "regions": [v.to_dict() for v in ws.view_registry],
+        "title_block": dict(ws.seed_passport or {}),
+    }
+    try:
+        sheet = await build_sheet_from_solid(
+            cand,
+            spec,
+            kr,
+            geometry_only=False,
+            true_orientation=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return ToolEnvelope(
+            ok=False,
+            summary=f"Не удалось построить лист ЕСКД для сравнения: {exc}",
+            warnings=["sheet_build_failed"],
+        )
+
+    cmp = compare_generated_sheet_to_source(
+        sheet.ir,
+        label_registry=list(ws.label_registry or []),
+        source_views=[v.to_dict() for v in ws.view_registry],
+        built_views=list(sheet.plan.views or []),
+    )
+    rec.kernel_summary["sheet_compare"] = cmp
+    return ToolEnvelope(
+        ok=True,
+        summary=(
+            f"Сравнение листа ЕСКД ({rec.build_id}): надписи "
+            f"{cmp['matched_labels_count']}/{cmp['total_source_labels']} "
+            f"({cmp['label_coverage_share']:.0%}), пропущено видов/разрезов: {len(cmp['missing_views'])}."
+        ),
+        data=cmp,
+        warnings=(
+            ["missing_sheet_items"] if (cmp["missing_labels"] or cmp["missing_views"]) else []
+        ),
+    )
+
+
 async def _handle_verify_mass(ws: CadAgentWorkspace, args: BaseModel) -> ToolEnvelope:
     assert isinstance(args, _VerifyMassArgs)
     return await run_verify_mass(
@@ -907,6 +1181,11 @@ async def _handle_verify_mass(ws: CadAgentWorkspace, args: BaseModel) -> ToolEnv
         material=args.material,
         stamp_mass_kg=args.stamp_mass_kg,
     )
+
+
+async def _handle_verify_sheet_compare(ws: CadAgentWorkspace, args: BaseModel) -> ToolEnvelope:
+    assert isinstance(args, _VerifyBuildArgs)
+    return await run_verify_sheet_compare(ws, build_id=args.build_id)
 
 
 def register_verify_tools(registry: CadToolRegistry) -> None:
@@ -951,5 +1230,17 @@ def register_verify_tools(registry: CadToolRegistry) -> None:
             args_model=_VerifyMassArgs,
             handler=_handle_verify_mass,
             cost_class="cheap",
+        )
+    )
+    registry.register(
+        CadToolDef(
+            name="verify.sheet_compare",
+            description=(
+                "Сравнить построенный лист ЕСКД с исходным чертежом: надписи исходника, "
+                "отсутствующие на листе, и виды/разрезы без аналога."
+            ),
+            args_model=_VerifyBuildArgs,
+            handler=_handle_verify_sheet_compare,
+            cost_class="kernel",
         )
     )

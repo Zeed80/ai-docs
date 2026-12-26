@@ -139,7 +139,16 @@ def _build_brep_candidate(
     run_res: NativeRunResult,
     part_info: dict[str, Any],
     pmi: dict[str, Any] | None = None,
+    *,
+    code: str = "",
+    step_records: list[Any] | None = None,
 ) -> FeatureTreeCandidate:
+    from app.ai.cad_native.steps import (
+        BrepStepRecord,
+        make_brep_step_features,
+        parse_native_script_steps,
+    )
+
     name = str(part_info.get("name") or "Деталь").strip() or "Деталь"
     assumptions = [str(a).strip() for a in (part_info.get("assumptions") or []) if str(a).strip()]
     params: dict[str, Any] = {
@@ -166,6 +175,23 @@ def _build_brep_candidate(
             confidence=0.95,
         )
     ]
+    if step_records:
+        features.extend(make_brep_step_features(list(step_records), body_index=0))
+    elif code.strip():
+        parsed_steps = parse_native_script_steps(code)
+        total_vol = (run_res.measurements or {}).get("volume_mm3")
+        total_vol_f = float(total_vol) if isinstance(total_vol, (int, float)) else None
+        built_records = [
+            BrepStepRecord(
+                step_index=idx,
+                step_name=step_name,
+                code_fragment=frag,
+                volume_after_mm3=(total_vol_f if idx == len(parsed_steps) - 1 else None),
+                volume_delta_mm3=(total_vol_f if len(parsed_steps) == 1 else None),
+            )
+            for idx, (step_name, frag) in enumerate(parsed_steps)
+        ]
+        features.extend(make_brep_step_features(built_records, body_index=0))
     for th in _normalize_pmi_threads(pmi):
         kernel_thread_params: dict[str, Any] = {
             "spec": th["spec"],
@@ -632,7 +658,7 @@ async def run_cad_native_pipeline(
                 raise ValueError(res.error or "Ошибка выполнения скрипта FreeCAD")
             cur_part = dict(res.part_meta or {})
             cur_pmi = dict(res.pmi_meta or {})
-            cur_cand = _build_brep_candidate(res, cur_part, cur_pmi)
+            cur_cand = _build_brep_candidate(res, cur_part, cur_pmi, code=code)
             cur_art = await compile_candidate(
                 cur_cand,
                 confirm_assumptions=True,
@@ -904,7 +930,7 @@ async def run_cad_native_pipeline(
 
                 rev_part = dict(rev_run.part_meta or part_info)
                 rev_pmi = dict(rev_run.pmi_meta or pmi)
-                rev_cand = _build_brep_candidate(rev_run, rev_part, rev_pmi)
+                rev_cand = _build_brep_candidate(rev_run, rev_part, rev_pmi, code=rev_code)
                 try:
                     rev_art = await compile_candidate(
                         rev_cand,

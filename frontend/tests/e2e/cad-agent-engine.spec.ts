@@ -125,6 +125,25 @@ const cadAgentGeneration = {
         },
       ],
       cad_api_code: 'result = Part.makeCylinder(20, 120)',
+      sheet_compare: {
+        ok: false,
+        matched_labels_count: 4,
+        total_source_labels: 5,
+        label_coverage_share: 0.8,
+        missing_labels: [
+          { id: "L5", text: "M12×1,5", kind: "thread", value: 12.0, view_id: "v1" },
+        ],
+        matched_views_count: 1,
+        total_source_views: 2,
+        missing_views: [
+          {
+            view_id: "v2",
+            role: "section",
+            has_hatch: true,
+            reason: "На исходном листе есть разрез/сечение, на построенном листе аналог отсутствует",
+          },
+        ],
+      },
     },
     solid_3d: {
       built: true,
@@ -319,6 +338,9 @@ test("selects cad_agent on /cad and renders trace, verdict, assumptions, and can
   await expect(page.getByTestId("cad-agent-questions")).toContainText("Подтвердите фаску");
   await expect(page.getByTestId("cad-agent-trace-step")).toHaveCount(3);
   await expect(page.getByTestId("cad-agent-trace-step").first()).toContainText("Обзор чертежа");
+  await expect(page.getByTestId("sheet-compare-panel")).toBeVisible();
+  await expect(page.getByTestId("sheet-compare-panel")).toContainText("M12×1,5");
+  await expect(page.getByTestId("sheet-compare-panel")).toContainText("разрез/сечение");
 
   await page.goto(`/cad/${runningGenId}`, { waitUntil: "domcontentloaded" });
   const cancelBtn = page.getByRole("button", { name: /Остановить и сохранить/i });

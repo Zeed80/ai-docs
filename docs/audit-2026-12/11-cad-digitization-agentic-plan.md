@@ -628,16 +628,16 @@ flowchart LR
 
 ### P7. Редактируемость и чертёж из тела
 
-- [ ] **P7.1 Шаги `cad_native` как узлы графа (A6).** Шаги скрипта с маркерами `STEP("имя")`
+- [x] **P7.1 Шаги `cad_native` как узлы графа (A6).** Шаги скрипта с маркерами `STEP("имя")`
   → узлы `brep_step` в графе модели: имя, фрагмент кода, вклад в объём; правка фрагмента →
   пересборка через runner от этого шага. Хранение фрагментов — в `params`, тело — MinIO.
   Синхронизировать `Feature.kind`/`Feature3D.kind`; тест-страж
   `test_feature_kind_boundary.py`.
-- [ ] **P7.2 Размеры на листе из реестра надписей (A9).** `sheet_from_solid`: для любого
+- [x] **P7.2 Размеры на листе из реестра надписей (A9).** `sheet_from_solid`: для любого
   класса размеры ставятся по `LabelRegistry`, привязанным `verify.labels` к граням/рёбрам
   тела (обобщить `_candidate_feature_dimensions`, `sheet_from_solid.py#L3384`); недостающие —
   по существующим правилам класса.
-- [ ] **P7.3 Сравнение полученного листа с исходным (B6).** `verify.sheet_compare`: надписи
+- [x] **P7.3 Сравнение полученного листа с исходным (B6).** `verify.sheet_compare`: надписи
   исходника, отсутствующие на построенном листе; виды/разрезы исходника без аналога. В отчёт
   прогона и на страницу `/cad/[id]`.
 
@@ -707,6 +707,7 @@ flowchart LR
 | P5.1–P5.4 (18 методик, `prompts.py`, сухой прогон `cad_agent` на 5 dev-листах) | 2026-12-25 | P0 `cad_api` (5) → `cad_agent` (5): built `4/4 → 4/4 (100%)` · IoU `0.8668 → 0.8799 (+0.0131)` (`synth_shaft_0` `0.997→1.000`, `synth_plate_0_photo` `0.985→1.000`, `synth_flange_0` `0.994→0.994`, `synth_housing_1` `0.491→0.526`) · bbox±1% `3/4 → 3/4` · honest `0/1 → 1/1 (100%)` (`1c411279_p003` отклонён как `SCHEME` за 7 шагов) · ср. `50.8` шагов | — | 18 карточек `aiagent/cad_methods/*.md` (страж `test_cad_methods_library.py` пройден, `164 passed`). Первый сухой прогон вскрыл и закрыл 2 бага: пропущенный `metadata` в `compile_candidate()` (`build_tools.py`) и сброс KV-кэша Strata из-за пошагового сжатия контекста (`loop.py` переведён на блочное сжатие с закреплением `sheet.overview`). На каждом листе агент сам выбрал профильные методики (`rotation-bodies`, `plates-and-flanges`, `prismatic-three-views`, `underdetermined-and-refusal`, `verification-loop`). Артефакты: `data/cad-bench/p5_cad_agent_dryrun_v2/` |
 | P6.1–P6.4 (`cad_agent` в продукте + калибровка арбитра + прогон 16 листов `holdout`) | 2026-12-26 | Калибровка `ArbiterThresholds` на dev (`min_label_share=0.65`, `min_reproject_supported=0.55`, `min_reproject_explained=0.45`); 5-точечный подбор масштаба в `verify.reproject`; исправлены `build.render` (`KeyError: 0`), таймаут `compare_step_iou` (`60→240 с`) и дефолт `--budget-s 7200` для `cad_agent*`. Юнит-тесты `166 passed`, `typecheck` + `32/32 Vitest` + `5/5 Playwright` (вкл. `320/412 px`), `cad-kernel-smoke 60/60`, `cad-runner-smoke 17/17` | `built 14/14 (100.0%)` (vs `cad_api 13/14 = 92.9%`) · IoU `0.8607` (7 STEP: `shaft_2 1.000`, `flange_2 1.000`, `plate_2 0.997`, `shaft_3 0.994`, `flange_2_photo 0.963`, `housing_2 0.573`, `housing_2_photo 0.498`) · bbox±1% `6/8 (75.0%)` (vs `cad_api 5/8 = 62.5%`, равно `cad_native 6/8`) · honest `2/2 (100.0%)` (vs `cad_api 1/2`, `cad_native 0/2`) · labels@place `45.8%` · reproj `60.9%` · ср. `48.8` шагов · `29537.9 с` | Собрал `c8d8313e_p018` (`bbox±1% = True`), честно отклонил оба `holdout`-отказа (`2/2 = 100%`). `synth_housing_2` был прерван старым лимитом `1800 с` сразу после `b1` (дефолт поднят до `7200 с`). Артефакты: `data/cad-bench/p6_cad_agent_holdout/` |
 | P6.5 (живой Celery E2E на 3 листах + `/cad/[id]/editor` + `add_feature`) | 2026-12-26 | `3/3 (100%)` в продовом стеке (`celery-worker` + `Strata` + `cad-freecad-runner` + `cad-kernel` + Postgres + MinIO): `synth_shaft_0` (`STEP 13012 B`, `STL 163684 B`, `CadIR 154`, `173` шага, `4518 с`), `synth_housing_0` (`STEP 20570 B`, `STL 153684 B`, `CadIR 130`, `171` шаг, `6710 с`), `synth_plate_0` (`STEP 15224 B`, `STL 77084 B`, `CadIR 133`, `48` шагов, `1267 с`) | — | На всех 3 листах: `EMG rev=0`, `editor_ready=True` (`feature_tree_from_graph`), без утечки `brep_zlib_b64` в `params`/EMG, `add_feature_to_graph(hole)` прошёл (`ok=True`). По пути исправлены импорты `_run_cad_agent_task` (`_get_session_factory`, `app.storage`). Артефакт: `data/cad-bench/p6_live_celery_e2e.json` |
+| P7.1–P7.3 (`brep_step` в EMG + размеры листа из `LabelRegistry` + `verify.sheet_compare`) | 2026-12-26 | `Feature.kind`/`Feature3D.kind` синхронизированы (`brep_step`), маркеры `STEP("имя")` и пересборка шагов через `cad-freecad-runner` (`_rebuild_native_brep_from_steps`, без `brep_zlib_b64` в EMG); `_place_label_registry_dimensions` для любого класса детали; `verify.sheet_compare` + блок сравнения на `/cad/[id]`. Юнит-тесты `76 passed`, `emg-regression 4/4`, `typecheck` + `32/32 Vitest` + `5/5 Playwright` | — (инженерный этап без VLM-прогона по согласованию с владельцем) | Инструментов в реестре: `31` (`verify.sheet_compare` добавлен). Проверены `cad-kernel-smoke` (вкл. кейс `brep + brep_step`) и `cad-runner-smoke` после пересборки образов. |
 
 ## 9. Решения владельца (2026-12-23)
 
