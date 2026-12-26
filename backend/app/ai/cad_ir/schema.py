@@ -182,6 +182,9 @@ class DimensionEntity(_EntityBase):
     # already emitted explicitly alongside this semantic entity (e.g. from
     # dimensions_from_kernel), so SVG/PNG renderers do not double-draw it.
     geometry_expanded: bool = False
+    # P8.3: associative references to 1 or 2 CadIR entity IDs whose geometry
+    # anchors `p1`/`p2` (backward-compatible default empty list).
+    refs: list[str] = Field(default_factory=list)
 
 
 class HatchRegion(_EntityBase):

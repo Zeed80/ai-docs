@@ -13,7 +13,11 @@ import html
 import math
 
 from app.ai.cad_ir.annotations import annotation_text
-from app.ai.cad_ir.dim_render import dimension_arrows, dimension_label
+from app.ai.cad_ir.dim_render import (
+    dimension_arrows,
+    dimension_label,
+    resolve_dimension_endpoints,
+)
 from app.ai.cad_ir.schema import (
     AnnotationEntity,
     Arc,
@@ -104,9 +108,10 @@ def render_ir_to_svg(ir: CadIR) -> bytes:
                 f"{_attrs(e)}{anchor}{transform}>{html.escape(e.text)}</text>"
             )
         elif isinstance(e, DimensionEntity) and not getattr(e, "geometry_expanded", False):
-            mx, my = (e.p1.x + e.p2.x) / 2, (e.p1.y + e.p2.y) / 2
+            dp1, dp2 = resolve_dimension_endpoints(ir, e)
+            mx, my = (dp1.x + dp2.x) / 2, (dp1.y + dp2.y) / 2
             label_text = dimension_label(e)
-            is_vert = abs(e.p2.y - e.p1.y) > abs(e.p2.x - e.p1.x)
+            is_vert = abs(dp2.y - dp1.y) > abs(dp2.x - dp1.x)
             if label_text and is_vert:
                 lx, ly = mx - 5.0, my
                 label = (
@@ -127,11 +132,11 @@ def render_ir_to_svg(ir: CadIR) -> bytes:
                 '<polygon points="'
                 + " ".join(f"{_fmt(x)},{_fmt(y)}" for x, y in tri)
                 + '" fill="currentColor" stroke="none"/>'
-                for tri in dimension_arrows(e, ir.scale)
+                for tri in dimension_arrows(e, ir.scale, ir=ir)
             )
             parts.append(
-                f'<g {_attrs(e)}><line x1="{_fmt(e.p1.x)}" y1="{_fmt(e.p1.y)}" '
-                f'x2="{_fmt(e.p2.x)}" y2="{_fmt(e.p2.y)}"/>{arrows}{label}</g>'
+                f'<g {_attrs(e)}><line x1="{_fmt(dp1.x)}" y1="{_fmt(dp1.y)}" '
+                f'x2="{_fmt(dp2.x)}" y2="{_fmt(dp2.y)}"/>{arrows}{label}</g>'
             )
         elif isinstance(e, AnnotationEntity):
             text = e.text or annotation_text(e.kind, e.value, e.symbol, e.datum_refs)

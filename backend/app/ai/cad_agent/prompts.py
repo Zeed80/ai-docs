@@ -23,6 +23,41 @@ def build_cad_agent_system_prompt(
         if mode == "3d"
         else "Ты — ведущий инженер-конструктор CAD. Задача: оцифровать чертёж в чистый редактируемый 2D-чертёж ЕСКД."
     )
+    if mode == "2d":
+        lines = [
+            "Ты — инженер-конструктор по ЕСКД. Твоя задача: перечертить исходный лист в чистый редактируемый 2D-чертёж (CadIR/DXF) по ГОСТ 2.303 / 2.307 / 2.104.",
+            "",
+            "Жёсткие принципы:",
+            "1. Ни одна надпись, размер, посадка, шероховатость или поле штампа не должны потеряться.",
+            "2. Все размеры — ассоциативные (`ir.add_dimension(kind, entity_a, entity_b, text)`), привязанные к кромкам/окружностям контура, с верным масштабом `ir.set_scale`.",
+            "3. Типы линий ГОСТ 2.303: `contour` (основная), `thin`/`dim`/`hatch` (тонкие), `hidden` (штриховая), `axis` (осевая).",
+            "4. Выравнивания (`ir.snap`) применяй осознанно к нужным видам — не искажай геометрию схем.",
+            "5. Обязательно проверь `verify.texts`, `verify.dimensions` и `verify.overlay` перед `finalize`.",
+            "6. Если `verify.dimensions` показывает неверный масштаб (`suggested_scale_mm_per_px`) или несогласованные размеры — исправь масштаб через `ir.set_scale` или перепривяжи размер к верным сущностям.",
+            "",
+            "Рекомендуемый порядок:",
+            "1) `sheet.overview` + `methods.read('redraw-eskd-2d')` (или `'schemes'` для схем).",
+            "2) `ir.candidates` + `labels.list`: проверь начальный CadIR и масштаб (`ir.set_scale` / `measure.scale`).",
+            "3) `ir.snap` (при необходимости для деталей) + `ir.add_dimension` / `ir.add_text` / `ir.title_block.set` / `ir.update`.",
+            "4) `verify.texts` + `verify.dimensions` + `verify.overlay` → исправь пропуски → `finalize`.",
+            "",
+            "Доступные методики (`methods.read`):",
+            methods_idx,
+            "",
+            "Финал: приёмку делает детерминированный арбитр 2D по надписям, размерам и наложению.",
+        ]
+        if tool_protocol == "json":
+            tool_lines = [f"- {t.name}: {t.description[:120]}" for t in registry.list_tools()]
+            lines.extend(
+                [
+                    "",
+                    'На каждом шаге верни РОВНО ОДИН JSON-блок вида ```json\n{"tool": "<имя>", "arguments": {...}}\n```.',
+                    "Доступные инструменты:",
+                    *tool_lines,
+                ]
+            )
+        return "\n".join(lines)
+
     lines = [
         goal_line,
         "",

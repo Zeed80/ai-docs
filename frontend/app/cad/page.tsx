@@ -85,9 +85,18 @@ export default function CadListPage() {
   const [engine3d, setEngine3d] = useState<
     "cad_api" | "cad_native" | "cad_agent" | "views"
   >("cad_api");
+  const [engine2d, setEngine2d] = useState<"flat_svg" | "cad_agent_2d">(
+    "flat_svg",
+  );
   const canBuild3d = supports3dDigitization(digitizationType);
-  const effectiveMethod: "flat_svg" | "views" | "cad_api" | "cad_native" | "cad_agent" =
-    build3d && canBuild3d ? engine3d : "flat_svg";
+  const effectiveMethod:
+    | "flat_svg"
+    | "cad_agent_2d"
+    | "views"
+    | "cad_api"
+    | "cad_native"
+    | "cad_agent" = build3d && canBuild3d ? engine3d : engine2d;
+  const is2dMode = effectiveMethod === "flat_svg" || effectiveMethod === "cad_agent_2d";
   // Улучшение грубого листа перед чтением: начальное значение — из настроек
   // (Настройки → Данные); галочка решает для этого прогона. null — настройки
   // не загрузились, решение остаётся серверу.
@@ -228,7 +237,7 @@ export default function CadListPage() {
               ...(digitizeSheetFormat
                 ? { sheet_format: digitizeSheetFormat }
                 : {}),
-              ...(effectiveMethod !== "flat_svg" &&
+              ...(!is2dMode &&
               buildingPlan &&
               Number(storeyHeight) > 0
                 ? { storey_height_mm: Number(storeyHeight) }
@@ -406,7 +415,7 @@ export default function CadListPage() {
               </button>
             </div>
           )}
-          {canBuild3d && build3d && (
+          {canBuild3d && build3d ? (
             <select
               value={engine3d}
               onChange={(e) =>
@@ -422,6 +431,19 @@ export default function CadListPage() {
               <option value="cad_agent">{t("method_cad_agent")}</option>
               <option value="views">{t("method_views")}</option>
             </select>
+          ) : (
+            <select
+              data-testid="engine-2d-select"
+              value={engine2d}
+              onChange={(e) =>
+                setEngine2d(e.target.value as "flat_svg" | "cad_agent_2d")
+              }
+              aria-label={t("vectorize_method")}
+              className="rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200"
+            >
+              <option value="flat_svg">{t("method_flat_svg_copy")}</option>
+              <option value="cad_agent_2d">{t("method_cad_agent_2d")}</option>
+            </select>
           )}
           {effectiveMethod !== "flat_svg" && upscaleRun !== null && (
             <label
@@ -436,7 +458,7 @@ export default function CadListPage() {
               {t("upscale_run")}
             </label>
           )}
-          {effectiveMethod !== "flat_svg" && buildingPlan && (
+          {!is2dMode && buildingPlan && (
             <label
               className="flex items-center gap-2 rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200"
               title={t("storey_height_hint")}

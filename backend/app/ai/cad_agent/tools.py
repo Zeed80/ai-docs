@@ -361,3 +361,77 @@ def build_default_core_registry(*, router: Any | None = None) -> CadToolRegistry
     register_build_tools(reg)
     register_verify_tools(reg)
     return reg
+
+
+def build_default_2d_registry(*, router: Any | None = None) -> CadToolRegistry:
+    """Create a registry populated with core + perception + P8 2D CadIR editing/verify tools."""
+    from app.ai.cad_agent.ir_2d_tools import register_ir_2d_tools
+    from app.ai.cad_agent.perception import register_perception_tools
+
+    reg = CadToolRegistry()
+    reg.register(
+        CadToolDef(
+            name="sheet.overview",
+            description="Получить обзорное изображение подготовленного чертежа (≤2048 px) и его размеры.",
+            args_model=_EmptyArgs,
+            handler=_handle_sheet_overview,
+            cost_class="cheap",
+        )
+    )
+    reg.register(
+        CadToolDef(
+            name="methods.list",
+            description="Получить список доступных инженерных методик оцифровки.",
+            args_model=_EmptyArgs,
+            handler=_handle_methods_list,
+            cost_class="cheap",
+        )
+    )
+    reg.register(
+        CadToolDef(
+            name="methods.read",
+            description="Прочитать методику из библиотеки aiagent/cad_methods по её имени.",
+            args_model=_ReadMethodArgs,
+            handler=_handle_methods_read,
+            cost_class="cheap",
+        )
+    )
+    reg.register(
+        CadToolDef(
+            name="note.assumption",
+            description="Зафиксировать допущение для элемента, которого нет на чертеже (origin=guessed).",
+            args_model=_NoteAssumptionArgs,
+            handler=_handle_note_assumption,
+            cost_class="cheap",
+        )
+    )
+    reg.register(
+        CadToolDef(
+            name="ask.operator",
+            description="Задать неблокирующий вопрос оператору для экрана проверки.",
+            args_model=_AskOperatorArgs,
+            handler=_handle_ask_operator,
+            cost_class="cheap",
+        )
+    )
+    reg.register(
+        CadToolDef(
+            name="finalize",
+            description="Завершить работу с 2D CadIR; приёмку выполнит детерминированный арбитр 2D.",
+            args_model=_FinalizeArgs,
+            handler=_handle_finalize,
+            cost_class="cheap",
+        )
+    )
+    reg.register(
+        CadToolDef(
+            name="refuse",
+            description="Честно отказаться от оцифровки, если лист полностью нечитаем.",
+            args_model=_RefuseArgs,
+            handler=_handle_refuse,
+            cost_class="cheap",
+        )
+    )
+    register_perception_tools(reg, router=router)
+    register_ir_2d_tools(reg)
+    return reg

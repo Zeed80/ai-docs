@@ -255,3 +255,257 @@ async def run_cad_agent_pipeline(
         verdict=verdict,
         workspace=ws,
     )
+
+
+@dataclass
+class CadAgent2dOutcome:
+    """Outcome of the P8 2D ESKD redraw agent (`cad_agent_2d`)."""
+
+    ok: bool
+    refused: bool
+    degraded: bool
+    build_status: str
+    reason: str
+    ir: Any
+    guard: Any = None
+    review_reasons: list[str] = field(default_factory=list)
+    blockers: list[dict[str, Any]] = field(default_factory=list)
+    turns: int = 0
+    agent_trace: list[dict[str, Any]] = field(default_factory=list)
+    methods_read: list[str] = field(default_factory=list)
+    assumptions: list[dict[str, Any]] = field(default_factory=list)
+    operator_questions: list[dict[str, Any]] = field(default_factory=list)
+    verdict: ArbiterVerdict | None = None
+    workspace: CadAgentWorkspace | None = None
+    blueprint: dict[str, Any] = field(default_factory=dict)
+    vlm_texts: int = 0
+
+    def summary_dict(self) -> dict[str, Any]:
+        g = self.guard
+        return {
+            "method": "cad_agent_2d",
+            "ok": self.ok,
+            "build_status": self.build_status,
+            "reason": self.reason,
+            "entities_total": len(getattr(self.ir, "entities", []) or []),
+            "recall_4px": round(float(getattr(g, "recall_4px", 0.0)), 4) if g else 0.0,
+            "precision_4px": round(float(getattr(g, "precision_4px", 0.0)), 4) if g else 0.0,
+            "drift_med_px": round(float(getattr(g, "drift_med_px", 0.0)), 2) if g else 0.0,
+            "turns": self.turns,
+            "methods_read": list(self.methods_read),
+            "vlm_texts": self.vlm_texts,
+            "engineer_blueprint": dict(self.blueprint),
+        }
+
+
+async def run_cad_agent_2d_pipeline(
+    content: bytes,
+    *,
+    raw_svg_bytes: bytes | None,
+    router: Any,
+    budget_s: float | None = None,
+    max_steps: int | None = None,
+    generation_id: str = "cad_agent_2d_run",
+    digitization_type: str | None = None,
+    tool_protocol: Literal["native", "json"] | None = None,
+    thinking: bool | None = None,
+    thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None,
+    registry: CadToolRegistry | None = None,
+    tracer: CadAgentTracer | None = None,
+    workspace: CadAgentWorkspace | None = None,
+    on_checkpoint: Any | None = None,
+    is_cancelled: Any | None = None,
+) -> CadAgent2dOutcome:
+    """Run the P8 2D ESKD redraw agent over Unlimited-SVG candidates (zero GPU thrashing)."""
+    import cv2
+
+    from app.ai.cad_agent.ir_2d_tools import ensure_working_ir
+    from app.ai.cad_agent.tools import build_default_2d_registry
+    from app.ai.cad_flat.engineer_constructor import (
+        SheetBlueprint,
+        cleanse_and_populate_title_block,
+        read_sheet_blueprint,
+        recover_missed_zones_and_labels,
+    )
+    from app.ai.cad_flat.geometry_refine import refine_geometry_against_raster
+    from app.ai.cad_flat.layer_separation import detect_raster_text_regions
+    from app.ai.cad_flat.pipeline import _clean_sheet_for_svg
+    from app.ai.cad_flat.raster_guard import apply_raster_guard
+    from app.ai.cad_flat.svg_to_ir import svg_to_cad_ir
+    from app.ai.cad_flat.text_refine import refine_flat_texts_with_vlm
+    from app.ai.cad_ir.schema import DimensionEntity, TextEntity
+    from app.ai.cad_ir.svg_render import render_ir_to_svg
+    from app.ai.cad_views.labels import parse_label
+
+    dec = cv2.imdecode(np.frombuffer(content, dtype=np.uint8), cv2.IMREAD_COLOR)
+    h, w = (int(dec.shape[0]), int(dec.shape[1])) if dec is not None else (1000, 1400)
+    cleaned = (_clean_sheet_for_svg(dec) if dec is not None else content) or content
+
+    cfg = get_builtin_agent_config()
+    eff_max_steps = int(
+        max_steps if max_steps is not None else min(int(cfg.cad_agent_max_steps), 60)
+    )
+    eff_budget_s = float(
+        budget_s if budget_s is not None else min(float(cfg.cad_agent_budget_s or 1800), 1800.0)
+    )
+    eff_protocol: Literal["native", "json"] = tool_protocol or (
+        "json" if cfg.cad_agent_tool_protocol == "json" else "native"
+    )
+    eff_thinking = thinking_enabled_for(cfg, "cad_agent") if thinking is None else thinking
+    eff_level = thinking_level_for(cfg, "cad_agent") if thinking_level is None else thinking_level
+
+    ws = workspace or CadAgentWorkspace(
+        generation_id=generation_id,
+        mode="2d",
+        sheet_width_px=w,
+        sheet_height_px=h,
+        digitization_type=digitization_type,
+        prepared_png=content,
+        cleaned_sheet_png=cleaned,
+    )
+    ws.mode = "2d"
+    if ws.prepared_png is None:
+        ws.prepared_png = content
+    if ws.cleaned_sheet_png is None:
+        ws.cleaned_sheet_png = cleaned
+
+    blueprint = SheetBlueprint()
+    vlm_texts = 0
+    if not ws.step_history and ws.working_ir is None and ws.working_ir_json is None:
+        if raw_svg_bytes:
+            cand_ir = svg_to_cad_ir(
+                raw_svg_bytes,
+                image_width=w,
+                image_height=h,
+                generation_id=generation_id,
+            )
+            existing_texts = [e for e in cand_ir.entities if isinstance(e, TextEntity)]
+            raster_texts = detect_raster_text_regions(cleaned, existing_texts)
+            if raster_texts:
+                cand_ir.entities.extend(raster_texts)
+            try:
+                blueprint = await read_sheet_blueprint(cleaned)
+                vlm_texts = await refine_flat_texts_with_vlm(cand_ir, cleaned)
+            except Exception:  # noqa: BLE001 — degrade cleanly in offline/mock tests
+                pass
+            try:
+                refine_geometry_against_raster(
+                    cand_ir,
+                    cleaned,
+                    sheet_class=blueprint.sheet_class,
+                    run_coordinator=False,
+                )
+                cleanse_and_populate_title_block(cand_ir, blueprint)
+                await recover_missed_zones_and_labels(cand_ir, cleaned, blueprint)
+            except Exception:  # noqa: BLE001
+                pass
+            ws.candidate_ir = cand_ir
+            ws.working_ir = cand_ir.model_copy(deep=True)
+            ws.seed_passport = blueprint.as_dict()
+            # Seed LabelRegistry from VLM-refined texts + blueprint critical labels
+            seen_txt: set[str] = set()
+            idx_lbl = 0
+            for ent in cand_ir.entities:
+                if isinstance(ent, (TextEntity, DimensionEntity)) and (ent.text or "").strip():
+                    t = ent.text.strip()
+                    tl = t.lower()
+                    if tl in seen_txt:
+                        continue
+                    seen_txt.add(tl)
+                    idx_lbl += 1
+                    parsed = parse_label(t)
+                    bbox_px = (
+                        [
+                            ent.position.x - 10,
+                            ent.position.y - 10,
+                            ent.position.x + 40,
+                            ent.position.y + 10,
+                        ]
+                        if isinstance(ent, TextEntity)
+                        else [
+                            min(ent.p1.x, ent.p2.x),
+                            min(ent.p1.y, ent.p2.y),
+                            max(ent.p1.x, ent.p2.x),
+                            max(ent.p1.y, ent.p2.y),
+                        ]
+                    )
+                    ws.label_registry.append(
+                        {
+                            "id": f"L{idx_lbl}",
+                            "text": t,
+                            "kind": parsed.kind,
+                            "value": parsed.value,
+                            "origin": "label",
+                            "view_id": None,
+                            "bbox_px": bbox_px,
+                        }
+                    )
+            for crit in blueprint.critical_labels or []:
+                t = str(crit or "").strip()
+                if not t or t.lower() in seen_txt:
+                    continue
+                seen_txt.add(t.lower())
+                idx_lbl += 1
+                parsed = parse_label(t)
+                ws.label_registry.append(
+                    {
+                        "id": f"L{idx_lbl}",
+                        "text": t,
+                        "kind": parsed.kind,
+                        "value": parsed.value,
+                        "origin": "label",
+                        "view_id": None,
+                        "bbox_px": None,
+                    }
+                )
+        else:
+            ensure_working_ir(ws)
+            ws.candidate_ir = ws.working_ir.model_copy(deep=True)
+
+    reg = registry or build_default_2d_registry(router=router)
+    run_res = await run_cad_agent_loop(
+        ws,
+        router=router,
+        registry=reg,
+        tracer=tracer,
+        tool_protocol=eff_protocol,
+        max_steps=eff_max_steps,
+        budget_s=eff_budget_s,
+        max_images=int(cfg.cad_agent_max_images),
+        compact_every=int(cfg.cad_agent_compact_every),
+        thinking=eff_thinking,
+        thinking_level=eff_level,
+        on_checkpoint=on_checkpoint,
+        is_cancelled=is_cancelled,
+    )
+
+    final_ir = ensure_working_ir(ws)
+    guard = None
+    try:
+        guard = apply_raster_guard(final_ir, cleaned, render_ir_to_svg(final_ir))
+    except Exception:  # noqa: BLE001
+        pass
+
+    verdict = run_res.verdict
+    refused = verdict.build_status == "refused"
+    ok = not refused and len(final_ir.entities) > 0
+    return CadAgent2dOutcome(
+        ok=ok,
+        refused=refused,
+        degraded=verdict.degraded,
+        build_status=verdict.build_status,
+        reason=verdict.summary_ru,
+        ir=final_ir,
+        guard=guard,
+        review_reasons=list(verdict.review_reasons),
+        blockers=list(verdict.blockers),
+        turns=run_res.total_steps,
+        agent_trace=list(run_res.trace),
+        methods_read=list(ws.methods_read),
+        assumptions=list(ws.assumptions),
+        operator_questions=list(ws.operator_questions),
+        verdict=verdict,
+        workspace=ws,
+        blueprint=blueprint.as_dict(),
+        vlm_texts=vlm_texts,
+    )

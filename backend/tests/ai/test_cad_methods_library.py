@@ -16,7 +16,7 @@ from app.ai.cad_agent.prompts import (
     build_cad_agent_initial_user_message,
     build_cad_agent_system_prompt,
 )
-from app.ai.cad_agent.tools import build_default_core_registry
+from app.ai.cad_agent.tools import build_default_2d_registry, build_default_core_registry
 from app.ai.cad_agent.workspace import CadAgentWorkspace
 from app.ai.schemas import AIResponse, AITask, ProposedToolCall
 
@@ -107,7 +107,8 @@ def test_method_cards_contain_no_corpus_filenames_or_sheet_literals() -> None:
 
 def test_every_method_card_references_existing_tool() -> None:
     reg = build_default_core_registry()
-    tool_names = {t.name for t in reg.list_tools()}
+    reg_2d = build_default_2d_registry()
+    tool_names = {t.name for t in reg.list_tools()} | {t.name for t in reg_2d.list_tools()}
     for meta in list_methods():
         raw = read_method(meta.name) or ""
         mentioned = [t for t in tool_names if t in raw]
@@ -123,6 +124,12 @@ def test_system_prompt_is_compact_and_contains_methods_index() -> None:
     assert "rotation-bodies" in prompt
     assert "verify.reproject" in prompt
     assert "note.assumption" in prompt
+
+    reg_2d = build_default_2d_registry()
+    prompt_2d = build_cad_agent_system_prompt(reg_2d, tool_protocol="native", mode="2d")
+    assert len(prompt_2d.splitlines()) <= 120, "2D system prompt exceeds 120 lines"
+    assert "redraw-eskd-2d" in prompt_2d
+    assert "verify.dimensions" in prompt_2d
 
     ws = CadAgentWorkspace(generation_id="g-init", digitization_type="detail")
     msg = build_cad_agent_initial_user_message(ws)

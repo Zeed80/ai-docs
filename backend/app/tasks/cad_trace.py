@@ -6151,6 +6151,169 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             res_flat = await _execute_flat_svg()
             await _sync_vectorize_result_to_document("flat_svg", res_flat)
             return res_flat
+
+        if vectorize_method == "cad_agent_2d":
+            import asyncio as _asyncio
+
+            import cv2 as _cv2
+            import numpy as _np
+
+            from app.ai.cad_agent.cancel import is_cad_agent_cancelled
+            from app.ai.cad_agent.pipeline import run_cad_agent_2d_pipeline
+            from app.ai.cad_agent.trace import CadAgentTracer
+            from app.ai.cad_agent.workspace import CadAgentWorkspace
+            from app.ai.cad_flat import run_flat_svg_pipeline
+            from app.ai.gpu_auto_switch import precision_task_session
+            from app.ai.router import ai_router
+            from app.ai.schemas import AITask as _AITask
+            from app.config import settings as _flat_settings
+            from app.services import cad_ir_store
+
+            # Step 1 (GPU-clean): Unlimited-SVG (ComfyUI) BEFORE entering Strata VLM session
+            raw_svg_bytes: bytes | None = None
+            raw_svg_path: str | None = None
+            saved_2d_state = (params or {}).get("cad_agent_state")
+            resumed_2d_ws: CadAgentWorkspace | None = None
+            if (
+                isinstance(saved_2d_state, dict)
+                and saved_2d_state.get("generation_id") == generation_id
+            ):
+                resumed_2d_ws = CadAgentWorkspace.from_state_dict(
+                    saved_2d_state, prepared_png=content
+                )
+
+            if resumed_2d_ws is None:
+                await _record(
+                    "cad_agent_2d",
+                    "started",
+                    "Подготовка 2D-кандидатов через Unlimited-SVG (ComfyUI) перед сессией агента",
+                    {"checkpoint": _flat_settings.unlimited_svg_checkpoint},
+                )
+                try:
+                    flat_seed = await _asyncio.to_thread(
+                        run_flat_svg_pipeline,
+                        content,
+                        generation_id=generation_id,
+                        comfy_url=_flat_settings.comfyui_url,
+                        checkpoint=_flat_settings.unlimited_svg_checkpoint,
+                        timeout_s=_flat_settings.unlimited_svg_timeout_s,
+                    )
+                    raw_svg_bytes = flat_seed.raw_svg_bytes
+                    raw_svg_path = (
+                        f"image-gen/{owner_sub or 'shared'}/{generation_id}_unlimited_raw.svg"
+                    )
+                    upload_file(raw_svg_bytes, raw_svg_path, "image/svg+xml")
+                except Exception as exc:  # noqa: BLE001 — fail explicitly
+                    logger.exception("cad_agent_2d_comfy_failed", generation_id=generation_id)
+                    return await _fail(
+                        f"2D-агент (кандидаты ComfyUI): {type(exc).__name__}: {str(exc)[:240]}"
+                    )
+
+            async def _checkpoint_2d(
+                ws_obj: CadAgentWorkspace, trace_list: list[dict[str, Any]]
+            ) -> None:
+                async with factory() as _db:
+                    _g = await _db.get(ImageGeneration, gen_uuid)
+                    if _g is not None:
+                        _g.params = _json_sanitize(
+                            {
+                                **(_g.params or {}),
+                                "cad_agent_state": ws_obj.to_state_dict(),
+                                "cad_agent_trace": list(trace_list),
+                            }
+                        )
+                        await _db.commit()
+
+            tracer_2d = CadAgentTracer(
+                generation_id=generation_id,
+                owner_sub=owner_sub,
+                record_fn=_record,
+                upload_fn=upload_file,
+            )
+            async with precision_task_session(_AITask.DRAWING_ANALYSIS_VLM, reason="cad_agent_2d"):
+                res_2d = await run_cad_agent_2d_pipeline(
+                    content,
+                    raw_svg_bytes=raw_svg_bytes,
+                    router=ai_router,
+                    generation_id=generation_id,
+                    digitization_type=digitization_type.normalized,
+                    tracer=tracer_2d,
+                    workspace=resumed_2d_ws,
+                    on_checkpoint=_checkpoint_2d,
+                    is_cancelled=lambda: is_cad_agent_cancelled(generation_id),
+                )
+
+            _dec2 = _cv2.imdecode(_np.frombuffer(content, dtype=_np.uint8), _cv2.IMREAD_COLOR)
+            _ih2, _iw2 = (_dec2.shape[0], _dec2.shape[1]) if _dec2 is not None else (1000, 1400)
+            _thin2 = 1 if max(_iw2, _ih2) < 2000 else 2
+            _thick2 = 2 if max(_iw2, _ih2) < 2000 else 3
+            summary_2d = _json_sanitize(res_2d.summary_dict())
+            views_reading_2d = _json_sanitize(
+                {
+                    "method": "cad_agent_2d",
+                    "engine": "cad_agent_2d",
+                    "ok": res_2d.ok,
+                    "reason": res_2d.reason,
+                    "degraded": res_2d.degraded,
+                    "build_status": res_2d.build_status,
+                    "review_reasons": list(res_2d.review_reasons),
+                    "turns": res_2d.turns,
+                    "agent_trace": list(res_2d.agent_trace),
+                    "methods_read": list(res_2d.methods_read),
+                    "assumptions": list(res_2d.assumptions),
+                    "operator_questions": list(res_2d.operator_questions),
+                    "verdict": res_2d.verdict.to_dict() if res_2d.verdict else None,
+                }
+            )
+
+            async with factory() as db:
+                gen = await db.get(ImageGeneration, gen_uuid)
+                if gen is None:
+                    return await _fail("Запись прогона не найдена")
+                gen.params = _json_sanitize(
+                    {
+                        **(gen.params or {}),
+                        "vectorize_method": "cad_agent_2d",
+                        "flat_svg_report": summary_2d,
+                        "cad_agent_2d_report": summary_2d,
+                        "views_reading": views_reading_2d,
+                        "cad_agent_trace": list(res_2d.agent_trace),
+                        **({"unlimited_raw_svg_path": raw_svg_path} if raw_svg_path else {}),
+                        "digitization_type": digitization_type.normalized,
+                        "cad_pipeline_manifest": pipeline_manifest,
+                        **(
+                            {"normalized_source_path": normalized_source_path}
+                            if normalized_source_path
+                            else {}
+                        ),
+                    }
+                )
+                await cad_ir_store.save_revision(
+                    db,
+                    gen,
+                    res_2d.ir,
+                    origin="auto",
+                    created_by=owner_sub,
+                    keep_raster=None,
+                    thin_px=_thin2,
+                    thick_px=_thick2,
+                    draw_text=True,
+                )
+                gen.status = ImageGenStatus.done
+                job = await studio_queue.job_for_generation(db, gen_uuid)
+                await studio_queue.mark_job_done(db, job)
+                await db.commit()
+
+            await _record(
+                "pipeline",
+                "completed",
+                f"2D-агент завершил перечерчивание: {summary_2d.get('entities_total', 0)} сущностей, "
+                f"статус={res_2d.build_status}",
+                {"terminal": True, **summary_2d},
+            )
+            res_2d_payload = {"cad_agent_2d": True, **summary_2d}
+            await _sync_vectorize_result_to_document("cad_agent_2d", res_2d_payload)
+            return res_2d_payload
         if (
             vectorize_method in ("spec", "views", "cad_api", "cad_native")
             and domain_reader is not None

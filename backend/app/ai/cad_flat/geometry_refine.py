@@ -509,6 +509,7 @@ def refine_geometry_against_raster(
     max_added_segments: int = 900,
     max_added_circles: int = 250,
     sheet_class: str = "auto",
+    run_coordinator: bool = True,
 ) -> RefineReport:
     """Snap neural SVG vertices to actual source ink, purge glyph scribbles, recover
     clean linework on text-erased ink, consolidate topology/GOST line types, and promote
@@ -675,9 +676,16 @@ def refine_geometry_against_raster(
     classify_line_weights(ir, ink_mask)
     sem = promote_dimensions_and_hatches(ir)
 
-    from app.ai.cad_flat.geometric_coordinator import coordinate_engineering_geometry
+    from app.ai.cad_flat.geometric_coordinator import (
+        CoordinatorReport,
+        coordinate_engineering_geometry,
+    )
 
-    coord = coordinate_engineering_geometry(ir, linework_png, sheet_class=sheet_class)
+    coord = (
+        coordinate_engineering_geometry(ir, linework_png, sheet_class=sheet_class)
+        if run_coordinator
+        else CoordinatorReport()
+    )
 
     return RefineReport(
         vertices_snapped=snapped,

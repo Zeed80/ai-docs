@@ -980,6 +980,196 @@ async def _run_flat_svg_batch(
     return [records_by_id[e.id] for e in entries if e.id in records_by_id]
 
 
+async def _run_cad_agent_2d_batch(
+    entries: list[BenchEntry],
+    *,
+    out_dir: Path,
+    cache_dir: Path,
+    resume: bool,
+    budget_s: float = 1800.0,
+) -> list[dict[str, Any]]:
+    """Run P8 `cad_agent_2d` in 2 GPU-clean passes (cached ComfyUI SVG -> Strata 2D agent)."""
+    from app.ai.cad_agent.pipeline import run_cad_agent_2d_pipeline
+    from app.ai.cad_flat import run_flat_svg_pipeline
+    from app.ai.cad_ir.dxf_render import verify_dxf_roundtrip
+    from app.ai.cad_ir.schema import CadIR
+    from app.ai.gpu_auto_switch import precision_task_session
+    from app.ai.router import ai_router
+    from app.ai.schemas import AITask
+    from app.config import settings
+
+    raw_svg_cache = cache_dir / "flat_raw"
+    raw_svg_cache.mkdir(parents=True, exist_ok=True)
+
+    records_by_id: dict[str, dict[str, Any]] = {}
+    pending: list[BenchEntry] = []
+    for entry in entries:
+        rec_path = out_dir / f"{entry.id}.json"
+        if resume and rec_path.is_file():
+            existing = json.loads(rec_path.read_text(encoding="utf-8"))
+            if not existing.get("infra_exception"):
+                records_by_id[entry.id] = existing
+                print(f"[RESUME] cad_agent_2d {entry.id}", flush=True)
+                continue
+        pending.append(entry)
+
+    if not pending:
+        return [records_by_id[e.id] for e in entries if e.id in records_by_id]
+
+    comfy_outputs: dict[str, dict[str, Any]] = {}
+    for entry in pending:
+        src_bytes = _resolve_repo_path(entry.path).read_bytes()
+        src_sha = hashlib.sha256(src_bytes).hexdigest()[:24]
+        svg_cache_file = raw_svg_cache / f"{src_sha}.svg"
+        meta_cache_file = raw_svg_cache / f"{src_sha}.meta.json"
+        if svg_cache_file.is_file() and meta_cache_file.is_file():
+            raw_svg = svg_cache_file.read_bytes()
+            meta = json.loads(meta_cache_file.read_text(encoding="utf-8"))
+            comfy_outputs[entry.id] = {
+                "src_bytes": src_bytes,
+                "raw_svg": raw_svg,
+                "comfy_elapsed_s": float(meta.get("comfy_elapsed_s") or 0.0),
+                "error": None,
+            }
+            print(f"[CACHE-SVG] {entry.id}", flush=True)
+        else:
+            print(f"[COMFY-SVG] {entry.id} ...", flush=True)
+            t0 = time.monotonic()
+            try:
+                flat_res = await asyncio.to_thread(
+                    run_flat_svg_pipeline,
+                    src_bytes,
+                    comfy_url=settings.comfyui_url,
+                    checkpoint=settings.unlimited_svg_checkpoint,
+                    timeout_s=settings.unlimited_svg_timeout_s,
+                )
+                dt_s = round(time.monotonic() - t0, 2)
+                svg_cache_file.write_bytes(flat_res.raw_svg_bytes)
+                meta_cache_file.write_text(
+                    json.dumps({"comfy_elapsed_s": dt_s}, indent=2), encoding="utf-8"
+                )
+                comfy_outputs[entry.id] = {
+                    "src_bytes": src_bytes,
+                    "raw_svg": flat_res.raw_svg_bytes,
+                    "comfy_elapsed_s": dt_s,
+                    "error": None,
+                }
+            except Exception as exc:  # noqa: BLE001
+                comfy_outputs[entry.id] = {
+                    "src_bytes": src_bytes,
+                    "raw_svg": None,
+                    "comfy_elapsed_s": round(time.monotonic() - t0, 2),
+                    "error": f"{type(exc).__name__}: {str(exc)[:240]}",
+                }
+
+    async with precision_task_session(AITask.DRAWING_ANALYSIS_VLM, reason="bench.cad_agent_2d"):
+        for idx, entry in enumerate(pending, start=1):
+            item = comfy_outputs[entry.id]
+            comfy_s = float(item["comfy_elapsed_s"])
+            if item["error"] or not item["raw_svg"]:
+                rec = {
+                    "id": entry.id,
+                    "path": entry.path,
+                    "method": "cad_agent_2d",
+                    "mode": "2d",
+                    "split": entry.split,
+                    "kind": entry.kind,
+                    "class_hint": entry.class_hint,
+                    "degradation": entry.degradation,
+                    "ok": False,
+                    "error": item["error"] or "empty raw svg",
+                    "comfy_elapsed_s": comfy_s,
+                    "elapsed_s": comfy_s,
+                    "infra_exception": True,
+                }
+                records_by_id[entry.id] = rec
+                (out_dir / f"{entry.id}.json").write_text(
+                    json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                continue
+
+            print(f"[AGENT-2D {idx}/{len(pending)}] {entry.id} ...", flush=True)
+            t_vlm = time.monotonic()
+            try:
+                res_2d = await run_cad_agent_2d_pipeline(
+                    item["src_bytes"],
+                    raw_svg_bytes=item["raw_svg"],
+                    router=ai_router,
+                    budget_s=budget_s,
+                    max_steps=45,
+                    generation_id=f"bench_2d_{entry.id}",
+                )
+                ir = res_2d.ir
+                guard = res_2d.guard
+                dxf_check = verify_dxf_roundtrip(ir)
+                metrics_2d: dict[str, Any] = {}
+                if entry.truth.ir_json:
+                    truth_ir = CadIR.model_validate_json(
+                        _resolve_repo_path(entry.truth.ir_json).read_text(encoding="utf-8")
+                    )
+                    metrics_2d = score_2d_ir_against_truth(ir, truth_ir)
+                vlm_s = round(time.monotonic() - t_vlm, 2)
+                rec = {
+                    "id": entry.id,
+                    "path": entry.path,
+                    "method": "cad_agent_2d",
+                    "mode": "2d",
+                    "split": entry.split,
+                    "kind": entry.kind,
+                    "class_hint": entry.class_hint,
+                    "degradation": entry.degradation,
+                    "ok": bool(res_2d.ok),
+                    "build_status": res_2d.build_status,
+                    "turns": res_2d.turns,
+                    "methods_read": list(res_2d.methods_read),
+                    "entities_total": len(ir.entities),
+                    "vlm_texts": res_2d.vlm_texts,
+                    "metrics_2d": metrics_2d,
+                    "recall_2px": getattr(guard, "recall_2px", 0.0) if guard else 0.0,
+                    "recall_4px": getattr(guard, "recall_4px", 0.0) if guard else 0.0,
+                    "precision_2px": getattr(guard, "precision_2px", 0.0) if guard else 0.0,
+                    "precision_4px": getattr(guard, "precision_4px", 0.0) if guard else 0.0,
+                    "drift_med_px": getattr(guard, "drift_med_px", 0.0) if guard else 0.0,
+                    "dxf_roundtrip_ok": bool(dxf_check.get("ok")),
+                    "comfy_elapsed_s": comfy_s,
+                    "vlm_elapsed_s": vlm_s,
+                    "elapsed_s": round(comfy_s + vlm_s, 2),
+                    "infra_exception": False,
+                }
+            except Exception as exc:  # noqa: BLE001
+                vlm_s = round(time.monotonic() - t_vlm, 2)
+                rec = {
+                    "id": entry.id,
+                    "path": entry.path,
+                    "method": "cad_agent_2d",
+                    "mode": "2d",
+                    "split": entry.split,
+                    "kind": entry.kind,
+                    "class_hint": entry.class_hint,
+                    "degradation": entry.degradation,
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {str(exc)[:240]}",
+                    "comfy_elapsed_s": comfy_s,
+                    "vlm_elapsed_s": vlm_s,
+                    "elapsed_s": round(comfy_s + vlm_s, 2),
+                    "infra_exception": True,
+                }
+            records_by_id[entry.id] = rec
+            (out_dir / f"{entry.id}.json").write_text(
+                json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            print(
+                f"[DONE 2D {idx}/{len(pending)}] {entry.id}: ok={rec.get('ok')} "
+                f"turns={rec.get('turns')} labels={(rec.get('metrics_2d') or {}).get('label_recall_exact')} "
+                f"dim_agree={(rec.get('metrics_2d') or {}).get('dimension_agreement_share')} "
+                f"line_cls={(rec.get('metrics_2d') or {}).get('line_class_accuracy')} "
+                f"r4={rec.get('recall_4px')} dxf={rec.get('dxf_roundtrip_ok')} ({rec.get('elapsed_s')}s)",
+                flush=True,
+            )
+
+    return [records_by_id[e.id] for e in entries if e.id in records_by_id]
+
+
 def _write_run_outputs(
     out_dir: Path,
     records: list[dict[str, Any]],
@@ -1025,14 +1215,6 @@ def _write_run_outputs(
 
 async def _main_async(args: argparse.Namespace) -> int:
     method = str(args.method)
-    if method == "cad_agent_2d":
-        print(
-            f"[ERROR] Method {method!r} is not implemented yet (scheduled for P8).",
-            file=sys.stderr,
-            flush=True,
-        )
-        return 2
-
     mode = METHOD_TO_MODE[method]
     manifest_path = _resolve_repo_path(args.manifest)
     manifest = BenchManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
@@ -1066,9 +1248,18 @@ async def _main_async(args: argparse.Namespace) -> int:
     )
 
     if mode == "2d":
-        records = await _run_flat_svg_batch(
-            entries, out_dir=out_dir, cache_dir=cache_dir, resume=bool(args.resume)
-        )
+        if method == "cad_agent_2d":
+            records = await _run_cad_agent_2d_batch(
+                entries,
+                out_dir=out_dir,
+                cache_dir=cache_dir,
+                resume=bool(args.resume),
+                budget_s=float(args.budget_s) if args.budget_s is not None else 1800.0,
+            )
+        else:
+            records = await _run_flat_svg_batch(
+                entries, out_dir=out_dir, cache_dir=cache_dir, resume=bool(args.resume)
+            )
         summary = _write_run_outputs(
             out_dir,
             records,

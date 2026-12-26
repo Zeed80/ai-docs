@@ -126,8 +126,16 @@ class CadAgentWorkspace:
     total_output_tokens: int = 0
     active_engine: Literal["cad_api", "cad_native"] = "cad_api"
     accepted_steps: list[dict[str, Any]] = field(default_factory=list)
+    # P8.2: 2D agent state (working CadIR JSON + last verification summaries)
+    working_ir_json: dict[str, Any] | None = None
+    last_overlay_metrics: dict[str, Any] = field(default_factory=dict)
+    last_dimensions_check: dict[str, Any] = field(default_factory=dict)
+    last_texts_check: dict[str, Any] = field(default_factory=dict)
     # Transient runtime-only fields (never serialized to Postgres)
     prepared_png: bytes | None = field(default=None, repr=False)
+    cleaned_sheet_png: bytes | None = field(default=None, repr=False)
+    candidate_ir: Any | None = field(default=None, repr=False)
+    working_ir: Any | None = field(default=None, repr=False)
     native_session_id: str | None = field(default=None, repr=False)
     runtime_builds: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
 
@@ -187,6 +195,14 @@ class CadAgentWorkspace:
             "total_output_tokens": int(self.total_output_tokens),
             "active_engine": self.active_engine,
             "accepted_steps": list(self.accepted_steps),
+            "working_ir_json": (
+                self.working_ir.model_dump(mode="json")
+                if self.working_ir is not None and hasattr(self.working_ir, "model_dump")
+                else self.working_ir_json
+            ),
+            "last_overlay_metrics": dict(self.last_overlay_metrics),
+            "last_dimensions_check": dict(self.last_dimensions_check),
+            "last_texts_check": dict(self.last_texts_check),
         }
 
     @classmethod
@@ -236,5 +252,13 @@ class CadAgentWorkspace:
             total_output_tokens=int(data.get("total_output_tokens") or 0),
             active_engine="cad_native" if data.get("active_engine") == "cad_native" else "cad_api",
             accepted_steps=list(data.get("accepted_steps") or []),
+            working_ir_json=(
+                dict(data["working_ir_json"])
+                if isinstance(data.get("working_ir_json"), dict)
+                else None
+            ),
+            last_overlay_metrics=dict(data.get("last_overlay_metrics") or {}),
+            last_dimensions_check=dict(data.get("last_dimensions_check") or {}),
+            last_texts_check=dict(data.get("last_texts_check") or {}),
             prepared_png=prepared_png,
         )

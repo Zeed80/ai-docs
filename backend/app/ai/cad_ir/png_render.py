@@ -378,6 +378,9 @@ def render_ir_to_png(
     import cv2
     import numpy as np
 
+    from app.ai.cad_ir.dim_render import sync_associative_dimensions
+
+    sync_associative_dimensions(ir)
     sheet_mm = max(ir.sheet.width_mm or 0.0, ir.sheet.height_mm or 0.0) if ir.sheet else 0.0
     canvas = rasterize_entities(
         ir.entities,

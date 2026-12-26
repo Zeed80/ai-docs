@@ -643,23 +643,23 @@ flowchart LR
 
 ### P8. 2D-агент
 
-- [ ] **P8.1** Подрежимы UI «Копия листа» / «Перечертить по ЕСКД» (`vectorize_method`
+- [x] **P8.1** Подрежимы UI «Копия листа» / «Перечертить по ЕСКД» (`vectorize_method`
   `flat_svg` / `cad_agent_2d`), строки i18n.
-- [ ] **P8.2** Инструменты 2D (раздел 4.7) поверх операций `patch_ir`
+- [x] **P8.2** Инструменты 2D (раздел 4.7) поверх операций `patch_ir`
   (`image_generation.py#L3716-L4277` — вынести применение операций в сервисную функцию,
   чтобы агент и HTTP вызывали один код) и `cad_ir/constraints.py`.
-- [ ] **P8.3** Ассоциативные размеры: `DimensionEntity` получает `refs: [entity_id, entity_id]`
+- [x] **P8.3** Ассоциативные размеры: `DimensionEntity` получает `refs: [entity_id, entity_id]`
   (миграция схемы IR с обратной совместимостью, `cad_ir/schema.py`), рендер DXF/SVG/PNG
   (`dim_render.py`, `dxf_render.py`), `verify.dimensions`.
-- [ ] **P8.4** Классовые эвристики `geometric_coordinator` (`_explode_stepped_shaft_polylines`,
+- [x] **P8.4** Классовые эвристики `geometric_coordinator` (`_explode_stepped_shaft_polylines`,
   `_coordinate_coaxial_symmetry`, симметрии ступеней) — из обязательного конвейера в
   инструмент `ir.snap` для агента; в `flat_svg` («Копия листа») оставить как есть до A/B.
-- [ ] **P8.5** `_run_cad_agent_2d_method` в `cad_trace.py`, сохранение
+- [x] **P8.5** `_run_cad_agent_2d_method` в `cad_trace.py`, сохранение
   `cad_ir_store.save_revision(origin="auto")`, журнал шагов, GPU: Unlimited-SVG (ComfyUI) и
   VLM делят GPU — кандидаты векторизации считать **до** сессии VLM
   (`gpu_lock.unload_llm_servers()` уже вызывается внутри ComfyUI-клиента), затем
   `precision_task_session` для агента.
-- [ ] **P8.6** Бенч 2D (раздел 5) против `flat_svg`; Playwright `cad-agent-2d.spec.ts`.
+- [x] **P8.6** Бенч 2D (раздел 5) против `flat_svg`; Playwright `cad-agent-2d.spec.ts`.
 
 ### P9. A/B, решение владельца, вывод наследия
 
@@ -708,6 +708,7 @@ flowchart LR
 | P6.1–P6.4 (`cad_agent` в продукте + калибровка арбитра + прогон 16 листов `holdout`) | 2026-12-26 | Калибровка `ArbiterThresholds` на dev (`min_label_share=0.65`, `min_reproject_supported=0.55`, `min_reproject_explained=0.45`); 5-точечный подбор масштаба в `verify.reproject`; исправлены `build.render` (`KeyError: 0`), таймаут `compare_step_iou` (`60→240 с`) и дефолт `--budget-s 7200` для `cad_agent*`. Юнит-тесты `166 passed`, `typecheck` + `32/32 Vitest` + `5/5 Playwright` (вкл. `320/412 px`), `cad-kernel-smoke 60/60`, `cad-runner-smoke 17/17` | `built 14/14 (100.0%)` (vs `cad_api 13/14 = 92.9%`) · IoU `0.8607` (7 STEP: `shaft_2 1.000`, `flange_2 1.000`, `plate_2 0.997`, `shaft_3 0.994`, `flange_2_photo 0.963`, `housing_2 0.573`, `housing_2_photo 0.498`) · bbox±1% `6/8 (75.0%)` (vs `cad_api 5/8 = 62.5%`, равно `cad_native 6/8`) · honest `2/2 (100.0%)` (vs `cad_api 1/2`, `cad_native 0/2`) · labels@place `45.8%` · reproj `60.9%` · ср. `48.8` шагов · `29537.9 с` | Собрал `c8d8313e_p018` (`bbox±1% = True`), честно отклонил оба `holdout`-отказа (`2/2 = 100%`). `synth_housing_2` был прерван старым лимитом `1800 с` сразу после `b1` (дефолт поднят до `7200 с`). Артефакты: `data/cad-bench/p6_cad_agent_holdout/` |
 | P6.5 (живой Celery E2E на 3 листах + `/cad/[id]/editor` + `add_feature`) | 2026-12-26 | `3/3 (100%)` в продовом стеке (`celery-worker` + `Strata` + `cad-freecad-runner` + `cad-kernel` + Postgres + MinIO): `synth_shaft_0` (`STEP 13012 B`, `STL 163684 B`, `CadIR 154`, `173` шага, `4518 с`), `synth_housing_0` (`STEP 20570 B`, `STL 153684 B`, `CadIR 130`, `171` шаг, `6710 с`), `synth_plate_0` (`STEP 15224 B`, `STL 77084 B`, `CadIR 133`, `48` шагов, `1267 с`) | — | На всех 3 листах: `EMG rev=0`, `editor_ready=True` (`feature_tree_from_graph`), без утечки `brep_zlib_b64` в `params`/EMG, `add_feature_to_graph(hole)` прошёл (`ok=True`). По пути исправлены импорты `_run_cad_agent_task` (`_get_session_factory`, `app.storage`). Артефакт: `data/cad-bench/p6_live_celery_e2e.json` |
 | P7.1–P7.3 (`brep_step` в EMG + размеры листа из `LabelRegistry` + `verify.sheet_compare`) | 2026-12-26 | `Feature.kind`/`Feature3D.kind` синхронизированы (`brep_step`), маркеры `STEP("имя")` и пересборка шагов через `cad-freecad-runner` (`_rebuild_native_brep_from_steps`, без `brep_zlib_b64` в EMG); `_place_label_registry_dimensions` для любого класса детали; `verify.sheet_compare` + блок сравнения на `/cad/[id]`. Юнит-тесты `76 passed`, `emg-regression 4/4`, `typecheck` + `32/32 Vitest` + `5/5 Playwright` | — (инженерный этап без VLM-прогона по согласованию с владельцем) | Инструментов в реестре: `31` (`verify.sheet_compare` добавлен). Проверены `cad-kernel-smoke` (вкл. кейс `brep + brep_step`) и `cad-runner-smoke` после пересборки образов. |
+| P8.1–P8.6 (`cad_agent_2d` — 2D-агент перечерчивания по ЕСКД) | 2026-12-26 | `10/10` · labels exact `48.7% → 61.9% (+13.1 п.п.)` · dim agree `1.1% → 25.9% (+24.9 п.п., 24×)` · line class `52.0% → 47.2%` · recall@4px `97.3% → 94.2%` · prec@4px `96.5% → 92.0%` · DXF `100%` · `247.7 → 1137.4 с` | `6/6` · labels exact `47.2% → 67.8% (+20.6 п.п.)` · dim agree `3.1% → 44.6% (+41.5 п.п., 14.5×)` · line class `51.2% → 41.6%` · recall@4px `98.1% → 90.1%` · prec@4px `97.0% → 86.7%` · DXF `100%` · `126.4 → 915.0 с` | 15 2D-инструментов (`ir.*`, `verify.overlay/dimensions/texts`), ассоциативные `DimensionEntity.refs` (DXF/SVG/PNG), общий `apply_ir_patch_ops`, селективный `ir.snap`, 2D-арбитр `evaluate_2d_arbiter`, UI-селектор «Копия листа» / «Перечертить по ЕСКД (агент)». Юнит-тесты `56 passed` + `11 passed` (`test_cad_digitize_bench.py`), `typecheck` + `32/32 Vitest` + `6/6 Playwright` (`cad-agent-2d.spec.ts` + `cad-agent-engine.spec.ts`, вкл. `320/412 px`), `cad-kernel-smoke 61/61`, `cad-runner-smoke 17/17`. Артефакты: `data/cad-bench/p8_cad_agent_2d_{dev,holdout}/` |
 
 ## 9. Решения владельца (2026-12-23)
 

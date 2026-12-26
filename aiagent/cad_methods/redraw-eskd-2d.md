@@ -25,8 +25,9 @@ signals:
 ## Какие инструменты использовать
 
 - `sheet.overview`, `sheet.zoom`, `views.detect`, `labels.read`, `labels.list`, `measure.scale` — полная инвентаризация листа.
-- В 2D-контуре — операции правки `ir.*` (кандидаты, принятие/добавление сущностей, ассоциативные размеры, штриховка, выравнивание) и проверки наложения/размеров/текстов.
-- `finalize` / `ask.operator` — завершение и фиксация нечитаемых участков.
+- `ir.candidates`, `ir.accept`, `ir.add`, `ir.update`, `ir.delete`, `ir.set_scale` — сборка чистого `CadIR` с классами линий ГОСТ 2.303.
+- `ir.add_dimension`, `ir.add_hatch`, `ir.add_text`, `ir.title_block.set`, `ir.snap`, `ir.solve_constraints` — ассоциативные размеры, штриховка, надписи, штамп и выборочное выравнивание.
+- `verify.overlay`, `verify.dimensions`, `verify.texts`, `finalize`, `ask.operator` — проверки полноты, согласованности и завершение.
 
 ## Проверки
 

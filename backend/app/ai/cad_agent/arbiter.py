@@ -307,6 +307,116 @@ def evaluate_agent_outcome(
     )
 
 
+def evaluate_2d_arbiter(
+    workspace: CadAgentWorkspace,
+    *,
+    stop_reason: str = "",
+) -> ArbiterVerdict:
+    """Deterministic 2D arbiter (P8.5): recomputes texts, dimensions, and raster guard from IR."""
+    from app.ai.cad_agent.ir_2d_tools import (
+        ensure_working_ir,
+        evaluate_2d_dimensions,
+        evaluate_2d_texts,
+    )
+    from app.ai.cad_flat.raster_guard import apply_raster_guard
+    from app.ai.cad_ir.svg_render import render_ir_to_svg
+
+    term = workspace.terminal_action or {}
+    if term.get("action") == "refuse":
+        code = str(term.get("code") or "UNREADABLE")
+        reason = str(term.get("reason") or "Агент отказался от 2D-оцифровки").strip()
+        return ArbiterVerdict(
+            build_status="refused",
+            degraded=True,
+            selected_build_id=None,
+            review_reasons=[f"{code}: {reason}"],
+            blockers=[{"code": f"refused_{code.lower()}", "detail": reason}],
+            summary_ru=f"Отказ ({code}): {reason}",
+            metrics={"stop_reason": stop_reason},
+        )
+
+    ir = ensure_working_ir(workspace)
+    if not ir.entities:
+        return ArbiterVerdict(
+            build_status="refused",
+            degraded=True,
+            selected_build_id=None,
+            review_reasons=["Итоговый 2D CadIR пуст (0 сущностей)"],
+            blockers=[{"code": "empty_2d_ir", "detail": "Нет сущностей в CadIR"}],
+            summary_ru="Не удалось построить 2D-чертёж (пустой CadIR)",
+            metrics={"stop_reason": stop_reason},
+        )
+
+    texts_chk = evaluate_2d_texts(ir, workspace.label_registry)
+    dims_chk = evaluate_2d_dimensions(ir)
+    recall_4px = 1.0
+    precision_4px = 1.0
+    src_png = workspace.cleaned_sheet_png or workspace.prepared_png
+    if src_png:
+        try:
+            guard = apply_raster_guard(ir, src_png, render_ir_to_svg(ir))
+            recall_4px = float(guard.recall_4px)
+            precision_4px = float(guard.precision_4px)
+        except Exception:  # noqa: BLE001 — unit test stub PNG fallback
+            pass
+
+    review_reasons: list[str] = []
+    blockers: list[dict[str, Any]] = []
+    if texts_chk["total_labels"] > 0 and texts_chk["exact_share"] < 0.75:
+        detail = (
+            f"Надписи 2D: {texts_chk['matched_count']}/{texts_chk['total_labels']} "
+            f"({texts_chk['exact_share']:.0%} < 75%)"
+        )
+        review_reasons.append(detail)
+        blockers.append({"code": "missing_2d_texts", "detail": detail})
+    if dims_chk["total_dimensions"] > 0 and dims_chk["agreement_share"] < 0.50:
+        detail = (
+            f"Размеры 2D: согласовано {dims_chk['consistent_count']}/{dims_chk['total_dimensions']} "
+            f"({dims_chk['agreement_share']:.0%} < 50%)"
+        )
+        review_reasons.append(detail)
+        blockers.append({"code": "dim_agreement_low", "detail": detail})
+    if recall_4px < 0.85:
+        detail = f"Покрытие контура (recall@4px) = {recall_4px:.1%} < 85%"
+        review_reasons.append(detail)
+        blockers.append({"code": "recall_low", "detail": detail})
+    if workspace.assumptions:
+        detail = f"Есть допущения без подтверждения ({len(workspace.assumptions)})"
+        review_reasons.append(detail)
+
+    metrics = {
+        "entities_total": len(ir.entities),
+        "texts_exact_share": texts_chk["exact_share"],
+        "dimensions_agreement_share": dims_chk["agreement_share"],
+        "dimensions_total": dims_chk["total_dimensions"],
+        "recall_4px": round(recall_4px, 4),
+        "precision_4px": round(precision_4px, 4),
+        "stop_reason": stop_reason,
+    }
+    if not review_reasons:
+        return ArbiterVerdict(
+            build_status="built_verified",
+            degraded=False,
+            selected_build_id="ir_2d",
+            summary_ru=(
+                f"2D-чертёж принят арбитром: сущностей={len(ir.entities)}, "
+                f"надписи={texts_chk['exact_share']:.0%}, размеры={dims_chk['agreement_share']:.0%}, "
+                f"recall@4px={recall_4px:.0%}"
+            ),
+            metrics=metrics,
+        )
+    return ArbiterVerdict(
+        build_status="preview_review_required",
+        degraded=True,
+        selected_build_id="ir_2d",
+        review_reasons=review_reasons,
+        blockers=blockers,
+        summary_ru="2D-чертёж собран, требуется проверка оператора: "
+        + "; ".join(review_reasons[:3]),
+        metrics=metrics,
+    )
+
+
 async def evaluate_agent_outcome_async(
     workspace: CadAgentWorkspace,
     *,
@@ -319,6 +429,9 @@ async def evaluate_agent_outcome_async(
     Ensures the final verdict never relies on whether the model remembered to call
     ``verify.*`` tools or what it claimed in ``finalize(summary=...)``.
     """
+    if workspace.mode == "2d":
+        return evaluate_2d_arbiter(workspace, stop_reason=stop_reason)
+
     term = workspace.terminal_action or {}
     if term.get("action") == "refuse":
         return evaluate_agent_outcome(

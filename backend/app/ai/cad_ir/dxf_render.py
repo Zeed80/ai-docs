@@ -15,7 +15,11 @@ from __future__ import annotations
 import re
 
 from app.ai.cad_ir.annotations import annotation_text
-from app.ai.cad_ir.dim_render import arrow_len_mm, dimension_label
+from app.ai.cad_ir.dim_render import (
+    arrow_len_mm,
+    dimension_label,
+    resolve_dimension_endpoints,
+)
 from app.ai.cad_ir.schema import (
     LINE_CLASS_LAYERS,
     TEXT_LAYER,
@@ -152,8 +156,9 @@ def render_ir_to_dxf(ir: CadIR) -> bytes:
             # measurement points and labels instead of receiving exploded
             # LINE/SOLID/TEXT graphics.
             dim_attribs = {"layer": "DIM"}
-            p1_mm = pt(entity.p1.x, entity.p1.y)
-            p2_mm = pt(entity.p2.x, entity.p2.y)
+            dp1, dp2 = resolve_dimension_endpoints(ir, entity)
+            p1_mm = pt(dp1.x, dp1.y)
+            p2_mm = pt(dp2.x, dp2.y)
             label_text = dimension_label(entity)
             text = label_text or "<>"
             override = {"dimtxt": 3.5, "dimasz": arrow_len_mm()}

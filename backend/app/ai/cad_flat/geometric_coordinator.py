@@ -684,7 +684,219 @@ def coordinate_engineering_geometry(
     return report
 
 
+def _bind_promoted_dimensions_to_contour(ir: CadIR) -> int:
+    """Bind floating witness-line ``DimensionEntity`` items to contour ``refs`` and calibrate scale."""
+    from app.ai.cad_ir.dim_render import sync_associative_dimensions
+    from app.ai.cad_ir.schema import Arc
+
+    contours = [
+        e
+        for e in ir.entities
+        if not getattr(e, "construction", False)
+        and getattr(e, "line_class", "contour") in ("contour", "hidden", "thin")
+    ]
+    seg_contours = [e for e in contours if isinstance(e, Segment)]
+    circ_contours = [e for e in contours if isinstance(e, (Circle, Arc))]
+
+    bound_count = 0
+    for ent in ir.entities:
+        if not isinstance(ent, DimensionEntity) or ent.refs:
+            continue
+        dx = ent.p2.x - ent.p1.x
+        dy = ent.p2.y - ent.p1.y
+        span = math.hypot(dx, dy)
+        if span < 2.0:
+            continue
+
+        if ent.kind in ("diameter", "radial") and circ_contours:
+            mid_x = 0.5 * (ent.p1.x + ent.p2.x)
+            mid_y = 0.5 * (ent.p1.y + ent.p2.y)
+            best_c: Circle | Arc | None = None
+            best_score = 1e9
+            for c in circ_contours:
+                target_span = 2.0 * c.radius if ent.kind == "diameter" else c.radius
+                span_err = abs(target_span - span)
+                center_dist = math.hypot(c.center.x - mid_x, c.center.y - mid_y)
+                if span_err <= max(10.0, 0.12 * span) and center_dist <= max(80.0, 2.5 * c.radius):
+                    score = span_err * 3.0 + center_dist
+                    if score < best_score:
+                        best_score = score
+                        best_c = c
+            if best_c is not None:
+                ent.refs = [best_c.id]
+                bound_count += 1
+                continue
+
+        # Linear dimension: project p1 and p2 along witness-line normal onto two parallel segments
+        ux, uy = dx / span, dy / span
+        nx, ny = -uy, ux
+
+        def _find_witness_seg(px: float, py: float) -> list[tuple[float, float, Segment]]:
+            hits: list[tuple[float, float, Segment]] = []
+            for seg in seg_contours:
+                sx = seg.p2.x - seg.p1.x
+                sy = seg.p2.y - seg.p1.y
+                sl = math.hypot(sx, sy)
+                if sl < 4.0:
+                    continue
+                # Segment should be roughly perpendicular to dimension vector u
+                if abs((sx * ux + sy * uy) / sl) > 0.25:
+                    continue
+                # Distance along u from (px, py) to segment midpoint
+                mx = 0.5 * (seg.p1.x + seg.p2.x)
+                my = 0.5 * (seg.p1.y + seg.p2.y)
+                du = abs((mx - px) * ux + (my - py) * uy)
+                if du > 6.0:
+                    continue
+                dn = (mx - px) * nx + (my - py) * ny
+                if abs(dn) <= 220.0:
+                    hits.append((du, dn, seg))
+            hits.sort(key=lambda item: (item[0], abs(item[1])))
+            return hits
+
+        cands_1 = _find_witness_seg(ent.p1.x, ent.p1.y)
+        cands_2 = _find_witness_seg(ent.p2.x, ent.p2.y)
+        best_pair: tuple[float, Segment, Segment] | None = None
+        for du1, dn1, s1 in cands_1[:6]:
+            for du2, dn2, s2 in cands_2[:6]:
+                if s1.id == s2.id:
+                    continue
+                # Both segments should lie on the same side of the dimension line (or very close)
+                if dn1 * dn2 < 0 and min(abs(dn1), abs(dn2)) > 16.0:
+                    continue
+                score = du1 + du2 + 0.25 * abs(dn1 - dn2) + 0.05 * (abs(dn1) + abs(dn2))
+                if best_pair is None or score < best_pair[0]:
+                    best_pair = (score, s1, s2)
+        if best_pair is not None:
+            ent.refs = [best_pair[1].id, best_pair[2].id]
+            bound_count += 1
+
+    sync_associative_dimensions(ir)
+
+    # Calibrate ir.scale from bound associative dimensions when not manually locked
+    if ir.scale_source != "manual":
+        ratios: list[float] = []
+        for ent in ir.entities:
+            if not isinstance(ent, DimensionEntity) or not ent.refs:
+                continue
+            val_mm = ent.value_mm or _parse_nominal_mm(ent.text)
+            if val_mm is None or val_mm <= 0:
+                continue
+            sp = math.hypot(ent.p2.x - ent.p1.x, ent.p2.y - ent.p1.y)
+            if sp > 2.0:
+                ratio = val_mm / sp
+                if 0.01 <= ratio <= 20.0:
+                    ratios.append(ratio)
+        if ratios:
+            ir.scale = round(float(np.median(ratios)), 6)
+            ir.scale_source = "associative_dimensions"
+
+    return bound_count
+
+
+def run_selective_snap(
+    ir: CadIR,
+    cleaned_png: bytes | None = None,
+    *,
+    ops: tuple[str, ...] | list[str] = ("symmetry", "orthogonal", "circles", "dimensions"),
+    bbox_px: list[float] | tuple[float, ...] | None = None,
+) -> dict[str, int]:
+    """Run selected Engineer-Constructor snapping passes on demand (P8.4 ``ir.snap``)."""
+    from app.ai.cad_ir.dim_render import sync_associative_dimensions
+
+    wanted = {str(o).strip().lower() for o in ops if str(o).strip()}
+    report = CoordinatorReport()
+
+    ink_mask: np.ndarray | None = None
+    if cleaned_png:
+        arr = np.frombuffer(cleaned_png, dtype=np.uint8)
+        gray = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+        if gray is not None:
+            ink_mask = gray < 205
+
+    # Optional bbox scoping: temporarily partition entities outside bbox_px
+    outside_entities: list[Entity] = []
+    if bbox_px and len(bbox_px) >= 4:
+        x0, y0, x1, y1 = (
+            float(bbox_px[0]),
+            float(bbox_px[1]),
+            float(bbox_px[2]),
+            float(bbox_px[3]),
+        )
+
+        def _inside(ent: Entity) -> bool:
+            if isinstance(ent, Segment):
+                mx, my = 0.5 * (ent.p1.x + ent.p2.x), 0.5 * (ent.p1.y + ent.p2.y)
+                return x0 <= mx <= x1 and y0 <= my <= y1
+            if isinstance(ent, Circle):
+                return x0 <= ent.center.x <= x1 and y0 <= ent.center.y <= y1
+            if isinstance(ent, TextEntity):
+                return x0 <= ent.position.x <= x1 and y0 <= ent.position.y <= y1
+            if isinstance(ent, Polyline) and ent.points:
+                mx = sum(p.x for p in ent.points) / len(ent.points)
+                my = sum(p.y for p in ent.points) / len(ent.points)
+                return x0 <= mx <= x1 and y0 <= my <= y1
+            return True
+
+        inside_entities: list[Entity] = []
+        for ent in ir.entities:
+            if _inside(ent):
+                inside_entities.append(ent)
+            else:
+                outside_entities.append(ent)
+        ir.entities = inside_entities
+
+    ortho_snapped = 0
+    if "orthogonal" in wanted or "tangent" in wanted:
+        for ent in ir.entities:
+            if isinstance(ent, Segment):
+                dx = ent.p2.x - ent.p1.x
+                dy = ent.p2.y - ent.p1.y
+                length = math.hypot(dx, dy)
+                if length < 1e-3:
+                    continue
+                ang = abs(math.degrees(math.atan2(dy, dx))) % 180.0
+                if ang <= 2.5 or ang >= 177.5:
+                    ym = 0.5 * (ent.p1.y + ent.p2.y)
+                    ent.p1.y = ym
+                    ent.p2.y = ym
+                    ortho_snapped += 1
+                elif abs(ang - 90.0) <= 2.5:
+                    xm = 0.5 * (ent.p1.x + ent.p2.x)
+                    ent.p1.x = xm
+                    ent.p2.x = xm
+                    ortho_snapped += 1
+        if ink_mask is not None:
+            _bridge_collinear_pipes(ir, ink_mask, report)
+
+    if "symmetry" in wanted:
+        _coordinate_coaxial_symmetry(ir, report)
+    if "circles" in wanted:
+        _regularize_circular_sections_and_bubbles(ir, report)
+    dims_bound = 0
+    if "dimensions" in wanted:
+        _promote_dimensions_and_arrows(ir, ink_mask, report)
+        dims_bound = _bind_promoted_dimensions_to_contour(ir)
+
+    if outside_entities:
+        ir.entities = outside_entities + ir.entities
+
+    dims_synced = sync_associative_dimensions(ir)
+    return {
+        "symmetric_steps": report.symmetric_steps,
+        "shoulders_coordinated": report.shoulders_coordinated,
+        "orthogonal_snapped": ortho_snapped,
+        "circles_regularized": report.circles_regularized,
+        "dimensions_promoted": report.dimensions_promoted,
+        "dimensions_bound": dims_bound,
+        "arrows_emitted": report.arrows_emitted,
+        "collinear_pipes_bridged": report.collinear_pipes_bridged,
+        "associative_dims_synced": dims_synced,
+    }
+
+
 __all__ = [
     "CoordinatorReport",
     "coordinate_engineering_geometry",
+    "run_selective_snap",
 ]
