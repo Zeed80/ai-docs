@@ -97,7 +97,20 @@ async def test_cad_agent_loop_native_flow_and_methods_read() -> None:
             step_index=1,
             engine="cad_api",
             ok=True,
-            kernel_summary={"solid_count": 1},
+            kernel_summary={
+                "solid_count": 1,
+                "reprojection_by_view": {
+                    "v1": {
+                        "ok": True,
+                        "scale_verified": True,
+                        "body_supported": 0.95,
+                        "sheet_explained": 0.90,
+                        "extent_ok": True,
+                        "extent_rel_error": 0.005,
+                        "f1": 0.92,
+                    }
+                },
+            },
             deterministic_score=0.85,
         )
     )

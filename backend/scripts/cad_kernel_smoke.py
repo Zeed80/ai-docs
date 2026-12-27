@@ -2098,6 +2098,33 @@ def _check_step_iou() -> None:
         f"HTTP {st_half}, iou={iou_half}",
     )
 
+    # R1.1: /step-to-brep + 6-face ortho/sec projections
+    st_s2b, res_s2b = _post("/step-to-brep", {"step_b64": a_b64, "scale_xyz": [1.05, 1.0, 1.0]})
+    s2b_ok = (
+        st_s2b == 200
+        and isinstance(res_s2b, dict)
+        and bool(res_s2b.get("brep_zlib_b64"))
+        and abs(float((res_s2b.get("bounds_mm") or {}).get("x") or 0.0) - 42.0) <= 0.1
+        and bool(res_s2b.get("faces"))
+        and "bbox_mm" in (res_s2b["faces"][0] if res_s2b.get("faces") else {})
+    )
+    check("step-to-brep scaled + face bbox_mm", s2b_ok, f"HTTP {st_s2b}")
+
+    st_proj, res_proj = _post(
+        "/project",
+        {
+            "candidate": boxes["a"],
+            "views": ["ortho_xz", "ortho_neg_xz", "sec_xz", "sec_yz"],
+            "confirm_assumptions": True,
+        },
+    )
+    proj_views = (res_proj or {}).get("views") if isinstance(res_proj, dict) else {}
+    proj_ok = st_proj == 200 and all(
+        isinstance(proj_views.get(k), dict) and bool(proj_views[k].get("visible"))
+        for k in ("ortho_xz", "ortho_neg_xz", "sec_xz", "sec_yz")
+    )
+    check("project 6-face ortho + central section views", proj_ok, f"HTTP {st_proj}")
+
 
 if __name__ == "__main__":
     sys.exit(main())

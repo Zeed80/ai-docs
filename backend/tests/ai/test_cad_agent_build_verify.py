@@ -304,7 +304,7 @@ async def test_verify_reproject_detects_missing_hole_on_synthetic_plate(
         generation_id="g-reproj",
         prepared_png=sheet_png,
         view_registry=[
-            ViewEntry(view_id="v1", bbox_px=[120, 120, 680, 480], role="front", scale=0.2)
+            ViewEntry(view_id="v1", bbox_px=[120, 120, 680, 480], role="front", scale=5.0)
         ],
     )
 
@@ -378,10 +378,12 @@ async def test_verify_labels_geometric_place_rejects_flat_box_for_diameter() -> 
 
     _, env_box = await reg.invoke("verify.labels", {"build_id": "b1"}, ws)
     assert env_box.ok
-    assert env_box.data["measurable_total"] == 2
-    assert env_box.data["matched_count"] == 1  # only "40" matched
-    assert env_box.data["non_measurable_count"] == 1  # Ra 3.2
-    assert env_box.data["missed"][0]["text"] == "Ø24"
+    # R1.2: without view/bbox binding, labels are honestly non_measurable for geometric-place,
+    # while labels_value_found still rejects flat box (no Ø24 cylinder -> 1/2 = 0.5).
+    assert env_box.data["measurable_total"] == 0
+    assert env_box.data["labels_value_found_total"] == 2
+    assert env_box.data["labels_value_found_count"] == 1
+    assert env_box.data["labels_value_found_share"] == 0.5
 
     # Build 2: cylinder/plate with actual Ø24 cylindrical face
     b_cyl = BuildRecord(
@@ -399,9 +401,7 @@ async def test_verify_labels_geometric_place_rejects_flat_box_for_diameter() -> 
 
     _, env_cyl = await reg.invoke("verify.labels", {"build_id": "b2"}, ws)
     assert env_cyl.ok
-    assert env_cyl.data["label_share"] == 1.0
-    matched_d = [m for m in env_cyl.data["matched"] if m["text"] == "Ø24"][0]
-    assert matched_d["matched_on"] == "cylindrical_face"
+    assert env_cyl.data["labels_value_found_share"] == 1.0
 
 
 @pytest.mark.asyncio
@@ -471,7 +471,9 @@ async def test_arbiter_ignores_model_verified_claim_when_metrics_fail() -> None:
     verdict = await evaluate_agent_outcome_async(ws, requested_build_id="b1")
     assert verdict.build_status == "preview_review_required"
     assert verdict.degraded is True
-    assert any(b["code"] == "LABEL_NOT_IN_BREP" for b in verdict.blockers)
+    assert any(
+        b["code"] in ("LABEL_NOT_IN_BREP", "LABEL_VALUE_NOT_IN_BREP") for b in verdict.blockers
+    )
 
     # Now supply a build that actually passes labels + reprojection
     rec_good = BuildRecord(

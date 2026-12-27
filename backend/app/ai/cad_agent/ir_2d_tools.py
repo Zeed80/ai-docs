@@ -161,8 +161,14 @@ def _point_to_entity_dist_px(px: float, py: float, ent: Entity) -> float:
     return 1e9
 
 
-def evaluate_2d_dimensions(ir: CadIR, *, bind_tol_px: float = 12.0) -> dict[str, Any]:
-    """Deterministic check of all ``DimensionEntity`` items in ``ir`` (P8.2 / P8.3)."""
+def evaluate_2d_dimensions(
+    ir: CadIR,
+    *,
+    bind_tol_px: float = 12.0,
+    independent_label_registry: list[dict[str, Any]] | None = None,
+    sheet_px_per_mm: float | None = None,
+) -> dict[str, Any]:
+    """Deterministic check of all ``DimensionEntity`` items in ``ir`` (P8.2 / P8.3 / R1.4)."""
     sync_associative_dimensions(ir)
     geom = [
         e
@@ -180,12 +186,20 @@ def evaluate_2d_dimensions(ir: CadIR, *, bind_tol_px: float = 12.0) -> dict[str,
     if mm_per_px <= 0.0:
         mm_per_px = 1.0
 
+    sheet_scale_mm_per_px: float | None = None
+    scale_mismatch = False
+    if sheet_px_per_mm is not None and float(sheet_px_per_mm) > 0.0:
+        sheet_scale_mm_per_px = 1.0 / float(sheet_px_per_mm)
+        if abs(mm_per_px - sheet_scale_mm_per_px) / sheet_scale_mm_per_px > 0.05:
+            scale_mismatch = True
+
     def _bound(px: float, py: float, refs: list[str]) -> bool:
         if refs and all(ir.entity_by_id(r) is not None for r in refs):
             return True
         return any(_point_to_entity_dist_px(px, py, g) <= bind_tol_px for g in geom)
 
     consistent = 0
+    consistent_dims: list[tuple[str, float]] = []
     mismatched: list[dict[str, Any]] = []
     implied_scales: list[float] = []
     for dim in dims:
@@ -212,9 +226,16 @@ def evaluate_2d_dimensions(ir: CadIR, *, bind_tol_px: float = 12.0) -> dict[str,
         geom_ok = abs(span_mm - val_mm) <= tol_mm or (
             dim.kind == "radial" and abs(2.0 * span_mm - val_mm) <= tol_mm
         )
+        if geom_ok and sheet_scale_mm_per_px is not None:
+            sheet_span_mm = span_px * sheet_scale_mm_per_px
+            sheet_tol_mm = max(1.0, 0.05 * val_mm)
+            geom_ok = abs(sheet_span_mm - val_mm) <= sheet_tol_mm or (
+                dim.kind == "radial" and abs(2.0 * sheet_span_mm - val_mm) <= sheet_tol_mm
+            )
         bound_ok = _bound(dim.p1.x, dim.p1.y, dim.refs) and _bound(dim.p2.x, dim.p2.y, dim.refs)
         if geom_ok and bound_ok:
             consistent += 1
+            consistent_dims.append((_norm_text_2d(dim.text or ""), float(val_mm)))
         else:
             mismatched.append(
                 {
@@ -228,30 +249,88 @@ def evaluate_2d_dimensions(ir: CadIR, *, bind_tol_px: float = 12.0) -> dict[str,
                 }
             )
 
+    # R1.4: check dimensional recall against independent Stage 1 label registry
+    expected_dim_labels = 0
+    covered_dim_labels = 0
+    if independent_label_registry:
+        seen_dim_keys: set[str] = set()
+        for entry in independent_label_registry:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("origin") or "label") != "label":
+                continue
+            raw = str(entry.get("text") or "").strip()
+            if not raw:
+                continue
+            parsed = parse_label(raw)
+            if parsed.kind not in ("diameter", "radius", "linear", "thickness", "thread", "pcd"):
+                continue
+            if parsed.value is None or float(parsed.value) <= 0:
+                continue
+            val = float(parsed.value)
+            dkey = f"{parsed.kind}:{round(val, 2)}"
+            if dkey in seen_dim_keys:
+                continue
+            seen_dim_keys.add(dkey)
+            expected_dim_labels += 1
+            norm_raw = _norm_text_2d(raw)
+            tol_v = max(0.5, 0.03 * val)
+            if any(
+                (norm_raw and norm_raw in dt) or abs(dv - val) <= tol_v
+                for dt, dv in consistent_dims
+            ):
+                covered_dim_labels += 1
+
+    dim_recall_share = (
+        round(covered_dim_labels / expected_dim_labels, 4) if expected_dim_labels > 0 else 1.0
+    )
     total = len(dims)
     share = round(consistent / total, 4) if total > 0 else 1.0
     suggested_scale = (
         round(float(np.median(implied_scales)), 6) if implied_scales else round(mm_per_px, 6)
     )
     return {
-        "ok": len(mismatched) == 0,
+        "ok": len(mismatched) == 0 and not scale_mismatch,
         "consistent_count": consistent,
         "total_dimensions": total,
         "agreement_share": share,
         "current_scale_mm_per_px": round(mm_per_px, 6),
+        "sheet_scale_mm_per_px": (
+            round(sheet_scale_mm_per_px, 6) if sheet_scale_mm_per_px is not None else None
+        ),
+        "scale_mismatch": scale_mismatch,
         "suggested_scale_mm_per_px": suggested_scale,
+        "expected_dim_labels": expected_dim_labels,
+        "covered_dim_labels": covered_dim_labels,
+        "dimension_recall_share": dim_recall_share,
         "mismatched": mismatched[:25],
     }
 
 
-def evaluate_2d_texts(ir: CadIR, label_registry: list[dict[str, Any]]) -> dict[str, Any]:
+def evaluate_2d_texts(
+    ir: CadIR,
+    label_registry: list[dict[str, Any]],
+    *,
+    sheet_width_px: int = 0,
+    sheet_height_px: int = 0,
+) -> dict[str, Any]:
     """Deterministic check that every ``origin=='label'`` text in ``label_registry`` is in ``ir``."""
-    ir_texts: set[str] = set()
+    ir_text_items: list[tuple[str, tuple[float, float] | None]] = []
     for ent in ir.entities:
         if isinstance(ent, TextEntity) and ent.text.strip():
-            ir_texts.add(_norm_text_2d(ent.text))
+            ir_text_items.append(
+                (_norm_text_2d(ent.text), (float(ent.position.x), float(ent.position.y)))
+            )
         elif isinstance(ent, DimensionEntity) and ent.text.strip():
-            ir_texts.add(_norm_text_2d(ent.text))
+            cx = 0.5 * (float(ent.p1.x) + float(ent.p2.x))
+            cy = 0.5 * (float(ent.p1.y) + float(ent.p2.y))
+            ir_text_items.append((_norm_text_2d(ent.text), (cx, cy)))
+
+    max_dist_px = (
+        max(140.0, 0.18 * float(max(sheet_width_px, sheet_height_px)))
+        if (sheet_width_px > 0 and sheet_height_px > 0)
+        else None
+    )
 
     matched = 0
     missing: list[dict[str, Any]] = []
@@ -268,7 +347,26 @@ def evaluate_2d_texts(ir: CadIR, label_registry: list[dict[str, Any]]) -> dict[s
         if norm in seen:
             continue
         seen.add(norm)
-        if norm in ir_texts or any(norm in t for t in ir_texts):
+
+        bbox = entry.get("bbox_px")
+        has_bbox = isinstance(bbox, (list, tuple)) and len(bbox) == 4
+        if has_bbox:
+            bx = 0.5 * (float(bbox[0]) + float(bbox[2]))
+            by = 0.5 * (float(bbox[1]) + float(bbox[3]))
+        else:
+            bx = by = 0.0
+
+        found = False
+        for t_norm, pos in ir_text_items:
+            if not (norm == t_norm or norm in t_norm):
+                continue
+            if has_bbox and max_dist_px is not None and pos is not None:
+                if math.hypot(pos[0] - bx, pos[1] - by) > max_dist_px:
+                    continue
+            found = True
+            break
+
+        if found:
             matched += 1
         else:
             missing.append(
@@ -797,7 +895,12 @@ def register_ir_2d_tools(registry: CadToolRegistry) -> None:
 
     async def _verify_dimensions(ws: CadAgentWorkspace, _args: BaseModel) -> ToolEnvelope:
         ir = ensure_working_ir(ws)
-        res = evaluate_2d_dimensions(ir)
+        indep = ws.independent_label_registry or ws.label_registry
+        res = evaluate_2d_dimensions(
+            ir,
+            independent_label_registry=indep,
+            sheet_px_per_mm=ws.sheet_px_per_mm,
+        )
         ws.last_dimensions_check = res
         return ToolEnvelope(
             ok=True,
@@ -812,7 +915,13 @@ def register_ir_2d_tools(registry: CadToolRegistry) -> None:
 
     async def _verify_texts(ws: CadAgentWorkspace, _args: BaseModel) -> ToolEnvelope:
         ir = ensure_working_ir(ws)
-        res = evaluate_2d_texts(ir, ws.label_registry)
+        indep = ws.independent_label_registry or ws.label_registry
+        res = evaluate_2d_texts(
+            ir,
+            indep,
+            sheet_width_px=ws.sheet_width_px,
+            sheet_height_px=ws.sheet_height_px,
+        )
         ws.last_texts_check = res
         return ToolEnvelope(
             ok=True,

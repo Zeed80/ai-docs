@@ -183,7 +183,7 @@ def _frame_lines(ink: Any) -> Any:
     frames = np.zeros_like(lines)
     for index in range(1, count):
         x, y, w, h, _area = stats[index]
-        if w * h < 0.08 * width * height:
+        if w * h < 0.24 * width * height or (w < 0.45 * width and h < 0.45 * height):
             continue
         part = (labels[y : y + h, x : x + w] == index) & (lines[y : y + h, x : x + w] > 0)
         band = max(10, int(0.025 * min(w, h)))
@@ -194,7 +194,9 @@ def _frame_lines(ink: Any) -> Any:
             part[:, -band:].any(axis=1).mean(),
         )
         n_strong = sum(1 for s in sides if s >= 0.65)
-        if min(sides) >= 0.65 or (n_strong >= 3 and w * h >= 0.45 * width * height):
+        if (min(sides) >= 0.65 and w * h >= 0.35 * width * height) or (
+            n_strong >= 3 and w * h >= 0.50 * width * height
+        ):
             # Perimeter strip only: long shaft edges touching the frame would
             # otherwise be removed with it.
             rim = np.zeros_like(part)
@@ -210,7 +212,7 @@ def _frame_lines(ink: Any) -> Any:
     # Near-full-sheet lines (open frame, page rule) with tilt tolerance.
     very_h = (
         cv2.morphologyEx(
-            ink_h, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (int(width * 0.45), 1))
+            ink_h, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (int(width * 0.72), 1))
         )
         & ink
     )
@@ -218,7 +220,7 @@ def _frame_lines(ink: Any) -> Any:
         cv2.morphologyEx(
             ink_v,
             cv2.MORPH_OPEN,
-            cv2.getStructuringElement(cv2.MORPH_RECT, (1, int(height * 0.45))),
+            cv2.getStructuringElement(cv2.MORPH_RECT, (1, int(height * 0.72))),
         )
         & ink
     )

@@ -47,7 +47,7 @@ from app.ai.cad_bench import (  # noqa: E402
     score_2d_ir_against_truth,
     score_bbox_match,
     score_honest_outcome,
-    score_labels_at_place,
+    score_labels_value_found,
 )
 
 SUPPORTED_METHODS: tuple[str, ...] = (
@@ -579,10 +579,15 @@ async def _eval_3d_entry(
                 step_iou_detail = {"error": f"{type(exc).__name__}: {str(exc)[:180]}"}
 
         bbox_match = score_bbox_match(bounds_mm if built else None, entry.truth.bbox_mm)
-        labels_at_place = score_labels_at_place(
+        labels_value_found = score_labels_value_found(
             entry.truth.labels,
             list(res.labels or []),
             kr if built else {},
+        )
+        labels_at_place = (
+            dict(getattr(res, "label_verification", None) or {})
+            if getattr(res, "label_verification", None)
+            else labels_value_found
         )
         reprojection: dict[str, Any] = {}
         if built and res.candidate is not None:
@@ -625,6 +630,7 @@ async def _eval_3d_entry(
             "step_iou": step_iou,
             "step_iou_detail": step_iou_detail,
             "bbox_match": bbox_match,
+            "labels_value_found": labels_value_found,
             "labels_at_place": labels_at_place,
             "reprojection": reprojection,
             "honest_outcome": honest_outcome,

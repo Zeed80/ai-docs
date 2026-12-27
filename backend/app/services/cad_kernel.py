@@ -381,3 +381,57 @@ async def compare_step_iou(
     if not isinstance(data, dict):
         raise CadKernelError("cad-kernel вернул некорректный ответ сравнения STEP")
     return data
+
+
+async def step_to_brep_candidate(
+    step_bytes: bytes,
+    *,
+    scale_xyz: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    label: str = "step_candidate",
+    timeout_s: float = 120.0,
+) -> tuple[FeatureTreeCandidate, dict[str, Any]]:
+    """Convert raw STEP bytes (with optional scale) into a ``FeatureTreeCandidate(kind='brep')``."""
+    from app.ai.cad_ir.feature_tree import Feature3D
+
+    payload = {
+        "step_b64": base64.b64encode(step_bytes).decode("ascii"),
+        "scale_xyz": [float(v) for v in scale_xyz],
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_s, connect=5.0)) as client:
+            response = await client.post(
+                f"{settings.cad_kernel_url.rstrip('/')}/step-to-brep", json=payload
+            )
+    except httpx.HTTPError as exc:
+        detail = str(exc).strip() or type(exc).__name__
+        raise CadKernelUnavailable(f"cad-kernel недоступен: {detail}") from exc
+    if 400 <= response.status_code < 500:
+        try:
+            detail = response.json().get("detail")
+        except ValueError:
+            detail = None
+        raise CadKernelError(
+            str(detail or f"cad-kernel отклонил импорт STEP ({response.status_code})")
+        )
+    if response.status_code != 200:
+        raise CadKernelUnavailable(
+            f"cad-kernel вернул HTTP {response.status_code}: {_error_tail(response)}"
+        )
+    data = response.json()
+    if not isinstance(data, dict) or not data.get("brep_zlib_b64"):
+        raise CadKernelError("cad-kernel вернул некорректный ответ /step-to-brep")
+
+    cand = FeatureTreeCandidate(
+        label=label,
+        score=0.95,
+        features=[
+            Feature3D(
+                kind="brep",
+                params={
+                    "brep_zlib_b64": data["brep_zlib_b64"],
+                    "brep_ref": {"sha256": str(data.get("brep_sha256") or "")},
+                },
+            )
+        ],
+    )
+    return cand, data

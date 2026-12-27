@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import io
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
 from PIL import Image
+
+logger = logging.getLogger(__name__)
 
 from app.ai.agent_config import (
     get_builtin_agent_config,
@@ -313,6 +316,7 @@ async def run_cad_agent_2d_pipeline(
     registry: CadToolRegistry | None = None,
     tracer: CadAgentTracer | None = None,
     workspace: CadAgentWorkspace | None = None,
+    precomputed_reading: Any | None = None,
     on_checkpoint: Any | None = None,
     is_cancelled: Any | None = None,
 ) -> CadAgent2dOutcome:
@@ -320,6 +324,7 @@ async def run_cad_agent_2d_pipeline(
     import cv2
 
     from app.ai.cad_agent.ir_2d_tools import ensure_working_ir
+    from app.ai.cad_agent.perception import detect_sheet_views, resolve_sheet_px_per_mm
     from app.ai.cad_agent.tools import build_default_2d_registry
     from app.ai.cad_flat.engineer_constructor import (
         SheetBlueprint,
@@ -333,7 +338,7 @@ async def run_cad_agent_2d_pipeline(
     from app.ai.cad_flat.raster_guard import apply_raster_guard
     from app.ai.cad_flat.svg_to_ir import svg_to_cad_ir
     from app.ai.cad_flat.text_refine import refine_flat_texts_with_vlm
-    from app.ai.cad_ir.schema import DimensionEntity, TextEntity
+    from app.ai.cad_ir.schema import TextEntity
     from app.ai.cad_ir.svg_render import render_ir_to_svg
     from app.ai.cad_views.labels import parse_label
 
@@ -386,8 +391,8 @@ async def run_cad_agent_2d_pipeline(
             try:
                 blueprint = await read_sheet_blueprint(cleaned)
                 vlm_texts = await refine_flat_texts_with_vlm(cand_ir, cleaned)
-            except Exception:  # noqa: BLE001 — degrade cleanly in offline/mock tests
-                pass
+            except Exception as exc:  # noqa: BLE001 — degrade cleanly in offline/mock tests
+                logger.warning("cad_agent_2d: blueprint/vlm text refine failed: %s", exc)
             try:
                 refine_geometry_against_raster(
                     cand_ir,
@@ -397,70 +402,90 @@ async def run_cad_agent_2d_pipeline(
                 )
                 cleanse_and_populate_title_block(cand_ir, blueprint)
                 await recover_missed_zones_and_labels(cand_ir, cleaned, blueprint)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("cad_agent_2d: geometry refine / recovery failed: %s", exc)
             ws.candidate_ir = cand_ir
             ws.working_ir = cand_ir.model_copy(deep=True)
             ws.seed_passport = blueprint.as_dict()
-            # Seed LabelRegistry from VLM-refined texts + blueprint critical labels
-            seen_txt: set[str] = set()
-            idx_lbl = 0
-            for ent in cand_ir.entities:
-                if isinstance(ent, (TextEntity, DimensionEntity)) and (ent.text or "").strip():
-                    t = ent.text.strip()
-                    tl = t.lower()
-                    if tl in seen_txt:
-                        continue
-                    seen_txt.add(tl)
-                    idx_lbl += 1
-                    parsed = parse_label(t)
-                    bbox_px = (
-                        [
-                            ent.position.x - 10,
-                            ent.position.y - 10,
-                            ent.position.x + 40,
-                            ent.position.y + 10,
-                        ]
-                        if isinstance(ent, TextEntity)
-                        else [
-                            min(ent.p1.x, ent.p2.x),
-                            min(ent.p1.y, ent.p2.y),
-                            max(ent.p1.x, ent.p2.x),
-                            max(ent.p1.y, ent.p2.y),
-                        ]
-                    )
-                    ws.label_registry.append(
-                        {
-                            "id": f"L{idx_lbl}",
-                            "text": t,
-                            "kind": parsed.kind,
-                            "value": parsed.value,
-                            "origin": "label",
-                            "view_id": None,
-                            "bbox_px": bbox_px,
-                        }
-                    )
-            for crit in blueprint.critical_labels or []:
-                t = str(crit or "").strip()
-                if not t or t.lower() in seen_txt:
-                    continue
-                seen_txt.add(t.lower())
-                idx_lbl += 1
+        else:
+            ensure_working_ir(ws)
+            ws.candidate_ir = ws.working_ir.model_copy(deep=True)
+
+        # R1.4: Populate independent_label_registry from Stage 1 reading (NEVER from cand_ir)
+        if not ws.independent_label_registry:
+            indep_entries: list[dict[str, Any]] = []
+            seen_indep: set[str] = set()
+            idx_indep = 0
+
+            def _add_indep(raw_text: str, *, bbox_px: Any = None, view_id: Any = None) -> None:
+                nonlocal idx_indep
+                t = str(raw_text or "").strip()
+                if not t:
+                    return
+                tl = t.lower()
+                if tl in seen_indep:
+                    return
+                seen_indep.add(tl)
+                idx_indep += 1
                 parsed = parse_label(t)
-                ws.label_registry.append(
+                indep_entries.append(
                     {
-                        "id": f"L{idx_lbl}",
+                        "id": f"L{idx_indep}",
                         "text": t,
                         "kind": parsed.kind,
                         "value": parsed.value,
                         "origin": "label",
-                        "view_id": None,
-                        "bbox_px": None,
+                        "view_id": view_id,
+                        "bbox_px": bbox_px
+                        if (isinstance(bbox_px, list) and len(bbox_px) == 4)
+                        else None,
                     }
                 )
-        else:
-            ensure_working_ir(ws)
-            ws.candidate_ir = ws.working_ir.model_copy(deep=True)
+
+            reading = precomputed_reading
+            if reading is None:
+                try:
+                    from app.ai.cad_views.reader import read_drawing_sheet
+
+                    reading = await read_drawing_sheet(cleaned)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("cad_agent_2d: Stage 1 read_drawing_sheet failed: %s", exc)
+                    reading = None
+
+            if reading is not None:
+                raw_reg = getattr(reading, "label_registry", None)
+                if raw_reg is not None:
+                    reg_items = (
+                        raw_reg.to_dicts()
+                        if hasattr(raw_reg, "to_dicts")
+                        else (list(raw_reg) if isinstance(raw_reg, list) else [])
+                    )
+                    for item in reg_items:
+                        if isinstance(item, dict) and str(item.get("text") or "").strip():
+                            _add_indep(
+                                str(item.get("text")),
+                                bbox_px=item.get("bbox_px"),
+                                view_id=item.get("view_id"),
+                            )
+                for lbl in list(getattr(reading, "labels", []) or []):
+                    _add_indep(str(lbl))
+
+            for crit in blueprint.critical_labels or []:
+                _add_indep(str(crit))
+
+            ws.independent_label_registry = indep_entries
+            if not ws.label_registry and indep_entries:
+                ws.label_registry = [dict(e) for e in indep_entries]
+
+        # R1.4: Compute independent sheet scale (px/mm) from views + independent labels
+        if ws.sheet_px_per_mm is None and dec is not None:
+            try:
+                gray = cv2.cvtColor(dec, cv2.COLOR_BGR2GRAY)
+                if not ws.view_registry:
+                    ws.view_registry = detect_sheet_views(gray)
+                resolve_sheet_px_per_mm(ws, gray)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("cad_agent_2d: independent scale resolution failed: %s", exc)
 
     reg = registry or build_default_2d_registry(router=router)
     run_res = await run_cad_agent_loop(
@@ -483,8 +508,8 @@ async def run_cad_agent_2d_pipeline(
     guard = None
     try:
         guard = apply_raster_guard(final_ir, cleaned, render_ir_to_svg(final_ir))
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("cad_agent_2d: final apply_raster_guard failed: %s", exc)
 
     verdict = run_res.verdict
     refused = verdict.build_status == "refused"

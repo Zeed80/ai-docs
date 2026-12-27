@@ -108,10 +108,12 @@ class CadAgentWorkspace:
     mode: Literal["3d", "2d"] = "3d"
     sheet_width_px: int = 0
     sheet_height_px: int = 0
+    sheet_px_per_mm: float | None = None
     prepared_image_ref: str | None = None
     seed_passport: dict[str, Any] = field(default_factory=dict)
     digitization_type: str | None = None
     label_registry: list[dict[str, Any]] = field(default_factory=list)
+    independent_label_registry: list[dict[str, Any]] = field(default_factory=list)
     view_registry: list[ViewEntry] = field(default_factory=list)
     builds: list[BuildRecord] = field(default_factory=list)
     current_build_id: str | None = None
@@ -177,10 +179,14 @@ class CadAgentWorkspace:
             "mode": self.mode,
             "sheet_width_px": int(self.sheet_width_px),
             "sheet_height_px": int(self.sheet_height_px),
+            "sheet_px_per_mm": float(self.sheet_px_per_mm)
+            if self.sheet_px_per_mm is not None
+            else None,
             "prepared_image_ref": self.prepared_image_ref,
             "seed_passport": dict(self.seed_passport),
             "digitization_type": self.digitization_type,
             "label_registry": list(self.label_registry),
+            "independent_label_registry": list(self.independent_label_registry),
             "view_registry": [v.to_dict() for v in self.view_registry],
             "builds": [b.to_dict() for b in self.builds],
             "current_build_id": self.current_build_id,
@@ -220,6 +226,9 @@ class CadAgentWorkspace:
             mode=mode,  # type: ignore[arg-type]
             sheet_width_px=int(data.get("sheet_width_px") or 0),
             sheet_height_px=int(data.get("sheet_height_px") or 0),
+            sheet_px_per_mm=(
+                float(data["sheet_px_per_mm"]) if data.get("sheet_px_per_mm") is not None else None
+            ),
             prepared_image_ref=str(data["prepared_image_ref"])
             if data.get("prepared_image_ref")
             else None,
@@ -228,6 +237,7 @@ class CadAgentWorkspace:
             if data.get("digitization_type")
             else None,
             label_registry=list(data.get("label_registry") or []),
+            independent_label_registry=list(data.get("independent_label_registry") or []),
             view_registry=[
                 ViewEntry.from_dict(v)
                 for v in (data.get("view_registry") or [])

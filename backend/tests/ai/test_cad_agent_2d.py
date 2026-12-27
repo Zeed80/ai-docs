@@ -159,6 +159,11 @@ async def test_2d_tools_and_deterministic_arbiter():
             {"id": "L2", "text": "Ø20", "kind": "diameter", "value": 20.0, "origin": "label"},
             {"id": "L3", "text": "Ra 1,6", "kind": "roughness", "value": 1.6, "origin": "label"},
         ],
+        independent_label_registry=[
+            {"id": "L1", "text": "50", "kind": "linear", "value": 50.0, "origin": "label"},
+            {"id": "L2", "text": "Ø20", "kind": "diameter", "value": 20.0, "origin": "label"},
+            {"id": "L3", "text": "Ra 1,6", "kind": "roughness", "value": 1.6, "origin": "label"},
+        ],
     )
 
     # Add two associative dimensions via 2D tool

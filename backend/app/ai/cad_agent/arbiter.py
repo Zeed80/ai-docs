@@ -7,19 +7,53 @@ geometric-place label coverage, view reprojection, envelope discrepancies, and a
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 from app.ai.cad_agent.workspace import BuildRecord, CadAgentWorkspace
 
+_NON_GEOM_VIEW_ROLES: frozenset[str] = frozenset(
+    {
+        "title_block",
+        "notes",
+        "specification",
+        "table",
+        "isometric",
+        "detail_view",
+        "ignore",
+        "other",
+    }
+)
+_BBOX_ISSUE_RE = re.compile(
+    r"(?:\[\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*\])"
+    r"|(?:bbox\s*[=:]\s*\(?\[?\s*\d+)",
+    re.IGNORECASE,
+)
+
+
+def _is_critical_discrepancy_text(txt: str) -> bool:
+    low = txt.lower()
+    if "критично" in low:
+        return True
+    if "внимание" in low:
+        return False
+    return True
+
+
+def _is_geometry_bbox_issue(txt: str) -> bool:
+    """R1.3: open_issue is a blocker ONLY if it points to geometry with a bounding box."""
+    return bool(_BBOX_ISSUE_RE.search(txt))
+
 
 @dataclass(frozen=True)
 class ArbiterThresholds:
-    """Acceptance thresholds for ``built_verified`` (calibrated on dev in P6.4)."""
+    """Acceptance thresholds for ``built_verified`` (calibrated on dev in R1.5)."""
 
     min_label_share: float = 0.65
-    min_reproject_supported: float = 0.55
+    min_reproject_supported: float = 0.70
     min_reproject_explained: float = 0.45
+    max_extent_rel_error: float = 0.045
 
 
 @dataclass
@@ -31,6 +65,7 @@ class ArbiterVerdict:
     selected_build_id: str | None = None
     review_reasons: list[str] = field(default_factory=list)
     blockers: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
     summary_ru: str = ""
     metrics: dict[str, Any] = field(default_factory=dict)
 
@@ -41,6 +76,7 @@ class ArbiterVerdict:
             "selected_build_id": self.selected_build_id,
             "review_reasons": list(self.review_reasons),
             "blockers": list(self.blockers),
+            "warnings": list(self.warnings),
             "summary_ru": self.summary_ru,
             "metrics": dict(self.metrics),
         }
@@ -109,21 +145,11 @@ def evaluate_agent_outcome(
 
     reasons: list[str] = []
     blockers: list[dict[str, Any]] = []
-    metrics: dict[str, Any] = {"deterministic_score": chosen.deterministic_score}
-
-    if stop_reason in ("max_steps_exceeded", "time_budget_exceeded", "cancelled_by_operator"):
-        reasons.append(
-            f"Прогон остановлен досрочно ({stop_reason}); выбрана лучшая сборка {chosen.build_id}"
-        )
-        blockers.append(
-            {
-                "code": stop_reason.upper(),
-                "subject": "run",
-                "view_id": None,
-                "label_id": None,
-                "detail": f"Выбрана лучшая сборка {chosen.build_id}",
-            }
-        )
+    warnings: list[str] = []
+    metrics: dict[str, Any] = {
+        "deterministic_score": chosen.deterministic_score,
+        "stop_reason": stop_reason,
+    }
 
     ks = chosen.kernel_summary or {}
     solid_count = int(ks.get("solid_count") or 1)
@@ -139,12 +165,18 @@ def evaluate_agent_outcome(
             }
         )
 
-    # 1. Envelope / hard discrepancies
+    # 1. Envelope discrepancies — R1.3: only КРИТИЧНО blocks; ВНИМАНИЕ goes to warnings
     env_ver = ks.get("envelope_verification")
     if isinstance(env_ver, dict):
-        for hd in env_ver.get("hard_discrepancies") or []:
+        for w_msg in env_ver.get("warnings") or []:
+            w_txt = str(w_msg).strip()
+            if w_txt:
+                warnings.append(w_txt)
+        for hd in env_ver.get("critical_discrepancies", env_ver.get("hard_discrepancies")) or []:
             txt = str(hd).strip()
-            if txt:
+            if not txt:
+                continue
+            if _is_critical_discrepancy_text(txt):
                 reasons.append(f"Расхождение габаритов: {txt}")
                 blockers.append(
                     {
@@ -155,8 +187,10 @@ def evaluate_agent_outcome(
                         "detail": txt,
                     }
                 )
+            else:
+                warnings.append(txt)
 
-    # 2. Geometric-place label coverage
+    # 2. Geometric-place label coverage (R1.2)
     has_label_check = False
     lv = ks.get("label_verification")
     if isinstance(lv, dict):
@@ -164,6 +198,8 @@ def evaluate_agent_outcome(
         label_share = float(lv.get("label_share") or 0.0)
         metrics["label_share"] = label_share
         metrics["measurable_labels"] = measurable_total
+        if "labels_value_found_share" in lv:
+            metrics["labels_value_found_share"] = float(lv.get("labels_value_found_share") or 0.0)
         if measurable_total > 0:
             has_label_check = True
             if label_share < th.min_label_share:
@@ -181,51 +217,126 @@ def evaluate_agent_outcome(
                             "detail": str(miss.get("reason") or "Размер не подтверждён в B-Rep"),
                         }
                     )
+        val_total = int(lv.get("labels_value_found_total") or 0)
+        val_share = float(lv.get("labels_value_found_share") or 0.0)
+        if val_total > 0:
+            has_label_check = True
+            if val_share < th.min_label_share:
+                reasons.append(
+                    f"Доля размеров листа, найденных в B-Rep, {val_share:.0%} "
+                    f"ниже порога {th.min_label_share:.0%}"
+                )
+                blockers.append(
+                    {
+                        "code": "LABEL_VALUE_NOT_IN_BREP",
+                        "subject": "labels_value_found",
+                        "view_id": None,
+                        "label_id": None,
+                        "detail": (
+                            f"found={lv.get('labels_value_found_count', 0)}/{val_total} "
+                            f"({val_share:.1%})"
+                        ),
+                    }
+                )
 
-    # 3. Reprojection metrics
+    # 3. Sheet-wide multi-view reprojection (R1.1): main view + ALL geometry views with role.
+    #    Unaligned or unscaled views are REPROJECT_UNALIGNED blockers, NEVER silently skipped.
     has_reproj_check = False
+    reproj_err = ks.get("reprojection_error")
+    if reproj_err:
+        reasons.append(f"Перепроекция недоступна: {reproj_err}")
+        blockers.append(
+            {
+                "code": "REPROJECT_UNALIGNED",
+                "subject": "sheet",
+                "view_id": None,
+                "label_id": None,
+                "detail": str(reproj_err),
+            }
+        )
+
     reproj_map = ks.get("reprojection_by_view")
-    if isinstance(reproj_map, dict) and reproj_map:
-        valid_views = [
-            (vid, v) for vid, v in reproj_map.items() if isinstance(v, dict) and v.get("ok")
-        ]
+    required_vids = [
+        v.view_id for v in workspace.view_registry if v.role not in _NON_GEOM_VIEW_ROLES
+    ]
+    if isinstance(reproj_map, dict) and (reproj_map or required_vids):
+        check_vids = list(required_vids)
+        for vid in reproj_map:
+            if vid not in check_vids:
+                check_vids.append(vid)
+        valid_views: list[tuple[str, dict[str, Any]]] = []
+        for vid in check_vids:
+            v = reproj_map.get(vid)
+            if not isinstance(v, dict) or not v.get("ok") or v.get("scale_verified") is False:
+                reason_txt = (
+                    str(v.get("reason") or "view_unaligned")
+                    if isinstance(v, dict)
+                    else "view_missing_from_reprojection"
+                )
+                reasons.append(f"Перепроекция ({vid}): вид не совмещён ({reason_txt})")
+                blockers.append(
+                    {
+                        "code": "REPROJECT_UNALIGNED",
+                        "subject": "view",
+                        "view_id": vid,
+                        "label_id": None,
+                        "detail": reason_txt,
+                    }
+                )
+                continue
+            valid_views.append((vid, v))
+            bs = float(v.get("body_supported") or 0.0)
+            se = float(v.get("sheet_explained") or 0.0)
+            ext_err = float(v.get("extent_rel_error") or 0.0)
+            if v.get("extent_ok") is False or ext_err > th.max_extent_rel_error:
+                reasons.append(
+                    f"Перепроекция ({vid}): расхождение габарита по масштабу листа {ext_err:.1%} > {th.max_extent_rel_error:.1%}"
+                )
+                blockers.append(
+                    {
+                        "code": "REPROJECT_SCALE_MISMATCH",
+                        "subject": "scale",
+                        "view_id": vid,
+                        "label_id": None,
+                        "detail": f"extent_rel_error={ext_err:.4f}",
+                    }
+                )
+            if bs < th.min_reproject_supported:
+                reasons.append(
+                    f"Перепроекция ({vid}): body_supported={bs:.0%} < {th.min_reproject_supported:.0%}"
+                )
+                blockers.append(
+                    {
+                        "code": "REPROJECT_EXTRA_BODY",
+                        "subject": "contour",
+                        "view_id": vid,
+                        "label_id": None,
+                        "detail": f"body_supported={bs:.2f}, extra_boxes={v.get('extra_body_boxes_px')}",
+                    }
+                )
+            if se < th.min_reproject_explained:
+                reasons.append(
+                    f"Перепроекция ({vid}): sheet_explained={se:.0%} < {th.min_reproject_explained:.0%}"
+                )
+                blockers.append(
+                    {
+                        "code": "REPROJECT_MISSED_SHEET",
+                        "subject": "contour",
+                        "view_id": vid,
+                        "label_id": None,
+                        "detail": f"sheet_explained={se:.2f}, missed_boxes={v.get('missed_sheet_boxes_px')}",
+                    }
+                )
         if valid_views:
             has_reproj_check = True
             min_supp = min(float(v.get("body_supported") or 0.0) for _, v in valid_views)
             min_expl = min(float(v.get("sheet_explained") or 0.0) for _, v in valid_views)
             avg_f1 = sum(float(v.get("f1") or 0.0) for _, v in valid_views) / len(valid_views)
+            metrics["reproject_views_checked"] = len(check_vids)
+            metrics["reproject_views_aligned"] = len(valid_views)
             metrics["reproject_min_supported"] = round(min_supp, 4)
             metrics["reproject_min_explained"] = round(min_expl, 4)
             metrics["reproject_avg_f1"] = round(avg_f1, 4)
-            for vid, v in valid_views:
-                bs = float(v.get("body_supported") or 0.0)
-                se = float(v.get("sheet_explained") or 0.0)
-                if bs < th.min_reproject_supported:
-                    reasons.append(
-                        f"Перепроекция ({vid}): body_supported={bs:.0%} < {th.min_reproject_supported:.0%}"
-                    )
-                    blockers.append(
-                        {
-                            "code": "REPROJECT_EXTRA_BODY",
-                            "subject": "contour",
-                            "view_id": vid,
-                            "label_id": None,
-                            "detail": f"body_supported={bs:.2f}, extra_boxes={v.get('extra_body_boxes_px')}",
-                        }
-                    )
-                if se < th.min_reproject_explained:
-                    reasons.append(
-                        f"Перепроекция ({vid}): sheet_explained={se:.0%} < {th.min_reproject_explained:.0%}"
-                    )
-                    blockers.append(
-                        {
-                            "code": "REPROJECT_MISSED_SHEET",
-                            "subject": "contour",
-                            "view_id": vid,
-                            "label_id": None,
-                            "detail": f"sheet_explained={se:.2f}, missed_boxes={v.get('missed_sheet_boxes_px')}",
-                        }
-                    )
 
     # 4. Mass check (if stamp mass was provided and outside 15%)
     mv = ks.get("mass_verification")
@@ -244,7 +355,7 @@ def evaluate_agent_outcome(
             }
         )
 
-    # 5. Guessed assumptions and open issues
+    # 5. Guessed assumptions and open issues (R1.3)
     for a in workspace.assumptions:
         param = str(a.get("parameter") or "param")
         val = a.get("value")
@@ -261,15 +372,38 @@ def evaluate_agent_outcome(
 
     for issue in term.get("open_issues") or []:
         txt = str(issue).strip()
-        if txt:
-            reasons.append(f"Открытый вопрос: {txt}")
+        if not txt:
+            continue
+        if _is_geometry_bbox_issue(txt):
+            reasons.append(f"Открытый вопрос по геометрии: {txt}")
             blockers.append(
                 {
-                    "code": "OPEN_ISSUE",
-                    "subject": "model",
+                    "code": "OPEN_ISSUE_GEOMETRY",
+                    "subject": "geometry",
                     "view_id": None,
                     "label_id": None,
                     "detail": txt,
+                }
+            )
+        else:
+            warnings.append(f"Замечание модели: {txt}")
+
+    # 6. Early stop — R1.3: warning always; blocker ONLY if checks are below threshold/incomplete
+    verified_evidence = has_reproj_check or (has_label_check and not workspace.prepared_png)
+    if stop_reason in ("max_steps_exceeded", "time_budget_exceeded", "cancelled_by_operator"):
+        stop_msg = (
+            f"Прогон остановлен досрочно ({stop_reason}); выбрана лучшая сборка {chosen.build_id}"
+        )
+        warnings.append(stop_msg)
+        if reasons or not verified_evidence or stop_reason == "cancelled_by_operator":
+            reasons.append(stop_msg)
+            blockers.append(
+                {
+                    "code": stop_reason.upper(),
+                    "subject": "run",
+                    "view_id": None,
+                    "label_id": None,
+                    "detail": f"Выбрана лучшая сборка {chosen.build_id}",
                 }
             )
 
@@ -280,11 +414,11 @@ def evaluate_agent_outcome(
             selected_build_id=chosen.build_id,
             review_reasons=reasons,
             blockers=blockers,
+            warnings=warnings,
             summary_ru=f"Требуется проверка: {'; '.join(reasons[:3])}",
             metrics=metrics,
         )
 
-    verified_evidence = has_reproj_check or has_label_check or chosen.deterministic_score >= 0.7
     if verified_evidence:
         return ArbiterVerdict(
             build_status="built_verified",
@@ -292,6 +426,7 @@ def evaluate_agent_outcome(
             selected_build_id=chosen.build_id,
             review_reasons=[],
             blockers=[],
+            warnings=warnings,
             summary_ru=f"Сборка {chosen.build_id} прошла детерминированную проверку",
             metrics=metrics,
         )
@@ -302,6 +437,7 @@ def evaluate_agent_outcome(
         selected_build_id=chosen.build_id,
         review_reasons=[],
         blockers=[],
+        warnings=warnings,
         summary_ru=f"Сборка {chosen.build_id} построена (без полной геометрической верификации)",
         metrics=metrics,
     )
@@ -312,7 +448,7 @@ def evaluate_2d_arbiter(
     *,
     stop_reason: str = "",
 ) -> ArbiterVerdict:
-    """Deterministic 2D arbiter (P8.5): recomputes texts, dimensions, and raster guard from IR."""
+    """Deterministic 2D arbiter (R1.4): verifies IR against independent Stage 1 registry & sheet scale."""
     from app.ai.cad_agent.ir_2d_tools import (
         ensure_working_ir,
         evaluate_2d_dimensions,
@@ -347,35 +483,84 @@ def evaluate_2d_arbiter(
             metrics={"stop_reason": stop_reason},
         )
 
-    texts_chk = evaluate_2d_texts(ir, workspace.label_registry)
-    dims_chk = evaluate_2d_dimensions(ir)
+    # R1.4: use independent Stage 1 LabelRegistry (NEVER self-seeded from IR texts)
+    indep_registry = list(workspace.independent_label_registry or [])
+    texts_chk = evaluate_2d_texts(
+        ir,
+        indep_registry,
+        sheet_width_px=workspace.sheet_width_px,
+        sheet_height_px=workspace.sheet_height_px,
+    )
+    dims_chk = evaluate_2d_dimensions(
+        ir,
+        independent_label_registry=indep_registry,
+        sheet_px_per_mm=workspace.sheet_px_per_mm,
+    )
     recall_4px = 1.0
     precision_4px = 1.0
+    warnings: list[str] = []
     src_png = workspace.cleaned_sheet_png or workspace.prepared_png
     if src_png:
         try:
             guard = apply_raster_guard(ir, src_png, render_ir_to_svg(ir))
             recall_4px = float(guard.recall_4px)
             precision_4px = float(guard.precision_4px)
-        except Exception:  # noqa: BLE001 — unit test stub PNG fallback
-            pass
+        except Exception as exc:  # noqa: BLE001 — record warning instead of silent pass
+            warnings.append(f"raster_guard_failed: {type(exc).__name__}: {str(exc)[:120]}")
 
     review_reasons: list[str] = []
     blockers: list[dict[str, Any]] = []
-    if texts_chk["total_labels"] > 0 and texts_chk["exact_share"] < 0.75:
+
+    # R1.4: stop on step/time limit or operator cancel is ALWAYS a blocker in 2D
+    if stop_reason in ("max_steps_exceeded", "time_budget_exceeded", "cancelled_by_operator"):
+        detail = f"2D-агент остановлен досрочно ({stop_reason}) без штатной финализации"
+        review_reasons.append(detail)
+        blockers.append({"code": stop_reason.upper(), "detail": detail})
+    elif stop_reason and stop_reason != "finalize" and term.get("action") != "finalize":
+        detail = f"2D-агент завершился без finalize ({stop_reason})"
+        review_reasons.append(detail)
+        blockers.append({"code": "NOT_FINALIZED_2D", "detail": detail})
+
+    if not indep_registry:
+        detail = "Отсутствует независимый реестр надписей Stage 1 для проверки 2D-чертежа"
+        review_reasons.append(detail)
+        blockers.append({"code": "NO_INDEPENDENT_LABEL_REGISTRY", "detail": detail})
+    elif texts_chk["total_labels"] > 0 and texts_chk["exact_share"] < 0.75:
         detail = (
-            f"Надписи 2D: {texts_chk['matched_count']}/{texts_chk['total_labels']} "
+            f"Надписи 2D (против независимого реестра): "
+            f"{texts_chk['matched_count']}/{texts_chk['total_labels']} "
             f"({texts_chk['exact_share']:.0%} < 75%)"
         )
         review_reasons.append(detail)
         blockers.append({"code": "missing_2d_texts", "detail": detail})
-    if dims_chk["total_dimensions"] > 0 and dims_chk["agreement_share"] < 0.50:
+
+    if dims_chk.get("scale_mismatch"):
+        detail = (
+            f"Масштаб 2D IR ({dims_chk.get('current_scale_mm_per_px')} мм/px) расходится с "
+            f"независимым масштабом листа ({dims_chk.get('sheet_scale_mm_per_px')} мм/px)"
+        )
+        review_reasons.append(detail)
+        blockers.append({"code": "SCALE_MISMATCH_2D", "detail": detail})
+
+    if dims_chk["total_dimensions"] > 0 and dims_chk["agreement_share"] < 0.75:
         detail = (
             f"Размеры 2D: согласовано {dims_chk['consistent_count']}/{dims_chk['total_dimensions']} "
-            f"({dims_chk['agreement_share']:.0%} < 50%)"
+            f"({dims_chk['agreement_share']:.0%} < 75%)"
         )
         review_reasons.append(detail)
         blockers.append({"code": "dim_agreement_low", "detail": detail})
+
+    expected_dim_labels = int(dims_chk.get("expected_dim_labels") or 0)
+    dim_recall_share = float(dims_chk.get("dimension_recall_share", 1.0))
+    if expected_dim_labels > 0 and dim_recall_share < 0.60:
+        detail = (
+            f"Полнота размеров 2D против независимого реестра: "
+            f"{dims_chk.get('covered_dim_labels', 0)}/{expected_dim_labels} "
+            f"({dim_recall_share:.0%} < 60%)"
+        )
+        review_reasons.append(detail)
+        blockers.append({"code": "DIM_COVERAGE_LOW_2D", "detail": detail})
+
     if recall_4px < 0.85:
         detail = f"Покрытие контура (recall@4px) = {recall_4px:.1%} < 85%"
         review_reasons.append(detail)
@@ -383,12 +568,16 @@ def evaluate_2d_arbiter(
     if workspace.assumptions:
         detail = f"Есть допущения без подтверждения ({len(workspace.assumptions)})"
         review_reasons.append(detail)
+        blockers.append({"code": "GUESSED_ASSUMPTION", "detail": detail})
 
     metrics = {
         "entities_total": len(ir.entities),
+        "independent_labels_total": texts_chk["total_labels"],
         "texts_exact_share": texts_chk["exact_share"],
         "dimensions_agreement_share": dims_chk["agreement_share"],
+        "dimensions_recall_share": dim_recall_share,
         "dimensions_total": dims_chk["total_dimensions"],
+        "expected_dim_labels": expected_dim_labels,
         "recall_4px": round(recall_4px, 4),
         "precision_4px": round(precision_4px, 4),
         "stop_reason": stop_reason,
@@ -398,10 +587,11 @@ def evaluate_2d_arbiter(
             build_status="built_verified",
             degraded=False,
             selected_build_id="ir_2d",
+            warnings=warnings,
             summary_ru=(
                 f"2D-чертёж принят арбитром: сущностей={len(ir.entities)}, "
-                f"надписи={texts_chk['exact_share']:.0%}, размеры={dims_chk['agreement_share']:.0%}, "
-                f"recall@4px={recall_4px:.0%}"
+                f"надписи={texts_chk['exact_share']:.0%}, размеры={dims_chk['agreement_share']:.0%} "
+                f"(покрытие {dim_recall_share:.0%}), recall@4px={recall_4px:.0%}"
             ),
             metrics=metrics,
         )
@@ -411,6 +601,7 @@ def evaluate_2d_arbiter(
         selected_build_id="ir_2d",
         review_reasons=review_reasons,
         blockers=blockers,
+        warnings=warnings,
         summary_ru="2D-чертёж собран, требуется проверка оператора: "
         + "; ".join(review_reasons[:3]),
         metrics=metrics,
@@ -446,22 +637,25 @@ async def evaluate_agent_outcome_async(
         from app.ai.cad_agent.verify_tools import (
             run_verify_envelope,
             run_verify_labels,
-            run_verify_reproject,
+            run_verify_reproject_sheet,
         )
 
-        if workspace.label_registry and "label_verification" not in chosen.kernel_summary:
-            await run_verify_labels(workspace, build_id=chosen.build_id)
-        if "envelope_verification" not in chosen.kernel_summary:
-            await run_verify_envelope(workspace, build_id=chosen.build_id)
+        # R1.1: Always run sheet-wide multi-view reprojection FIRST so R1.2 label verification
+        # has exact 3D view orientations and sheet scale. Never swallow errors silently.
         if (
             workspace.prepared_png
-            and "reprojection_by_view" not in chosen.kernel_summary
             and workspace.runtime_builds.get(chosen.build_id, {}).get("candidate") is not None
         ):
             try:
-                await run_verify_reproject(workspace, build_id=chosen.build_id)
-            except Exception:  # noqa: BLE001 — degrade cleanly if kernel unavailable in unit tests
-                pass
+                chosen.kernel_summary.pop("reprojection_error", None)
+                await run_verify_reproject_sheet(workspace, build_id=chosen.build_id)
+            except Exception as exc:  # noqa: BLE001 — record explicitly as blocker/warning
+                chosen.kernel_summary["reprojection_error"] = (
+                    f"{type(exc).__name__}: {str(exc)[:180]}"
+                )
+        if workspace.label_registry:
+            await run_verify_labels(workspace, build_id=chosen.build_id)
+        await run_verify_envelope(workspace, build_id=chosen.build_id)
 
     return evaluate_agent_outcome(
         workspace,

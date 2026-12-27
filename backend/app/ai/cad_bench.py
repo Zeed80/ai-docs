@@ -412,12 +412,18 @@ def _close_any(target: float, candidates: list[float], tol: float) -> bool:
     return any(abs(c - target) <= tol for c in candidates)
 
 
-def score_labels_at_place(
+def score_labels_value_found(
     truth_labels: list[Any] | None,
     read_labels: list[str],
     kernel_report: dict[str, Any],
 ) -> dict[str, Any]:
-    """Evaluate both unified kcov and strict typed geometric-place label coverage."""
+    """Evaluate unified kcov and typed value-found-anywhere coverage in B-Rep (R1.2 rename).
+
+    Note: this metric checks whether the numeric value of each label exists on SOME
+    matching feature type anywhere in the B-Rep. True geometric-place verification
+    (bound label -> 3D feature at view coordinates) is performed by
+    ``verify_tools.run_verify_labels``.
+    """
     truth_texts = _extract_label_texts(truth_labels)
     truth_anchored = bool(truth_texts)
     eval_items: list[tuple[str, str | None]] = []
@@ -494,7 +500,12 @@ def score_labels_at_place(
         "truth_anchored": truth_anchored,
         "kcov_share": kcov.get("share"),
         "read_kcov_share": read_kcov.get("share"),
+        "metric_kind": "value_found_anywhere",
     }
+
+
+# Backward-compatible alias (R1.2): use ``score_labels_value_found`` in new code.
+score_labels_at_place = score_labels_value_found
 
 
 def score_honest_outcome(

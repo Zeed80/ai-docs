@@ -165,6 +165,7 @@ def _rasterize_polylines(
     origin_xy: tuple[float, float],
     px_per_mm: float,
     thickness: int,
+    px_per_mm_v: float | None = None,
 ) -> Any:
     import cv2
     import numpy as np
@@ -173,12 +174,14 @@ def _rasterize_polylines(
     mask = np.zeros((h, w), dtype=np.uint8)
     u0, v0 = origin_uv
     x0, y0 = origin_xy
+    sx = float(px_per_mm)
+    sy = float(px_per_mm_v if px_per_mm_v is not None else px_per_mm)
     for poly in polylines:
         arr = np.array(
             [
                 [
-                    int(round(x0 + (u - u0) * px_per_mm)),
-                    int(round(y0 + (v - v0) * px_per_mm)),
+                    int(round(x0 + (u - u0) * sx)),
+                    int(round(y0 + (v - v0) * sy)),
                 ]
                 for u, v in poly
             ],
@@ -208,27 +211,554 @@ def _pick_target_view(ws: CadAgentWorkspace, view_id: str | None) -> ViewEntry:
     )
 
 
+_CUBE_FACE_BASIS: dict[
+    str, tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]
+] = {
+    # face_name: (u_hat [right], d_hat [down], n_hat [camera/out-of-paper]), d_hat = u_hat x n_hat
+    "ortho_xz": ((1, 0, 0), (0, 0, -1), (0, -1, 0)),
+    "ortho_neg_xz": ((-1, 0, 0), (0, 0, -1), (0, 1, 0)),
+    "ortho_xy": ((1, 0, 0), (0, -1, 0), (0, 0, 1)),
+    "ortho_neg_xy": ((1, 0, 0), (0, 1, 0), (0, 0, -1)),
+    "ortho_yz": ((0, 1, 0), (0, 0, -1), (1, 0, 0)),
+    "ortho_neg_yz": ((0, -1, 0), (0, 0, -1), (-1, 0, 0)),
+}
+
+
+def _neg3(v: tuple[int, int, int]) -> tuple[int, int, int]:
+    return (-v[0], -v[1], -v[2])
+
+
+def _rotated_basis(
+    u: tuple[int, int, int],
+    d: tuple[int, int, int],
+    n: tuple[int, int, int],
+    rot90: int,
+) -> tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]:
+    if rot90 == 0:
+        return (u, d, n)
+    if rot90 == 1:
+        return (_neg3(d), u, n)
+    if rot90 == 2:
+        return (_neg3(u), _neg3(d), n)
+    return (d, _neg3(u), n)
+
+
+# Bijection between all 24 proper 3D cube orientations in SO(3) and (ortho_face, rot90)
+_BASIS_TO_FACE_ROT: dict[
+    tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]], tuple[str, int]
+] = {}
+for _fname, (_u0, _d0, _n0) in _CUBE_FACE_BASIS.items():
+    for _r90 in (0, 1, 2, 3):
+        _BASIS_TO_FACE_ROT[_rotated_basis(_u0, _d0, _n0, _r90)] = (_fname, _r90)
+
+_ALL_SO3_BASES = list(_BASIS_TO_FACE_ROT.keys())
+
+_NON_GEOM_ROLES: frozenset[str] = frozenset(
+    {
+        "title_block",
+        "notes",
+        "specification",
+        "table",
+        "isometric",
+        "detail_view",
+        "ignore",
+        "other",
+    }
+)
+
+
+def _gost_relative_bases(
+    main_view: ViewEntry,
+    other_view: ViewEntry,
+    main_basis: tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]],
+) -> list[tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]]:
+    """Return valid GOST 2.305 first-angle 3D bases ``(u, d, n)`` for ``other_view``."""
+    u_m, d_m, n_m = main_basis
+    mx0, my0, mx1, my1 = main_view.bbox_px[:4]
+    ox0, oy0, ox1, oy1 = other_view.bbox_px[:4]
+    mcx, mcy = 0.5 * (mx0 + mx1), 0.5 * (my0 + my1)
+    ocx, ocy = 0.5 * (ox0 + ox1), 0.5 * (oy0 + oy1)
+    mw, mh = max(1.0, mx1 - mx0), max(1.0, my1 - my0)
+    ow, oh = max(1.0, ox1 - ox0), max(1.0, oy1 - oy0)
+
+    is_sec = bool(
+        other_view.has_hatch
+        or other_view.role in ("section", "section_full", "section_half", "cross_section")
+    )
+    ov_y = min(my1, oy1) - max(my0, oy0)
+    ov_x = min(mx1, ox1) - max(mx0, ox0)
+
+    # Horizontal neighbor (left or right of main view): vertical axis d MUST match d_m!
+    if other_view.role in ("left", "right", "side") or (
+        ov_y >= 0.40 * min(mh, oh) and abs(ocx - mcx) > 0.25 * mw
+    ):
+        right_std = (n_m, d_m, _neg3(u_m))
+        left_std = (_neg3(n_m), d_m, u_m)
+        if is_sec:
+            return [right_std, left_std] if ocx >= mcx else [left_std, right_std]
+        return [right_std] if ocx >= mcx else [left_std]
+
+    # Vertical neighbor (below or above main view): horizontal axis u MUST match u_m!
+    if other_view.role in ("top", "bottom") or (
+        ov_x >= 0.40 * min(mw, ow) and abs(ocy - mcy) > 0.25 * mh
+    ):
+        below_std = (u_m, n_m, _neg3(d_m))
+        above_std = (u_m, _neg3(n_m), d_m)
+        if is_sec:
+            return [below_std, above_std] if ocy >= mcy else [above_std, below_std]
+        return [below_std] if ocy >= mcy else [above_std]
+
+    # Unaligned auxiliary section/view: still require an orthogonal direction (n != ±n_m)
+    # so two views cannot collapse onto the same projection.
+    return [
+        (n_m, d_m, _neg3(u_m)),
+        (_neg3(n_m), d_m, u_m),
+        (u_m, n_m, _neg3(d_m)),
+        (u_m, _neg3(n_m), d_m),
+    ]
+
+
 def _views_to_try(projection_name: str | None) -> tuple[str, ...]:
     if projection_name:
         return (projection_name,)
-    return ("ortho_xy", "ortho_xz", "ortho_yz", "front", "side")
+    return (
+        "ortho_xz",
+        "ortho_neg_xz",
+        "ortho_xy",
+        "ortho_neg_xy",
+        "ortho_yz",
+        "ortho_neg_yz",
+    )
 
 
-async def run_verify_reproject(
+def _prepare_view_crop_masks(
+    gray: Any,
+    view: ViewEntry,
+    *,
+    full_w: int,
+    full_h: int,
+) -> dict[str, Any] | None:
+    """Prepare ``sheet_main``, ``sheet_support``, ``dist_to_support``, and contour bbox for a view."""
+    import cv2
+    import numpy as np
+
+    from app.ai.cad_views.extrude_body import main_line_mask
+    from app.ai.cad_views.section_material import hatch_strokes
+
+    bx0, by0, bx1, by1 = (int(round(v)) for v in view.bbox_px[:4])
+    if bx1 <= bx0 or by1 <= by0:
+        bx0, by0, bx1, by1 = 0, 0, full_w, full_h
+    pad = int(0.04 * max(bx1 - bx0, by1 - by0))
+    cx0 = max(0, bx0 - pad)
+    cy0 = max(0, by0 - pad)
+    cx1 = min(full_w, bx1 + pad)
+    cy1 = min(full_h, by1 + pad)
+    crop = gray[cy0:cy1, cx0:cx1]
+    if crop.size == 0:
+        return None
+
+    border_px = np.concatenate(
+        [gray[:2, :].ravel(), gray[-2:, :].ravel(), gray[:, :2].ravel(), gray[:, -2:].ravel()]
+    )
+    is_clean_sheet = bool(float(border_px.mean()) >= 242.0)
+
+    ink, sheet_main, line_px = main_line_mask(crop)
+    line_px = max(2.0, float(line_px))
+    if not is_clean_sheet and int(sheet_main.sum()) < int(0.25 * max(1, int(ink.sum()))):
+        # Preserve anti-aliased photo contours when main_line_mask erosion drops most ink
+        min_cc = max(30, int(0.00002 * crop.shape[0] * crop.shape[1]))
+        n_w, l_w, st_w, _ = cv2.connectedComponentsWithStats((ink > 0).astype(np.uint8), 8)
+        sheet_main = np.zeros_like(ink)
+        for ci in range(1, n_w):
+            if int(st_w[ci, cv2.CC_STAT_AREA]) >= min_cc:
+                sheet_main[l_w == ci] = 1
+        if not sheet_main.any():
+            sheet_main = (ink > 0).astype(np.uint8)
+
+    # Strip 45-deg hatch strokes ONLY from thin lines (thin_ink = ink & ~sheet_main)
+    # so thick 45-deg circular contour arcs are NEVER stripped from non_hatch_ink!
+    if view.role in ("section", "section_full", "section_half", "cross_section") or (
+        view.has_hatch and view.role not in ("front", "top", "left", "right")
+    ):
+        thin_ink = ((ink > 0) & ~(sheet_main > 0)).astype(np.uint8)
+        h_mask = hatch_strokes(thin_ink, line_px) > 0
+        non_hatch_ink = (ink > 0) & (~h_mask)
+    else:
+        non_hatch_ink = ink > 0
+
+    ys, xs = np.nonzero(sheet_main > 0)
+    if not ys.size:
+        ys, xs = np.nonzero(non_hatch_ink)
+        if not ys.size:
+            return None
+        sheet_main = non_hatch_ink.astype(np.uint8)
+
+    # Strip small disconnected header/text glyph components (e.g. "А-А", "Б-Б" section labels)
+    # ONLY when their centroid lies OUTSIDE the largest contour component's bounding box,
+    # so interior bolt holes, central bores, and slots are NEVER removed.
+    ch_crop, cw_crop = crop.shape[:2]
+    n_cc, cc_lbl, cc_st, _ = cv2.connectedComponentsWithStats((sheet_main > 0).astype(np.uint8), 8)
+    if n_cc > 2:
+        areas = [int(cc_st[i, cv2.CC_STAT_AREA]) for i in range(1, n_cc)]
+        max_cc_idx = 1 + int(np.argmax(areas))
+        max_cc_area = max(1, max(areas))
+        mx0 = int(cc_st[max_cc_idx, cv2.CC_STAT_LEFT])
+        my0 = int(cc_st[max_cc_idx, cv2.CC_STAT_TOP])
+        mx1 = mx0 + int(cc_st[max_cc_idx, cv2.CC_STAT_WIDTH])
+        my1 = my0 + int(cc_st[max_cc_idx, cv2.CC_STAT_HEIGHT])
+        main_cc_mask = (cc_lbl == max_cc_idx).astype(np.uint8)
+        dist_to_largest = cv2.distanceTransform((1 - main_cc_mask) * 255, cv2.DIST_L2, 3)
+        cleaned_main = (sheet_main > 0).copy()
+        for ci in range(1, n_cc):
+            if ci == max_cc_idx:
+                continue
+            cx_ci = int(cc_st[ci, cv2.CC_STAT_LEFT]) + 0.5 * int(cc_st[ci, cv2.CC_STAT_WIDTH])
+            cy_ci = int(cc_st[ci, cv2.CC_STAT_TOP]) + 0.5 * int(cc_st[ci, cv2.CC_STAT_HEIGHT])
+            if mx0 <= cx_ci <= mx1 and my0 <= cy_ci <= my1:
+                continue
+            cw_c = int(cc_st[ci, cv2.CC_STAT_WIDTH])
+            ch_c = int(cc_st[ci, cv2.CC_STAT_HEIGHT])
+            area_c = int(cc_st[ci, cv2.CC_STAT_AREA])
+            if cw_c < 0.32 * cw_crop and ch_c < 0.32 * ch_crop and area_c < 0.12 * max_cc_area:
+                min_d = float(dist_to_largest[cc_lbl == ci].min())
+                if min_d > max(6.0, 2.5 * line_px):
+                    cleaned_main[cc_lbl == ci] = False
+        if cleaned_main.any():
+            sheet_main = cleaned_main.astype(np.uint8)
+            ys, xs = np.nonzero(sheet_main > 0)
+
+    sx0, sx1 = float(xs.min()), float(xs.max())
+    sy0, sy1 = float(ys.min()), float(ys.max())
+    sheet_w = max(1.0, sx1 - sx0)
+    sheet_h = max(1.0, sy1 - sy0)
+    sheet_cx = 0.5 * (float(np.percentile(xs, 3)) + float(np.percentile(xs, 97)))
+    sheet_cy = 0.5 * (float(np.percentile(ys, 3)) + float(np.percentile(ys, 97)))
+
+    # Support mask for body_supported:
+    # Include thick sheet_main plus non-hatch ink strictly within the main-contour ROI (+3 px)
+    # so curved 45-deg circle octants where MORPH_OPEN thinned sheet_main stay 100% supported.
+    roi_contour = np.zeros_like(sheet_main, dtype=bool)
+    ry0 = max(0, int(sy0) - 3)
+    ry1 = min(crop.shape[0], int(sy1) + 4)
+    rx0 = max(0, int(sx0) - 3)
+    rx1 = min(crop.shape[1], int(sx1) + 4)
+    roi_contour[ry0:ry1, rx0:rx1] = True
+    sheet_support = ((sheet_main > 0) | (non_hatch_ink & roi_contour)).astype(np.uint8)
+
+    tol_px = max(2.0 * line_px, 4.0)
+    inv_support = (1 - (sheet_support > 0).astype(np.uint8)) * 255
+    dist_to_support = cv2.distanceTransform(inv_support, cv2.DIST_L2, 3)
+    inv_main = (1 - (sheet_main > 0).astype(np.uint8)) * 255
+    dist_to_main = cv2.distanceTransform(inv_main, cv2.DIST_L2, 3)
+    tol_r = max(1, int(round(tol_px)))
+    tol_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * tol_r + 1, 2 * tol_r + 1))
+
+    n_cc_f, _l_f, st_f, _ = cv2.connectedComponentsWithStats((sheet_main > 0).astype(np.uint8), 8)
+    mc_w, mc_h = 0.0, 0.0
+    if n_cc_f > 1:
+        mi_f = max(range(1, n_cc_f), key=lambda ci: int(st_f[ci, cv2.CC_STAT_AREA]))
+        mc_w = float(st_f[mi_f, cv2.CC_STAT_WIDTH])
+        mc_h = float(st_f[mi_f, cv2.CC_STAT_HEIGHT])
+
+    return {
+        "view": view,
+        "crop": crop,
+        "offset": (cx0, cy0, cx1, cy1),
+        "sheet_main": sheet_main,
+        "main_pts": sheet_main > 0,
+        "sheet_support": sheet_support,
+        "dist_to_support": dist_to_support,
+        "dist_to_main": dist_to_main,
+        "tol_kernel": tol_kernel,
+        "line_px": line_px,
+        "tol_px": tol_px,
+        "thickness": max(2, int(round(line_px))),
+        "sheet_w": sheet_w,
+        "sheet_h": sheet_h,
+        "mc_w": mc_w,
+        "mc_h": mc_h,
+        "sheet_cx": sheet_cx,
+        "sheet_cy": sheet_cy,
+        "is_clean_sheet": is_clean_sheet,
+        "full_max_side": max(full_w, full_h),
+    }
+
+
+def _score_view_alignment(
+    prep: dict[str, Any],
+    polylines: list[list[tuple[float, float]]],
+    uv_bounds: tuple[float, float, float, float],
+    *,
+    px_per_mm: float,
+    base_px_per_mm: float,
+    render: bool = False,
+) -> dict[str, Any]:
+    """Align projected polylines onto ``prep`` by translation and score body_supported/sheet_explained."""
+    from app.ai.cad_views.reprojection import _score_and_overlay
+
+    umin, vmin, umax, vmax = uv_bounds
+    pw = max(1e-3, umax - umin)
+    ph = max(1e-3, vmax - vmin)
+    proj_cx = 0.5 * (umin + umax)
+    proj_cy = 0.5 * (vmin + vmax)
+
+    crop = prep["crop"]
+    sheet_main = prep["sheet_main"]
+    sheet_support = prep["sheet_support"]
+    dist_to_support = prep["dist_to_support"]
+    tol_px = prep["tol_px"]
+    thickness = prep["thickness"]
+    sheet_cx = prep["sheet_cx"]
+    sheet_cy = prep["sheet_cy"]
+    cx0, cy0, _cx1, _cy1 = prep["offset"]
+
+    # Unrefined overshoot extent error at sheet's base_px_per_mm:
+    # Dimension lines/callouts can make the view bbox larger than the bare part contour,
+    # so only overshoot (projected body larger than the view bbox) is penalized here,
+    # while body_supported at fixed ±2% scale directly catches both +5% stretch and -5% shrink.
+    proj_w_base = pw * base_px_per_mm
+    proj_h_base = ph * base_px_per_mm
+    over_w = max(0.0, proj_w_base - prep["sheet_w"]) / max(1.0, prep["sheet_w"])
+    over_h = max(0.0, proj_h_base - prep["sheet_h"]) / max(1.0, prep["sheet_h"])
+    extent_rel_error = max(over_w, over_h)
+    extent_ok = extent_rel_error <= 0.042
+
+    def _quick_score(dx: float, dy: float) -> tuple[float, float, float]:
+        mask = _rasterize_polylines(
+            crop.shape,
+            polylines,
+            origin_uv=(proj_cx, proj_cy),
+            origin_xy=(sheet_cx + dx, sheet_cy + dy),
+            px_per_mm=px_per_mm,
+            thickness=thickness,
+        )
+        pts = mask > 0
+        if not pts.any():
+            return 0.0, 0.0, 0.0
+        bs = float((dist_to_support[pts] <= tol_px).mean())
+        return bs, bs, bs
+
+    # Adaptive coarse translation search: when dimension lines hang off one side of a view bbox,
+    # the true part contour center can be shifted from sheet_cx/sheet_cy by up to ~0.5*(sheet - proj).
+    proj_w_eff = pw * px_per_mm
+    proj_h_eff = ph * px_per_mm
+    slack_x = max(30, min(260, int(0.55 * max(0.0, prep["sheet_w"] - proj_w_eff)) + 24))
+    slack_y = max(30, min(260, int(0.55 * max(0.0, prep["sheet_h"] - proj_h_eff)) + 24))
+    best_dx, best_dy = 0.0, 0.0
+    best_rough = -1.0
+    if slack_x > 48 or slack_y > 48:
+        step_c = 16
+        for dx in range(-slack_x, slack_x + 1, step_c):
+            for dy in range(-slack_y, slack_y + 1, step_c):
+                bs, _, _ = _quick_score(float(dx), float(dy))
+                if bs > best_rough:
+                    best_rough = bs
+                    best_dx, best_dy = float(dx), float(dy)
+        cx_0, cy_0 = int(best_dx), int(best_dy)
+        for dx in range(cx_0 - 16, cx_0 + 17, 4):
+            for dy in range(cy_0 - 16, cy_0 + 17, 4):
+                bs, _, _ = _quick_score(float(dx), float(dy))
+                if bs > best_rough:
+                    best_rough = bs
+                    best_dx, best_dy = float(dx), float(dy)
+    else:
+        for dx in range(-30, 31, 6):
+            for dy in range(-30, 31, 6):
+                bs, _, _ = _quick_score(float(dx), float(dy))
+                if bs > best_rough:
+                    best_rough = bs
+                    best_dx, best_dy = float(dx), float(dy)
+
+    # Fine translation search (+/-6 step 2, then +/-2 step 1) maximizing fast F1
+    # without calling _score_and_overlay inside the inner loop (~80x speedup).
+    import cv2
+
+    main_pts = prep["main_pts"]
+    tol_kernel = prep["tol_kernel"]
+    line_px = float(prep["line_px"])
+
+    def _fast_f1(dx: float, dy: float) -> float:
+        mask = _rasterize_polylines(
+            crop.shape,
+            polylines,
+            origin_uv=(proj_cx, proj_cy),
+            origin_xy=(sheet_cx + dx, sheet_cy + dy),
+            px_per_mm=px_per_mm,
+            thickness=thickness,
+        )
+        pts = mask > 0
+        if not pts.any():
+            return 0.0
+        bs_f = float((dist_to_support[pts] <= tol_px).mean())
+        dil = cv2.dilate(mask, tol_kernel)
+        se_f = float((dil[main_pts] > 0).mean()) if main_pts.any() else 0.0
+        return (2.0 * bs_f * se_f / (bs_f + se_f)) if (bs_f + se_f) > 1e-6 else 0.0
+
+    best_f1 = -1.0
+    for step, radius in ((2, 6), (1, 2)):
+        sx_c, sy_c = best_dx, best_dy
+        for dx in range(-radius, radius + 1, step):
+            for dy in range(-radius, radius + 1, step):
+                f1_v = _fast_f1(sx_c + dx, sy_c + dy)
+                if f1_v > best_f1:
+                    best_f1 = f1_v
+                    best_dx = sx_c + dx
+                    best_dy = sy_c + dy
+
+    # Single exact evaluation at the winning (best_dx, best_dy)
+    final_mask = _rasterize_polylines(
+        crop.shape,
+        polylines,
+        origin_uv=(proj_cx, proj_cy),
+        origin_xy=(sheet_cx + best_dx, sheet_cy + best_dy),
+        px_per_mm=px_per_mm,
+        thickness=thickness,
+    )
+    bs_res = _score_and_overlay(
+        crop,
+        sheet_support,
+        final_mask,
+        tol_px,
+        render_overlay=render,
+        offset=(cx0, cy0),
+    )
+    se_res = _score_and_overlay(
+        crop,
+        sheet_main,
+        final_mask,
+        tol_px,
+        render_overlay=False,
+        offset=(cx0, cy0),
+    )
+    bs = float(bs_res[0])
+    se = float(se_res[1])
+    best_f1 = (2.0 * bs * se / (bs + se)) if (bs + se) > 1e-6 else 0.0
+    overlay_png = bs_res[2]
+    extra_boxes = bs_res[3]
+    missed_boxes = se_res[4]
+
+    # Counterfactual full-view sharp F1 scale check on clean major views:
+    # Only flags scale mismatch if counter-scaling the entire view by +/-5% strictly improves
+    # full-view sharp F1 over (1.0, 1.0) by >= 0.18 (zero false positives on ideal builds).
+    over_max = max(over_w, over_h)
+    full_max_side = float(prep.get("full_max_side") or 0.0)
+    is_small_aux_section = (
+        full_max_side > 0.0
+        and max(prep["sheet_w"], prep["sheet_h"]) < 0.34 * full_max_side
+        and bs >= 0.72
+        and se >= 0.55
+    )
+    over_limit = 0.45 if is_small_aux_section else 0.045
+
+    cf_gain = 0.0
+    cf_stretch = False
+    is_major_view = (max(proj_w_base, proj_h_base) >= 750.0) or (
+        min(proj_w_base, proj_h_base) >= 320.0
+    )
+    if prep.get("is_clean_sheet") and is_major_view:
+        sharp_tol = max(0.85 * line_px, 1.8)
+        sr = max(1, int(round(sharp_tol)))
+        sk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * sr + 1, 2 * sr + 1))
+        thin_t = max(1, int(round(0.6 * line_px)))
+        cx_al = sheet_cx + best_dx
+        cy_al = sheet_cy + best_dy
+
+        def _f1_pair(su: float, sv: float) -> float:
+            best_p = 0.0
+            for ddx in (-2.0, 0.0, 2.0):
+                for ddy in (-2.0, 0.0, 2.0):
+                    m1 = _rasterize_polylines(
+                        crop.shape,
+                        polylines,
+                        origin_uv=(proj_cx, proj_cy),
+                        origin_xy=(cx_al + ddx, cy_al + ddy),
+                        px_per_mm=px_per_mm * su,
+                        px_per_mm_v=px_per_mm * sv,
+                        thickness=thin_t,
+                    )
+                    pts = m1 > 0
+                    if not pts.any():
+                        continue
+                    bs_p = float((dist_to_support[pts] <= sharp_tol).mean())
+                    dil = cv2.dilate(m1, sk)
+                    se_p = float((dil[main_pts] > 0).mean()) if main_pts.any() else 0.0
+                    f1_p = (2.0 * bs_p * se_p / (bs_p + se_p)) if (bs_p + se_p) > 1e-6 else 0.0
+                    if f1_p > best_p:
+                        best_p = f1_p
+            return best_p
+
+        f1_base = _f1_pair(1.0, 1.0)
+        if f1_base >= 0.45:
+            alts = (
+                (0.952, 1.0),
+                (1.0, 0.952),
+                (0.952, 0.952),
+                (1.05, 1.0),
+                (1.0, 1.05),
+                (1.05, 1.05),
+            )
+            best_alt = max(_f1_pair(a, b) for a, b in alts)
+            cf_gain = round(best_alt - f1_base, 4)
+            cf_stretch = cf_gain >= 0.145
+
+    # Major-axis unbroken outer-contour undershoot check (D-R1f):
+    # Catches omitted mounting ears/bosses (-7%..-16%) on any major axis (>= 400 px and
+    # >= 75% of the other axis, avoiding narrow shaft minor axes with radial callouts)
+    # whenever max_cc spans >= 98% of the view's thick-line extent (excluding arrows & split arcs).
+    under_major = 0.0
+    if prep.get("is_clean_sheet"):
+        sw_p, sh_p = float(prep["sheet_w"]), float(prep["sheet_h"])
+        mc_w_p, mc_h_p = float(prep.get("mc_w") or 0.0), float(prep.get("mc_h") or 0.0)
+        under_w = (
+            max(0.0, mc_w_p - proj_w_base) / max(1.0, mc_w_p)
+            if (sw_p >= 400.0 and sw_p >= 0.75 * sh_p and mc_w_p >= 0.98 * sw_p)
+            else 0.0
+        )
+        under_h = (
+            max(0.0, mc_h_p - proj_h_base) / max(1.0, mc_h_p)
+            if (sh_p >= 400.0 and sh_p >= 0.75 * sw_p and mc_h_p >= 0.98 * sh_p)
+            else 0.0
+        )
+        under_major = max(under_w, under_h)
+    under_bad = under_major > 0.062
+
+    extent_ok = (over_max <= over_limit) and (not cf_stretch) and (not under_bad)
+    extent_rel_error = round(
+        max(
+            over_max if over_max > over_limit else 0.0,
+            cf_gain if cf_stretch else 0.0,
+            under_major if under_bad else 0.0,
+        ),
+        4,
+    )
+
+    return {
+        "body_supported": round(float(bs), 4),
+        "sheet_explained": round(float(se), 4),
+        "f1": round(float(best_f1), 4),
+        "extent_rel_error": extent_rel_error,
+        "extent_ok": bool(extent_ok),
+        "over_max": round(float(over_max), 4),
+        "cf_scale_gain": round(float(cf_gain), 4),
+        "origin_uv": [round(proj_cx, 4), round(proj_cy, 4)],
+        "origin_xy": [round(cx0 + sheet_cx + best_dx, 2), round(cy0 + sheet_cy + best_dy, 2)],
+        "overlay_png": overlay_png,
+        "extra_body_boxes_px": extra_boxes,
+        "missed_sheet_boxes_px": missed_boxes,
+    }
+
+
+async def run_verify_reproject_sheet(
     ws: CadAgentWorkspace,
     *,
     build_id: str | None = None,
-    view_id: str | None = None,
-    projection_name: str | None = None,
-    include_hidden: bool = False,
+    render_overlay_view_id: str | None = None,
 ) -> ToolEnvelope:
-    """Project arbitrary B-Rep candidate onto a sheet view and score contour match."""
-    import cv2
+    """Sheet-wide R1.1 reprojection: single SO(3) body orientation + shared sheet scale (±3%)."""
     import numpy as np
     from PIL import Image
 
-    from app.ai.cad_views.extrude_body import main_line_mask
-    from app.ai.cad_views.reprojection import _score_and_overlay
+    from app.ai.cad_agent.perception import detect_sheet_views, resolve_sheet_px_per_mm
     from app.services import cad_kernel
 
     if not ws.prepared_png:
@@ -256,42 +786,75 @@ async def run_verify_reproject(
     ws.sheet_height_px = full_h
     gray = np.asarray(img)
 
-    view = _pick_target_view(ws, view_id)
-    bx0, by0, bx1, by1 = (int(round(v)) for v in view.bbox_px[:4])
-    if bx1 <= bx0 or by1 <= by0:
-        bx0, by0, bx1, by1 = 0, 0, full_w, full_h
-    pad = int(0.04 * max(bx1 - bx0, by1 - by0))
-    cx0 = max(0, bx0 - pad)
-    cy0 = max(0, by0 - pad)
-    cx1 = min(full_w, bx1 + pad)
-    cy1 = min(full_h, by1 + pad)
-    crop = gray[cy0:cy1, cx0:cx1]
-    if crop.size == 0:
+    if not ws.view_registry:
+        ws.view_registry = detect_sheet_views(gray)
+
+    geom_views = [v for v in ws.view_registry if v.role not in _NON_GEOM_ROLES]
+    if not geom_views:
+        geom_views = [_pick_target_view(ws, None)]
+
+    main_view = _pick_target_view(ws, None)
+    if main_view.view_id not in {v.view_id for v in geom_views}:
+        geom_views.insert(0, main_view)
+
+    # Resolve independent sheet scale in px/mm (NEVER fitted to the 3D body!)
+    scale_info = resolve_sheet_px_per_mm(ws, gray)
+    base_px_per_mm = scale_info.get("px_per_mm") or ws.sheet_px_per_mm or main_view.scale
+    if not base_px_per_mm or float(base_px_per_mm) <= 0.0:
+        unaligned = {
+            v.view_id: {
+                "ok": False,
+                "scale_verified": False,
+                "view_id": v.view_id,
+                "reason": "sheet_scale_unresolved",
+            }
+            for v in geom_views
+        }
+        rec.kernel_summary["reprojection_by_view"] = unaligned
+        _update_deterministic_score(ws, rec)
         return ToolEnvelope(
             ok=False,
-            summary=f"Пустой вырез вида {view.view_id}.",
-            warnings=["empty_view_crop"],
+            summary="Масштаб листа не определён по надписям/штампу; честная перепроекция невозможна.",
+            data={"reprojection_by_view": unaligned, "scale_verified": False},
+            warnings=["sheet_scale_unresolved"],
         )
+    base_px_per_mm = float(base_px_per_mm)
 
-    _ink, sheet_main, line_px = main_line_mask(crop)
-    line_px = max(2.0, float(line_px))
-    tol_px = max(2.2 * line_px, 4.5)
-    ys, xs = np.nonzero(sheet_main > 0)
-    if not ys.size:
-        return ToolEnvelope(
-            ok=False,
-            summary=f"На виде {view.view_id} не найдены основные линии контура.",
-            warnings=["no_sheet_lines"],
-        )
+    preps: dict[str, dict[str, Any]] = {}
+    failed_views: dict[str, dict[str, Any]] = {}
+    for v in geom_views:
+        p = _prepare_view_crop_masks(gray, v, full_w=full_w, full_h=full_h)
+        if p is None:
+            failed_views[v.view_id] = {
+                "ok": False,
+                "scale_verified": True,
+                "view_id": v.view_id,
+                "reason": "no_sheet_lines",
+            }
+        else:
+            preps[v.view_id] = p
 
-    sx0, sx1 = float(xs.min()), float(xs.max())
-    sy0, sy1 = float(ys.min()), float(ys.max())
-    sheet_w = max(1.0, sx1 - sx0)
-    sheet_h = max(1.0, sy1 - sy0)
-    sheet_cx = 0.5 * (sx0 + sx1)
-    sheet_cy = 0.5 * (sy0 + sy1)
+    if main_view.view_id not in preps:
+        if preps:
+            main_view = next(v for v in geom_views if v.view_id in preps)
+        else:
+            rec.kernel_summary["reprojection_by_view"] = failed_views
+            return ToolEnvelope(
+                ok=False,
+                summary="Ни на одном виде не найдены основные линии контура.",
+                data={"reprojection_by_view": failed_views},
+                warnings=["no_sheet_lines"],
+            )
 
-    proj_views = await cad_kernel.project_candidate(candidate, views=_views_to_try(projection_name))
+    has_any_section = any(
+        v.has_hatch or v.role in ("section", "section_full", "section_half", "cross_section")
+        for v in geom_views
+    )
+    req_views: list[str] = list(_CUBE_FACE_BASIS.keys())
+    if has_any_section:
+        req_views.extend(["sec_xz", "sec_neg_xz", "sec_xy", "sec_neg_xy", "sec_yz", "sec_neg_yz"])
+
+    proj_views = await cad_kernel.project_candidate(candidate, views=tuple(req_views))
     if not proj_views:
         return ToolEnvelope(
             ok=False,
@@ -299,160 +862,332 @@ async def run_verify_reproject(
             warnings=["project_unavailable"],
         )
 
-    thickness = max(2, int(round(line_px)))
-    inv_sheet = (1 - (sheet_main > 0).astype(np.uint8)) * 255
-    dist_to_sheet = cv2.distanceTransform(inv_sheet, cv2.DIST_L2, 3)
-
-    best_cfg: dict[str, Any] | None = None
-    rot_options = (0,) if projection_name else (0, 1)
-    flip_options = (False, True)
-
+    # Pre-transform primitives for all (face_name, rot90) once (pure SO(3):
+    # flip_v=True maps FreeCAD mathematical +v_up to OpenCV image +y_down, matching _CUBE_FACE_BASIS)
+    transformed_cache: dict[
+        tuple[str, int], tuple[list[list[tuple[float, float]]], tuple[float, float, float, float]]
+    ] = {}
     for pname, pdata in proj_views.items():
         if not isinstance(pdata, dict):
             continue
         prims = list(pdata.get("visible") or [])
-        if include_hidden:
-            prims.extend(pdata.get("hidden") or [])
         if not prims:
             continue
-        for rot90 in rot_options:
-            for flip_v in flip_options:
-                polylines, (umin, vmin, umax, vmax) = _transform_primitives(
-                    prims, rot90=rot90, flip_v=flip_v
-                )
-                pw = max(1e-3, umax - umin)
-                ph = max(1e-3, vmax - vmin)
-                if view.scale and view.scale > 0:
-                    base_px_per_mm = 1.0 / float(view.scale)
-                    scale_mults: tuple[float, ...] = (1.0,)
-                else:
-                    base_px_per_mm = min(sheet_w / pw, sheet_h / ph)
-                    scale_mults = (0.60, 0.70, 0.80, 0.90, 1.00)
-                if base_px_per_mm <= 0:
-                    continue
+        for rot90 in (0, 1, 2, 3):
+            transformed_cache[(pname, rot90)] = _transform_primitives(
+                prims, rot90=rot90, flip_v=True
+            )
 
-                # Center projected bbox on sheet_main bbox
-                proj_cx = 0.5 * (umin + umax)
-                proj_cy = 0.5 * (vmin + vmax)
-                ar_sheet = sheet_w / sheet_h
-                ar_proj = pw / ph
-                ar_ratio = min(ar_sheet / ar_proj, ar_proj / ar_sheet)
-                for sm in scale_mults:
-                    px_per_mm = base_px_per_mm * sm
-                    base_mask = _rasterize_polylines(
-                        crop.shape,
+    def _quick_view_rough(
+        prep: dict[str, Any],
+        basis: tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]],
+        *,
+        is_section: bool,
+        px_per_mm: float,
+    ) -> tuple[float, str, int]:
+        fname, r90 = _BASIS_TO_FACE_ROT[basis]
+        candidates_p = [fname]
+        if is_section:
+            sec_name = "sec_" + fname.removeprefix("ortho_")
+            if (sec_name, r90) in transformed_cache:
+                candidates_p.insert(0, sec_name)
+        best_r = -1.0
+        best_p = fname
+        for pname in candidates_p:
+            entry = transformed_cache.get((pname, r90))
+            if not entry or not entry[0]:
+                continue
+            polylines, (umin, vmin, umax, vmax) = entry
+            pw = max(1e-3, umax - umin)
+            ph = max(1e-3, vmax - vmin)
+            proj_cx, proj_cy = 0.5 * (umin + umax), 0.5 * (vmin + vmax)
+            # Fast aspect + size compatibility check at sheet scale with coarse slack offsets
+            proj_w = pw * px_per_mm
+            proj_h = ph * px_per_mm
+            size_pen = min(proj_w / prep["sheet_w"], prep["sheet_w"] / proj_w) * min(
+                proj_h / prep["sheet_h"], prep["sheet_h"] / proj_h
+            )
+            off_x = min(160.0, 0.38 * max(0.0, prep["sheet_w"] - proj_w))
+            off_y = min(160.0, 0.38 * max(0.0, prep["sheet_h"] - proj_h))
+            dx_list = (-off_x, 0.0, off_x) if off_x >= 24.0 else (0.0,)
+            dy_list = (-off_y, 0.0, off_y) if off_y >= 24.0 else (0.0,)
+            bs_best = -1.0
+            for dx_c in dx_list:
+                for dy_c in dy_list:
+                    mask = _rasterize_polylines(
+                        prep["crop"].shape,
                         polylines,
                         origin_uv=(proj_cx, proj_cy),
-                        origin_xy=(sheet_cx, sheet_cy),
+                        origin_xy=(prep["sheet_cx"] + dx_c, prep["sheet_cy"] + dy_c),
                         px_per_mm=px_per_mm,
-                        thickness=thickness,
+                        thickness=prep["thickness"],
                     )
-                    pts = base_mask > 0
+                    pts = mask > 0
                     if not pts.any():
                         continue
-                    supp = float((dist_to_sheet[pts] <= tol_px).mean())
-                    # Aspect ratio agreement bonus to break ties between orthogonal views
-                    rough = supp * (0.75 + 0.25 * ar_ratio)
-                    if best_cfg is None or rough > best_cfg["rough"]:
-                        best_cfg = {
-                            "rough": rough,
-                            "pname": pname,
-                            "rot90": rot90,
-                            "flip_v": flip_v,
-                            "polylines": polylines,
-                            "proj_c": (proj_cx, proj_cy),
-                            "px_per_mm": px_per_mm,
-                        }
+                    bs_c = float((prep["dist_to_support"][pts] <= prep["tol_px"] * 1.5).mean())
+                    if bs_c > bs_best:
+                        bs_best = bs_c
+            if bs_best < 0.0:
+                continue
+            rough = bs_best * (0.5 + 0.5 * size_pen)
+            if rough > best_r:
+                best_r = rough
+                best_p = pname
+        return best_r, best_p, r90
 
-    if best_cfg is None:
+    # Stage 1: Score all 24 proper SO(3) body orientations jointly across ALL geometry views
+    ranked_orientations: list[
+        tuple[
+            float,
+            tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]],
+            dict[
+                str,
+                tuple[
+                    tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]],
+                    str,
+                    int,
+                ],
+            ],
+        ]
+    ] = []
+    other_views = [v for v in geom_views if v.view_id != main_view.view_id and v.view_id in preps]
+    has_other_section = any(
+        o.has_hatch or o.role in ("section", "section_full", "section_half", "cross_section")
+        for o in other_views
+    )
+    main_is_sec = bool(
+        main_view.role in ("section", "section_full", "section_half", "cross_section")
+        or (main_view.has_hatch and not has_other_section)
+    )
+
+    for main_basis in _ALL_SO3_BASES:
+        r_m, p_m, rot_m = _quick_view_rough(
+            preps[main_view.view_id],
+            main_basis,
+            is_section=main_is_sec,
+            px_per_mm=base_px_per_mm,
+        )
+        if r_m < 0:
+            continue
+        assign: dict[
+            str,
+            tuple[
+                tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]], str, int
+            ],
+        ] = {main_view.view_id: (main_basis, p_m, rot_m)}
+        total_r = r_m
+        for ov in other_views:
+            ov_sec = bool(
+                ov.has_hatch
+                or ov.role in ("section", "section_full", "section_half", "cross_section")
+            )
+            best_ov = (-1.0, main_basis, "", 0)
+            for cand_b in _gost_relative_bases(main_view, ov, main_basis):
+                rv, pv, rotv = _quick_view_rough(
+                    preps[ov.view_id], cand_b, is_section=ov_sec, px_per_mm=base_px_per_mm
+                )
+                if rv > best_ov[0]:
+                    best_ov = (rv, cand_b, pv, rotv)
+            if best_ov[0] >= 0:
+                assign[ov.view_id] = (best_ov[1], best_ov[2], best_ov[3])
+                total_r += best_ov[0]
+        ranked_orientations.append((total_r / max(1, len(assign)), main_basis, assign))
+
+    if not ranked_orientations:
         return ToolEnvelope(
             ok=False,
             summary="Проекция модели оказалась пустой.",
             warnings=["empty_projection"],
         )
 
-    # Fine translation alignment (coarse step 4 px, then fine step 1 px)
-    best_dx, best_dy = 0.0, 0.0
-    best_f1 = -1.0
-    best_eval: tuple[float, float, bytes | None, list[list[int]], list[list[int]]] | None = None
+    ranked_orientations.sort(key=lambda item: -item[0])
+    top_orientations = ranked_orientations[:2]
 
-    def _eval_shift(
-        dx: float, dy: float, render: bool
-    ) -> tuple[float, tuple[float, float, bytes | None, list[list[int]], list[list[int]]]]:
-        mask = _rasterize_polylines(
-            crop.shape,
-            best_cfg["polylines"],
-            origin_uv=best_cfg["proj_c"],
-            origin_xy=(sheet_cx + dx, sheet_cy + dy),
-            px_per_mm=best_cfg["px_per_mm"],
-            thickness=thickness,
-        )
-        res = _score_and_overlay(
-            crop,
-            sheet_main,
-            mask,
-            tol_px,
-            render_overlay=render,
-            offset=(cx0, cy0),
-        )
-        bs, se = res[0], res[1]
-        f1 = (2.0 * bs * se / (bs + se)) if (bs + se) > 1e-6 else 0.0
-        return f1, res
+    # Stage 2: Exact alignment + shared ±2.5% scale refinement across top SO(3) candidates
+    scale_mults = (0.975, 1.00, 1.025)
+    best_solution: dict[str, Any] | None = None
+    view_by_id = {v.view_id: v for v in geom_views}
 
-    for step, radius in ((4, 12), (1, 3)):
-        cx_shift, cy_shift = best_dx, best_dy
-        for dx in range(-radius, radius + 1, step):
-            for dy in range(-radius, radius + 1, step):
-                f1, res = _eval_shift(cx_shift + dx, cy_shift + dy, render=False)
-                if f1 > best_f1:
-                    best_f1 = f1
-                    best_dx = cx_shift + dx
-                    best_dy = cy_shift + dy
-                    best_eval = res
+    for _rough, main_basis, assign in top_orientations:
+        for sm in scale_mults:
+            eff_px_per_mm = base_px_per_mm * sm
+            per_view_res: dict[str, dict[str, Any]] = {}
+            resolved_assign: dict[
+                str,
+                tuple[
+                    tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]],
+                    str,
+                    int,
+                ],
+            ] = {}
+            f1_sum = 0.0
+            for vid, (v_basis, pname, r90) in assign.items():
+                v_obj = view_by_id.get(vid)
+                is_sec_v = bool(
+                    v_obj
+                    and (
+                        v_obj.role in ("section", "section_full", "section_half", "cross_section")
+                        or (
+                            v_obj.has_hatch
+                            and not (v_obj.view_id == main_view.view_id and has_other_section)
+                        )
+                    )
+                )
+                base_ortho = "ortho_" + pname.removeprefix("sec_").removeprefix("ortho_")
+                sec_cand = "sec_" + base_ortho.removeprefix("ortho_")
+                p_cands = [pname]
+                if is_sec_v or pname.startswith("sec_"):
+                    for alt in (base_ortho, sec_cand):
+                        if alt not in p_cands and (alt, r90) in transformed_cache:
+                            p_cands.append(alt)
 
-    best_f1, best_eval = _eval_shift(best_dx, best_dy, render=True)
-    body_supported, sheet_explained, overlay_png, extra_boxes, missed_boxes = best_eval
+                best_scored: dict[str, Any] | None = None
+                best_pname = pname
+                for cand_p in p_cands:
+                    entry = transformed_cache.get((cand_p, r90))
+                    if not entry or not entry[0]:
+                        continue
+                    polylines, uv_bounds = entry
+                    scored_c = _score_view_alignment(
+                        preps[vid],
+                        polylines,
+                        uv_bounds,
+                        px_per_mm=eff_px_per_mm,
+                        base_px_per_mm=base_px_per_mm,
+                        render=False,
+                    )
+                    if best_scored is None or float(scored_c["f1"]) > float(best_scored["f1"]):
+                        best_scored = scored_c
+                        best_pname = cand_p
+                if best_scored is None:
+                    continue
+                resolved_assign[vid] = (v_basis, best_pname, r90)
+                per_view_res[vid] = {
+                    **best_scored,
+                    "projection": best_pname,
+                    "rot90": r90,
+                    "u_hat": list(v_basis[0]),
+                    "d_hat": list(v_basis[1]),
+                    "n_hat": list(v_basis[2]),
+                }
+                f1_sum += float(best_scored["f1"])
+            avg_f1 = f1_sum / max(1, len(per_view_res))
+            if best_solution is None or avg_f1 > best_solution["avg_f1"]:
+                best_solution = {
+                    "avg_f1": avg_f1,
+                    "main_basis": main_basis,
+                    "sm": sm,
+                    "px_per_mm": eff_px_per_mm,
+                    "assign": resolved_assign,
+                    "per_view": per_view_res,
+                }
 
+    assert best_solution is not None
+    eff_px_per_mm = float(best_solution["px_per_mm"])
+    reproj_map: dict[str, dict[str, Any]] = dict(failed_views)
     framed_b64: str | None = None
-    if overlay_png:
-        overlay_pil = Image.open(io.BytesIO(overlay_png)).convert("RGB")
-        _framed_bytes, framed_b64 = render_coordinate_frame_png(
-            overlay_pil,
-            sheet_bbox=(cx0, cy0, cx1, cy1),
-            max_side=1024,
-            title=f"reproject {rec.build_id} -> {view.view_id}",
-        )
+    target_overlay_vid = render_overlay_view_id or main_view.view_id
 
-    metrics = {
-        "ok": True,
-        "build_id": rec.build_id,
-        "view_id": view.view_id,
-        "projection": best_cfg["pname"],
-        "rot90": best_cfg["rot90"],
-        "flip_v": best_cfg["flip_v"],
-        "scale_mm_per_px": round(1.0 / best_cfg["px_per_mm"], 5),
-        "tol_px": round(tol_px, 2),
-        "body_supported": round(float(body_supported), 4),
-        "sheet_explained": round(float(sheet_explained), 4),
-        "f1": round(float(best_f1), 4),
-        "extra_body_boxes_px": extra_boxes,
-        "missed_sheet_boxes_px": missed_boxes,
-    }
-    reproj_map = dict(rec.kernel_summary.get("reprojection_by_view") or {})
-    reproj_map[view.view_id] = metrics
+    for vid, vres in best_solution["per_view"].items():
+        overlay_png = vres.pop("overlay_png", None)
+        if vid == target_overlay_vid:
+            v_basis, pname, r90 = best_solution["assign"][vid]
+            polylines, uv_bounds = transformed_cache[(pname, r90)]
+            rerendered = _score_view_alignment(
+                preps[vid],
+                polylines,
+                uv_bounds,
+                px_per_mm=eff_px_per_mm,
+                base_px_per_mm=base_px_per_mm,
+                render=True,
+            )
+            overlay_png = rerendered.get("overlay_png")
+            if overlay_png:
+                overlay_pil = Image.open(io.BytesIO(overlay_png)).convert("RGB")
+                cx0, cy0, cx1, cy1 = preps[vid]["offset"]
+                _fb, framed_b64 = render_coordinate_frame_png(
+                    overlay_pil,
+                    sheet_bbox=(cx0, cy0, cx1, cy1),
+                    max_side=1024,
+                    title=f"reproject {rec.build_id} -> {vid}",
+                )
+        reproj_map[vid] = {
+            "ok": True,
+            "scale_verified": True,
+            "build_id": rec.build_id,
+            "view_id": vid,
+            "projection": vres["projection"],
+            "rot90": vres["rot90"],
+            "flip_v": True,
+            "u_hat": vres["u_hat"],
+            "d_hat": vres["d_hat"],
+            "n_hat": vres["n_hat"],
+            "origin_uv": vres["origin_uv"],
+            "origin_xy": vres["origin_xy"],
+            "px_per_mm": round(eff_px_per_mm, 5),
+            "base_px_per_mm": round(base_px_per_mm, 5),
+            "scale_mult": round(float(best_solution["sm"]), 4),
+            "scale_mm_per_px": round(1.0 / eff_px_per_mm, 5),
+            "tol_px": round(float(preps[vid]["tol_px"]), 2),
+            "body_supported": vres["body_supported"],
+            "sheet_explained": vres["sheet_explained"],
+            "f1": vres["f1"],
+            "extent_rel_error": vres["extent_rel_error"],
+            "extent_ok": vres["extent_ok"],
+            "extra_body_boxes_px": vres["extra_body_boxes_px"],
+            "missed_sheet_boxes_px": vres["missed_sheet_boxes_px"],
+        }
+
     rec.kernel_summary["reprojection_by_view"] = reproj_map
+    rec.kernel_summary["sheet_orientation"] = {
+        "main_view_id": main_view.view_id,
+        "u_hat": list(best_solution["main_basis"][0]),
+        "d_hat": list(best_solution["main_basis"][1]),
+        "n_hat": list(best_solution["main_basis"][2]),
+        "base_px_per_mm": round(base_px_per_mm, 5),
+        "px_per_mm": round(eff_px_per_mm, 5),
+        "scale_mult": round(float(best_solution["sm"]), 4),
+        "scale_method": scale_info.get("method"),
+    }
     new_score = _update_deterministic_score(ws, rec)
-    metrics["deterministic_score"] = new_score
 
+    focus = reproj_map.get(target_overlay_vid) or next(iter(reproj_map.values()))
+    summary_parts = [
+        f"{vid}: supp={m.get('body_supported', 0):.0%}/expl={m.get('sheet_explained', 0):.0%}"
+        for vid, m in reproj_map.items()
+        if m.get("ok")
+    ]
     return ToolEnvelope(
         ok=True,
         summary=(
-            f"Перепроекция {rec.build_id} на {view.view_id} ({best_cfg['pname']}): "
-            f"body_supported={body_supported:.1%}, sheet_explained={sheet_explained:.1%}, "
-            f"F1={best_f1:.1%}, лишних зон={len(extra_boxes)}, пропущенных зон={len(missed_boxes)}."
+            f"Перепроекция {rec.build_id} по листу (масштаб {eff_px_per_mm:.3f} px/мм, "
+            f"±{(best_solution['sm'] - 1.0) * 100:+.1f}%): " + "; ".join(summary_parts) + "."
         ),
-        data=metrics,
+        data={
+            **focus,
+            "reprojection_by_view": reproj_map,
+            "sheet_orientation": rec.kernel_summary["sheet_orientation"],
+            "deterministic_score": new_score,
+        },
         image_b64=framed_b64,
+    )
+
+
+async def run_verify_reproject(
+    ws: CadAgentWorkspace,
+    *,
+    build_id: str | None = None,
+    view_id: str | None = None,
+    projection_name: str | None = None,
+    include_hidden: bool = False,
+) -> ToolEnvelope:
+    """Project arbitrary B-Rep candidate onto sheet views with shared SO(3) orientation & sheet scale."""
+    _ = projection_name, include_hidden  # R1.1 enforces unified GOST 2.305 orientation & scale
+    return await run_verify_reproject_sheet(
+        ws,
+        build_id=build_id,
+        render_overlay_view_id=view_id,
     )
 
 
@@ -477,76 +1212,201 @@ def _extract_brep_geometry(rt: dict[str, Any]) -> dict[str, Any]:
             if isinstance(v, (int, float)) and v > 0:
                 cyl_diams.append(float(v))
 
-    faces_detail = list(meas.get("faces_detail") or [])
+    # Unified 3D face list combining runner faces_detail and cad-kernel /compile faces (D-R1c)
     cyl_faces: list[dict[str, Any]] = []
+    plane_coords: dict[int, list[float]] = {0: [], 1: [], 2: []}
     radii: list[float] = [0.5 * d for d in cyl_diams]
-    for f in faces_detail:
+    all_bboxes: list[list[float]] = []
+
+    def _ingest_face(
+        *,
+        ftype: str,
+        diam: float | None,
+        rad: float | None,
+        axis: list[float] | None,
+        center: list[float] | None,
+        bbox: list[float] | None,
+    ) -> None:
+        if bbox and len(bbox) == 6:
+            all_bboxes.append(bbox)
+        if ftype == "Cylinder" and diam and diam > 0:
+            cyl_diams.append(diam)
+            radii.append(0.5 * diam)
+            cyl_faces.append(
+                {
+                    "diameter_mm": diam,
+                    "radius_mm": 0.5 * diam,
+                    "axis": axis,
+                    "center": center,
+                    "bbox": bbox,
+                }
+            )
+        elif rad and rad > 0:
+            radii.append(rad)
+        if ftype == "Plane" and axis and len(axis) == 3 and center and len(center) == 3:
+            for ax_i in (0, 1, 2):
+                if abs(float(axis[ax_i])) > 0.99:
+                    plane_coords[ax_i].append(round(float(center[ax_i]), 3))
+
+    for f in list(meas.get("faces_detail") or []):
         if not isinstance(f, dict):
             continue
-        ftype = str(f.get("type") or "")
-        if ftype == "Cylinder" and f.get("diameter_mm"):
-            d = float(f["diameter_mm"])
-            cyl_diams.append(d)
-            radii.append(0.5 * d)
-            cyl_faces.append(f)
-        elif f.get("radius_mm"):
-            radii.append(float(f["radius_mm"]))
+        _ingest_face(
+            ftype=str(f.get("type") or ""),
+            diam=float(f["diameter_mm"]) if f.get("diameter_mm") else None,
+            rad=float(f["radius_mm"]) if f.get("radius_mm") else None,
+            axis=[float(x) for x in f["axis"][:3]]
+            if isinstance(f.get("axis"), list) and len(f["axis"]) >= 3
+            else None,
+            center=[float(x) for x in f["center"][:3]]
+            if isinstance(f.get("center"), list) and len(f["center"]) >= 3
+            else None,
+            bbox=[float(x) for x in f["bbox"][:6]]
+            if isinstance(f.get("bbox"), list) and len(f["bbox"]) >= 6
+            else None,
+        )
 
-    # Detect bolt-circle PCDs from parallel cylindrical faces
-    pcds: list[float] = []
-    if len(cyl_faces) >= 2:
-        centers = [
-            f.get("center")
-            for f in cyl_faces
-            if isinstance(f.get("center"), list) and len(f["center"]) == 3
+    for f in list(kr.get("faces") or []):
+        if not isinstance(f, dict):
+            continue
+        surf = str(f.get("surface") or "")
+        n_dict = f.get("normal") if isinstance(f.get("normal"), dict) else None
+        c_dict = (
+            f.get("cylinder_center_mm")
+            if isinstance(f.get("cylinder_center_mm"), dict)
+            else f.get("center_of_mass_mm")
+        )
+        c_list = (
+            [float(c_dict["x"]), float(c_dict["y"]), float(c_dict["z"])]
+            if isinstance(c_dict, dict) and all(k in c_dict for k in ("x", "y", "z"))
+            else None
+        )
+        ax_list = None
+        if isinstance(f.get("cylinder_axis"), list) and len(f["cylinder_axis"]) >= 3:
+            ax_list = [float(x) for x in f["cylinder_axis"][:3]]
+        elif n_dict and all(k in n_dict for k in ("x", "y", "z")):
+            ax_list = [float(n_dict["x"]), float(n_dict["y"]), float(n_dict["z"])]
+        bb = (
+            [float(x) for x in f["bbox_mm"][:6]]
+            if isinstance(f.get("bbox_mm"), list) and len(f["bbox_mm"]) >= 6
+            else None
+        )
+        _ingest_face(
+            ftype="Cylinder" if "Cylinder" in surf else ("Plane" if "Plane" in surf else surf),
+            diam=float(f["cylinder_diameter_mm"]) if f.get("cylinder_diameter_mm") else None,
+            rad=float(f["radius_mm"]) if f.get("radius_mm") else None,
+            axis=ax_list,
+            center=c_list,
+            bbox=bb,
+        )
+
+    # Also include planar_levels_mm + solid outer bbox coordinates per axis
+    planar_levels = summary.get("planar_levels_mm") or meas.get("planar_levels_mm") or {}
+    if isinstance(planar_levels, dict):
+        for ax_key, ax_i in (("x", 0), ("y", 1), ("z", 2)):
+            for val in planar_levels.get(ax_key) or []:
+                if isinstance(val, (int, float)):
+                    plane_coords[ax_i].append(round(float(val), 3))
+
+    solid_bbox: list[float] | None = None
+    if all_bboxes:
+        solid_bbox = [
+            min(b[0] for b in all_bboxes),
+            min(b[1] for b in all_bboxes),
+            min(b[2] for b in all_bboxes),
+            max(b[3] for b in all_bboxes),
+            max(b[4] for b in all_bboxes),
+            max(b[5] for b in all_bboxes),
         ]
-        if len(centers) >= 2:
-            # Group by similar diameter (within 0.5 mm)
-            groups: list[list[list[float]]] = []
-            for f in cyl_faces:
-                c = f.get("center")
-                if not (isinstance(c, list) and len(c) == 3):
-                    continue
-                d = float(f.get("diameter_mm") or 0.0)
-                placed = False
-                for g in groups:
-                    if abs(g[0][3] - d) <= 0.5:
-                        g.append([float(c[0]), float(c[1]), float(c[2]), d])
-                        placed = True
-                        break
-                if not placed:
-                    groups.append([[float(c[0]), float(c[1]), float(c[2]), d]])
+        for ax_i in (0, 1, 2):
+            plane_coords[ax_i].extend([round(solid_bbox[ax_i], 3), round(solid_bbox[ax_i + 3], 3)])
+
+    # Include cylinder centers in plane_coords so hole-to-hole and hole-to-wall spans are measured
+    for cf in cyl_faces:
+        c_pt = cf.get("center")
+        if isinstance(c_pt, list) and len(c_pt) == 3:
+            for ax_i in (0, 1, 2):
+                plane_coords[ax_i].append(round(float(c_pt[ax_i]), 3))
+
+    # Detect bolt-circle PCDs with 3D centers and axis from parallel cylindrical faces
+    pcds: list[float] = []
+    pcd_groups: list[dict[str, Any]] = []
+    if len(cyl_faces) >= 2:
+        groups: list[list[dict[str, Any]]] = []
+        for f in cyl_faces:
+            c = f.get("center")
+            if not (isinstance(c, list) and len(c) == 3):
+                continue
+            d = float(f.get("diameter_mm") or 0.0)
+            placed = False
             for g in groups:
-                if len(g) < 2:
-                    continue
-                # Check 2D projections (XY, XZ, YZ)
-                for i, j in ((0, 1), (0, 2), (1, 2)):
-                    mx = sum(p[i] for p in g) / len(g)
-                    my = sum(p[j] for p in g) / len(g)
-                    dists = [math.hypot(p[i] - mx, p[j] - my) for p in g]
-                    r_mean = sum(dists) / len(dists)
-                    if r_mean > 1.0 and all(
-                        abs(r - r_mean) <= max(0.8, 0.03 * r_mean) for r in dists
-                    ):
-                        pcds.append(round(2.0 * r_mean, 3))
+                if abs(float(g[0]["diameter_mm"]) - d) <= 0.5:
+                    g.append(f)
+                    placed = True
+                    break
+            if not placed:
+                groups.append([f])
+        for g in groups:
+            if len(g) < 2:
+                continue
+            for i, j, k in ((0, 1, 2), (0, 2, 1), (1, 2, 0)):
+                mx = sum(f["center"][i] for f in g) / len(g)
+                my = sum(f["center"][j] for f in g) / len(g)
+                mz = sum(f["center"][k] for f in g) / len(g)
+                dists = [math.hypot(f["center"][i] - mx, f["center"][j] - my) for f in g]
+                r_mean = sum(dists) / len(dists)
+                if r_mean > 1.0 and all(abs(r - r_mean) <= max(0.8, 0.03 * r_mean) for r in dists):
+                    pcd_val = round(2.0 * r_mean, 3)
+                    pcds.append(pcd_val)
+                    c3 = [0.0, 0.0, 0.0]
+                    c3[i], c3[j], c3[k] = mx, my, mz
+                    ax3 = [0.0, 0.0, 0.0]
+                    ax3[k] = 1.0
+                    pcd_groups.append(
+                        {
+                            "pcd_mm": pcd_val,
+                            "hole_diam_mm": round(float(g[0]["diameter_mm"]), 3),
+                            "count": len(g),
+                            "center": c3,
+                            "axis": ax3,
+                        }
+                    )
 
     bounds = [
         float(v)
         for v in (summary.get("bounds_mm") or [])
         if isinstance(v, (int, float)) and not isinstance(v, bool)
     ]
+    if not bounds and solid_bbox is not None:
+        bounds = [
+            round(solid_bbox[3] - solid_bbox[0], 3),
+            round(solid_bbox[4] - solid_bbox[1], 3),
+            round(solid_bbox[5] - solid_bbox[2], 3),
+        ]
+    # GOST 2.307: hole locations on plates/flanges/housings are dimensioned to cylinder
+    # centerlines (center[ax_i]) along axes perpendicular to the cylinder axis (D-R1k).
+    for cf in cyl_faces:
+        c_ax = cf.get("axis")
+        c_pos = cf.get("center")
+        if (
+            isinstance(c_ax, list)
+            and len(c_ax) == 3
+            and isinstance(c_pos, list)
+            and len(c_pos) == 3
+        ):
+            for ax_i in (0, 1, 2):
+                if abs(float(c_ax[ax_i])) < 0.5:
+                    plane_coords[ax_i].append(round(float(c_pos[ax_i]), 3))
+
     planar_spans: list[float] = list(bounds)
-    planar_levels = summary.get("planar_levels_mm") or meas.get("planar_levels_mm") or {}
-    if isinstance(planar_levels, dict):
-        for axis_vals in planar_levels.values():
-            if not isinstance(axis_vals, list):
-                continue
-            nums = sorted(float(x) for x in axis_vals if isinstance(x, (int, float)))
-            for idx_a in range(len(nums)):
-                for idx_b in range(idx_a + 1, len(nums)):
-                    span = abs(nums[idx_b] - nums[idx_a])
-                    if span > 0.05:
-                        planar_spans.append(round(span, 3))
+    for ax_i in (0, 1, 2):
+        nums = sorted(set(plane_coords[ax_i]))
+        plane_coords[ax_i] = nums
+        for idx_a in range(len(nums)):
+            for idx_b in range(idx_a + 1, len(nums)):
+                span = abs(nums[idx_b] - nums[idx_a])
+                if span > 0.05:
+                    planar_spans.append(round(span, 3))
 
     thread_nominals: list[float] = []
     for th in list(summary.get("threads") or []) + list(kr.get("cosmetic_threads") or []):
@@ -557,8 +1417,12 @@ def _extract_brep_geometry(rt: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "bounds_mm": bounds,
+        "solid_bbox": solid_bbox,
         "cyl_diams": sorted(set(round(d, 3) for d in cyl_diams)),
+        "cyl_faces": cyl_faces,
+        "plane_coords": plane_coords,
         "pcds": sorted(set(pcds)),
+        "pcd_groups": pcd_groups,
         "radii": sorted(set(round(r, 3) for r in radii)),
         "planar_spans": sorted(set(round(s, 3) for s in planar_spans)),
         "thread_nominals": sorted(set(round(t, 3) for t in thread_nominals)),
@@ -579,12 +1443,89 @@ def _match_close(
     return best
 
 
+def compute_labels_value_found(
+    label_registry: list[dict[str, Any]],
+    geom: dict[str, Any],
+) -> dict[str, Any]:
+    """Value-anywhere check (renamed from old labels@place per R1.2), deduplicated by (kind, value)."""
+    from app.ai.cad_views.labels import parse_label
+
+    found = 0
+    total = 0
+    seen_kv: set[tuple[str, float]] = set()
+    for entry in label_registry or []:
+        if not isinstance(entry, dict):
+            continue
+        text = str(entry.get("text") or "").strip()
+        if not text:
+            continue
+        parsed = parse_label(text)
+        kind = str(entry.get("kind") or parsed.kind or "unknown")
+        val = entry.get("value") if entry.get("value") is not None else parsed.value
+        if (
+            kind in ("roughness", "tolerance", "note", "material", "angle", "unknown")
+            or val is None
+        ):
+            continue
+        fval = float(val)
+        kv = (kind, round(fval, 3))
+        if kv in seen_kv:
+            continue
+        seen_kv.add(kv)
+        total += 1
+        ok = False
+        if kind in ("diameter", "pcd"):
+            ok = (
+                _match_close(fval, geom["cyl_diams"]) is not None
+                or _match_close(fval, geom["pcds"], abs_tol=1.0, rel_tol=0.03) is not None
+            )
+        elif kind == "radius":
+            ok = _match_close(fval, geom["radii"]) is not None
+        elif kind == "thread":
+            ok = _match_close(fval, geom["thread_nominals"]) is not None or any(
+                0.78 * fval <= d <= 1.03 * fval for d in geom["cyl_diams"]
+            )
+        elif kind == "square":
+            tol = max(0.5, 0.02 * fval)
+            ok = sum(1 for b in geom["bounds_mm"] if abs(b - fval) <= tol) >= 2
+        else:
+            ok = (
+                _match_close(fval, geom["planar_spans"]) is not None
+                or _match_close(fval, geom["cyl_diams"]) is not None
+            )
+        if ok:
+            found += 1
+    return {
+        "labels_value_found_count": found,
+        "labels_value_found_total": total,
+        "labels_value_found_share": round(found / total, 4) if total > 0 else 1.0,
+    }
+
+
+def _vec_dot3(a: list[float] | tuple[float, ...], b: list[float] | tuple[float, ...]) -> float:
+    return float(a[0]) * float(b[0]) + float(a[1]) * float(b[1]) + float(a[2]) * float(b[2])
+
+
+def _axis_idx_and_sign(vec: list[float] | tuple[float, ...]) -> tuple[int, float]:
+    best_i = max((0, 1, 2), key=lambda i: abs(float(vec[i])))
+    return best_i, (1.0 if float(vec[best_i]) >= 0 else -1.0)
+
+
 async def run_verify_labels(
     ws: CadAgentWorkspace,
     *,
     build_id: str | None = None,
 ) -> ToolEnvelope:
-    """Verify every label in ``ws.label_registry`` at its geometric place in the B-Rep."""
+    """Verify ``ws.label_registry`` at its true 3D geometric place via R1.1 + labels.bind (R1.2).
+
+    Labels without a sheet ``bbox_px`` or without a bound dimension/contour on their view
+    are classified as ``non_measurable`` (``unbound_on_view``), never falsely confirmed.
+    The legacy value-anywhere check is preserved separately as ``labels_value_found_*``.
+    """
+    import numpy as np
+    from PIL import Image
+
+    from app.ai.cad_agent.perception import bind_label_to_view
     from app.ai.cad_views.labels import parse_label
 
     rec, rt, err = await ensure_runtime_build(ws, build_id)
@@ -592,9 +1533,45 @@ async def run_verify_labels(
         return ToolEnvelope(ok=False, summary=err, warnings=["missing_build"])
 
     geom = _extract_brep_geometry(rt)
+    val_found = compute_labels_value_found(ws.label_registry, geom)
+
+    # Ensure R1.1 sheet-wide reprojection is populated so we know (u_hat, d_hat, n_hat, origin)
+    reproj_map = rec.kernel_summary.get("reprojection_by_view")
+    if (
+        (
+            not isinstance(reproj_map, dict)
+            or not any(
+                isinstance(v, dict) and v.get("ok") and v.get("u_hat") for v in reproj_map.values()
+            )
+        )
+        and ws.prepared_png
+        and rt.get("candidate") is not None
+    ):
+        try:
+            await run_verify_reproject_sheet(ws, build_id=rec.build_id)
+        except Exception:  # noqa: BLE001 — handled explicitly below if still missing
+            pass
+    reproj_map = rec.kernel_summary.get("reprojection_by_view") or {}
+
+    gray: np.ndarray | None = None
+    if ws.prepared_png:
+        gray = np.asarray(Image.open(io.BytesIO(ws.prepared_png)).convert("L"))
+
+    solid_bb = geom.get("solid_bbox")
+    solid_center = (
+        [
+            0.5 * (solid_bb[0] + solid_bb[3]),
+            0.5 * (solid_bb[1] + solid_bb[4]),
+            0.5 * (solid_bb[2] + solid_bb[5]),
+        ]
+        if solid_bb is not None
+        else [0.0, 0.0, 0.0]
+    )
+
     matched: list[dict[str, Any]] = []
     missed: list[dict[str, Any]] = []
     non_measurable: list[dict[str, Any]] = []
+    view_geom_cache: dict[tuple[str, int, int, int, int], Any] = {}
 
     for entry in ws.label_registry:
         if not isinstance(entry, dict):
@@ -613,75 +1590,189 @@ async def run_verify_labels(
             kind in ("roughness", "tolerance", "note", "material", "angle", "unknown")
             or val is None
         ):
-            non_measurable.append({"id": lid, "text": text, "kind": kind})
+            non_measurable.append(
+                {"id": lid, "text": text, "kind": kind, "reason": "non_dimensional"}
+            )
             continue
 
         fval = float(val)
+
+        # R1.2: Require real view binding + R1.1 3D orientation; unbound -> non_measurable!
+        if gray is None:
+            non_measurable.append(
+                {"id": lid, "text": text, "kind": kind, "reason": "missing_sheet_image"}
+            )
+            continue
+
+        bind = bind_label_to_view(ws, gray, entry, view_geom_cache=view_geom_cache)
+        if not bind.get("bound") or not isinstance(bind.get("best"), dict):
+            non_measurable.append(
+                {
+                    "id": lid,
+                    "text": text,
+                    "kind": kind,
+                    "view_id": bind.get("view_id") or entry.get("view_id"),
+                    "reason": str(bind.get("reason") or "unbound_on_view"),
+                }
+            )
+            continue
+
+        vid = str(bind["view_id"])
+        best_b = bind["best"]
+        v_align = reproj_map.get(vid) if isinstance(reproj_map, dict) else None
+        if not (
+            isinstance(v_align, dict)
+            and v_align.get("ok")
+            and v_align.get("u_hat")
+            and v_align.get("d_hat")
+            and v_align.get("n_hat")
+            and v_align.get("origin_xy")
+            and v_align.get("px_per_mm")
+        ):
+            non_measurable.append(
+                {
+                    "id": lid,
+                    "text": text,
+                    "kind": kind,
+                    "view_id": vid,
+                    "reason": "view_not_aligned_in_3d",
+                }
+            )
+            continue
+
+        u_hat = [float(x) for x in v_align["u_hat"]]
+        d_hat = [float(x) for x in v_align["d_hat"]]
+        n_hat = [float(x) for x in v_align["n_hat"]]
+        ox_px, oy_px = float(v_align["origin_xy"][0]), float(v_align["origin_xy"][1])
+        px_per_mm = float(v_align["px_per_mm"])
+        orient = str(best_b.get("orientation") or "")
+
         found_on: str | None = None
         matched_val: float | None = None
+        val_tol = max(0.6, 0.025 * fval)
 
-        if kind in ("diameter", "pcd"):
-            # STRICT GEOMETRIC PLACE: must match a cylindrical face or bolt-circle PCD, NEVER a flat box edge!
-            m_cyl = _match_close(fval, geom["cyl_diams"])
-            if m_cyl is not None:
-                found_on = "cylindrical_face"
-                matched_val = m_cyl
-            else:
-                m_pcd = _match_close(fval, geom["pcds"], abs_tol=1.0, rel_tol=0.03)
-                if m_pcd is not None:
-                    found_on = "bolt_circle_pcd"
-                    matched_val = m_pcd
-        elif kind == "radius":
-            m_rad = _match_close(fval, geom["radii"])
-            if m_rad is not None:
-                found_on = "curved_face_radius"
-                matched_val = m_rad
-        elif kind == "thread":
-            m_th = _match_close(fval, geom["thread_nominals"])
-            if m_th is not None:
-                found_on = "cosmetic_thread"
-                matched_val = m_th
-            else:
-                # Accept cylindrical face at major diameter or standard tap-drill (~0.78..1.03 * nominal)
-                for d in geom["cyl_diams"]:
-                    if 0.78 * fval <= d <= 1.03 * fval:
-                        found_on = "thread_cylinder"
-                        matched_val = d
-                        break
-        elif kind == "square":
-            tol = max(0.5, 0.02 * fval)
-            axes_hit = sum(1 for b in geom["bounds_mm"] if abs(b - fval) <= tol)
-            if axes_hit >= 2:
-                found_on = "square_bounds"
-                matched_val = fval
-        elif kind == "chamfer":
-            m_step = _match_close(fval, geom["planar_spans"], abs_tol=0.5, rel_tol=0.05)
-            if m_step is not None:
-                found_on = "chamfer_step"
-                matched_val = m_step
-            else:
-                non_measurable.append({"id": lid, "text": text, "kind": kind})
-                continue
+        if kind in ("diameter", "pcd", "radius", "thread"):
+            target_d = 2.0 * fval if kind == "radius" else fval
+            if orient == "planar_circle" and best_b.get("center_px"):
+                # Bound to a circle at (cx_px, cy_px) in the view's (u_hat, d_hat) plane
+                du_mm = (float(best_b["center_px"][0]) - ox_px) / px_per_mm
+                dv_mm = (float(best_b["center_px"][1]) - oy_px) / px_per_mm
+                pos_tol = max(3.0, 0.06 * max(geom["bounds_mm"] or [50.0]))
+
+                # Check cylindrical faces whose axis is collinear with view normal n_hat
+                for cf in geom["cyl_faces"]:
+                    c_ax = cf.get("axis")
+                    c_pos = cf.get("center")
+                    c_d = float(cf.get("diameter_mm") or 0.0)
+                    if not c_ax or not c_pos:
+                        continue
+                    if abs(_vec_dot3(c_ax, n_hat)) < 0.85:
+                        continue
+                    rel = [c_pos[i] - solid_center[i] for i in range(3)]
+                    cu = _vec_dot3(rel, u_hat)
+                    cv = _vec_dot3(rel, d_hat)
+                    if math.hypot(cu - du_mm, cv - dv_mm) <= pos_tol:
+                        if kind == "thread" and 0.78 * fval <= c_d <= 1.03 * fval:
+                            found_on = "thread_cylinder_at_place"
+                            matched_val = c_d
+                            break
+                        if abs(c_d - target_d) <= val_tol:
+                            found_on = "cylinder_at_place"
+                            matched_val = 0.5 * c_d if kind == "radius" else c_d
+                            break
+
+                # Check bolt-circle PCD groups aligned with n_hat at this view center
+                if found_on is None and kind in ("diameter", "pcd"):
+                    for pg in geom["pcd_groups"]:
+                        if abs(_vec_dot3(pg["axis"], n_hat)) < 0.85:
+                            continue
+                        rel = [pg["center"][i] - solid_center[i] for i in range(3)]
+                        cu = _vec_dot3(rel, u_hat)
+                        cv = _vec_dot3(rel, d_hat)
+                        if math.hypot(cu - du_mm, cv - dv_mm) <= pos_tol and abs(
+                            float(pg["pcd_mm"]) - fval
+                        ) <= max(1.2, 0.03 * fval):
+                            found_on = "bolt_circle_pcd_at_place"
+                            matched_val = float(pg["pcd_mm"])
+                            break
+            elif orient in ("horizontal", "vertical") and best_b.get("span_px"):
+                # Diameter measured across a side/section view along dir_vec
+                dir_vec = u_hat if orient == "horizontal" else d_hat
+                ax_vec = d_hat if orient == "horizontal" else u_hat
+                a_px, b_px = float(best_b["span_px"][0]), float(best_b["span_px"][1])
+                rc_px = float(
+                    best_b.get("line_coord_px") or (oy_px if orient == "horizontal" else ox_px)
+                )
+                mid_dir_mm = (
+                    0.5 * (a_px + b_px) - (ox_px if orient == "horizontal" else oy_px)
+                ) / px_per_mm
+                pos_tol = max(3.5, 0.08 * max(geom["bounds_mm"] or [50.0]))
+                for cf in geom["cyl_faces"]:
+                    c_ax = cf.get("axis")
+                    c_pos = cf.get("center")
+                    c_d = float(cf.get("diameter_mm") or 0.0)
+                    if not c_ax or not c_pos:
+                        continue
+                    # Cylinder axis must be perpendicular to both viewing normal and diameter direction
+                    if abs(_vec_dot3(c_ax, ax_vec)) < 0.85:
+                        continue
+                    rel = [c_pos[i] - solid_center[i] for i in range(3)]
+                    c_dir = _vec_dot3(rel, dir_vec)
+                    if abs(c_dir - mid_dir_mm) <= pos_tol:
+                        if kind == "thread" and 0.78 * fval <= c_d <= 1.03 * fval:
+                            found_on = "thread_cylinder_at_place"
+                            matched_val = c_d
+                            break
+                        if abs(c_d - target_d) <= val_tol:
+                            found_on = "cylinder_span_at_place"
+                            matched_val = 0.5 * c_d if kind == "radius" else c_d
+                            break
+                _ = rc_px
         else:
-            # linear / thickness
-            m_span = _match_close(fval, geom["planar_spans"])
-            if m_span is not None:
-                found_on = "planar_span"
-                matched_val = m_span
-            else:
-                # For cylindrical parts, an outer diameter can also be written as a bare linear span
-                m_cyl = _match_close(fval, geom["cyl_diams"])
-                if m_cyl is not None:
-                    found_on = "cylinder_span"
-                    matched_val = m_cyl
+            # Linear / thickness / chamfer / square along bound direction (u_hat or d_hat)
+            if orient in ("horizontal", "vertical") and best_b.get("span_px"):
+                dir_vec = u_hat if orient == "horizontal" else d_hat
+                ax_i, ax_sign = _axis_idx_and_sign(dir_vec)
+                a_px, b_px = float(best_b["span_px"][0]), float(best_b["span_px"][1])
+                ref_px = ox_px if orient == "horizontal" else oy_px
+                c1_mm = solid_center[ax_i] + ax_sign * ((a_px - ref_px) / px_per_mm)
+                c2_mm = solid_center[ax_i] + ax_sign * ((b_px - ref_px) / px_per_mm)
+                lo_mm, hi_mm = min(c1_mm, c2_mm), max(c1_mm, c2_mm)
+                ax_extent = (
+                    (solid_bb[ax_i + 3] - solid_bb[ax_i])
+                    if solid_bb is not None
+                    else max(geom["bounds_mm"] or [50.0])
+                )
+                pos_tol = max(2.5, 0.06 * ax_extent)
+
+                # Candidate 3D coordinates along ax_i from planar faces + cylinder silhouette bounds
+                coords_ax = list(geom["plane_coords"].get(ax_i) or [])
+                for cf in geom["cyl_faces"]:
+                    cbb = cf.get("bbox")
+                    if cbb and len(cbb) == 6:
+                        coords_ax.extend([cbb[ax_i], cbb[ax_i + 3]])
+                coords_ax = sorted(set(round(c, 3) for c in coords_ax))
+
+                hit_lo = [c for c in coords_ax if abs(c - lo_mm) <= pos_tol]
+                hit_hi = [c for c in coords_ax if abs(c - hi_mm) <= pos_tol]
+                best_pair_err = val_tol + 1.0
+                for cl in hit_lo:
+                    for ch in hit_hi:
+                        span = abs(ch - cl)
+                        err_v = abs(span - fval)
+                        if err_v <= val_tol and err_v < best_pair_err:
+                            best_pair_err = err_v
+                            found_on = f"faces_at_place_axis_{'xyz'[ax_i]}"
+                            matched_val = round(span, 3)
 
         item = {
             "id": lid,
             "text": text,
             "kind": kind,
             "value": fval,
-            "view_id": entry.get("view_id"),
+            "view_id": vid,
             "bbox_px": entry.get("bbox_px"),
+            "bound_orientation": orient,
         }
         if found_on is not None:
             item["matched_on"] = found_on
@@ -689,9 +1780,9 @@ async def run_verify_labels(
             matched.append(item)
         else:
             item["reason"] = (
-                "Нет цилиндрической грани/отверстия такого диаметра"
-                if kind in ("diameter", "pcd")
-                else f"Размер {text} не подтверждён геометрией B-Rep"
+                f"На виде {vid} в привязанном месте нет цилиндра/отверстия {text}"
+                if kind in ("diameter", "pcd", "radius", "thread")
+                else f"На виде {vid} в привязанном месте нет пары граней с размером {text}"
             )
             missed.append(item)
 
@@ -704,6 +1795,9 @@ async def run_verify_labels(
         "missed_count": len(missed),
         "non_measurable_count": len(non_measurable),
         "label_share": round(label_share, 4),
+        "labels_value_found_count": val_found["labels_value_found_count"],
+        "labels_value_found_total": val_found["labels_value_found_total"],
+        "labels_value_found_share": val_found["labels_value_found_share"],
         "matched": matched,
         "missed": missed,
         "non_measurable": non_measurable,
@@ -713,16 +1807,27 @@ async def run_verify_labels(
     rec.kernel_summary["label_verification"] = data
     data["deterministic_score"] = _update_deterministic_score(ws, rec)
 
-    warnings = ["no_measurable_labels"] if measurable_total == 0 else []
+    warnings = ["no_bound_measurable_labels"] if measurable_total == 0 else []
     return ToolEnvelope(
         ok=True,
         summary=(
-            f"Проверка надписей ({rec.build_id}): подтверждено {len(matched)}/{measurable_total} "
-            f"({label_share:.0%}), пропущено {len(missed)}, неизмеримых {len(non_measurable)}."
+            f"Проверка надписей по месту ({rec.build_id}): подтверждено {len(matched)}/{measurable_total} "
+            f"({label_share:.0%}), пропущено {len(missed)}, неизмеримых/без привязки {len(non_measurable)}; "
+            f"чисел найдено в целом (labels_value_found): {val_found['labels_value_found_share']:.0%}."
         ),
         data=data,
         warnings=warnings,
     )
+
+
+def _is_critical_discrepancy(msg: str) -> bool:
+    """R1.3: only 'КРИТИЧНО' (or invalid solid/zero volume) are blockers; 'ВНИМАНИЕ' is a warning."""
+    low = msg.lower()
+    if "критично" in low:
+        return True
+    if "внимание" in low:
+        return False
+    return True
 
 
 async def run_verify_envelope(
@@ -730,7 +1835,7 @@ async def run_verify_envelope(
     *,
     build_id: str | None = None,
 ) -> ToolEnvelope:
-    """Check solid validity, bounding envelope, and hard discrepancies vs labels."""
+    """Check solid validity, bounding envelope, and separate critical vs warning discrepancies (R1.3)."""
     from app.ai.cad_api_constructor.pipeline import compute_hard_discrepancies
 
     rec, rt, err = await ensure_runtime_build(ws, build_id)
@@ -754,25 +1859,51 @@ async def run_verify_envelope(
         "matched": [m.get("text") for m in (lv.get("matched") or [])],
         "missing": [m.get("text") for m in (lv.get("missed") or [])],
     }
-    hard_disc = compute_hard_discrepancies(
+    raw_disc = compute_hard_discrepancies(
         summary,
         cov_dict,
         extracted_labels=extracted_labels,
         part_info=rt.get("part_info") or ws.seed_passport,
         merged_notes="\n".join(extracted_labels),
     )
+    reproj_map = rec.kernel_summary.get("reprojection_by_view")
+    reproj_all_ok = bool(
+        isinstance(reproj_map, dict)
+        and reproj_map
+        and all(
+            isinstance(v, dict)
+            and v.get("ok")
+            and v.get("extent_ok") is not False
+            and float(v.get("body_supported") or 0.0) >= 0.70
+            for v in reproj_map.values()
+        )
+    )
+    critical_disc: list[str] = []
+    warn_disc: list[str] = []
     if solid_count != 1:
-        hard_disc.insert(0, f"Некорректное число твёрдых тел: {solid_count}")
+        critical_disc.append(f"КРИТИЧНО: некорректное число твёрдых тел: {solid_count}")
     if volume_mm3 <= 0.0:
-        hard_disc.insert(0, "Нулевой объём 3D-модели")
+        critical_disc.append("КРИТИЧНО: нулевой объём 3D-модели")
+    for item in raw_disc:
+        txt = str(item).strip()
+        if not txt:
+            continue
+        if reproj_all_ok and "превышение полной длины детали" in txt.lower():
+            warn_disc.append(f"ВНИМАНИЕ (габарит подтверждён перепроекцией видов): {txt}")
+        elif _is_critical_discrepancy(txt):
+            critical_disc.append(txt)
+        else:
+            warn_disc.append(txt)
 
     env_data = {
-        "ok": solid_count == 1 and volume_mm3 > 0.0 and len(hard_disc) == 0,
+        "ok": solid_count == 1 and volume_mm3 > 0.0 and len(critical_disc) == 0,
         "build_id": rec.build_id,
         "solid_count": solid_count,
         "volume_mm3": round(volume_mm3, 2),
         "bounds_mm": bounds_mm,
-        "hard_discrepancies": hard_disc,
+        "hard_discrepancies": critical_disc,
+        "critical_discrepancies": critical_disc,
+        "warnings": warn_disc,
     }
     rec.kernel_summary["envelope_verification"] = env_data
     env_data["deterministic_score"] = _update_deterministic_score(ws, rec)
@@ -781,10 +1912,12 @@ async def run_verify_envelope(
         ok=True,
         summary=(
             f"Габариты {rec.build_id}: bounds={bounds_mm} мм, solids={solid_count}, "
-            f"расхождений={len(hard_disc)}."
+            f"критичных расхождений={len(critical_disc)}, предупреждений={len(warn_disc)}."
         ),
         data=env_data,
-        warnings=["hard_discrepancies"] if hard_disc else [],
+        warnings=["hard_discrepancies"]
+        if critical_disc
+        else (["envelope_warnings"] if warn_disc else []),
     )
 
 

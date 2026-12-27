@@ -599,6 +599,7 @@ def _face_normal_and_axes(face: Part.Face) -> dict[str, Any]:
         surface = face.Surface
         if isinstance(surface, Part.Cylinder):
             extra["cylinder_diameter_mm"] = round(2.0 * float(surface.Radius), 4)
+            extra["radius_mm"] = round(float(surface.Radius), 4)
             axis = surface.Axis
             extra["cylinder_axis"] = [
                 round(float(axis.x), 6),
@@ -611,6 +612,23 @@ def _face_normal_and_axes(face: Part.Face) -> dict[str, Any]:
                 "y": round(float(center.y), 4),
                 "z": round(float(center.z), 4),
             }
+        elif isinstance(surface, Part.Toroid):
+            extra["radius_mm"] = round(float(surface.MinorRadius), 4)
+        elif isinstance(surface, Part.Sphere):
+            extra["radius_mm"] = round(float(surface.Radius), 4)
+        elif isinstance(surface, Part.Cone):
+            extra["radius_mm"] = round(float(surface.Radius), 4)
+        elif isinstance(surface, Part.Plane) and normal_vec is not None:
+            c = face.CenterOfMass
+            if abs(normal_vec.x) > 0.999:
+                extra["plane_axis"] = "x"
+                extra["plane_coord_mm"] = round(float(c.x), 4)
+            elif abs(normal_vec.y) > 0.999:
+                extra["plane_axis"] = "y"
+                extra["plane_coord_mm"] = round(float(c.y), 4)
+            elif abs(normal_vec.z) > 0.999:
+                extra["plane_axis"] = "z"
+                extra["plane_coord_mm"] = round(float(c.z), 4)
     except Exception:  # noqa: BLE001
         pass
     return extra
@@ -649,6 +667,7 @@ def _face_descriptors(
     result: list[dict[str, Any]] = []
     for index, face in enumerate(shape.Faces, start=1):
         key = _face_key(face)
+        fb = face.BoundBox
         result.append(
             {
                 "key": key,
@@ -661,6 +680,14 @@ def _face_descriptors(
                     "y": face.CenterOfMass.y,
                     "z": face.CenterOfMass.z,
                 },
+                "bbox_mm": [
+                    round(float(fb.XMin), 4),
+                    round(float(fb.YMin), 4),
+                    round(float(fb.ZMin), 4),
+                    round(float(fb.XMax), 4),
+                    round(float(fb.YMax), 4),
+                    round(float(fb.ZMax), 4),
+                ],
                 **_face_normal_and_axes(face),
             }
         )
@@ -3373,14 +3400,64 @@ _VIEW_FRAMES: dict[str, tuple[tuple[float, float, float], float, float]] = {
     # Вид сверху на деталь (X3, сварной узел; план корпуса): наблюдатель на +Z.
     # `side` смотрит с −Z, то есть снизу — рёбра на основании в нём скрыты.
     "plan": ((0.0, 0.0, 1.0), 1.0, 1.0),
-    # World-axis orthographic views for X×Y×Z housings/plates/brackets:
-    # ortho_xz: front view looking along +Y (camera at -Y), u=+X, v=+Z
-    "ortho_xz": ((0.0, -1.0, 0.0), 1.0, 1.0),
-    # ortho_xy: top plan view looking down -Z (camera at +Z), u=+X, v=+Y
-    "ortho_xy": ((0.0, 0.0, 1.0), 1.0, 1.0),
-    # ortho_yz: right/end view looking along -X (camera at +X), u=+Y, v=+Z
-    "ortho_yz": ((1.0, 0.0, 0.0), 1.0, 1.0),
+    # World-axis orthographic views for X×Y×Z housings/plates/brackets (all 6 cube faces):
+    # Each has right-handed screen basis (u_hat, d_hat, n_hat) with d_hat = u_hat x n_hat
+    # when projected with v_sign = -1.0 (+u right, +v down).
+    "ortho_xz": ((0.0, -1.0, 0.0), 1.0, 1.0),       # u=+X, d=-Z, n=-Y
+    "ortho_neg_xz": ((0.0, 1.0, 0.0), 1.0, 1.0),    # u=-X, d=-Z, n=+Y
+    "ortho_xy": ((0.0, 0.0, 1.0), 1.0, 1.0),        # u=+X, d=-Y, n=+Z
+    "ortho_neg_xy": ((0.0, 0.0, -1.0), 1.0, 1.0),   # u=+X, d=+Y, n=-Z
+    "ortho_yz": ((1.0, 0.0, 0.0), 1.0, 1.0),        # u=+Y, d=-Z, n=+X
+    "ortho_neg_yz": ((-1.0, 0.0, 0.0), 1.0, 1.0),   # u=-Y, d=-Z, n=-X
+    # Central planar section cuts along the same 6 cube normals (R1.1)
+    "sec_xz": ((0.0, -1.0, 0.0), 1.0, 1.0),
+    "sec_neg_xz": ((0.0, 1.0, 0.0), 1.0, 1.0),
+    "sec_xy": ((0.0, 0.0, 1.0), 1.0, 1.0),
+    "sec_neg_xy": ((0.0, 0.0, -1.0), 1.0, 1.0),
+    "sec_yz": ((1.0, 0.0, 0.0), 1.0, 1.0),
+    "sec_neg_yz": ((-1.0, 0.0, 0.0), 1.0, 1.0),
 }
+
+_WORLD_X_DIRECTIONS: dict[str, tuple[float, float, float]] = {
+    "ortho_xz": (1.0, 0.0, 0.0),
+    "ortho_neg_xz": (-1.0, 0.0, 0.0),
+    "ortho_xy": (1.0, 0.0, 0.0),
+    "ortho_neg_xy": (1.0, 0.0, 0.0),
+    "ortho_yz": (0.0, 1.0, 0.0),
+    "ortho_neg_yz": (0.0, -1.0, 0.0),
+    "sec_xz": (1.0, 0.0, 0.0),
+    "sec_neg_xz": (-1.0, 0.0, 0.0),
+    "sec_xy": (1.0, 0.0, 0.0),
+    "sec_neg_xy": (1.0, 0.0, 0.0),
+    "sec_yz": (0.0, 1.0, 0.0),
+    "sec_neg_yz": (0.0, -1.0, 0.0),
+}
+
+
+def _central_section_half_shape(
+    shape: Part.Shape, direction: tuple[float, float, float]
+) -> Part.Shape:
+    """Cut away the front half ``(P - center) · direction > 0`` for a central section view."""
+    bb = shape.BoundBox
+    pad = max(float(bb.XLength), float(bb.YLength), float(bb.ZLength), 10.0) * 2.0 + 20.0
+    cx, cy, cz = float(bb.Center.x), float(bb.Center.y), float(bb.Center.z)
+    nx, ny, nz = direction
+    if abs(nx) > 0.5:
+        x0 = cx - pad if nx > 0 else cx
+        box = Part.makeBox(pad, 2.0 * pad, 2.0 * pad, App.Vector(x0, cy - pad, cz - pad))
+    elif abs(ny) > 0.5:
+        y0 = cy - pad if ny > 0 else cy
+        box = Part.makeBox(2.0 * pad, pad, 2.0 * pad, App.Vector(cx - pad, y0, cz - pad))
+    else:
+        z0 = cz - pad if nz > 0 else cz
+        box = Part.makeBox(2.0 * pad, 2.0 * pad, pad, App.Vector(cx - pad, cy - pad, z0))
+    try:
+        cut = shape.common(box)
+        if not cut.isNull() and float(cut.Volume) > 1e-6:
+            return cut
+    except Exception:  # noqa: BLE001
+        pass
+    return shape
 
 
 class ProjectRequest(BaseModel):
@@ -3388,8 +3465,26 @@ class ProjectRequest(BaseModel):
 
     candidate: Candidate
     views: list[
-        Literal["front", "side", "top", "bottom", "plan", "ortho_xz", "ortho_xy", "ortho_yz"]
-    ] = Field(min_length=1, max_length=8)
+        Literal[
+            "front",
+            "side",
+            "top",
+            "bottom",
+            "plan",
+            "ortho_xz",
+            "ortho_neg_xz",
+            "ortho_xy",
+            "ortho_neg_xy",
+            "ortho_yz",
+            "ortho_neg_yz",
+            "sec_xz",
+            "sec_neg_xz",
+            "sec_xy",
+            "sec_neg_xy",
+            "sec_yz",
+            "sec_neg_yz",
+        ]
+    ] = Field(min_length=1, max_length=16)
     confirm_assumptions: bool = False
     # Curves the projector cannot express exactly (a projected ellipse, a spline
     # silhouette) are sampled; straight and circular edges stay exact.
@@ -3502,23 +3597,29 @@ def project_views(request: ProjectRequest) -> dict[str, Any]:
         views: dict[str, Any] = {}
         for name in request.views:
             direction = _VIEW_FRAMES[name][0]
+            if name.startswith("sec_"):
+                sec_obj = document.addObject("Part::Feature", f"SecBody_{name}")
+                sec_obj.Shape = _central_section_half_shape(shape, direction)
+                src_obj = sec_obj
+            else:
+                src_obj = body
             view = document.addObject("TechDraw::DrawViewPart", f"View_{name}")
             page.addView(view)
-            view.Source = [body]
+            view.Source = [src_obj]
             view.Direction = App.Vector(*direction)
-            if name in ("front", "bottom"):
+            if name in _WORLD_X_DIRECTIONS:
+                view.XDirection = App.Vector(*_WORLD_X_DIRECTIONS[name])
+            elif name in ("front", "bottom"):
                 view.XDirection = App.Vector(0.0, 0.0, 1.0)
-            elif name in ("ortho_xz", "ortho_xy", "plan"):
+            elif name == "plan":
                 view.XDirection = App.Vector(1.0, 0.0, 0.0)
-            elif name == "ortho_yz":
-                view.XDirection = App.Vector(0.0, 1.0, 0.0)
             if "ScaleType" in view.PropertiesList:
                 view.ScaleType = "Custom"
             view.Scale = 1.0
             if hasattr(view, "HardHidden"):
                 view.HardHidden = True
             document.recompute()
-            v_sign = -1.0 if name in ("ortho_xz", "ortho_xy", "ortho_yz") else 1.0
+            v_sign = -1.0 if name in _WORLD_X_DIRECTIONS else 1.0
             entities = _techdraw_edges(view, request.curve_samples, v_sign=v_sign)
             points: list[tuple[float, float]] = []
             for group in entities.values():
@@ -4543,4 +4644,59 @@ def compare_step_iou(request: CompareStepIouRequest) -> dict[str, Any]:
         "volume_ratio": round(pred_vol / truth_vol, 4),
         "truth_volume_mm3": round(truth_vol, 2),
         "pred_volume_mm3": round(pred_vol, 2),
+    }
+
+
+class StepToBrepRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    step_b64: str = Field(min_length=8)
+    scale_xyz: tuple[float, float, float] = (1.0, 1.0, 1.0)
+
+
+@app.post("/step-to-brep")
+def step_to_brep(request: StepToBrepRequest) -> dict[str, Any]:
+    """Read a STEP solid, optionally apply anisotropic scale, and return B-Rep + face descriptors."""
+    step_bytes = _decode_step_payload(request.step_b64, "step")
+    with tempfile.TemporaryDirectory() as tmp:
+        step_path = Path(tmp) / "input.step"
+        step_path.write_bytes(step_bytes)
+        shape = Part.Shape()
+        try:
+            shape.read(str(step_path))
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(422, f"Failed to read STEP: {exc}") from exc
+
+    if shape.isNull() or float(shape.Volume) <= 1e-6:
+        raise HTTPException(422, "STEP has no valid positive-volume solid")
+
+    sx, sy, sz = (float(v) for v in request.scale_xyz)
+    if sx <= 0 or sy <= 0 or sz <= 0:
+        raise HTTPException(422, "scale_xyz must be strictly positive")
+    if abs(sx - 1.0) > 1e-6 or abs(sy - 1.0) > 1e-6 or abs(sz - 1.0) > 1e-6:
+        mat = App.Matrix()
+        mat.scale(sx, sy, sz)
+        shape = shape.transformGeometry(mat)
+
+    brep_raw = shape.exportBrepToString().encode("utf-8")
+    brep_zlib_b64 = base64.b64encode(zlib.compress(brep_raw)).decode("ascii")
+    bb = shape.BoundBox
+    return {
+        "ok": True,
+        "brep_zlib_b64": brep_zlib_b64,
+        "brep_sha256": hashlib.sha256(brep_raw).hexdigest(),
+        "bounds_mm": {
+            "x": round(float(bb.XLength), 4),
+            "y": round(float(bb.YLength), 4),
+            "z": round(float(bb.ZLength), 4),
+            "xmin": round(float(bb.XMin), 4),
+            "xmax": round(float(bb.XMax), 4),
+            "ymin": round(float(bb.YMin), 4),
+            "ymax": round(float(bb.YMax), 4),
+            "zmin": round(float(bb.ZMin), 4),
+            "zmax": round(float(bb.ZMax), 4),
+        },
+        "volume_mm3": round(float(shape.Volume), 3),
+        "solid_count": len(shape.Solids) or 1,
+        "faces": _face_descriptors(shape),
     }
