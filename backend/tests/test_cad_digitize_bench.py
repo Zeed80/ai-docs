@@ -393,7 +393,7 @@ def test_diff_markdown_and_cli_choices() -> None:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     parser = mod.build_arg_parser()
-    for method in ("cad_api", "cad_native", "cad_agent", "flat_svg", "cad_agent_2d"):
+    for method in ("cad_api", "cad_native", "cad_agent", "views", "flat_svg", "cad_agent_2d"):
         ns = parser.parse_args(["--method", method, "--split", "dev", "--tag", "t1"])
         assert ns.method == method
 

@@ -44,7 +44,7 @@ def main_line_mask(gray: Any) -> tuple[Any, Any, float]:
         for row in rows:
             edges = np.diff(np.concatenate([[0], row, [0]]))
             runs.extend((np.where(edges == -1)[0] - np.where(edges == 1)[0]).tolist())
-    histogram = np.bincount(np.clip(runs, 0, 60), minlength=61)
+    histogram = np.bincount(np.clip(np.asarray(runs, dtype=np.int64), 0, 60), minlength=61)
     upper = max(2, int(0.8 * line))
     thin = int(np.argmax(histogram[1 : upper + 1])) + 1
     kernel = max(thin + 1, int(round((thin + line) / 2.0)))

@@ -54,6 +54,7 @@ SUPPORTED_METHODS: tuple[str, ...] = (
     "cad_api",
     "cad_native",
     "cad_agent",
+    "views",
     "flat_svg",
     "cad_agent_2d",
 )
@@ -61,6 +62,7 @@ METHOD_TO_MODE: dict[str, BenchMode] = {
     "cad_api": "3d",
     "cad_native": "3d",
     "cad_agent": "3d",
+    "views": "3d",
     "flat_svg": "2d",
     "cad_agent_2d": "2d",
 }
@@ -499,34 +501,37 @@ async def _eval_3d_entry(
         reading_file = readings_dir / f"{reading_fp}_{prepared_sha}.json"
 
         precomputed_reading = None
-        if use_reading_cache and reading_file.is_file():
-            try:
-                payload = json.loads(reading_file.read_text(encoding="utf-8"))
-                precomputed_reading, stage1_cached_s = _deserialize_sheet_reading(
-                    payload, prepared_png
-                )
-                reading_cache_hit = True
-            except Exception:  # noqa: BLE001
-                precomputed_reading = None
+        if method != "views":
+            if use_reading_cache and reading_file.is_file():
+                try:
+                    payload = json.loads(reading_file.read_text(encoding="utf-8"))
+                    precomputed_reading, stage1_cached_s = _deserialize_sheet_reading(
+                        payload, prepared_png
+                    )
+                    reading_cache_hit = True
+                except Exception:  # noqa: BLE001
+                    precomputed_reading = None
 
-        if precomputed_reading is None:
-            t_s1 = time.monotonic()
-            precomputed_reading = await pmod.read_drawing_sheet(
-                gray,
-                router=ai_router,
-                confidential=True,
-                stage_prefix=method,
-                vlm_model_name=pmod._resolve_cad_vlm_model(),
-            )
-            stage1_s = time.monotonic() - t_s1
-            if use_reading_cache:
-                reading_file.write_text(
-                    json.dumps(
-                        _serialize_sheet_reading(precomputed_reading, stage1_elapsed_s=stage1_s),
-                        ensure_ascii=False,
-                    ),
-                    encoding="utf-8",
+            if precomputed_reading is None:
+                t_s1 = time.monotonic()
+                precomputed_reading = await pmod.read_drawing_sheet(
+                    gray,
+                    router=ai_router,
+                    confidential=True,
+                    stage_prefix=method,
+                    vlm_model_name=pmod._resolve_cad_vlm_model(),
                 )
+                stage1_s = time.monotonic() - t_s1
+                if use_reading_cache:
+                    reading_file.write_text(
+                        json.dumps(
+                            _serialize_sheet_reading(
+                                precomputed_reading, stage1_elapsed_s=stage1_s
+                            ),
+                            ensure_ascii=False,
+                        ),
+                        encoding="utf-8",
+                    )
 
         if method == "cad_agent":
             from app.ai.cad_agent.pipeline import run_cad_agent_pipeline
@@ -538,6 +543,93 @@ async def _eval_3d_entry(
                 budget_s=budget_s,
                 precomputed_reading=precomputed_reading,
                 generation_id=f"bench_{entry.id}",
+            )
+        elif method == "views":
+            from types import SimpleNamespace
+
+            from app.ai.cad_ir.feature_tree import FeatureTreeCandidate
+            from app.ai.cad_views.pipeline import digitize
+            from app.services.cad_kernel import CadKernelError, compile_candidate
+
+            v_res, v_reading, v_labels = await digitize(gray, router=ai_router)
+            v_regions = [
+                {
+                    "id": f"v{r.n}",
+                    "role": r.role,
+                    "bbox_px": list(r.box),
+                    "label": str(r.name or ""),
+                }
+                for r in (getattr(v_reading, "regions", None) or [])
+            ]
+            v_sheet_kind = str(getattr(v_reading, "sheet_kind", "detail") or "detail")
+            v_candidate = None
+            v_artifacts = None
+            v_kr: dict[str, Any] = {}
+            v_ok = False
+            v_reason = str(v_res.reason or "")
+            if v_res.ok and isinstance(v_res.candidate, dict) and v_res.candidate.get("candidate"):
+                v_candidate = FeatureTreeCandidate.model_validate(v_res.candidate["candidate"])
+                try:
+                    try:
+                        v_artifacts = await compile_candidate(
+                            v_candidate,
+                            confirm_assumptions=True,
+                            metadata={"source": "cad_views"},
+                        )
+                    except CadKernelError as first_err:
+                        if len(v_candidate.features) <= 1:
+                            raise
+                        base_end = 1
+                        while base_end < len(v_candidate.features) and v_candidate.features[
+                            base_end
+                        ].kind in ("intersect", "cut_prism"):
+                            base_end += 1
+                        kept = list(v_candidate.features[:base_end])
+                        kept_art = await compile_candidate(
+                            v_candidate.model_copy(update={"features": kept}),
+                            confirm_assumptions=True,
+                            metadata={"source": "cad_views"},
+                        )
+                        for feat in v_candidate.features[base_end:]:
+                            trial = v_candidate.model_copy(update={"features": [*kept, feat]})
+                            try:
+                                kept_art = await compile_candidate(
+                                    trial,
+                                    confirm_assumptions=True,
+                                    metadata={"source": "cad_views"},
+                                )
+                                kept.append(feat)
+                            except CadKernelError:
+                                continue
+                        v_artifacts = kept_art
+                        v_candidate = v_candidate.model_copy(update={"features": kept})
+                        v_reason = f"partial_compile: {str(first_err)[:140]}"
+                    v_kr = dict(v_artifacts.report or {})
+                    v_ok = True
+                except CadKernelError as k_exc:
+                    v_reason = f"kernel_compile_failed: {str(k_exc)[:240]}"
+                    v_ok = False
+            v_refused = (not v_ok) and (v_sheet_kind in ("assembly", "scheme"))
+            v_status = "built_unverified" if v_ok else ("refused" if v_refused else "failed")
+            res = SimpleNamespace(
+                ok=v_ok,
+                refused=v_refused,
+                degraded=not v_ok,
+                build_status=v_status,
+                reason=v_reason,
+                review_reasons=[],
+                sheet_kind=v_sheet_kind,
+                candidate=v_candidate,
+                artifacts=v_artifacts,
+                kernel_report=v_kr,
+                labels=list(v_labels or []),
+                label_registry=[],
+                regions=v_regions,
+                code="",
+                turns=1,
+                methods_read=[],
+                engine="views",
+                agent_trace=[],
             )
         else:
             runner_fn = (

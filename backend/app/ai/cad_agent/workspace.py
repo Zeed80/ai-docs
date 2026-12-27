@@ -109,12 +109,15 @@ class CadAgentWorkspace:
     sheet_width_px: int = 0
     sheet_height_px: int = 0
     sheet_px_per_mm: float | None = None
+    scale_unresolved_reason: str | None = None
     prepared_image_ref: str | None = None
     seed_passport: dict[str, Any] = field(default_factory=dict)
     digitization_type: str | None = None
     label_registry: list[dict[str, Any]] = field(default_factory=list)
     independent_label_registry: list[dict[str, Any]] = field(default_factory=list)
     view_registry: list[ViewEntry] = field(default_factory=list)
+    start_packet: dict[str, Any] = field(default_factory=dict)
+    zoom_cache: list[dict[str, Any]] = field(default_factory=list)
     builds: list[BuildRecord] = field(default_factory=list)
     current_build_id: str | None = None
     best_build_id: str | None = None
@@ -140,6 +143,8 @@ class CadAgentWorkspace:
     working_ir: Any | None = field(default=None, repr=False)
     native_session_id: str | None = field(default=None, repr=False)
     runtime_builds: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
+    start_packet_overview_b64: str | None = field(default=None, repr=False)
+    session_measurements: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
 
     @property
     def completed_steps(self) -> int:
@@ -182,12 +187,15 @@ class CadAgentWorkspace:
             "sheet_px_per_mm": float(self.sheet_px_per_mm)
             if self.sheet_px_per_mm is not None
             else None,
+            "scale_unresolved_reason": self.scale_unresolved_reason,
             "prepared_image_ref": self.prepared_image_ref,
             "seed_passport": dict(self.seed_passport),
             "digitization_type": self.digitization_type,
             "label_registry": list(self.label_registry),
             "independent_label_registry": list(self.independent_label_registry),
             "view_registry": [v.to_dict() for v in self.view_registry],
+            "start_packet": dict(self.start_packet),
+            "zoom_cache": list(self.zoom_cache),
             "builds": [b.to_dict() for b in self.builds],
             "current_build_id": self.current_build_id,
             "best_build_id": self.best_build_id,
@@ -229,6 +237,11 @@ class CadAgentWorkspace:
             sheet_px_per_mm=(
                 float(data["sheet_px_per_mm"]) if data.get("sheet_px_per_mm") is not None else None
             ),
+            scale_unresolved_reason=(
+                str(data["scale_unresolved_reason"])
+                if data.get("scale_unresolved_reason")
+                else None
+            ),
             prepared_image_ref=str(data["prepared_image_ref"])
             if data.get("prepared_image_ref")
             else None,
@@ -243,6 +256,10 @@ class CadAgentWorkspace:
                 for v in (data.get("view_registry") or [])
                 if isinstance(v, dict)
             ],
+            start_packet=dict(data.get("start_packet") or {})
+            if isinstance(data.get("start_packet"), dict)
+            else {},
+            zoom_cache=[z for z in (data.get("zoom_cache") or []) if isinstance(z, dict)],
             builds=[
                 BuildRecord.from_dict(b) for b in (data.get("builds") or []) if isinstance(b, dict)
             ],

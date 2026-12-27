@@ -633,6 +633,33 @@ async def evaluate_agent_outcome_async(
         )
 
     chosen = _select_build(workspace, requested_build_id)
+    if (
+        chosen is not None
+        and chosen.build_id not in workspace.runtime_builds
+        and (chosen.kernel_summary.get("compiled") is False or bool(chosen.code.strip()))
+    ):
+        from app.ai.cad_agent.build_tools import ensure_runtime_build
+
+        _rec, rt, compile_err = await ensure_runtime_build(workspace, chosen.build_id)
+        if rt is None and compile_err:
+            chosen.ok = False
+            chosen.error = compile_err
+            chosen.kernel_summary["compile_error"] = compile_err
+            alt = _select_build(workspace, None)
+            if (
+                alt is not None
+                and alt.build_id != chosen.build_id
+                and alt.build_id not in workspace.runtime_builds
+                and (alt.kernel_summary.get("compiled") is False or bool(alt.code.strip()))
+            ):
+                _rec2, rt2, err2 = await ensure_runtime_build(workspace, alt.build_id)
+                if rt2 is not None:
+                    chosen = alt
+                elif err2:
+                    alt.ok = False
+                    alt.error = err2
+                    alt.kernel_summary["compile_error"] = err2
+
     if chosen is not None and (chosen.build_id in workspace.runtime_builds):
         from app.ai.cad_agent.verify_tools import (
             run_verify_envelope,

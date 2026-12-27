@@ -104,9 +104,16 @@ def _build_initial_messages(
     workspace: CadAgentWorkspace,
     system_prompt: str,
 ) -> list[ChatMessage]:
+    user_text = build_cad_agent_initial_user_message(workspace)
+    user_content: str | list[TextPart | ImagePart] = user_text
+    if not workspace.step_history and workspace.start_packet_overview_b64:
+        user_content = [
+            TextPart(text=user_text),
+            ImagePart(b64=workspace.start_packet_overview_b64, media_type="image/png"),
+        ]
     return [
         ChatMessage(role="system", content=system_prompt),
-        ChatMessage(role="user", content=build_cad_agent_initial_user_message(workspace)),
+        ChatMessage(role="user", content=user_content),
     ]
 
 
@@ -124,7 +131,7 @@ async def run_cad_agent_loop(
     compact_every: int = 15,
     thinking: bool | None = None,
     thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None,
-    max_output_tokens: int = 2048,
+    max_output_tokens: int = 12288,
     on_checkpoint: CheckpointFn | None = None,
     is_cancelled: CancelCheckFn | None = None,
 ) -> CadAgentRunResult:
@@ -134,6 +141,20 @@ async def run_cad_agent_loop(
     sys_prompt = system_prompt or _build_default_system_prompt(
         reg, tool_protocol=tool_protocol, mode=workspace.mode
     )
+
+    # R2.1: Deterministic turn-0 start packet without LLM calls for fresh 3D runs
+    if (
+        not workspace.step_history
+        and workspace.prepared_png
+        and workspace.mode == "3d"
+        and not workspace.start_packet
+    ):
+        from app.ai.cad_agent.perception import prepare_turn0_start_packet
+
+        try:
+            prepare_turn0_start_packet(workspace)
+        except Exception as exc:  # noqa: BLE001 — degrade gracefully with warning
+            logger.warning("cad_agent.start_packet_failed", error=str(exc))
 
     budget = CadAgentBudget(
         max_steps=max_steps,
@@ -182,6 +203,15 @@ async def run_cad_agent_loop(
                     pin_first_overview=True,
                 )
 
+            # R2.5: Ensure >= 8192 tokens remain for code/tool output after thinking reserve
+            if thinking is False:
+                eff_max_output_tokens = max(8192, int(max_output_tokens))
+                inf_params: dict[str, Any] = {"temperature": 0.0}
+            else:
+                eff_max_output_tokens = max(12288, int(max_output_tokens))
+                reasoning_reserve = min(4096, max(2048, eff_max_output_tokens - 8192))
+                inf_params = {"reasoning_budget_tokens": reasoning_reserve}
+
             req = AIRequest(
                 task=AITask.CAD_SPEC_READ,
                 messages=messages,
@@ -190,8 +220,8 @@ async def run_cad_agent_loop(
                 allow_cloud=False,
                 thinking=thinking,
                 thinking_level=thinking_level,
-                max_output_tokens=max_output_tokens,
-                inference_params={"temperature": 0.1 if thinking else 0.0},
+                max_output_tokens=eff_max_output_tokens,
+                inference_params=inf_params,
             )
             t_call = time.monotonic()
             resp: AIResponse = await router.run(req)

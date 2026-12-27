@@ -203,7 +203,7 @@ async def ensure_runtime_build(
     ws: CadAgentWorkspace,
     build_id: str | None = None,
 ) -> tuple[BuildRecord | None, dict[str, Any] | None, str]:
-    """Return ``(BuildRecord, runtime_payload, err)``, recompiling from code if cold after restart."""
+    """Return ``(BuildRecord, runtime_payload, err)``, snapshotting live session or recompiling if cold."""
     bid = build_id or ws.current_build_id or (ws.best_so_far.build_id if ws.best_so_far else None)
     rec = ws.get_build(bid)
     if rec is None:
@@ -215,17 +215,65 @@ async def ensure_runtime_build(
     rt = ws.runtime_builds.get(rec.build_id)
     if rt is not None:
         return rec, rt, ""
-    if not rec.code.strip():
-        return rec, None, f"У сборки {rec.build_id} отсутствует код для пересборки."
-    if rec.engine == "cad_native":
-        from app.ai.cad_native.runner_client import execute_freecad_script
 
-        run_res = await execute_freecad_script(rec.code)
-        ok, err, payload = await _compile_native_snapshot(run_res, full_code=rec.code)
+    ok = False
+    err = ""
+    payload: dict[str, Any] = {}
+    if rec.engine == "cad_native":
+        from app.ai.cad_native.runner_client import (
+            delete_freecad_session,
+            execute_freecad_script,
+            snapshot_freecad_session,
+        )
+
+        used_live_session = False
+        if ws.native_session_id and rec.build_id == ws.current_build_id:
+            snap_res, assembled = await snapshot_freecad_session(
+                ws.native_session_id, target="result"
+            )
+            if snap_res.ok and snap_res.brep_zlib_b64:
+                used_live_session = True
+                full_code = (
+                    assembled or rec.code or _assemble_steps_code(ws.accepted_steps, "cad_native")
+                )
+                if assembled and not rec.code.strip():
+                    rec.code = assembled
+                ok, err, payload = await _compile_native_snapshot(
+                    snap_res,
+                    accepted_steps=ws.accepted_steps,
+                    full_code=full_code,
+                )
+            else:
+                if "истекла" in str(snap_res.error or ""):
+                    await delete_freecad_session(ws.native_session_id)
+                    ws.native_session_id = None
+                if not rec.code.strip():
+                    err = str(snap_res.error or "Не удалось получить снимок сессии FreeCAD")
+        if not used_live_session and not ok:
+            if not rec.code.strip():
+                err = err or f"У сборки {rec.build_id} отсутствует код для пересборки."
+            else:
+                run_res = await execute_freecad_script(rec.code)
+                ok, err, payload = await _compile_native_snapshot(run_res, full_code=rec.code)
     else:
+        if not rec.code.strip():
+            return rec, None, f"У сборки {rec.build_id} отсутствует код для пересборки."
         ok, err, payload = await _compile_cad_api_code(rec.code)
+
     if not ok:
+        rec.ok = False
+        rec.error = err
+        rec.kernel_summary["compile_error"] = err
+        rec.kernel_summary["compiled"] = False
+        if ws.best_build_id == rec.build_id:
+            nxt = ws.best_so_far
+            ws.best_build_id = nxt.build_id if nxt is not None else None
         return rec, None, f"Не удалось восстановить сборку {rec.build_id}: {err}"
+
+    if isinstance(payload.get("brep_summary"), dict):
+        rec.kernel_summary.update(payload["brep_summary"])
+    rec.kernel_summary.pop("compile_error", None)
+    rec.kernel_summary["compiled"] = True
     ws.runtime_builds[rec.build_id] = payload
     return rec, payload, ""
 
@@ -254,6 +302,7 @@ def _register_compiled_build(
 ) -> BuildRecord:
     bid = f"b{len(ws.builds) + 1}"
     summary = dict(payload.get("brep_summary") or {})
+    summary["compiled"] = True
     rec = BuildRecord(
         build_id=bid,
         step_index=ws.completed_steps + 1,
@@ -265,6 +314,50 @@ def _register_compiled_build(
         deterministic_score=0.1 if int(summary.get("solid_count") or 1) == 1 else 0.0,
     )
     ws.runtime_builds[bid] = payload
+    ws.register_build(rec)
+    return rec
+
+
+def _register_lazy_native_build(
+    ws: CadAgentWorkspace,
+    *,
+    mode: str,
+    code: str,
+    measurements: dict[str, Any],
+) -> BuildRecord:
+    """Register a cad_native session build from live measurements without compiling B-Rep yet (R2.5)."""
+    bid = f"b{len(ws.builds) + 1}"
+    bb = measurements.get("bbox") or {}
+    bounds_mm = [
+        round(float(bb.get("x") or 0.0), 3),
+        round(float(bb.get("y") or 0.0), 3),
+        round(float(bb.get("z") or 0.0), 3),
+    ]
+    vol_f = float(measurements.get("volume_mm3") or 0.0)
+    solid_cnt = int(measurements.get("solid_count") or 1)
+    summary: dict[str, Any] = {
+        "bounds_mm": bounds_mm,
+        "volume_mm3": vol_f,
+        "solid_count": solid_cnt,
+        "body_count": solid_cnt,
+        "diameters_mm": list(measurements.get("cylinder_diameters_mm") or []),
+        "inner_diameters_mm": list(measurements.get("inner_cylinder_diameters_mm") or []),
+        "planar_levels_mm": dict(measurements.get("planar_levels_mm") or {}),
+        "threads": [],
+        "has_bore": bool(measurements.get("inner_cylinder_diameters_mm")),
+        "compiled": False,
+    }
+    rec = BuildRecord(
+        build_id=bid,
+        step_index=ws.completed_steps + 1,
+        engine="cad_native",
+        mode=mode,
+        code=code,
+        ok=True,
+        kernel_summary=summary,
+        deterministic_score=0.1 if solid_cnt == 1 else 0.0,
+    )
+    ws.session_measurements[bid] = dict(measurements)
     ws.register_build(rec)
     return rec
 
@@ -390,11 +483,7 @@ def register_build_tools(registry: CadToolRegistry) -> None:
         assert isinstance(args, _ExecArgs)
         ws.active_engine = args.engine
         if args.engine == "cad_native":
-            from app.ai.cad_native.runner_client import (
-                delete_freecad_session,
-                exec_freecad_session,
-                snapshot_freecad_session,
-            )
+            from app.ai.cad_native.runner_client import exec_freecad_session
 
             sid = await _ensure_native_session(ws)
             res = await exec_freecad_session(sid, args.code, step_name=args.step_name)
@@ -443,54 +532,35 @@ def register_build_tools(registry: CadToolRegistry) -> None:
             )
             objects = res.get("objects") or []
             build_info: dict[str, Any] = {}
-            if res.get("result_measurements"):
-                snap_res, assembled = await snapshot_freecad_session(sid, target="result")
-                if snap_res.ok:
-                    ok_c, err_c, payload = await _compile_native_snapshot(
-                        snap_res,
-                        accepted_steps=ws.accepted_steps,
-                        full_code=assembled
-                        or _assemble_steps_code(ws.accepted_steps, "cad_native"),
-                    )
-                    if ok_c:
-                        rec = _register_compiled_build(
-                            ws,
-                            engine="cad_native",
-                            mode="exec",
-                            code=assembled or _assemble_steps_code(ws.accepted_steps, "cad_native"),
-                            payload=payload,
-                        )
-                        build_info = {
-                            "build_id": rec.build_id,
-                            "bounds_mm": rec.kernel_summary.get("bounds_mm"),
-                            "volume_mm3": rec.kernel_summary.get("volume_mm3"),
-                            "solid_count": rec.kernel_summary.get("solid_count"),
-                        }
-                    else:
-                        return ToolEnvelope(
-                            ok=False,
-                            summary=f"Шаг выполнен в сессии, но компиляция B-Rep в cad-kernel не удалась: {err_c[:240]}",
-                            data={
-                                "engine": "cad_native",
-                                "step_count": len(ws.accepted_steps),
-                                "objects": objects,
-                                "error": err_c,
-                            },
-                            warnings=["compile_failed"],
-                        )
-                else:
-                    # Keep session alive; model may still be constructing intermediate objects
-                    build_info = {"snapshot_note": snap_res.error}
-                    if "истекла" in str(snap_res.error or ""):
-                        await delete_freecad_session(sid)
-                        ws.native_session_id = None
+            # R2.5: Register lazy build from live session measurements — defer B-Rep snapshot &
+            # cad-kernel compilation until verify.*, build.render, or finalize.
+            if isinstance(rmeas, dict) and rmeas:
+                full_code = str(
+                    res.get("assembled_script")
+                    or _assemble_steps_code(ws.accepted_steps, "cad_native")
+                )
+                rec = _register_lazy_native_build(
+                    ws,
+                    mode="exec",
+                    code=full_code,
+                    measurements=rmeas,
+                )
+                build_info = {
+                    "build_id": rec.build_id,
+                    "bounds_mm": rec.kernel_summary.get("bounds_mm"),
+                    "volume_mm3": rec.kernel_summary.get("volume_mm3"),
+                    "solid_count": rec.kernel_summary.get("solid_count"),
+                    "diameters_mm": rec.kernel_summary.get("diameters_mm") or [],
+                    "inner_diameters_mm": rec.kernel_summary.get("inner_diameters_mm") or [],
+                    "compiled": False,
+                }
 
             return ToolEnvelope(
                 ok=True,
                 summary=(
                     f"Шаг cad_native #{len(ws.accepted_steps)} выполнен; объектов в сессии: {len(objects)}"
                     + (
-                        f", сборка {build_info['build_id']} ({build_info.get('bounds_mm')})"
+                        f", сборка {build_info['build_id']} ({build_info.get('bounds_mm')} мм, объём {build_info.get('volume_mm3', 0):.0f} мм³)"
                         if build_info.get("build_id")
                         else "."
                     )
@@ -595,10 +665,43 @@ def register_build_tools(registry: CadToolRegistry) -> None:
                     warnings=["undo_failed"],
                 )
             del ws.accepted_steps[-pop_n:]
+            undo_data: dict[str, Any] = {
+                "objects": res.get("objects") or [],
+                "step_count": len(ws.accepted_steps),
+            }
+            if ws.accepted_steps:
+                umeas = res.get("result_measurements")
+                if not isinstance(umeas, dict):
+                    objs = res.get("objects") or []
+                    if isinstance(objs, list):
+                        res_obj = next(
+                            (o for o in objs if isinstance(o, dict) and o.get("name") == "result"),
+                            None,
+                        )
+                        if res_obj is not None:
+                            umeas = {
+                                "volume_mm3": res_obj.get("volume_mm3") or 0.0,
+                                "bbox": res_obj.get("bbox") or {},
+                                "solid_count": res_obj.get("solids") or 1,
+                            }
+                if isinstance(umeas, dict) and umeas:
+                    rec = _register_lazy_native_build(
+                        ws,
+                        mode="undo",
+                        code=str(
+                            res.get("assembled_script")
+                            or _assemble_steps_code(ws.accepted_steps, "cad_native")
+                        ),
+                        measurements=umeas,
+                    )
+                    undo_data["build_id"] = rec.build_id
+                    undo_data["bounds_mm"] = rec.kernel_summary.get("bounds_mm")
+            else:
+                ws.current_build_id = None
             return ToolEnvelope(
                 ok=True,
                 summary=f"Откачено шагов cad_native: {pop_n}. Осталось шагов: {len(ws.accepted_steps)}.",
-                data={"objects": res.get("objects") or [], "step_count": len(ws.accepted_steps)},
+                data=undo_data,
             )
 
         del ws.accepted_steps[-pop_n:]
@@ -752,13 +855,27 @@ def register_build_tools(registry: CadToolRegistry) -> None:
 
     async def _build_inspect(ws: CadAgentWorkspace, args: BaseModel) -> ToolEnvelope:
         assert isinstance(args, _InspectArgs)
-        rec, rt, err = await ensure_runtime_build(ws, args.build_id)
-        if rec is None or rt is None:
-            return ToolEnvelope(ok=False, summary=err, warnings=["missing_build"])
-
-        kr = rt["kernel_report"] or {}
-        meas = rt["measurements"] or {}
-        summary = rt["brep_summary"] or {}
+        bid = (
+            args.build_id
+            or ws.current_build_id
+            or (ws.best_so_far.build_id if ws.best_so_far else None)
+        )
+        rec = ws.get_build(bid)
+        if (
+            rec is not None
+            and rec.build_id not in ws.runtime_builds
+            and rec.build_id in ws.session_measurements
+        ):
+            kr: dict[str, Any] = {}
+            meas = ws.session_measurements[rec.build_id] or {}
+            summary = rec.kernel_summary or {}
+        else:
+            rec, rt, err = await ensure_runtime_build(ws, args.build_id)
+            if rec is None or rt is None:
+                return ToolEnvelope(ok=False, summary=err, warnings=["missing_build"])
+            kr = rt["kernel_report"] or {}
+            meas = rt["measurements"] or {}
+            summary = rt["brep_summary"] or {}
 
         if args.query == "summary":
             return ToolEnvelope(

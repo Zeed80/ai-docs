@@ -120,13 +120,56 @@ class CadToolRegistry:
             )
         try:
             env = await tool.handler(workspace, parsed)
-            return tool.name, env
         except Exception as exc:  # noqa: BLE001 — never crash agent loop on tool error
             return tool.name, ToolEnvelope(
                 ok=False,
                 summary=f"Ошибка выполнения {tool.name}: {type(exc).__name__}: {str(exc)[:240]}",
                 warnings=["tool_exception"],
             )
+
+        # R2.4: Verifiable first-build-before-step-10 rule for 3D runs (model prompt rule, not geometry heuristic)
+        _perception_prefixes = ("sheet.", "views.", "labels.", "measure.", "methods.")
+        has_build = bool(
+            workspace.builds
+            or workspace.accepted_steps
+            or any(str(s.get("tool") or "").startswith("build.") for s in workspace.step_history)
+        )
+        if (
+            workspace.mode == "3d"
+            and not has_build
+            and workspace.completed_steps >= 10
+            and tool.name.startswith(_perception_prefixes)
+        ):
+            if "no_build_after_10_steps" not in env.warnings:
+                env.warnings.append("no_build_after_10_steps")
+            warn_ru = (
+                f"Выполнено {workspace.completed_steps} шагов без построения build.*! "
+                "Немедленно построй базовое тело через build.exec или build.run "
+                "(либо вызови refuse при невозможности 3D) и проверь через verify.reproject."
+            )
+            env.data["build_overdue_warning"] = warn_ru
+            env.summary = f"{env.summary} [ПРЕДУПРЕЖДЕНИЕ: {warn_ru}]"
+        elif workspace.mode == "3d" and has_build and tool.name.startswith(_perception_prefixes):
+            # D-R2f: Break post-build perception spirals (e.g. 20+ reads/zooms without rebuilding or finalizing)
+            perception_since_build = 0
+            for st in reversed(workspace.step_history):
+                tname = str(st.get("tool") or "")
+                if tname.startswith("build."):
+                    break
+                if tname.startswith(_perception_prefixes):
+                    perception_since_build += 1
+            if perception_since_build >= 8:
+                if "no_rebuild_after_8_perception_steps" not in env.warnings:
+                    env.warnings.append("no_rebuild_after_8_perception_steps")
+                warn_ru = (
+                    f"После последней сборки выполнено {perception_since_build + 1} шагов "
+                    "чтения/замеров без обновления 3D-модели! Примени уточнения через "
+                    "build.exec / build.run и проверь verify.reproject, либо вызови finalize."
+                )
+                env.data["rebuild_overdue_warning"] = warn_ru
+                env.summary = f"{env.summary} [ПРЕДУПРЕЖДЕНИЕ: {warn_ru}]"
+
+        return tool.name, env
 
 
 # ---------------------------------------------------------------------------

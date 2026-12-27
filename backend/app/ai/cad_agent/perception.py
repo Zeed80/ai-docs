@@ -1123,9 +1123,30 @@ def resolve_sheet_px_per_mm(
 
     if px_per_mm is not None and px_per_mm > 0:
         ws.sheet_px_per_mm = round(float(px_per_mm), 5)
+        ws.scale_unresolved_reason = None
         for v in geom_views:
             if v.role != "detail_view" and (v.scale is None or method_used == "sheet_consensus"):
                 v.scale = round(float(px_per_mm), 5)
+        if (
+            target_view is not None
+            and target_view.scale is None
+            and target_view.role != "detail_view"
+        ):
+            target_view.scale = round(float(px_per_mm), 5)
+    else:
+        if not geom_views:
+            ws.scale_unresolved_reason = "На листе не обнаружены геометрические виды детали."
+        elif not labels_info and stamp_ratio is None:
+            ws.scale_unresolved_reason = (
+                "В реестре нет числовых размерных надписей (мм) и в штампе не указан масштаб ГОСТ."
+            )
+        elif not labels_info and stamp_ratio is not None:
+            ws.scale_unresolved_reason = "В реестре нет числовых размерных надписей (мм), а формат листа нестандартный для вывода px/мм по штампу."
+        else:
+            ws.scale_unresolved_reason = (
+                "Не удалось сопоставить числовые размеры из реестра с размерными линиями или контурами видов "
+                "(прочитай размеры на главном виде через labels.read)."
+            )
 
     return {
         "view_id": target_view.view_id if target_view else None,
@@ -1135,8 +1156,275 @@ def resolve_sheet_px_per_mm(
         "mm_per_px": round(1.0 / float(px_per_mm), 5) if px_per_mm else None,
         "method": method_used,
         "supporting_spans": supporting,
+        "unresolved_reason": ws.scale_unresolved_reason,
         "origin": "measured",
     }
+
+
+def _ensure_view_scale(
+    ws: CadAgentWorkspace,
+    gray: np.ndarray,
+    view: ViewEntry | None,
+) -> tuple[float | None, str | None]:
+    """Automatically resolve and cache px/mm scale for a view before any measure.* tool (R2.2)."""
+    if view is not None and view.scale and view.scale > 0:
+        ws.scale_unresolved_reason = None
+        return float(view.scale), None
+    if ws.sheet_px_per_mm and ws.sheet_px_per_mm > 0:
+        if view is not None and view.role != "detail_view":
+            view.scale = float(ws.sheet_px_per_mm)
+        ws.scale_unresolved_reason = None
+        return float(ws.sheet_px_per_mm), None
+    info = resolve_sheet_px_per_mm(ws, gray, view_id=view.view_id if view else None)
+    px_per_mm = info.get("px_per_mm")
+    if isinstance(px_per_mm, (int, float)) and px_per_mm > 0:
+        val = float(px_per_mm)
+        if view is not None and view.scale is None and view.role != "detail_view":
+            view.scale = val
+        return val, None
+    reason = str(
+        info.get("unresolved_reason") or ws.scale_unresolved_reason or "Масштаб листа не определён."
+    )
+    return None, reason
+
+
+def _compute_revolve_profile_data(
+    gray: np.ndarray,
+    crop_box: tuple[int, int, int, int],
+    px_per_mm: float | None,
+) -> tuple[dict[str, Any], np.ndarray, int, Any]:
+    """Compute revolve profile plateaus in px (and mm if scale is known)."""
+    from app.ai.cad_views.pipeline import _line_px
+    from app.ai.cad_views.revolve_profile import (
+        plateaus,
+        profile_from_material,
+        trim_silhouette_end_leaders,
+    )
+    from app.ai.cad_views.section_material import (
+        ink_mask,
+        material_by_outline,
+        section_material,
+        symmetry_axis,
+    )
+
+    vx0, vy0, vx1, vy1 = crop_box
+    crop = gray[vy0:vy1, vx0:vx1]
+    line = _line_px(crop)
+    ink = ink_mask(crop, line)
+    mat, axis_y = section_material(crop, line, revolve=True)
+    source_mode = "section_material"
+    if int(mat.sum()) < 200:
+        mat = material_by_outline(crop, line)
+        axis_y = symmetry_axis(mat) if int(mat.sum()) >= 50 else (crop.shape[0] // 2)
+        source_mode = "material_by_outline"
+
+    prof = profile_from_material(mat, axis_y, line, ink=ink)
+    if prof is not None:
+        prof = trim_silhouette_end_leaders(prof, ink, line)
+
+    outer_steps: list[dict[str, Any]] = []
+    inner_steps: list[dict[str, Any]] = []
+    if prof is not None:
+        for xa, xb, r_px in plateaus(prof.outer, 2.0 * line):
+            item: dict[str, Any] = {
+                "x0_px": round(float(vx0 + xa), 1),
+                "x1_px": round(float(vx0 + xb), 1),
+                "length_px": round(float(xb - xa), 1),
+                "radius_px": round(float(r_px), 1),
+                "diameter_px": round(float(2.0 * r_px), 1),
+            }
+            if px_per_mm:
+                item["length_mm"] = round(float(xb - xa) / px_per_mm, 2)
+                item["diameter_mm"] = round(float(2.0 * r_px) / px_per_mm, 2)
+            outer_steps.append(item)
+        for xa, xb, r_px in plateaus(prof.inner, 2.0 * line):
+            item = {
+                "x0_px": round(float(vx0 + xa), 1),
+                "x1_px": round(float(vx0 + xb), 1),
+                "length_px": round(float(xb - xa), 1),
+                "radius_px": round(float(r_px), 1),
+                "diameter_px": round(float(2.0 * r_px), 1),
+            }
+            if px_per_mm:
+                item["length_mm"] = round(float(xb - xa) / px_per_mm, 2)
+                item["diameter_mm"] = round(float(2.0 * r_px) / px_per_mm, 2)
+            inner_steps.append(item)
+
+    data = {
+        "source_mode": source_mode,
+        "axis_y_px": round(float(vy0 + axis_y), 1),
+        "outer_plateaus": outer_steps,
+        "inner_plateaus": inner_steps,
+        "px_per_mm": round(float(px_per_mm), 5) if px_per_mm else None,
+        "origin": "measured",
+    }
+    return data, mat, int(axis_y), prof
+
+
+def _compute_contours_data(
+    gray: np.ndarray,
+    crop_box: tuple[int, int, int, int],
+    px_per_mm: float | None,
+    *,
+    max_points: int = 40,
+    max_holes: int = 24,
+) -> tuple[list[dict[str, Any]], list[Any]]:
+    """Compute closed main-line outlines and holes in px (and mm if scale is known)."""
+    from app.ai.cad_views.extrude_body import outlines
+
+    found = outlines(gray, [crop_box])
+    contours_out: list[dict[str, Any]] = []
+    for ol in found[:6]:
+        pts = [(float(px), float(py)) for px, py in ol.points]
+        holes_out: list[dict[str, Any]] = []
+        for cx, cy, r in ol.holes[:max_holes]:
+            h_item: dict[str, Any] = {
+                "cx_px": round(float(cx), 1),
+                "cy_px": round(float(cy), 1),
+                "diameter_px": round(2.0 * float(r), 1),
+            }
+            if px_per_mm:
+                h_item["diameter_mm"] = round((2.0 * float(r)) / px_per_mm, 2)
+            holes_out.append(h_item)
+
+        bx, by, bw, bh = (int(v) for v in ol.box)
+        c_item: dict[str, Any] = {
+            "bbox_px": [bx, by, bx + bw, by + bh],
+            "width_px": bw,
+            "height_px": bh,
+            "vertex_count": len(pts),
+            "points_px": [[round(px, 1), round(py, 1)] for px, py in pts[:max_points]],
+            "holes": holes_out,
+        }
+        if px_per_mm:
+            c_item["width_mm"] = round(float(bw) / px_per_mm, 2)
+            c_item["height_mm"] = round(float(bh) / px_per_mm, 2)
+        contours_out.append(c_item)
+    return contours_out, found[:6]
+
+
+def prepare_turn0_start_packet(ws: CadAgentWorkspace) -> dict[str, Any]:
+    """Deterministically build the turn-0 start packet (zero LLM calls, R2.1).
+
+    Populates:
+    - ``ws.view_registry`` via ``detect_sheet_views`` + ``_rebind_labels_to_views``;
+    - ``ws.sheet_px_per_mm`` and per-view ``scale`` via ``resolve_sheet_px_per_mm``;
+    - ``ws.start_packet_overview_b64`` (transient pinned overview with view boxes);
+    - ``ws.start_packet`` (compact JSON with views, scale, Stage 1 labels, and
+      main-view revolve profile & closed contours in mm/px).
+    """
+    loaded = _load_sheet_images(ws)
+    if loaded is None:
+        return {}
+    pil_rgb, gray = loaded
+    w, h = pil_rgb.size
+    ws.sheet_width_px = w
+    ws.sheet_height_px = h
+
+    ws.view_registry = detect_sheet_views(gray, existing=ws.view_registry)
+    _rebind_labels_to_views(ws)
+    scale_info = resolve_sheet_px_per_mm(ws, gray)
+    px_per_mm = (
+        float(scale_info["px_per_mm"])
+        if isinstance(scale_info.get("px_per_mm"), (int, float)) and scale_info["px_per_mm"] > 0
+        else None
+    )
+
+    # Render one coordinate-framed overview with view boxes overlaid (<= 2048 px)
+    overlay = pil_rgb.copy()
+    draw = ImageDraw.Draw(overlay)
+    palette = [(20, 140, 60), (30, 90, 210), (200, 90, 20), (150, 30, 170), (100, 100, 100)]
+    for ci, v in enumerate(ws.view_registry):
+        color = (140, 140, 140) if v.role == "title_block" else palette[ci % len(palette)]
+        bx0, by0, bx1, by1 = (int(round(val)) for val in v.bbox_px[:4])
+        draw.rectangle([bx0, by0, bx1, by1], outline=color, width=3)
+        tag = f"{v.view_id}: {v.role}" + (" [hatch]" if v.has_hatch else "")
+        draw.rectangle([bx0, max(0, by0 - 18), min(w, bx0 + len(tag) * 7 + 8), by0], fill=color)
+        draw.text((bx0 + 4, max(0, by0 - 15)), tag, fill=(255, 255, 255))
+
+    _raw_ov, ov_b64 = render_coordinate_frame_png(
+        overlay,
+        sheet_bbox=(0, 0, w, h),
+        max_side=2048,
+        title=f"SHEET OVERVIEW + VIEWS ({w}x{h} px)",
+    )
+    ws.start_packet_overview_b64 = ov_b64
+
+    geom_views = [v for v in ws.view_registry if v.role in _GEOMETRY_VIEW_ROLES]
+    main_view = next((v for v in geom_views if v.role in ("front", "main")), None)
+    if main_view is None and geom_views:
+        main_view = max(
+            geom_views,
+            key=lambda v: (v.bbox_px[2] - v.bbox_px[0]) * (v.bbox_px[3] - v.bbox_px[1]),
+        )
+
+    revolve_summary: dict[str, Any] = {}
+    contours_summary: list[dict[str, Any]] = []
+    if main_view is not None:
+        crop_box = _clamp_bbox(main_view.bbox_px, w, h)
+        if crop_box is not None:
+            v_scale = (
+                float(main_view.scale) if (main_view.scale and main_view.scale > 0) else px_per_mm
+            )
+            try:
+                rev_data, _mat, _ay, _prof = _compute_revolve_profile_data(gray, crop_box, v_scale)
+                revolve_summary = {
+                    "view_id": main_view.view_id,
+                    "source_mode": rev_data["source_mode"],
+                    "axis_y_px": rev_data["axis_y_px"],
+                    "outer_plateaus": rev_data["outer_plateaus"][:16],
+                    "inner_plateaus": rev_data["inner_plateaus"][:16],
+                    "origin": "measured",
+                }
+            except Exception as exc:  # noqa: BLE001 — record warning instead of failing turn 0
+                revolve_summary = {"view_id": main_view.view_id, "error": str(exc)[:160]}
+            try:
+                c_list, _found = _compute_contours_data(
+                    gray, crop_box, v_scale, max_points=16, max_holes=16
+                )
+                contours_summary = c_list
+            except Exception as exc:  # noqa: BLE001
+                contours_summary = [{"view_id": main_view.view_id, "error": str(exc)[:160]}]
+
+    compact_labels: list[dict[str, Any]] = []
+    for entry in (ws.label_registry or [])[:80]:
+        if not isinstance(entry, dict):
+            continue
+        item_l: dict[str, Any] = {
+            "id": str(entry.get("id") or ""),
+            "text": str(entry.get("text") or ""),
+            "kind": str(entry.get("kind") or (entry.get("parsed") or {}).get("kind") or "unknown"),
+        }
+        val = entry.get("value")
+        if val is None:
+            val = (entry.get("parsed") or {}).get("value")
+        if val is not None:
+            item_l["value"] = round(float(val), 3) if isinstance(val, (int, float)) else val
+        if entry.get("view_id"):
+            item_l["view_id"] = str(entry["view_id"])
+        lb = entry.get("bbox_px")
+        if isinstance(lb, (list, tuple)) and len(lb) >= 4:
+            item_l["bbox_px"] = [int(round(float(x))) for x in lb[:4]]
+        compact_labels.append(item_l)
+
+    packet: dict[str, Any] = {
+        "sheet_size_px": [int(w), int(h)],
+        "views": [v.to_dict() for v in ws.view_registry],
+        "scale": {
+            "px_per_mm": scale_info.get("px_per_mm"),
+            "mm_per_px": scale_info.get("mm_per_px"),
+            "method": scale_info.get("method"),
+            "stamp_scale": scale_info.get("stamp_scale"),
+            "unresolved_reason": scale_info.get("unresolved_reason"),
+        },
+        "label_registry_total": len(ws.label_registry),
+        "labels": compact_labels,
+        "main_view_id": main_view.view_id if main_view is not None else None,
+        "main_view_revolve_profile": revolve_summary,
+        "main_view_contours": contours_summary,
+    }
+    ws.start_packet = packet
+    return packet
 
 
 def bind_label_to_view(
@@ -1393,6 +1681,76 @@ def register_perception_tools(
                 warnings=["invalid_bbox"],
             )
         x0, y0, x1, y1 = clamped
+        req_box = [int(x0), int(y0), int(x1), int(y1)]
+        req_rot = int(args.rotate or 0)
+        req_scale = round(float(args.scale), 3)
+
+        # Collect known labels and views intersecting this crop for rich text summary
+        labels_in_bbox: list[dict[str, Any]] = []
+        for entry in ws.label_registry or []:
+            if not isinstance(entry, dict):
+                continue
+            lb = entry.get("bbox_px")
+            if isinstance(lb, (list, tuple)) and len(lb) >= 4:
+                lcx = 0.5 * (float(lb[0]) + float(lb[2]))
+                lcy = 0.5 * (float(lb[1]) + float(lb[3]))
+                if x0 <= lcx <= x1 and y0 <= lcy <= y1:
+                    labels_in_bbox.append(
+                        {
+                            "id": str(entry.get("id") or ""),
+                            "text": str(entry.get("text") or ""),
+                            "kind": str(entry.get("kind") or ""),
+                            "value": entry.get("value"),
+                            "bbox_px": [int(round(float(v))) for v in lb[:4]],
+                        }
+                    )
+        views_in_bbox = [v.view_id for v in ws.view_registry if _box_iou(v.bbox_px, req_box) > 0.05]
+
+        # R2.3: Check zoom_cache for previously fetched overlapping crop (IoU >= 0.85 or >=92% contained)
+        req_area = max(1.0, float((x1 - x0) * (y1 - y0)))
+        for prev in ws.zoom_cache:
+            pbox = prev.get("bbox_px")
+            if not (isinstance(pbox, list) and len(pbox) == 4):
+                continue
+            if int(prev.get("rotate") or 0) != req_rot:
+                continue
+            if req_scale > 1.15 * float(prev.get("scale") or 1.0):
+                continue
+            iou = _box_iou(pbox, req_box)
+            ix = max(0.0, min(float(x1), float(pbox[2])) - max(float(x0), float(pbox[0])))
+            iy = max(0.0, min(float(y1), float(pbox[3])) - max(float(y0), float(pbox[1])))
+            contained_share = (ix * iy) / req_area
+            if iou >= 0.85 or contained_share >= 0.92:
+                prev_id = str(prev.get("zoom_id") or "zoom_cached")
+                prev_step = prev.get("step")
+                lbl_preview = (
+                    ", ".join(str(item["text"]) for item in labels_in_bbox[:25])
+                    if labels_in_bbox
+                    else "нет надписей в реестре (при необходимости вызови labels.read)"
+                )
+                return ToolEnvelope(
+                    ok=True,
+                    summary=(
+                        f"Повторный вырез [{x0},{y0},{x1},{y1}] совпадает с {prev_id} (шаг {prev_step}) — "
+                        f"новое изображение не отправлено. Виды: {views_in_bbox or ['нет']}; "
+                        f"надписи ({len(labels_in_bbox)}): {lbl_preview}."
+                    ),
+                    data={
+                        "zoom_id": prev_id,
+                        "cached": True,
+                        "cached_from_step": prev_step,
+                        "cached_bbox_px": list(pbox),
+                        "bbox_px": req_box,
+                        "scale": req_scale,
+                        "rotate": req_rot,
+                        "labels_in_bbox": labels_in_bbox,
+                        "views_in_bbox": views_in_bbox,
+                    },
+                    image_b64=None,
+                    image_ref=prev_id,
+                    warnings=["zoom_cache_hit"],
+                )
+
         crop = pil_rgb.crop((x0, y0, x1, y1))
         if args.scale > 1.01:
             new_w = max(1, int(round(crop.width * args.scale)))
@@ -1407,10 +1765,30 @@ def register_perception_tools(
             title=f"ZOOM [{x0},{y0},{x1},{y1}] x{args.scale:g}",
             rotated_deg=int(args.rotate),
         )
+        zoom_id = f"zoom_{len(ws.zoom_cache) + 1}"
+        ws.zoom_cache.append(
+            {
+                "zoom_id": zoom_id,
+                "step": ws.completed_steps + 1,
+                "bbox_px": req_box,
+                "scale": req_scale,
+                "rotate": req_rot,
+                "labels_count": len(labels_in_bbox),
+                "views": views_in_bbox,
+            }
+        )
         return ToolEnvelope(
             ok=True,
-            summary=f"Вырез [{x0},{y0},{x1},{y1}] (scale={args.scale:g}, rotate={args.rotate}°) готов.",
-            data={"bbox_px": [x0, y0, x1, y1], "scale": args.scale, "rotate": args.rotate},
+            summary=f"Вырез {zoom_id} [{x0},{y0},{x1},{y1}] (scale={args.scale:g}, rotate={args.rotate}°) готов.",
+            data={
+                "zoom_id": zoom_id,
+                "cached": False,
+                "bbox_px": req_box,
+                "scale": req_scale,
+                "rotate": req_rot,
+                "labels_in_bbox": labels_in_bbox,
+                "views_in_bbox": views_in_bbox,
+            },
             image_b64=b64,
         )
 
@@ -1779,15 +2157,23 @@ def register_perception_tools(
             if px_per_mm
             else f"SCALE stamp={stamp_scale or '?'}",
         )
+        unres = scale_info.get("unresolved_reason")
+        if px_per_mm is None:
+            return ToolEnvelope(
+                ok=False,
+                summary=(
+                    f"Масштаб вида {view.view_id if view else 'sheet'} не определён: "
+                    f"{unres or 'недостаточно данных на листе'}"
+                ),
+                data=scale_info,
+                image_b64=ov_b64,
+                warnings=["scale_unresolved"],
+            )
         return ToolEnvelope(
             ok=True,
             summary=(
                 f"Масштаб вида {view.view_id if view else 'sheet'}: "
-                + (
-                    f"{px_per_mm:.4f} px/мм ({method_used})"
-                    if px_per_mm
-                    else "не определён по надписям"
-                )
+                f"{px_per_mm:.4f} px/мм ({method_used})"
                 + (f", штамп {stamp_scale}" if stamp_scale else "")
             ),
             data=scale_info,
@@ -1803,12 +2189,16 @@ def register_perception_tools(
                 summary="Изображение листа отсутствует.",
                 warnings=["missing_prepared_png"],
             )
-        pil_rgb, _gray = loaded
+        pil_rgb, gray = loaded
         w, h = pil_rgb.size
         x1, y1 = float(args.p1_px[0]), float(args.p1_px[1])
         x2, y2 = float(args.p2_px[0]), float(args.p2_px[1])
         dx, dy = x2 - x1, y2 - y1
         dist_px = math.hypot(dx, dy)
+
+        if not ws.view_registry:
+            ws.view_registry = detect_sheet_views(gray)
+            _rebind_labels_to_views(ws)
 
         view = _find_view(ws, args.view_id)
         if view is None:
@@ -1817,7 +2207,7 @@ def register_perception_tools(
                 if v.bbox_px[0] <= mx <= v.bbox_px[2] and v.bbox_px[1] <= my <= v.bbox_px[3]:
                     view = v
                     break
-        px_per_mm = view.scale if (view is not None and view.scale and view.scale > 0) else None
+        px_per_mm, unres = _ensure_view_scale(ws, gray, view)
         dist_mm = round(dist_px / px_per_mm, 3) if px_per_mm else None
 
         pad = max(60, int(round(0.35 * dist_px)))
@@ -1847,9 +2237,9 @@ def register_perception_tools(
             ok=True,
             summary=f"Расстояние между точками: {dist_px:.1f} px"
             + (
-                f" ({dist_mm:.2f} мм по масштабу {view.view_id})"
+                f" ({dist_mm:.2f} мм по масштабу {view.view_id if view else 'sheet'})"
                 if dist_mm is not None
-                else " (масштаб вида не задан)."
+                else f" (масштаб не определён: {unres})."
             ),
             data={
                 "p1_px": [x1, y1],
@@ -1860,26 +2250,15 @@ def register_perception_tools(
                 "distance_mm": dist_mm,
                 "dx_mm": round(dx / px_per_mm, 3) if px_per_mm else None,
                 "dy_mm": round(dy / px_per_mm, 3) if px_per_mm else None,
-                "px_per_mm": px_per_mm,
+                "px_per_mm": round(float(px_per_mm), 5) if px_per_mm else None,
+                "scale_unresolved_reason": unres,
                 "origin": "measured",
             },
             image_b64=ov_b64,
+            warnings=["scale_unresolved"] if px_per_mm is None else [],
         )
 
     async def _measure_revolve_profile(ws: CadAgentWorkspace, args: BaseModel) -> ToolEnvelope:
-        from app.ai.cad_views.pipeline import _line_px
-        from app.ai.cad_views.revolve_profile import (
-            plateaus,
-            profile_from_material,
-            trim_silhouette_end_leaders,
-        )
-        from app.ai.cad_views.section_material import (
-            ink_mask,
-            material_by_outline,
-            section_material,
-            symmetry_axis,
-        )
-
         assert isinstance(args, _MeasureViewArgs)
         loaded = _load_sheet_images(ws)
         if loaded is None:
@@ -1890,6 +2269,10 @@ def register_perception_tools(
             )
         pil_rgb, gray = loaded
         h, w = gray.shape[:2]
+
+        if not ws.view_registry:
+            ws.view_registry = detect_sheet_views(gray)
+            _rebind_labels_to_views(ws)
 
         view = _find_view(ws, args.view_id)
         if view is None:
@@ -1903,20 +2286,11 @@ def register_perception_tools(
                 summary=f"Некорректная рамка вида '{args.view_id}'.",
                 warnings=["invalid_bbox"],
             )
-        vx0, vy0, vx1, vy1 = crop_box
-        crop = gray[vy0:vy1, vx0:vx1]
-        line = _line_px(crop)
-        ink = ink_mask(crop, line)
-        mat, axis_y = section_material(crop, line, revolve=True)
-        source_mode = "section_material"
-        if int(mat.sum()) < 200:
-            mat = material_by_outline(crop, line)
-            axis_y = symmetry_axis(mat) if int(mat.sum()) >= 50 else (crop.shape[0] // 2)
-            source_mode = "material_by_outline"
-
-        prof = profile_from_material(mat, axis_y, line, ink=ink)
-        if prof is not None:
-            prof = trim_silhouette_end_leaders(prof, ink, line)
+        px_per_mm, unres = _ensure_view_scale(ws, gray, view)
+        rev_data, mat, axis_y, prof = _compute_revolve_profile_data(gray, crop_box, px_per_mm)
+        source_mode = rev_data["source_mode"]
+        outer_steps = rev_data["outer_plateaus"]
+        inner_steps = rev_data["inner_plateaus"]
 
         # Build visual overlay (cyan material tint + red symmetry axis + green outer + magenta inner)
         ov_np = np.asarray(pil_rgb.crop(crop_box)).copy()
@@ -1928,10 +2302,6 @@ def register_perception_tools(
         overlay = Image.fromarray(ov_np)
         draw = ImageDraw.Draw(overlay)
         draw.line([(0, axis_y), (overlay.width - 1, axis_y)], fill=(220, 40, 40), width=2)
-
-        px_per_mm = view.scale if (view.scale and view.scale > 0) else None
-        outer_steps: list[dict[str, Any]] = []
-        inner_steps: list[dict[str, Any]] = []
 
         if prof is not None:
             if len(prof.outer) >= 2:
@@ -1945,31 +2315,6 @@ def register_perception_tools(
                 draw.line(pts_in_top, fill=(200, 30, 190), width=3)
                 draw.line(pts_in_bot, fill=(200, 30, 190), width=2)
 
-            for xa, xb, r_px in plateaus(prof.outer, 2.0 * line):
-                item: dict[str, Any] = {
-                    "x0_px": round(vx0 + xa, 1),
-                    "x1_px": round(vx0 + xb, 1),
-                    "length_px": round(xb - xa, 1),
-                    "radius_px": round(r_px, 1),
-                    "diameter_px": round(2.0 * r_px, 1),
-                }
-                if px_per_mm:
-                    item["length_mm"] = round((xb - xa) / px_per_mm, 2)
-                    item["diameter_mm"] = round((2.0 * r_px) / px_per_mm, 2)
-                outer_steps.append(item)
-            for xa, xb, r_px in plateaus(prof.inner, 2.0 * line):
-                item = {
-                    "x0_px": round(vx0 + xa, 1),
-                    "x1_px": round(vx0 + xb, 1),
-                    "length_px": round(xb - xa, 1),
-                    "radius_px": round(r_px, 1),
-                    "diameter_px": round(2.0 * r_px, 1),
-                }
-                if px_per_mm:
-                    item["length_mm"] = round((xb - xa) / px_per_mm, 2)
-                    item["diameter_mm"] = round((2.0 * r_px) / px_per_mm, 2)
-                inner_steps.append(item)
-
         _raw_ov, ov_b64 = render_coordinate_frame_png(
             overlay,
             sheet_bbox=crop_box,
@@ -1980,24 +2325,20 @@ def register_perception_tools(
             ok=True,
             summary=(
                 f"Профиль вращения вида {view.view_id} ({source_mode}): "
-                f"наружных ступеней {len(outer_steps)}, внутренних {len(inner_steps)}. "
-                "Проверь по наложению, не захвачены ли размерные линии."
+                f"наружных ступеней {len(outer_steps)}, внутренних {len(inner_steps)}."
+                + (f" Масштаб не определён: {unres}" if px_per_mm is None else "")
+                + " Проверь по наложению, не захвачены ли размерные линии."
             ),
             data={
                 "view_id": view.view_id,
-                "source_mode": source_mode,
-                "axis_y_px": round(vy0 + float(axis_y), 1),
-                "outer_plateaus": outer_steps,
-                "inner_plateaus": inner_steps,
-                "px_per_mm": px_per_mm,
-                "origin": "measured",
+                **rev_data,
+                "scale_unresolved_reason": unres,
             },
             image_b64=ov_b64,
+            warnings=["scale_unresolved"] if px_per_mm is None else [],
         )
 
     async def _measure_contour(ws: CadAgentWorkspace, args: BaseModel) -> ToolEnvelope:
-        from app.ai.cad_views.extrude_body import outlines
-
         assert isinstance(args, _MeasureViewArgs)
         loaded = _load_sheet_images(ws)
         if loaded is None:
@@ -2008,6 +2349,10 @@ def register_perception_tools(
             )
         pil_rgb, gray = loaded
         h, w = gray.shape[:2]
+
+        if not ws.view_registry:
+            ws.view_registry = detect_sheet_views(gray)
+            _rebind_labels_to_views(ws)
 
         view = _find_view(ws, args.view_id)
         if view is None:
@@ -2021,51 +2366,25 @@ def register_perception_tools(
                 summary=f"Некорректная рамка вида '{args.view_id}'.",
                 warnings=["invalid_bbox"],
             )
-        vx0, vy0, vx1, vy1 = crop_box
-
-        found = outlines(gray, [crop_box])
-        px_per_mm = view.scale if (view.scale and view.scale > 0) else None
+        vx0, vy0, _vx1, _vy1 = crop_box
+        px_per_mm, unres = _ensure_view_scale(ws, gray, view)
+        contours_out, found = _compute_contours_data(gray, crop_box, px_per_mm)
 
         overlay = pil_rgb.crop(crop_box).copy()
         draw = ImageDraw.Draw(overlay)
-        contours_out: list[dict[str, Any]] = []
-
-        for ol in found[:6]:
+        for ol in found:
             pts = [(float(px), float(py)) for px, py in ol.points]
             if len(pts) >= 2:
                 local_pts = [(px - vx0, py - vy0) for px, py in pts] + [
                     (pts[0][0] - vx0, pts[0][1] - vy0)
                 ]
                 draw.line(local_pts, fill=(20, 175, 50), width=3)
-            holes_out: list[dict[str, Any]] = []
             for cx, cy, r in ol.holes[:24]:
                 draw.ellipse(
                     [cx - r - vx0, cy - r - vy0, cx + r - vx0, cy + r - vy0],
                     outline=(200, 30, 180),
                     width=2,
                 )
-                h_item: dict[str, Any] = {
-                    "cx_px": round(float(cx), 1),
-                    "cy_px": round(float(cy), 1),
-                    "diameter_px": round(2.0 * float(r), 1),
-                }
-                if px_per_mm:
-                    h_item["diameter_mm"] = round((2.0 * float(r)) / px_per_mm, 2)
-                holes_out.append(h_item)
-
-            bx, by, bw, bh = ol.box
-            c_item: dict[str, Any] = {
-                "bbox_px": [bx, by, bx + bw, by + bh],
-                "width_px": bw,
-                "height_px": bh,
-                "vertex_count": len(pts),
-                "points_px": [[round(px, 1), round(py, 1)] for px, py in pts[:40]],
-                "holes": holes_out,
-            }
-            if px_per_mm:
-                c_item["width_mm"] = round(bw / px_per_mm, 2)
-                c_item["height_mm"] = round(bh / px_per_mm, 2)
-            contours_out.append(c_item)
 
         _raw_ov, ov_b64 = render_coordinate_frame_png(
             overlay,
@@ -2075,14 +2394,17 @@ def register_perception_tools(
         )
         return ToolEnvelope(
             ok=True,
-            summary=f"Найдено замкнутых контуров на виде {view.view_id}: {len(contours_out)}.",
+            summary=f"Найдено замкнутых контуров на виде {view.view_id}: {len(contours_out)}."
+            + (f" Масштаб не определён: {unres}" if px_per_mm is None else ""),
             data={
                 "view_id": view.view_id,
                 "contours": contours_out,
-                "px_per_mm": px_per_mm,
+                "px_per_mm": round(float(px_per_mm), 5) if px_per_mm else None,
+                "scale_unresolved_reason": unres,
                 "origin": "measured",
             },
             image_b64=ov_b64,
+            warnings=["scale_unresolved"] if px_per_mm is None else [],
         )
 
     async def _measure_nominals(ws: CadAgentWorkspace, args: BaseModel) -> ToolEnvelope:
@@ -2101,6 +2423,10 @@ def register_perception_tools(
         pil_rgb, gray = loaded
         h, w = gray.shape[:2]
 
+        if not ws.view_registry:
+            ws.view_registry = detect_sheet_views(gray)
+            _rebind_labels_to_views(ws)
+
         view = _find_view(ws, args.view_id)
         if view is None:
             return ToolEnvelope(
@@ -2115,7 +2441,21 @@ def register_perception_tools(
             )
         vx0, vy0, vx1, vy1 = crop_box
         line = _line_px(gray[vy0:vy1, vx0:vx1])
-        px_per_mm = view.scale if (view.scale and view.scale > 0) else 1.0
+        # R2.2 (D-R2b): Never fabricate px_per_mm = 1.0 when scale is unresolved.
+        px_per_mm, unres = _ensure_view_scale(ws, gray, view)
+        if px_per_mm is None or px_per_mm <= 0:
+            return ToolEnvelope(
+                ok=False,
+                summary=f"Не удалось привязать станции вида {view.view_id} в мм: {unres}",
+                data={
+                    "view_id": view.view_id,
+                    "axis": args.axis,
+                    "px_per_mm": None,
+                    "scale_unresolved_reason": unres,
+                    "origin": "measured",
+                },
+                warnings=["scale_unresolved"],
+            )
 
         labels_pool = _numeric_labels_for_view(ws, view.view_id)
         if not labels_pool:

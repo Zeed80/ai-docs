@@ -4632,6 +4632,17 @@ async def _delete_one(db: AsyncSession, gen: ImageGeneration) -> None:
     )
     await db.execute(sa_delete(StudioJob).where(StudioJob.generation_id == gen.id))
     await db.execute(sa_delete(CadIrRevision).where(CadIrRevision.generation_id == gen.id))
+    if getattr(gen, "status", None) in ("queued", "running", "pending"):
+        try:
+            from app.ai.cad_agent.cancel import request_cad_agent_cancel
+
+            request_cad_agent_cancel(str(gen.id))
+        except Exception as exc:  # noqa: BLE001 — best-effort cancellation on delete
+            logger.warning(
+                "image_gen.cancel_on_delete_failed",
+                generation_id=str(gen.id),
+                error=str(exc),
+            )
     from app.tasks.image_generation import _clear_progress
 
     _clear_progress(str(gen.id))

@@ -116,6 +116,7 @@ class BuiltinAgentConfig(BaseModel):
     cad_agent_budget_s: int = Field(7200, ge=0, le=86400)
     cad_agent_max_images: int = Field(3, ge=1, le=12)
     cad_agent_compact_every: int = Field(15, ge=3, le=200)
+    cad_agent_max_output_tokens: int = Field(12288, ge=2048, le=32768)
     cad_agent_tool_protocol: Literal["native", "json"] = "native"
     cad_agent_disable_thinking: bool | None = None
     cad_agent_thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None
@@ -218,6 +219,7 @@ class BuiltinAgentConfigUpdate(BaseModel):
     approval_timeout_seconds: int | None = Field(default=None, ge=10, le=1800)
     orchestrator_plan_timeout_seconds: float | None = Field(default=None, ge=2.0, le=180.0)
     max_worker_steps: int | None = Field(default=None, ge=1, le=200)
+    cad_agent_max_output_tokens: int | None = Field(default=None, ge=2048, le=32768)
     procedure_autopropose_enabled: bool | None = None
     deferred_capabilities: list[str] | None = None
     memory_enabled: bool | None = None

@@ -184,6 +184,7 @@ async def run_cad_agent_pipeline(
         compact_every=int(cfg.cad_agent_compact_every),
         thinking=eff_thinking,
         thinking_level=eff_level,
+        max_output_tokens=int(cfg.cad_agent_max_output_tokens),
         on_checkpoint=on_checkpoint,
         is_cancelled=is_cancelled,
     )
@@ -500,6 +501,7 @@ async def run_cad_agent_2d_pipeline(
         compact_every=int(cfg.cad_agent_compact_every),
         thinking=eff_thinking,
         thinking_level=eff_level,
+        max_output_tokens=int(cfg.cad_agent_max_output_tokens),
         on_checkpoint=on_checkpoint,
         is_cancelled=is_cancelled,
     )

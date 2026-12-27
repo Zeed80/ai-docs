@@ -290,19 +290,47 @@ holdout (условие §9.3 плана не проверено).
   инверсия `flip_v=False` vs FreeCAD `+v_up`, отсутствие осей центров отверстий в `plane_coords`).
 
 ### R2. Эффективность агента (строить, а не разглядывать)
-- [ ] **R2.1** Стартовый пакет без модели: обзор + реестр Stage 1 + `views.detect` + масштаб
-  листа + профиль/контуры главного вида — одним сообщением в начале (сейчас модель добывает
-  это 15–30 шагами по 30 с).
-- [ ] **R2.2** Масштаб вида выставляется автоматически (штамп + надписи), `measure.*` работает в
-  мм сразу; при неудаче — одна понятная причина.
-- [ ] **R2.3** Кэш вырезов: повторный `sheet.zoom` той же рамки возвращает ссылку на прошлый
-  результат/текстовую сводку, а не новый вызов изображения.
-- [ ] **R2.4** Рекомендация «первая сборка до шага 10» — проверяемая: после 10 шагов без
-  `build.*` инструмент восприятия возвращает предупреждение в ответе (правило для модели, не
-  эвристика геометрии).
-- [ ] **R2.5** Скорость шага: снимок B-Rep + компиляция в ядре — только по запросу
-  `verify.*`/`finalize`, после `build.exec` — измерения из сессии; `max_output_tokens` для
-  шагов с кодом ≥ 8192 с резервом рассуждения.
+- [x] **R2.1** Стартовый пакет без модели (`perception.py::prepare_turn0_start_packet`, `loop.py`,
+  `prompts.py`, `workspace.py`): на 0-м ходу свежего 3D-прогона без LLM (<0,5 с) собираются
+  закреплённый обзор с координатной рамкой и разметкой видов (`start_packet_overview_b64`,
+  transient), реестр Stage 1, `views.detect`, масштаб листа (`px/мм`) и профиль/контуры главного
+  вида — одним сообщением в начале. На 5-листовом `dev`-бенче (`r2_5_cad_agent_dev`) и в живом
+  продуктовом E2E: `sheet.overview` = **0**, `views.detect` = **0** (было 5/5 и 7/5 в P5).
+- [x] **R2.2** Автоматический масштаб вида (`perception.py::_ensure_view_scale`,
+  `resolve_sheet_px_per_mm`): все `measure.*` автоматически разрешают `px/мм` и возвращают
+  размеры в мм сразу без предварительного `measure.scale`/`views.set`. При неудаче возвращается
+  одна понятная причина `scale_unresolved_reason`; удалена молчаливая подстановка `px_per_mm = 1.0`
+  в `_measure_nominals` (`D-R2b`).
+- [x] **R2.3** Кэш вырезов (`perception.py::_sheet_zoom`, `workspace.py::zoom_cache`): повторный
+  `sheet.zoom` с тем же поворотом, масштабом `≤ 1,15×` и `IoU ≥ 0,85` (или вложенностью `≥ 92%`)
+  возвращает текстовую сводку (`labels_in_bbox`, `views_in_bbox`) и ссылку `image_ref=zoom_k` без
+  повторного изображения (`warnings=["zoom_cache_hit"]`). На `dev`-срезе поймано `15` дублей
+  вырезов (`11` на `synth_shaft_0`, `3` на `synth_housing_1`, `1` на `synth_flange_0`).
+- [x] **R2.4** Проверяемое правило «первая сборка до шага 10» (`tools.py::CadToolRegistry.invoke`):
+  после 10 шагов без `build.*` инструменты восприятия добавляют `warnings=["no_build_after_10_steps"]`
+  и предупреждение в ответ; также добавлен страж `D-R2f` против пост-сборочных спиралей чтения
+  (`≥ 8` шагов восприятия подряд после последней сборки → `no_rebuild_after_8_perception_steps`).
+  Средний шаг первой сборки на `dev`-срезе снизился с `12.0` до **`8.25`** (в живом E2E — шаг `6`).
+- [x] **R2.5** Скорость шага (`build_tools.py`, `arbiter.py`, `loop.py`, `pipeline.py`,
+  `agent_config.py`): `build.exec` (`cad_native`) регистрирует ленивую сборку (`compiled=False`)
+  напрямую по `result_measurements` из живой сессии (0 снимков B-Rep и 0 компиляций в `cad-kernel`
+  на шагах построения и `build.inspect`); снимок + компиляция выполняются однократно по запросу
+  `verify.*`/`build.render`/`finalize` через `ensure_runtime_build` с кэшированием в
+  `ws.runtime_builds` и обязательным вызовом в `evaluate_agent_outcome_async`. `max_output_tokens`
+  поднят до `12288` (`cad_agent_max_output_tokens`, минимум `8192` токенов на код после резерва
+  рассуждения `reasoning_budget_tokens ≤ 4096`). Также исправлены `D-R2a` (обновление
+  `current_build_id` после `build.undo`), `D-R2d` (`TypeError` в `extrude_body.main_line_mask` на
+  пустых `runs`) и `D-R2e` (отмена активного `cad_agent` при `DELETE /api/image-gen/{id}`).
+  Проверено двусторонними тестами (`test_r2_agent_efficiency.py`, 5/5; весь 16-файловый CAD-набор
+  `211/211`, `cad-kernel-smoke` `63/63`, `cad-runner-smoke` `17/17`, `emg-regression` `4/4`),
+  живым 3D E2E на боевом `https://localhost` (`synth_shaft_0.png`: `built_verified`, `30×30×100 мм`,
+  `29` шагов / `1275.2 с` против `173` шагов / `4518 с` в §3.8, `/model-graph` 200,
+  `/cad-model-outputs` 200, `data/cad-bench/r2_live_3d_cad_agent_check.json`) и 5-листовым
+  `dev`-бенчем (`r2_5_cad_agent_dev` vs `p5_cad_agent_dryrun_v2`: `100%` собираемость, `0` ложных
+  `built_verified`, `synth_plate_0_photo` `77 → 29` шагов / `1726 → 519 с` / `IoU 1.0` `built_verified`,
+  `1c411279_p003` `7 → 2` шага `refused=True`, `synth_housing_1` `2 → 27` сборок `IoU 0.526 → 0.542`).
+  В `cad_digitize_bench.py` добавлен `--method views` (дымовой тест `r2_5_views_smoke` на
+  `synth_shaft_0`: `built=True`, `IoU=0.9987`, `bbox1%=True`, `267.4 с`).
 - [ ] **R2.6** Перепрогон holdout `cad_agent` **без обрезки времени** (7200 с или без лимита) и
   повтор A/B §8.1 вместе с `cad_api`, `cad_native` и `views` в равных условиях; решение по `auto`
   — по критериям R5 (без вопроса владельцу), с записью в журнал решений.
@@ -356,3 +384,4 @@ holdout (условие §9.3 плана не проверено).
 | 2026-12-27 | **R0.4:** вернуть `flat_svg` («Копия листа») подрежимом 2D по умолчанию в UI (`/cad`, `StudioComposer`, `/documents`, `cad-editing.md`), оставив `cad_agent_2d` явным выбором до выполнения R1.4, R4.2 и R5. | Текущий 2D-арбитр тавтологичен (§3.5): даже в живом прогоне R0.3 на `synth_plate_0.png` `cad_agent_2d` упёрся в лимит 60 шагов и всё равно получил `built_verified`, а на `dxf_threaded_shaft` портил векторный исходник (`recall 0.97 → 0.61`). Файлы: `frontend/app/cad/page.tsx`, `frontend/components/studio/StudioComposer.tsx`, `frontend/app/documents/page.tsx`, `aiagent/procedures/cad-editing.md`. |
 | 2026-12-27 | **R0.5:** вернуть глобальный `visibility_timeout` Celery к штатному 1 ч (`3600 с`), а для `cad_trace.run_cad_agent` использовать `acks_late=False` + собственный Redis claim с 60-секундным heartbeat (`ttl=600 с`) и beat-сторож `cad_trace.resume_stalled_cad_agents` (каждые 300 с). | Глобальный `visibility_timeout=86400` задерживал передоставку любых других упавших задач стека на 24 ч (§3.10). Комбинация `acks_late=False` + heartbeat + beat-сторож исключает повторную доставку многочасовых CAD-прогонов через 1 ч и при этом автоматически возобновляет задачу с чекпоинта `params.cad_agent_state` при падении воркера. Файлы: `backend/app/tasks/celery_app.py`, `backend/app/tasks/cad_trace.py`, `backend/app/ai/cad_agent/cancel.py`, `backend/tests/ai/test_cad_agent_resume.py`. |
 | 2026-12-27 | **R1.5:** зафиксировать откалиброванные на `dev` пороги честного арбитра `ArbiterThresholds(min_label_share=0.65, min_reproject_supported=0.70, min_reproject_explained=0.45, max_extent_rel_error=0.045)` с правосторонним `flip_v=True`, проверкой недобора `under_major > 0.062` по базовому масштабу листа и строгой привязкой надписей по собственной размерной линии. | На `dev` (44 сборки STEP): `IoU ≥ 0.98` → `24/28 (85.7%)` `built_verified` (чистые `20/21 = 95.2%`), `IoU < 0.90` → `0/15` ложных `built_verified`. На замороженном `holdout` (35 сборок 3D + 6 листов 2D): 3D `IoU < 0.90` → `0/13` ложных `built_verified`, чистый 3D `IoU ≥ 0.98` → `16/17 (94.1%)` (общий `16/21 = 76.2%`, зашумлённые фото стола честно отправляются на проверку), 2D → `0/6` ложных `built_verified` (было `5/6`). Файлы: `backend/app/ai/cad_agent/{arbiter,verify_tools,perception,ir_2d_tools,pipeline,workspace}.py`, `backend/app/ai/cad_views/sheet_reading.py`, `infra/cad-kernel/server.py`, `backend/scripts/calibrate_r1_5_arbiter.py`, `backend/tests/ai/test_r1_honest_acceptance.py`, `data/cad-bench/r1_5_arbiter_eval.json`. |
+| 2026-12-27 | **R2.1–R2.5 + D-R2a..f:** внедрён детерминированный стартовый пакет 0-го хода, авто-масштаб `measure.*` (без `1.0`), кэш `sheet.zoom`, проверяемые стражи «сборка до шага 10» + «пересборка после 8 шагов чтения», ленивая компиляция `cad_native` (0 вызовов `cad-kernel` на `build.exec`/`build.inspect`), резерв вывода `12288` токенов (`≥ 8192` на код после `reasoning_budget_tokens ≤ 4096`), отмена активного `cad_agent` при `DELETE /api/image-gen/{id}` и `--method views` в `cad_digitize_bench.py`. | В живом 3D E2E (`synth_shaft_0.png`, `https://localhost`): `29` шагов / `1275.2 с` (вместо `173` шагов / `4518 с` в §3.8), `built_verified`, `first_build_step=6`, `overview/views.detect=0/0`, `/model-graph` 200. На `dev`-срезе (`r2_5_cad_agent_dev` vs `p5_cad_agent_dryrun_v2`): `built=4/4`, `honest_refusal=1/1`, `0` ложных `built_verified`, `mean_step_iou=0.8825` (было `0.8799`), `synth_plate_0_photo` `77 → 29` шагов (`1726 → 519 с`, `IoU=1.0`, `built_verified`), `1c411279_p003` `7 → 2` шага. Файлы: `backend/app/ai/cad_agent/{workspace,perception,prompts,loop,pipeline,tools,build_tools,arbiter}.py`, `backend/app/ai/agent_config.py`, `backend/app/ai/cad_views/extrude_body.py`, `backend/app/api/image_generation.py`, `backend/scripts/cad_digitize_bench.py`, `backend/tests/ai/test_r2_agent_efficiency.py`. |
