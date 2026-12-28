@@ -357,6 +357,131 @@ def _render_projected_view_mask(
     return mask
 
 
+async def _evaluate_r1_3d_metrics(
+    prepared_png: bytes,
+    gray: np.ndarray,
+    candidate: Any,
+    kr: dict[str, Any],
+    *,
+    precomputed_reading: Any | None,
+    fallback_labels: list[str],
+    labels_value_found: dict[str, Any],
+    generation_id: str = "bench_r1_eval",
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """Run independent R1.1 multi-view SO(3) reprojection and R1.2 location-bound label check."""
+    from app.ai.cad_agent.arbiter import evaluate_agent_outcome
+    from app.ai.cad_agent.pipeline import seed_workspace_from_reading
+    from app.ai.cad_agent.verify_tools import run_verify_labels, run_verify_reproject_sheet
+    from app.ai.cad_agent.workspace import BuildRecord, CadAgentWorkspace
+    from app.ai.cad_views.labels import parse_label
+
+    h, w = int(gray.shape[0]), int(gray.shape[1])
+    eval_ws = CadAgentWorkspace(
+        generation_id=generation_id,
+        mode="3d",
+        sheet_width_px=w,
+        sheet_height_px=h,
+        prepared_png=prepared_png,
+    )
+    if precomputed_reading is not None:
+        seed_workspace_from_reading(eval_ws, precomputed_reading)
+    if not eval_ws.label_registry and fallback_labels:
+        for idx, raw_t in enumerate(fallback_labels, start=1):
+            t = str(raw_t or "").strip()
+            if not t:
+                continue
+            p = parse_label(t)
+            eval_ws.label_registry.append(
+                {
+                    "id": f"L{idx}",
+                    "text": t,
+                    "kind": p.kind,
+                    "value": p.value,
+                    "origin": "label",
+                    "view_id": None,
+                    "bbox_px": None,
+                }
+            )
+
+    bm = kr.get("bounds_mm")
+    if isinstance(bm, dict):
+        b_list = [float(bm.get("x") or 0.0), float(bm.get("y") or 0.0), float(bm.get("z") or 0.0)]
+    elif isinstance(bm, (list, tuple)) and len(bm) >= 3:
+        b_list = [float(bm[0]), float(bm[1]), float(bm[2])]
+    else:
+        b_list = []
+
+    rec = BuildRecord(
+        build_id="b_eval",
+        step_index=1,
+        engine="cad_api",
+        ok=True,
+        kernel_summary={
+            "solid_count": int(kr.get("solid_count") or 1),
+            "volume_mm3": float(kr.get("volume_mm3") or 0.0),
+            "bounds_mm": b_list,
+        },
+    )
+    eval_ws.register_build(rec)
+    eval_ws.runtime_builds["b_eval"] = {
+        "candidate": candidate,
+        "kernel_report": kr,
+        "brep_summary": rec.kernel_summary,
+        "measurements": {},
+    }
+
+    reproj_error: str | None = None
+    try:
+        await run_verify_reproject_sheet(eval_ws, build_id="b_eval")
+    except Exception as exc:  # noqa: BLE001 — record explicitly, never swallow
+        reproj_error = f"{type(exc).__name__}: {str(exc)[:180]}"
+        rec.kernel_summary["reprojection_error"] = reproj_error
+
+    if eval_ws.label_registry:
+        try:
+            await run_verify_labels(eval_ws, build_id="b_eval")
+        except Exception as exc:  # noqa: BLE001
+            rec.kernel_summary["label_verification_error"] = (
+                f"{type(exc).__name__}: {str(exc)[:180]}"
+            )
+
+    by_view = dict(rec.kernel_summary.get("reprojection_by_view") or {})
+    checked = [v for v in by_view.values() if isinstance(v, dict)]
+    if checked:
+        sup = float(np.mean([float(v.get("body_supported") or 0.0) for v in checked]))
+        exp = float(np.mean([float(v.get("sheet_explained") or 0.0) for v in checked]))
+        f1 = (2.0 * sup * exp / (sup + exp)) if (sup + exp) > 1e-6 else 0.0
+        reprojection: dict[str, Any] = {
+            "ok": all(bool(v.get("ok")) for v in checked),
+            "views_checked": len(checked),
+            "body_supported": round(sup, 4),
+            "sheet_explained": round(exp, 4),
+            "f1": round(f1, 4),
+            "sheet_px_per_mm": eval_ws.sheet_px_per_mm,
+            "by_view": by_view,
+        }
+    else:
+        reprojection = {
+            "ok": False,
+            "views_checked": 0,
+            "body_supported": 0.0,
+            "sheet_explained": 0.0,
+            "f1": 0.0,
+            "sheet_px_per_mm": eval_ws.sheet_px_per_mm,
+            "error": reproj_error or "no_views_reprojected",
+            "by_view": by_view,
+        }
+
+    lv = dict(rec.kernel_summary.get("label_verification") or {})
+    measurable = int(lv.get("measurable_total") or lv.get("measurable") or 0)
+    lv["share"] = lv.get("label_share") if measurable > 0 else None
+    lv["kcov_share"] = labels_value_found.get("kcov_share")
+    lv["value_found_share"] = labels_value_found.get("share")
+
+    r1_verdict = evaluate_agent_outcome(eval_ws, requested_build_id="b_eval")
+    return lv, reprojection, r1_verdict.build_status
+
+
 async def _evaluate_reprojection_metric(
     gray: np.ndarray,
     candidate: Any,
@@ -676,16 +801,39 @@ async def _eval_3d_entry(
             list(res.labels or []),
             kr if built else {},
         )
-        labels_at_place = (
-            dict(getattr(res, "label_verification", None) or {})
-            if getattr(res, "label_verification", None)
-            else labels_value_found
-        )
+        labels_at_place: dict[str, Any] = {
+            "share": None,
+            "kcov_share": labels_value_found.get("kcov_share"),
+            "value_found_share": labels_value_found.get("share"),
+        }
         reprojection: dict[str, Any] = {}
+        r1_independent_status = str(getattr(res, "build_status", "") or "")
+
         if built and res.candidate is not None:
-            reprojection = await _evaluate_reprojection_metric(
-                gray, res.candidate, list(res.regions or [])
+            eval_reading = precomputed_reading
+            if eval_reading is None and reading_file.is_file():
+                try:
+                    payload = json.loads(reading_file.read_text(encoding="utf-8"))
+                    eval_reading, _ = _deserialize_sheet_reading(payload, prepared_png)
+                except Exception:  # noqa: BLE001
+                    eval_reading = None
+            labels_at_place, reprojection, r1_independent_status = await _evaluate_r1_3d_metrics(
+                prepared_png,
+                gray,
+                res.candidate,
+                kr,
+                precomputed_reading=eval_reading,
+                fallback_labels=list(res.labels or []),
+                labels_value_found=labels_value_found,
+                generation_id=f"r1_eval_{entry.id}",
             )
+
+        eff_build_status = str(getattr(res, "build_status", "") or "")
+        if method != "cad_agent" and built:
+            if bool(getattr(res, "degraded", False)):
+                eff_build_status = "preview_review_required"
+            else:
+                eff_build_status = r1_independent_status
         honest_outcome = score_honest_outcome(
             entry=entry,
             built=built,
@@ -712,7 +860,8 @@ async def _eval_3d_entry(
             "built": built,
             "refused": bool(res.refused),
             "degraded": bool(getattr(res, "degraded", False)),
-            "build_status": str(getattr(res, "build_status", "") or ""),
+            "build_status": eff_build_status,
+            "r1_independent_status": r1_independent_status,
             "label_registry_count": len(getattr(res, "label_registry", []) or []),
             "reason": str(res.reason or ""),
             "review_reasons": list(getattr(res, "review_reasons", []) or []),
