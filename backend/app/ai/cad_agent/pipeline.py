@@ -50,6 +50,7 @@ class CadAgentBuildOutcome:
     methods_read: list[str] = field(default_factory=list)
     assumptions: list[dict[str, Any]] = field(default_factory=list)
     operator_questions: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
     verdict: ArbiterVerdict | None = None
     workspace: CadAgentWorkspace | None = None
 
@@ -234,6 +235,9 @@ async def run_cad_agent_pipeline(
     ]
     regions = [v.to_dict() for v in ws.view_registry]
 
+    merged_build_warnings = list(
+        dict.fromkeys([*(verdict.warnings or []), *(ws.run_warnings or [])])
+    )
     return CadAgentBuildOutcome(
         ok=ok,
         refused=refused,
@@ -256,6 +260,7 @@ async def run_cad_agent_pipeline(
         methods_read=list(ws.methods_read),
         assumptions=list(ws.assumptions),
         operator_questions=list(ws.operator_questions),
+        warnings=merged_build_warnings,
         verdict=verdict,
         workspace=ws,
     )
@@ -279,6 +284,7 @@ class CadAgent2dOutcome:
     methods_read: list[str] = field(default_factory=list)
     assumptions: list[dict[str, Any]] = field(default_factory=list)
     operator_questions: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
     verdict: ArbiterVerdict | None = None
     workspace: CadAgentWorkspace | None = None
     blueprint: dict[str, Any] = field(default_factory=dict)
@@ -299,14 +305,78 @@ class CadAgent2dOutcome:
             "methods_read": list(self.methods_read),
             "vlm_texts": self.vlm_texts,
             "engineer_blueprint": dict(self.blueprint),
+            "warnings": list(self.warnings),
         }
+
+
+def _rollback_vector_2d_degradation(
+    ws: CadAgentWorkspace,
+    final_ir: Any,
+    cleaned: bytes,
+    orig_recall: float,
+    *,
+    apply_raster_guard: Any,
+    render_ir_to_svg: Any,
+) -> tuple[Any, Any]:
+    """Restore clean vector candidate_ir geometry while preserving safe new dimensions/title_block."""
+    from app.ai.cad_ir.schema import DimensionEntity
+
+    baseline = float(ws.baseline_overlay_recall or 0.0)
+    rolled_ir = ws.candidate_ir.model_copy(deep=True)
+    orig_tb = dict(getattr(getattr(rolled_ir, "sheet", None), "title_block", None) or {})
+    final_tb = dict(getattr(getattr(final_ir, "sheet", None), "title_block", None) or {})
+    if final_tb and final_tb != orig_tb and getattr(rolled_ir, "sheet", None) is not None:
+        rolled_ir.sheet.title_block = final_tb
+        try:
+            tb_guard = apply_raster_guard(rolled_ir, cleaned, render_ir_to_svg(rolled_ir))
+            if float(tb_guard.recall_4px) < baseline - 0.005:
+                rolled_ir.sheet.title_block = orig_tb
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("cad_agent_2d: rollback title_block check failed: %s", exc)
+            ws.add_warning(f"rollback_title_block: {type(exc).__name__}: {str(exc)[:160]}")
+            rolled_ir.sheet.title_block = orig_tb
+
+    existing_ids = {e.id for e in rolled_ir.entities}
+    for ent in getattr(final_ir, "entities", []) or []:
+        if not isinstance(ent, DimensionEntity) or ent.id in existing_ids:
+            continue
+        if ent.refs and not all(rolled_ir.entity_by_id(r) is not None for r in ent.refs):
+            continue
+        rolled_ir.entities.append(ent.model_copy(deep=True))
+        try:
+            dim_guard = apply_raster_guard(rolled_ir, cleaned, render_ir_to_svg(rolled_ir))
+            if float(dim_guard.recall_4px) < baseline - 0.005:
+                rolled_ir.entities.pop()
+            else:
+                existing_ids.add(ent.id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("cad_agent_2d: rollback dim check failed: %s", exc)
+            ws.add_warning(f"rollback_dim: {type(exc).__name__}: {str(exc)[:160]}")
+            rolled_ir.entities.pop()
+
+    ws.working_ir = rolled_ir
+    ws.working_ir_json = None
+    guard = None
+    try:
+        guard = apply_raster_guard(rolled_ir, cleaned, render_ir_to_svg(rolled_ir))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("cad_agent_2d: rollback apply_raster_guard failed: %s", exc)
+        ws.add_warning(f"rollback_raster_guard: {type(exc).__name__}: {str(exc)[:160]}")
+    new_recall = round(float(guard.recall_4px), 4) if guard is not None else 0.0
+    ws.add_warning(
+        f"vector_source_rollback: recall_4px dropped {baseline:.4f} -> {orig_recall:.4f}; "
+        f"restored candidate_ir (now {new_recall:.4f})"
+    )
+    return rolled_ir, guard
 
 
 async def run_cad_agent_2d_pipeline(
     content: bytes,
     *,
-    raw_svg_bytes: bytes | None,
+    raw_svg_bytes: bytes | None = None,
     router: Any,
+    seed_ir: Any | None = None,
+    is_vector_source: bool = False,
     budget_s: float | None = None,
     max_steps: int | None = None,
     generation_id: str = "cad_agent_2d_run",
@@ -321,7 +391,7 @@ async def run_cad_agent_2d_pipeline(
     on_checkpoint: Any | None = None,
     is_cancelled: Any | None = None,
 ) -> CadAgent2dOutcome:
-    """Run the P8 2D ESKD redraw agent over Unlimited-SVG candidates (zero GPU thrashing)."""
+    """Run the P8 2D ESKD redraw agent over Unlimited-SVG or clean vector IR seeds."""
     import cv2
 
     from app.ai.cad_agent.ir_2d_tools import ensure_working_ir
@@ -339,7 +409,7 @@ async def run_cad_agent_2d_pipeline(
     from app.ai.cad_flat.raster_guard import apply_raster_guard
     from app.ai.cad_flat.svg_to_ir import svg_to_cad_ir
     from app.ai.cad_flat.text_refine import refine_flat_texts_with_vlm
-    from app.ai.cad_ir.schema import TextEntity
+    from app.ai.cad_ir.schema import DimensionEntity, TextEntity
     from app.ai.cad_ir.svg_render import render_ir_to_svg
     from app.ai.cad_views.labels import parse_label
 
@@ -348,12 +418,8 @@ async def run_cad_agent_2d_pipeline(
     cleaned = (_clean_sheet_for_svg(dec) if dec is not None else content) or content
 
     cfg = get_builtin_agent_config()
-    eff_max_steps = int(
-        max_steps if max_steps is not None else min(int(cfg.cad_agent_max_steps), 60)
-    )
-    eff_budget_s = float(
-        budget_s if budget_s is not None else min(float(cfg.cad_agent_budget_s or 1800), 1800.0)
-    )
+    eff_max_steps = int(max_steps if max_steps is not None else cfg.cad_agent_max_steps)
+    eff_budget_s = float(budget_s if budget_s is not None else (cfg.cad_agent_budget_s or 7200.0))
     eff_protocol: Literal["native", "json"] = tool_protocol or (
         "json" if cfg.cad_agent_tool_protocol == "json" else "native"
     )
@@ -370,6 +436,8 @@ async def run_cad_agent_2d_pipeline(
         cleaned_sheet_png=cleaned,
     )
     ws.mode = "2d"
+    if is_vector_source:
+        ws.is_vector_source = True
     if ws.prepared_png is None:
         ws.prepared_png = content
     if ws.cleaned_sheet_png is None:
@@ -378,7 +446,17 @@ async def run_cad_agent_2d_pipeline(
     blueprint = SheetBlueprint()
     vlm_texts = 0
     if not ws.step_history and ws.working_ir is None and ws.working_ir_json is None:
-        if raw_svg_bytes:
+        if seed_ir is not None:
+            ws.is_vector_source = bool(is_vector_source or True)
+            ws.candidate_ir = seed_ir.model_copy(deep=True)
+            ws.working_ir = seed_ir.model_copy(deep=True)
+            try:
+                blueprint = await read_sheet_blueprint(cleaned)
+            except Exception as exc:  # noqa: BLE001 — degrade cleanly in offline/mock tests
+                logger.warning("cad_agent_2d: blueprint read failed on vector seed: %s", exc)
+                ws.add_warning(f"read_sheet_blueprint: {type(exc).__name__}: {str(exc)[:160]}")
+            ws.seed_passport = blueprint.as_dict()
+        elif raw_svg_bytes:
             cand_ir = svg_to_cad_ir(
                 raw_svg_bytes,
                 image_width=w,
@@ -394,6 +472,7 @@ async def run_cad_agent_2d_pipeline(
                 vlm_texts = await refine_flat_texts_with_vlm(cand_ir, cleaned)
             except Exception as exc:  # noqa: BLE001 — degrade cleanly in offline/mock tests
                 logger.warning("cad_agent_2d: blueprint/vlm text refine failed: %s", exc)
+                ws.add_warning(f"blueprint_text_refine: {type(exc).__name__}: {str(exc)[:160]}")
             try:
                 refine_geometry_against_raster(
                     cand_ir,
@@ -405,6 +484,7 @@ async def run_cad_agent_2d_pipeline(
                 await recover_missed_zones_and_labels(cand_ir, cleaned, blueprint)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("cad_agent_2d: geometry refine / recovery failed: %s", exc)
+                ws.add_warning(f"geometry_refine_recovery: {type(exc).__name__}: {str(exc)[:160]}")
             ws.candidate_ir = cand_ir
             ws.working_ir = cand_ir.model_copy(deep=True)
             ws.seed_passport = blueprint.as_dict()
@@ -412,7 +492,28 @@ async def run_cad_agent_2d_pipeline(
             ensure_working_ir(ws)
             ws.candidate_ir = ws.working_ir.model_copy(deep=True)
 
-        # R1.4: Populate independent_label_registry from Stage 1 reading (NEVER from cand_ir)
+        if (
+            ws.baseline_overlay_recall is None
+            and ws.working_ir is not None
+            and len(ws.working_ir.entities) > 0
+        ):
+            try:
+                init_guard = apply_raster_guard(
+                    ws.working_ir, cleaned, render_ir_to_svg(ws.working_ir)
+                )
+                init_r4 = round(float(init_guard.recall_4px), 4)
+                ws.baseline_overlay_recall = init_r4
+                ws.last_overlay_metrics = {
+                    "recall_4px": init_r4,
+                    "precision_4px": round(float(init_guard.precision_4px), 4),
+                    "drift_med_px": round(float(init_guard.drift_med_px), 2),
+                    "unresolved_regions": [],
+                }
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("cad_agent_2d: baseline apply_raster_guard failed: %s", exc)
+                ws.add_warning(f"baseline_raster_guard: {type(exc).__name__}: {str(exc)[:160]}")
+
+        # R1.4: Populate independent_label_registry from Stage 1 reading (and vector seed texts)
         if not ws.independent_label_registry:
             indep_entries: list[dict[str, Any]] = []
             seen_indep: set[str] = set()
@@ -443,24 +544,54 @@ async def run_cad_agent_2d_pipeline(
                     }
                 )
 
-            reading = precomputed_reading
-            if reading is None:
-                try:
-                    from app.ai.cad_views.reader import read_drawing_sheet
+            if ws.is_vector_source and seed_ir is not None:
+                for ent in getattr(seed_ir, "entities", []) or []:
+                    if isinstance(ent, TextEntity) and str(ent.text or "").strip():
+                        sr = getattr(ent, "source_region", None)
+                        ebbox = (
+                            [float(sr.x0), float(sr.y0), float(sr.x1), float(sr.y1)]
+                            if sr is not None
+                            else [
+                                float(ent.position.x) - 1.0,
+                                float(ent.position.y) - 1.0,
+                                float(ent.position.x) + 1.0,
+                                float(ent.position.y) + 1.0,
+                            ]
+                        )
+                        _add_indep(ent.text, bbox_px=ebbox)
+                    elif isinstance(ent, DimensionEntity) and str(ent.text or "").strip():
+                        cx = 0.5 * (float(ent.p1.x) + float(ent.p2.x))
+                        cy = 0.5 * (float(ent.p1.y) + float(ent.p2.y))
+                        _add_indep(
+                            ent.text,
+                            bbox_px=[cx - 1.0, cy - 1.0, cx + 1.0, cy + 1.0],
+                        )
 
-                    reading = await read_drawing_sheet(cleaned)
+            reading = precomputed_reading
+            if reading is None and router is not None and dec is not None:
+                try:
+                    from app.ai.cad_api_constructor.pipeline import read_drawing_sheet
+
+                    gray_s1 = cv2.cvtColor(dec, cv2.COLOR_BGR2GRAY)
+                    reading = await read_drawing_sheet(
+                        gray_s1, router=router, stage_prefix="cad_agent_2d"
+                    )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("cad_agent_2d: Stage 1 read_drawing_sheet failed: %s", exc)
+                    ws.add_warning(f"read_drawing_sheet: {type(exc).__name__}: {str(exc)[:160]}")
                     reading = None
 
             if reading is not None:
                 raw_reg = getattr(reading, "label_registry", None)
                 if raw_reg is not None:
-                    reg_items = (
-                        raw_reg.to_dicts()
-                        if hasattr(raw_reg, "to_dicts")
-                        else (list(raw_reg) if isinstance(raw_reg, list) else [])
-                    )
+                    if hasattr(raw_reg, "to_dict"):
+                        reg_items = raw_reg.to_dict()
+                    elif hasattr(raw_reg, "to_dicts"):
+                        reg_items = raw_reg.to_dicts()
+                    elif isinstance(raw_reg, list):
+                        reg_items = list(raw_reg)
+                    else:
+                        reg_items = []
                     for item in reg_items:
                         if isinstance(item, dict) and str(item.get("text") or "").strip():
                             _add_indep(
@@ -468,7 +599,11 @@ async def run_cad_agent_2d_pipeline(
                                 bbox_px=item.get("bbox_px"),
                                 view_id=item.get("view_id"),
                             )
-                for lbl in list(getattr(reading, "labels", []) or []):
+                for lbl in list(
+                    getattr(reading, "extracted_labels", None)
+                    or getattr(reading, "labels", None)
+                    or []
+                ):
                     _add_indep(str(lbl))
 
             for crit in blueprint.critical_labels or []:
@@ -487,6 +622,7 @@ async def run_cad_agent_2d_pipeline(
                 resolve_sheet_px_per_mm(ws, gray)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("cad_agent_2d: independent scale resolution failed: %s", exc)
+                ws.add_warning(f"resolve_sheet_px_per_mm: {type(exc).__name__}: {str(exc)[:160]}")
 
     reg = registry or build_default_2d_registry(router=router)
     run_res = await run_cad_agent_loop(
@@ -512,10 +648,28 @@ async def run_cad_agent_2d_pipeline(
         guard = apply_raster_guard(final_ir, cleaned, render_ir_to_svg(final_ir))
     except Exception as exc:  # noqa: BLE001
         logger.warning("cad_agent_2d: final apply_raster_guard failed: %s", exc)
+        ws.add_warning(f"final_raster_guard: {type(exc).__name__}: {str(exc)[:160]}")
+
+    if (
+        ws.is_vector_source
+        and ws.candidate_ir is not None
+        and guard is not None
+        and ws.baseline_overlay_recall is not None
+        and float(guard.recall_4px) < float(ws.baseline_overlay_recall) - 0.005
+    ):
+        final_ir, guard = _rollback_vector_2d_degradation(
+            ws,
+            final_ir,
+            cleaned,
+            round(float(guard.recall_4px), 4),
+            apply_raster_guard=apply_raster_guard,
+            render_ir_to_svg=render_ir_to_svg,
+        )
 
     verdict = run_res.verdict
     refused = verdict.build_status == "refused"
     ok = not refused and len(final_ir.entities) > 0
+    merged_warnings = list(dict.fromkeys([*(verdict.warnings or []), *(ws.run_warnings or [])]))
     return CadAgent2dOutcome(
         ok=ok,
         refused=refused,
@@ -531,6 +685,7 @@ async def run_cad_agent_2d_pipeline(
         methods_read=list(ws.methods_read),
         assumptions=list(ws.assumptions),
         operator_questions=list(ws.operator_questions),
+        warnings=merged_warnings,
         verdict=verdict,
         workspace=ws,
         blueprint=blueprint.as_dict(),

@@ -1233,12 +1233,15 @@ async def _run_cad_agent_2d_batch(
     out_dir: Path,
     cache_dir: Path,
     resume: bool,
-    budget_s: float = 1800.0,
+    budget_s: float = 7200.0,
 ) -> list[dict[str, Any]]:
-    """Run P8 `cad_agent_2d` in 2 GPU-clean passes (cached ComfyUI SVG -> Strata 2D agent)."""
+    """Run P8 `cad_agent_2d` in 2 GPU-clean passes (cached ComfyUI SVG or DXF seed -> 2D agent)."""
     from app.ai.cad_agent.pipeline import run_cad_agent_2d_pipeline
     from app.ai.cad_flat import run_flat_svg_pipeline
+    from app.ai.cad_ir.adapters.from_dxf import dxf_to_ir
     from app.ai.cad_ir.dxf_render import verify_dxf_roundtrip
+    from app.ai.cad_ir.png_render import render_ir_to_png
+    from app.ai.cad_ir.resize import ensure_min_long_side, fit_ir_to_long_side
     from app.ai.cad_ir.schema import CadIR
     from app.ai.gpu_auto_switch import precision_task_session
     from app.ai.router import ai_router
@@ -1265,6 +1268,41 @@ async def _run_cad_agent_2d_batch(
 
     comfy_outputs: dict[str, dict[str, Any]] = {}
     for entry in pending:
+        is_dxf_entry = (
+            entry.source == "dxf-truth" and bool(entry.truth.ir_dxf)
+        ) or entry.path.lower().endswith(".dxf")
+        if is_dxf_entry:
+            try:
+                dxf_rel = (
+                    entry.path if entry.path.lower().endswith(".dxf") else str(entry.truth.ir_dxf)
+                )
+                dxf_bytes = _resolve_repo_path(dxf_rel).read_bytes()
+                seed_ir = fit_ir_to_long_side(
+                    ensure_min_long_side(dxf_to_ir(dxf_bytes), 1400), 2048
+                )
+                src_bytes = (
+                    render_ir_to_png(seed_ir, keep_raster=None, draw_text=True)
+                    if entry.path.lower().endswith(".dxf")
+                    else _resolve_repo_path(entry.path).read_bytes()
+                )
+                comfy_outputs[entry.id] = {
+                    "src_bytes": src_bytes,
+                    "raw_svg": None,
+                    "seed_ir": seed_ir,
+                    "comfy_elapsed_s": 0.0,
+                    "error": None,
+                }
+                print(f"[DXF-SEED] {entry.id}", flush=True)
+            except Exception as exc:  # noqa: BLE001
+                comfy_outputs[entry.id] = {
+                    "src_bytes": b"",
+                    "raw_svg": None,
+                    "seed_ir": None,
+                    "comfy_elapsed_s": 0.0,
+                    "error": f"{type(exc).__name__}: {str(exc)[:240]}",
+                }
+            continue
+
         src_bytes = _resolve_repo_path(entry.path).read_bytes()
         src_sha = hashlib.sha256(src_bytes).hexdigest()[:24]
         svg_cache_file = raw_svg_cache / f"{src_sha}.svg"
@@ -1275,6 +1313,7 @@ async def _run_cad_agent_2d_batch(
             comfy_outputs[entry.id] = {
                 "src_bytes": src_bytes,
                 "raw_svg": raw_svg,
+                "seed_ir": None,
                 "comfy_elapsed_s": float(meta.get("comfy_elapsed_s") or 0.0),
                 "error": None,
             }
@@ -1298,6 +1337,7 @@ async def _run_cad_agent_2d_batch(
                 comfy_outputs[entry.id] = {
                     "src_bytes": src_bytes,
                     "raw_svg": flat_res.raw_svg_bytes,
+                    "seed_ir": None,
                     "comfy_elapsed_s": dt_s,
                     "error": None,
                 }
@@ -1305,6 +1345,7 @@ async def _run_cad_agent_2d_batch(
                 comfy_outputs[entry.id] = {
                     "src_bytes": src_bytes,
                     "raw_svg": None,
+                    "seed_ir": None,
                     "comfy_elapsed_s": round(time.monotonic() - t0, 2),
                     "error": f"{type(exc).__name__}: {str(exc)[:240]}",
                 }
@@ -1313,7 +1354,7 @@ async def _run_cad_agent_2d_batch(
         for idx, entry in enumerate(pending, start=1):
             item = comfy_outputs[entry.id]
             comfy_s = float(item["comfy_elapsed_s"])
-            if item["error"] or not item["raw_svg"]:
+            if item["error"] or (not item["raw_svg"] and item.get("seed_ir") is None):
                 rec = {
                     "id": entry.id,
                     "path": entry.path,
@@ -1338,12 +1379,14 @@ async def _run_cad_agent_2d_batch(
             print(f"[AGENT-2D {idx}/{len(pending)}] {entry.id} ...", flush=True)
             t_vlm = time.monotonic()
             try:
+                seed_ir = item.get("seed_ir")
                 res_2d = await run_cad_agent_2d_pipeline(
                     item["src_bytes"],
                     raw_svg_bytes=item["raw_svg"],
+                    seed_ir=seed_ir,
+                    is_vector_source=bool(seed_ir is not None),
                     router=ai_router,
                     budget_s=budget_s,
-                    max_steps=45,
                     generation_id=f"bench_2d_{entry.id}",
                 )
                 ir = res_2d.ir
@@ -1378,6 +1421,7 @@ async def _run_cad_agent_2d_batch(
                     "precision_4px": getattr(guard, "precision_4px", 0.0) if guard else 0.0,
                     "drift_med_px": getattr(guard, "drift_med_px", 0.0) if guard else 0.0,
                     "dxf_roundtrip_ok": bool(dxf_check.get("ok")),
+                    "warnings": list(res_2d.warnings),
                     "comfy_elapsed_s": comfy_s,
                     "vlm_elapsed_s": vlm_s,
                     "elapsed_s": round(comfy_s + vlm_s, 2),
@@ -1501,7 +1545,7 @@ async def _main_async(args: argparse.Namespace) -> int:
                 out_dir=out_dir,
                 cache_dir=cache_dir,
                 resume=bool(args.resume),
-                budget_s=float(args.budget_s) if args.budget_s is not None else 1800.0,
+                budget_s=float(args.budget_s) if args.budget_s is not None else 7200.0,
             )
         else:
             records = await _run_flat_svg_batch(

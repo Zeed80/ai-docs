@@ -1953,6 +1953,7 @@ def register_perception_tools(
             {"id": v.view_id, "bbox_px": list(v.bbox_px), "role": v.role} for v in ws.view_registry
         ]
         # If rotated, un-rotate normalized bbox_in_zone coordinates in JSON before mapping to sheet px
+        unrotate_warn = False
         if args.rotate:
             import json as _json
 
@@ -1969,8 +1970,9 @@ def register_perception_tools(
                                 item["bbox_in_zone"], int(args.rotate)
                             )
                     raw_txt = _json.dumps(parsed_json, ensure_ascii=False)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                ws.add_warning(f"labels.read unrotate_bbox: {type(exc).__name__}: {str(exc)[:160]}")
+                unrotate_warn = True
 
         _formatted, new_entries, _sheet_kind, _used_json = _parse_zone_readout(
             raw_txt,
@@ -2014,6 +2016,7 @@ def register_perception_tools(
                 "total_labels": len(ws.label_registry),
             },
             image_b64=ov_b64,
+            warnings=["unrotate_bbox_failed"] if unrotate_warn else [],
         )
 
     async def _labels_list(ws: CadAgentWorkspace, args: BaseModel) -> ToolEnvelope:

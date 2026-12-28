@@ -33,6 +33,7 @@ from app.ai.cad_bench import (  # noqa: E402
     BenchManifest,
     aggregate_bench_records,
     render_summary_markdown,
+    score_bbox_match,
 )
 from app.services import cad_kernel  # noqa: E402
 
@@ -120,6 +121,7 @@ async def _rescore_tag(
                 records.append(json.loads(existing_out.read_text(encoding="utf-8")))
                 continue
 
+        rec["has_step_truth"] = bool(entry.truth.step)
         if rec.get("built") and step_dst.is_file():
             prep, gray, raw_sha, prep_sha = _load_prepared_png(bench_root, entry.path)
             reading = _load_best_stage1_reading(bench_mod, bench_root, prep, raw_sha, prep_sha)
@@ -130,6 +132,18 @@ async def _rescore_tag(
                 kr["bounds_mm"] = rec["bounds_mm"]
             if not kr.get("volume_mm3") and rec.get("volume_mm3"):
                 kr["volume_mm3"] = rec["volume_mm3"]
+            rec["bbox_match"] = score_bbox_match(kr.get("bounds_mm"), entry.truth.bbox_mm)
+            if entry.truth.step:
+                truth_step_path = REPO_ROOT / entry.truth.step
+                if truth_step_path.is_file():
+                    try:
+                        iou_res = await cad_kernel.compare_step_iou(
+                            truth_step_path.read_bytes(), step_bytes
+                        )
+                        rec["step_iou"] = round(float(iou_res.get("iou", 0.0)), 4)
+                        rec["step_iou_detail"] = iou_res
+                    except Exception as exc:  # noqa: BLE001
+                        rec["step_iou_error"] = f"{type(exc).__name__}: {str(exc)[:180]}"
             lvf = dict(rec.get("labels_value_found") or rec.get("labels_at_place") or {})
             fallback_labels = list(getattr(reading, "extracted_labels", []) or [])
             lap, reproj, r1_status = await bench_mod._evaluate_r1_3d_metrics(
@@ -156,6 +170,7 @@ async def _rescore_tag(
                 flush=True,
             )
         else:
+            rec["bbox_match"] = score_bbox_match(None, entry.truth.bbox_mm)
             rec.setdefault("r1_independent_status", rec.get("build_status") or "")
 
         (out_dir / f"{eid}.json").write_text(

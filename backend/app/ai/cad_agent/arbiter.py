@@ -93,6 +93,10 @@ def _select_build(
     return workspace.best_so_far
 
 
+def _merge_workspace_warnings(warnings: list[str], workspace: CadAgentWorkspace) -> list[str]:
+    return list(dict.fromkeys([*warnings, *(workspace.run_warnings or [])]))
+
+
 def evaluate_agent_outcome(
     workspace: CadAgentWorkspace,
     *,
@@ -120,6 +124,7 @@ def evaluate_agent_outcome(
                     "detail": reason,
                 }
             ],
+            warnings=_merge_workspace_warnings([], workspace),
             summary_ru=f"Отказ ({code}): {reason}",
         )
 
@@ -140,6 +145,7 @@ def evaluate_agent_outcome(
                     "detail": detail,
                 }
             ],
+            warnings=_merge_workspace_warnings([], workspace),
             summary_ru=detail,
         )
 
@@ -407,6 +413,7 @@ def evaluate_agent_outcome(
                 }
             )
 
+    merged_warnings = _merge_workspace_warnings(warnings, workspace)
     if reasons:
         return ArbiterVerdict(
             build_status="preview_review_required",
@@ -414,7 +421,7 @@ def evaluate_agent_outcome(
             selected_build_id=chosen.build_id,
             review_reasons=reasons,
             blockers=blockers,
-            warnings=warnings,
+            warnings=merged_warnings,
             summary_ru=f"Требуется проверка: {'; '.join(reasons[:3])}",
             metrics=metrics,
         )
@@ -426,7 +433,7 @@ def evaluate_agent_outcome(
             selected_build_id=chosen.build_id,
             review_reasons=[],
             blockers=[],
-            warnings=warnings,
+            warnings=merged_warnings,
             summary_ru=f"Сборка {chosen.build_id} прошла детерминированную проверку",
             metrics=metrics,
         )
@@ -437,7 +444,7 @@ def evaluate_agent_outcome(
         selected_build_id=chosen.build_id,
         review_reasons=[],
         blockers=[],
-        warnings=warnings,
+        warnings=merged_warnings,
         summary_ru=f"Сборка {chosen.build_id} построена (без полной геометрической верификации)",
         metrics=metrics,
     )
@@ -467,6 +474,7 @@ def evaluate_2d_arbiter(
             selected_build_id=None,
             review_reasons=[f"{code}: {reason}"],
             blockers=[{"code": f"refused_{code.lower()}", "detail": reason}],
+            warnings=_merge_workspace_warnings([], workspace),
             summary_ru=f"Отказ ({code}): {reason}",
             metrics={"stop_reason": stop_reason},
         )
@@ -479,6 +487,7 @@ def evaluate_2d_arbiter(
             selected_build_id=None,
             review_reasons=["Итоговый 2D CadIR пуст (0 сущностей)"],
             blockers=[{"code": "empty_2d_ir", "detail": "Нет сущностей в CadIR"}],
+            warnings=_merge_workspace_warnings([], workspace),
             summary_ru="Не удалось построить 2D-чертёж (пустой CadIR)",
             metrics={"stop_reason": stop_reason},
         )
@@ -582,12 +591,13 @@ def evaluate_2d_arbiter(
         "precision_4px": round(precision_4px, 4),
         "stop_reason": stop_reason,
     }
+    merged_warnings = _merge_workspace_warnings(warnings, workspace)
     if not review_reasons:
         return ArbiterVerdict(
             build_status="built_verified",
             degraded=False,
             selected_build_id="ir_2d",
-            warnings=warnings,
+            warnings=merged_warnings,
             summary_ru=(
                 f"2D-чертёж принят арбитром: сущностей={len(ir.entities)}, "
                 f"надписи={texts_chk['exact_share']:.0%}, размеры={dims_chk['agreement_share']:.0%} "
@@ -601,7 +611,7 @@ def evaluate_2d_arbiter(
         selected_build_id="ir_2d",
         review_reasons=review_reasons,
         blockers=blockers,
-        warnings=warnings,
+        warnings=merged_warnings,
         summary_ru="2D-чертёж собран, требуется проверка оператора: "
         + "; ".join(review_reasons[:3]),
         metrics=metrics,

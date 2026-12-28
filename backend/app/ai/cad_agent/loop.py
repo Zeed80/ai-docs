@@ -170,6 +170,7 @@ async def run_cad_agent_loop(
     steps_this_run = 0
     stop_reason = ""
     parse_retries = 0
+    last_prompt_tokens = 0
 
     try:
         while True:
@@ -186,21 +187,28 @@ async def run_cad_agent_loop(
                 stop_reason = reason
                 break
 
-            # Block-wise compaction (Section 4.8.1): keep messages append-only between
-            # compaction boundaries so Strata reuses its KV-cache prefix across turns.
+            # Block-wise compaction (Section 4.8.1) + D-R4b token-budget guard: keep messages
+            # append-only between boundaries for Strata KV-cache reuse, but compact aggressively
+            # before approaching Strata's 256K context ceiling on long 150-200 step runs.
             image_high_water = max(max_images + 3, max_images * 2)
             periodic_compact = (
                 budget.steps_used > 0
                 and compact_every > 0
                 and (budget.steps_used % compact_every == 0)
             )
-            if periodic_compact or count_images_in_messages(messages) > image_high_water:
+            token_pressure = last_prompt_tokens >= 140_000 or len(messages) > 100
+            if (
+                periodic_compact
+                or token_pressure
+                or count_images_in_messages(messages) > image_high_water
+            ):
                 messages = compact_context(
                     messages,
                     max_images=max_images,
                     compact_every=compact_every,
                     step=budget.steps_used,
                     pin_first_overview=True,
+                    aggressive=token_pressure,
                 )
 
             # R2.5: Ensure >= 8192 tokens remain for code/tool output after thinking reserve
@@ -224,10 +232,29 @@ async def run_cad_agent_loop(
                 inference_params=inf_params,
             )
             t_call = time.monotonic()
-            resp: AIResponse = await router.run(req)
+            try:
+                resp: AIResponse = await router.run(req)
+            except Exception as exc:  # noqa: BLE001 — D-R4b emergency context compaction retry
+                err_low = str(exc).lower()
+                if "exceeds the context window" in err_low or "context length" in err_low:
+                    messages = compact_context(
+                        messages,
+                        max_images=max(1, max_images - 1),
+                        compact_every=1,
+                        step=max(1, budget.steps_used),
+                        max_old_tool_chars=240,
+                        pin_first_overview=True,
+                        aggressive=True,
+                    )
+                    workspace.add_warning("context_window_emergency_compaction")
+                    req = req.model_copy(update={"messages": messages})
+                    resp = await router.run(req)
+                else:
+                    raise
             call_elapsed = time.monotonic() - t_call
 
             if resp.usage is not None:
+                last_prompt_tokens = int(resp.usage.input_tokens or 0)
                 budget.record_usage(resp.usage.input_tokens, resp.usage.output_tokens)
                 workspace.total_input_tokens = budget.input_tokens
                 workspace.total_output_tokens = budget.output_tokens

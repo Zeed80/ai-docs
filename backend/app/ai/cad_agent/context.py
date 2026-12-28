@@ -21,6 +21,7 @@ def compact_context(
     step: int = 0,
     max_old_tool_chars: int = 600,
     pin_first_overview: bool = False,
+    aggressive: bool = False,
 ) -> list[ChatMessage]:
     """Return a compacted copy of ``messages`` keeping at most ``max_images`` images.
 
@@ -28,6 +29,9 @@ def compact_context(
     the tool's textual summary. When ``pin_first_overview=True`` and ``max_images >= 2``,
     the first ``sheet.overview`` image (or earliest image) is pinned alongside the newest
     ``max_images - 1`` images so the agent never loses global sheet orientation.
+    When ``aggressive=True`` (used near the 256K context boundary on long 150-200 step runs),
+    also trims old assistant/tool messages and folds middle history blocks while preserving
+    valid ``assistant(tool_calls) -> tool`` pairing.
     """
     keep_images = max(1, int(max_images))
     # Locate all (msg_index, part_index) image slots in chronological order
@@ -51,8 +55,12 @@ def compact_context(
         else:
             evict_slots = set(image_slots[:-keep_images])
 
-    should_trim_text = step > 0 and compact_every > 0 and (step % compact_every == 0)
-    recent_cutoff = max(0, len(messages) - 6)
+    should_trim_text = aggressive or (
+        step > 0 and compact_every > 0 and (step % compact_every == 0)
+    )
+    recent_cutoff = max(0, len(messages) - (10 if aggressive else 6))
+    eff_tool_chars = min(max_old_tool_chars, 260) if aggressive else max_old_tool_chars
+    eff_assistant_chars = 300 if aggressive else 900
 
     out: list[ChatMessage] = []
     for mi, msg in enumerate(messages):
@@ -66,13 +74,14 @@ def compact_context(
                 if (
                     should_trim_text
                     and mi < recent_cutoff
-                    and msg.role == "tool"
+                    and msg.role in ("tool", "assistant")
                     and isinstance(part, TextPart)
-                    and len(part.text) > max_old_tool_chars
                 ):
-                    new_parts.append(
-                        TextPart(text=part.text[:max_old_tool_chars].rstrip() + "\n... [сжато]")
-                    )
+                    lim = eff_tool_chars if msg.role == "tool" else eff_assistant_chars
+                    if len(part.text) > lim:
+                        new_parts.append(TextPart(text=part.text[:lim].rstrip() + "\n... [сжато]"))
+                    else:
+                        new_parts.append(part)
                 else:
                     new_parts.append(part)
             if replaced_any:
@@ -83,15 +92,37 @@ def compact_context(
         elif (
             should_trim_text
             and mi < recent_cutoff
-            and msg.role == "tool"
+            and msg.role in ("tool", "assistant")
             and isinstance(msg.content, str)
-            and len(msg.content) > max_old_tool_chars
         ):
-            out.append(
-                msg.model_copy(
-                    update={"content": msg.content[:max_old_tool_chars].rstrip() + "\n... [сжато]"}
+            lim = eff_tool_chars if msg.role == "tool" else eff_assistant_chars
+            if len(msg.content) > lim:
+                out.append(
+                    msg.model_copy(update={"content": msg.content[:lim].rstrip() + "\n... [сжато]"})
                 )
-            )
+            else:
+                out.append(msg)
         else:
             out.append(msg)
+
+    # D-R4b: When aggressive compaction is active on very long runs, fold middle turns
+    # between the pinned head (system + turn-0 start packet/overview) and the recent tail
+    # while never leaving an orphaned ``role=="tool"`` message at the tail boundary.
+    if aggressive and len(out) > 32:
+        head_end = min(4, len(out))
+        while head_end < len(out) and out[head_end].role == "tool":
+            head_end += 1
+        tail_start = max(head_end, len(out) - 24)
+        while tail_start < len(out) and out[tail_start].role == "tool":
+            tail_start += 1
+        if tail_start > head_end + 2:
+            dropped = tail_start - head_end
+            digest = ChatMessage(
+                role="user",
+                content=(
+                    f"[История {dropped} промежуточных сообщений сжата для удержания окна "
+                    "контекста; актуальное состояние — в реестрах workspace и последних шагах.]"
+                ),
+            )
+            out = [*out[:head_end], digest, *out[tail_start:]]
     return out

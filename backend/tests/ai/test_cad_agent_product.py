@@ -516,7 +516,7 @@ async def test_r0_cad_agent_2d_checkpoint_preserves_dict_trace_entries(
         return await orig_pipeline(*args, **kwargs)
 
     monkeypatch.setattr(agent_pipe, "run_cad_agent_2d_pipeline", _spy_pipeline)
-    # Bypass heavy VLM blueprint/text refinement in unit test
+    # Bypass heavy VLM blueprint/text/Stage 1 reading in unit test
     monkeypatch.setattr(
         "app.ai.cad_flat.engineer_constructor.read_sheet_blueprint",
         AsyncMock(side_effect=RuntimeError("offline")),
@@ -524,6 +524,10 @@ async def test_r0_cad_agent_2d_checkpoint_preserves_dict_trace_entries(
     monkeypatch.setattr(
         "app.ai.cad_flat.engineer_constructor.recover_missed_zones_and_labels",
         AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        "app.ai.cad_api_constructor.pipeline.read_drawing_sheet",
+        AsyncMock(side_effect=RuntimeError("offline")),
     )
 
     res = await cad_trace._run(gen_id, task_id="tid-2d-ckpt")

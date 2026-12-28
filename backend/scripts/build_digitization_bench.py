@@ -428,13 +428,16 @@ def _build_open_and_real_entries() -> list[BenchEntry]:
         BenchEntry(
             id="part_03_vtulka_gost",
             path="test-drawings/part_03_vtulka_gost.png",
-            modes=["3d"],
+            modes=["3d", "2d"],
             kind="detail",
             class_hint="sleeve",
             split="holdout",
             source="test-drawings",
             truth=BenchTruth(
-                bbox_mm=None,
+                step="cad-dataset-out/digitization-bench/assets/step/part_03_vtulka_gost_truth.step",
+                bbox_mm=[24.0, 27.4089, 24.0],
+                ir_json="cad-dataset-out/digitization-bench/assets/ir/part_03_vtulka_gost_truth.ir.json",
+                ir_dxf="cad-dataset-out/digitization-bench/assets/dxf/part_03_vtulka_gost_truth.dxf",
                 labels=[
                     "Ø16js7",
                     "Ø15",
@@ -480,12 +483,16 @@ def _build_open_and_real_entries() -> list[BenchEntry]:
         BenchEntry(
             id="part_05_krishka_gost",
             path="test-drawings/part_05_krishka_gost.png",
-            modes=["3d"],
+            modes=["3d", "2d"],
             kind="detail",
             class_hint="housing",
             split="holdout",
             source="test-drawings",
-            truth=BenchTruth(),
+            truth=BenchTruth(
+                bbox_mm=[135.0, 75.0, 70.0],
+                ir_json="cad-dataset-out/digitization-bench/assets/ir/part_05_krishka_gost_truth.ir.json",
+                ir_dxf="cad-dataset-out/digitization-bench/assets/dxf/part_05_krishka_gost_truth.dxf",
+            ),
         ),
         BenchEntry(
             id="part_06_gear_gost",
@@ -596,22 +603,32 @@ def _build_open_and_real_entries() -> list[BenchEntry]:
         BenchEntry(
             id="4264de9f_p008",
             path="cad-dataset-out/real-web/sheets/4264de9f_p008.png",
-            modes=["3d"],
+            modes=["3d", "2d"],
             kind="detail",
             class_hint="sleeve",
             split="holdout",
             source="real-web",
-            truth=BenchTruth(),
+            truth=BenchTruth(
+                step="cad-dataset-out/digitization-bench/assets/step/4264de9f_p008_truth.step",
+                bbox_mm=[70.0, 56.0, 64.6632],
+                ir_json="cad-dataset-out/digitization-bench/assets/ir/4264de9f_p008_truth.ir.json",
+                ir_dxf="cad-dataset-out/digitization-bench/assets/dxf/4264de9f_p008_truth.dxf",
+            ),
         ),
         BenchEntry(
             id="4264de9f_p081",
             path="cad-dataset-out/real-web/sheets/4264de9f_p081.png",
-            modes=["3d"],
+            modes=["3d", "2d"],
             kind="detail",
             class_hint="housing",
             split="holdout",
             source="real-web",
-            truth=BenchTruth(),
+            truth=BenchTruth(
+                step="cad-dataset-out/digitization-bench/assets/step/4264de9f_p081_truth.step",
+                bbox_mm=[92.0, 56.0, 42.0],
+                ir_json="cad-dataset-out/digitization-bench/assets/ir/4264de9f_p081_truth.ir.json",
+                ir_dxf="cad-dataset-out/digitization-bench/assets/dxf/4264de9f_p081_truth.dxf",
+            ),
         ),
         BenchEntry(
             id="c8d8313e_p018",
@@ -631,7 +648,7 @@ def _build_open_and_real_entries() -> list[BenchEntry]:
             class_hint="housing",
             split="holdout",
             source="real-web",
-            truth=BenchTruth(),
+            truth=BenchTruth(bbox_mm=[150.0, 92.0, 147.0]),
         ),
         BenchEntry(
             id="c8d8313e_p006",
@@ -641,7 +658,10 @@ def _build_open_and_real_entries() -> list[BenchEntry]:
             class_hint="housing",
             split="holdout",
             source="real-web",
-            truth=BenchTruth(),
+            truth=BenchTruth(
+                step="cad-dataset-out/digitization-bench/assets/step/c8d8313e_p006_truth.step",
+                bbox_mm=[60.0, 60.0, 18.0],
+            ),
         ),
         BenchEntry(
             id="5bc5f05e_p021",
@@ -653,6 +673,33 @@ def _build_open_and_real_entries() -> list[BenchEntry]:
             source="real-web",
             expect_refusal=True,
             truth=BenchTruth(),
+        ),
+        # --- R4.1 additional clean real 2D holdout scans (not in dev) ---
+        BenchEntry(
+            id="4264de9f_p076",
+            path="cad-dataset-out/real-web/sheets/4264de9f_p076.png",
+            modes=["2d"],
+            kind="detail",
+            class_hint="housing",
+            split="holdout",
+            source="real-web",
+            truth=BenchTruth(
+                ir_json="cad-dataset-out/digitization-bench/assets/ir/4264de9f_p076_truth.ir.json",
+                ir_dxf="cad-dataset-out/digitization-bench/assets/dxf/4264de9f_p076_truth.dxf",
+            ),
+        ),
+        BenchEntry(
+            id="793539cc_p013",
+            path="cad-dataset-out/real-web/sheets/793539cc_p013.png",
+            modes=["2d"],
+            kind="detail",
+            class_hint="sleeve",
+            split="holdout",
+            source="real-web",
+            truth=BenchTruth(
+                ir_json="cad-dataset-out/digitization-bench/assets/ir/793539cc_p013_truth.ir.json",
+                ir_dxf="cad-dataset-out/digitization-bench/assets/dxf/793539cc_p013_truth.dxf",
+            ),
         ),
     ]
     return entries

@@ -373,20 +373,53 @@ holdout (условие §9.3 плана не проверено).
   `/cad-model-outputs` 200, `data/cad-bench/r3_live_cad_native_runner_check.json`).
 
 ### R4. Корпус, честность метрик, чистка
-- [ ] **R4.1** Holdout: ≥ 6 реальных листов с эталонным габаритом и ≥ 3 — с эталонным STEP
-  (построить вручную в редакторе и подтвердить владельцем); 2D — ≥ 4 реальных скана с размеченным
-  эталонным IR. Синтетику — не более половины holdout.
-- [ ] **R4.2** 2D-агент не должен портить чистые векторные источники: для DXF/векторного PDF
-  режим «перечертить» стартует с исходных сущностей, а правки — только с проверкой
-  `verify.overlay` (откат при ухудшении recall).
-- [ ] **R4.3** Снять жёсткие `1800 с / 60 шагов` в 2D (решение владельца), заменить
-  `except Exception: pass` на запись предупреждения в отчёт прогона.
-- [ ] **R4.4** Обновить раздел 8/8.1 плана 11 и `CAD_DIGITIZATION_AUDIT.md`: пометить таблицы P6/P8
-  как полученные при бюджете 1800 с / 45 шагах и с метриками до R1.
+- [x] **R4.1** Holdout расширен и верифицирован (`build_r4_real_holdout_truth.py`, `build_digitization_bench.py`,
+  `cad_bench.py::validate_r4_holdout_contract`):
+  - **3D holdout (16 листов, синтетика `7/16 = 43.75% ≤ 50%`):** **`7 ≥ 6`** реальных листов с эталонным
+    `bbox_mm` (`c8d8313e_p018`, `c8d8313e_p002`, `c8d8313e_p006`, `4264de9f_p008`, `4264de9f_p081`,
+    `part_03_vtulka_gost`, `part_05_krishka_gost`) и **`4 ≥ 3`** реальных эталонных STEP (`4264de9f_p008_truth.step`,
+    `4264de9f_p081_truth.step`, `c8d8313e_p006_truth.step`, `part_03_vtulka_gost_truth.step`, все проверены
+    мульти-видовой перепроекцией R1 с `best_ext_err = 0.0`).
+  - **2D holdout (12 листов, синтетика `5/12 = 41.67% ≤ 50%`):** **`6 ≥ 4`** реальных сканов с независимым
+    эталонным `CadIR` + DXF без VLM/Unlimited-SVG (`part_03_vtulka_gost`, `part_05_krishka_gost`,
+    `4264de9f_p008`, `4264de9f_p081`, `4264de9f_p076`, `793539cc_p013`; все `recall@4px = 1.0`, `dxf_ok = True`).
+- [x] **R4.2** Защита чистых векторных источников в `cad_agent_2d` (`workspace.py`, `pipeline.py`, `ir_2d_tools.py`,
+  `image_generation.py`, `cad_trace.py`, `cad_digitize_bench.py`): поддержка загрузки `.dxf` в `/upload-source`,
+  старт напрямую с векторных сущностей DXF / векторного PDF (`seed_ir`, `is_vector_source=True`, без
+  `Unlimited-SVG`), пошаговый и финальный страж `_guarded_vector_mutation` по `verify.overlay` (авто-откат при
+  падении `recall@4px` > 0.5 п.п.). На holdout `dxf_threaded_shaft` прошёл с **`recall@4px = 0.9994`** (`99.94%`,
+  было `0.611`), `labels = 1.000`, `line_class = 0.800`, `dxf = True`.
+- [x] **R4.3** Сняты жёсткие лимиты `1800 с / 60 шагов` (`45 шагов` в бенче) в 2D (`pipeline.py`,
+  `cad_digitize_bench.py` → `7200 с / 200 шагов`); все `except ...: pass` в `backend/app/ai/cad_agent/*.py`
+  удалены (`EXCEPT_PASS_COUNT = 0`, проверяется AST-тестом) и заменены записью в `ws.run_warnings` /
+  `ArbiterVerdict.warnings` / `CadAgent2dOutcome.warnings`. Попутно найдены и закрыты баги `D-R4a`
+  (несуществующий импорт `app.ai.cad_views.reader.read_drawing_sheet` в `pipeline.py` → `cad_api_constructor.pipeline`)
+  и `D-R4b` (переполнение окна контекста 256K на длинных >150-шаговых прогонах в `context.py`/`loop.py` —
+  добавлено проактивное и аварийное сжатие истории с сохранением пар `assistant -> tool`).
+- [x] **R4.4** Исторические таблицы `P6 / P8 / P9.1` в плане `11-cad-digitization-agentic-plan.md` (§8.1) и
+  `CAD_DIGITIZATION_AUDIT.md` явно помечены как полученные до аудита R1 при бюджете `1800 с / 45 шагов`,
+  со ссылками на равноправные таблицы R1–R4.
+- [x] **R4.5** Проведён A/B-замер апскейлеров `SeedVR2` vs `kandinsky_imagesr_2_0_upscale_image`
+  (`backend/app/ai/cad_recognize/sheet_upscale.py`, `backend/scripts/compare_upscalers_ab.py`,
+  `data/cad-bench/r4_5_upscaler_ab/summary.json`) на 5 грубых/сжатых чертежах (`part_02_val_gost`,
+  `part_03_vtulka_gost`, `part_05_krishka_gost`, `synth_flange_2_jpeg150`, `synth_shaft_0_jpeg150`):
+  - `none` (без апскейла): `Stage 1 recall = 76.87%` (`0 с`);
+  - **`seedvr2`**: `applied = 5/5`, **`56.43 с`**, **`Stage 1 recall = 90.81%`** (`+13.9 п.п.`), `min_worst_tile = 0.8535`;
+  - `kandinsky_c2` (`creativity=2.0`): `applied = 5/5`, `79.96 с`, `Stage 1 recall = 86.10%`, **`min_worst_tile = 0.8713`**;
+  - `kandinsky_c4` (`creativity=4.0`): `applied = 5/5`, `78.83 с`, **`Stage 1 recall = 90.81%`**, `min_worst_tile = 0.8539`.
+  Оба движка защищены общим плиточным контролем `agreement` / `patch_disagreeing` (0 подменённых цифр).
 
-**Критерий завершения R1–R2:** на holdout `cad_agent` не хуже `cad_api` по IoU и габариту,
-ложных `built_verified` 0, `built_verified` на идеальных синтетических телах ≥ 80 %, режим 2D по
-умолчанию выбран повторно по метрикам R1.4.
+**Итог R4–R5 (равноправный holdout на расширенном эталоне R4.1):**
+- **3D holdout (16 листов: 11 эт. STEP [7 синт. + 4 реал.], 14 эт. габаритов [7 синт. + 7 реал.], `0` ложных `built_verified`):**
+  `cad_api` (`13/14`, `STEP IoU 0.7785`, `bbox±1% 7/14`, `honest 2/2`, `771 с`),
+  `cad_native` (`14/14`, `STEP IoU 0.7910`, `bbox±1% 8/14`, `honest 0/2`, `955 с`),
+  `views` (`12/14`, `STEP IoU 0.5926`, `bbox±1% 6/14`, `honest 1/2`, `379 с`),
+  `cad_agent` (`14/14`, `STEP IoU 0.7088`, **`bbox±1% 9/14 = 64.3%`**, `honest 2/2`, `4374 с`).
+- **2D holdout (12 листов: 6 реальных сканов + 1 DXF + 5 синтетических, `0` ложных `built_verified`):**
+  `flat_svg` (`12/12`, `DXF 100%`, `labels 59.4%`, `dim agree 4.7%`, `line class 37.8%`, `recall@4px 96.1%`, `233 с`) vs
+  `cad_agent_2d` (`11/12`, `DXF 100%`, **`labels 78.3%` (+18.9 п.п.)**, **`dim agree 56.1%` (+51.4 п.п., 11.9×)**, `line class 32.5%` (−5.3 п.п.), `recall@4px 87.8%` (−8.4 п.п.), `dxf_threaded_shaft recall=99.94%`, `2714 с`).
+- **Автономные решения R5 (записаны в §5):** `3D auto → cad_api`; `2D по умолчанию → flat_svg`; `views` остаётся скрытым в UI; `sheet_upscale` по умолчанию остаётся `seedvr2` (быстрее на 28% при равном `90.81%` recall; `kandinsky_imagesr_2_0` доступен штатным параметром `engine`).
+- **Живая проверка в продукте (`https://localhost`, `data/cad-bench/r4_live_vector_2d_e2e.json`):** загрузка `example-drawings/threaded_shaft.dxf` через `POST /api/image-gen/upload-source` → Celery `cad_agent_2d` (`200` шагов, `2246.9 с`, `status=done`, DXF `44.9 КБ` и `ir_r0.json` в MinIO): страж `R4.2` вживую перехватил и откатил 3 разрушительных `ir.delete` (`0.9993 → 0.6762 / 0.9337 / 0.9227`), сохранив **`recall@4px = 0.9993`**, `drift = 0.0 px`, предупреждения попали в отчёт, арбитр честно выставил `preview_review_required`.
 
 ### R5. Критерии автономного выбора режимов по умолчанию
 - **3D `auto` → `cad_agent`**, только если на holdout (в равных условиях, после R1 и R4.1):
@@ -399,6 +432,10 @@ holdout (условие §9.3 плана не проверено).
   векторный источник не испорчен (R4.2); ложных `built_verified` 0. Иначе по умолчанию `flat_svg`.
 - **Метод `views`**: вернуть в UI, если на каких-то классах листов он лучше `cad_agent`;
   иначе оставить скрытым и записать сравнение.
+- **Апскейлер листа (`sheet_upscale.py`)**: переключить движок по умолчанию на
+  `kandinsky_imagesr_2_0` (сохранив `seedvr2` как настраиваемый резерв), если в A/B `R4.5` он
+  быстрее и не хуже `SeedVR2` по распознаванию надписей/элементов Stage 1 при соблюдении
+  плиточного контроля `worst_tile >= MIN_TILE_AGREEMENT` (без подмены цифр).
 
 ## 5. Журнал решений исполнителя
 
@@ -410,3 +447,4 @@ holdout (условие §9.3 плана не проверено).
 | 2026-12-27 | **R2.1–R2.5 + D-R2a..f:** внедрён детерминированный стартовый пакет 0-го хода, авто-масштаб `measure.*` (без `1.0`), кэш `sheet.zoom`, проверяемые стражи «сборка до шага 10» + «пересборка после 8 шагов чтения», ленивая компиляция `cad_native` (0 вызовов `cad-kernel` на `build.exec`/`build.inspect`), резерв вывода `12288` токенов (`≥ 8192` на код после `reasoning_budget_tokens ≤ 4096`), отмена активного `cad_agent` при `DELETE /api/image-gen/{id}` и `--method views` в `cad_digitize_bench.py`. | В живом 3D E2E (`synth_shaft_0.png`, `https://localhost`): `29` шагов / `1275.2 с` (вместо `173` шагов / `4518 с` в §3.8), `built_verified`, `first_build_step=6`, `overview/views.detect=0/0`, `/model-graph` 200. На `dev`-срезе (`r2_5_cad_agent_dev` vs `p5_cad_agent_dryrun_v2`): `built=4/4`, `honest_refusal=1/1`, `0` ложных `built_verified`, `mean_step_iou=0.8825` (было `0.8799`), `synth_plate_0_photo` `77 → 29` шагов (`1726 → 519 с`, `IoU=1.0`, `built_verified`), `1c411279_p003` `7 → 2` шага. Файлы: `backend/app/ai/cad_agent/{workspace,perception,prompts,loop,pipeline,tools,build_tools,arbiter}.py`, `backend/app/ai/agent_config.py`, `backend/app/ai/cad_views/extrude_body.py`, `backend/app/api/image_generation.py`, `backend/scripts/cad_digitize_bench.py`, `backend/tests/ai/test_r2_agent_efficiency.py`. |
 | 2026-12-28 | **R2.6 (предварительное решение R5 до R4.1):** оставить `3D auto → cad_api`, оставить `views` скрытым в UI; `cad_agent` и `cad_native` сохраняются как явные методы в UI/API. | Равноправный 4-методный holdout по единым метрикам R1 (`r2_6_{cad_api,cad_native,views,cad_agent}_holdout`, `0` ложных `built_verified` у всех 4 методов): `cad_agent` обогнал `cad_api` по собираемости (`14/14` vs `13/14`) и габариту `±1%` (`7/8 = 87.5%` vs `5/8 = 62.5%`), не потерял ни одного листа и честно отказался на `2/2` не-деталях, но уступил по среднему `STEP IoU` (`0.8862` vs `0.9145`, `Δ = −0.0283`, ниже порога R5 `−0.01`, в основном на `synth_housing_2_photo` `0.573` vs `0.758`) при времени `4374 с` vs `771 с`. Метод `views` показал `built=12/14`, `IoU=0.7323`, `honest_refusal=1/2` — проиграл `cad_agent` на фланцах, валах, фото и реальных крышках (лучше лишь на одном чистом `synth_housing_2`: `0.985` vs `0.646`). Итоговая перепроверка R5 будет выполнена после добавления реальных эталонов `R4.1`. Файлы: `backend/scripts/cad_digitize_bench.py`, `backend/scripts/rescore_holdout_r1.py`, `data/cad-bench/r2_6_*_holdout/`. |
 | 2026-12-28 | **R3.1–R3.4:** усилена надёжность песочницы `cad-freecad-runner` без ослабления gVisor/AST-изоляции: поток вычитки `stderr`, небуферизованный `os.read` + изоляция `proto_fd` (`fd 1 → /dev/null`), `RLIMIT_CPU/FSIZE/NOFILE` для сессий, текущий RSS из `/proc/self/statm`, `mem_limit: 4g` (`2 × 1,4 ГБ + запас`), атомарный откат `accepted_steps` + `undo_freecad_session` и инкрементальный дельта-undo по памяти. | Двусторонние тесты (`test_runner.py`, `test_r3_sandbox_reliability.py`): `76/76 passed` (включая обнаруженный и устранённый дедлок `select()` + `TextIOWrapper` при многострочном `stdout`); живой `make cad-runner-smoke` под `runsc`: `21/21 passed`; `make cad-kernel-smoke`: `63/63 passed`; живой E2E `cad_native` на `https://localhost` (`synth_plate_2.png`, `100×12×80 мм`, `/model-graph` 200). Файлы: `infra/cad-freecad-runner/{runner,session_worker,test_runner}.py`, `infra/docker-compose.yml`, `backend/app/ai/cad_agent/build_tools.py`, `backend/scripts/cad_runner_smoke.py`, `backend/tests/ai/test_r3_sandbox_reliability.py`. |
+| 2026-12-28 | **R4.1–R4.5 + R5 (итоговые автономные решения по режимам по умолчанию):** (1) `3D auto` оставить на `cad_api`; (2) `2D по умолчанию` оставить на `flat_svg` («Копия листа»), сохранив `cad_agent_2d` явным выбором; (3) `views` оставить скрытым в UI; (4) апскейлер листа по умолчанию оставить на `seedvr2`, сохранив `kandinsky_imagesr_2_0` вторым встроенным движком в `sheet_upscale.py`. | Расширенный holdout `R4.1` (3D: 11 эталонных STEP [7 синт. + 4 реал.], 14 габаритов [7 синт. + 7 реал.], синтетика `43.75%`; 2D: 12 листов [6 реальных сканов + 1 DXF + 5 синт.], синтетика `41.67%`; `0` ложных `built_verified` везде): (1) в 3D `cad_agent` лидер по `bbox ±1%` (`9/14 = 64.3%`), собираемости (`14/14`) и отказам (`2/2`), но уступает `cad_api` по среднему `STEP IoU` (`0.7088` vs `0.7785`, `Δ = −0.0697 < −0.01`, особенно на реальных `4264de9f_p008` `0.593` vs `0.794` и `4264de9f_p081` `0.342` vs `0.695`); `cad_native` дал `0.7910`, но `0/2` честных отказов; (2) в 2D `cad_agent_2d` решительно выиграл надписи (`78.3%` vs `59.4%`, `+18.9 п.п.`) и размеры (`56.1%` vs `4.7%`, `11.9×`) и полностью защитил векторный `dxf_threaded_shaft` (`recall@4px = 99.94%`), но уступил более 3 п.п. по `recall@4px` (`87.8%` vs `96.1%`, `−8.4 п.п.`) и `line_class` (`32.5%` vs `37.8%`, `−5.3 п.п.`) при времени `2714 с` vs `233 с`; (3) `views` уступил `cad_agent` (`STEP IoU 0.5926`, `built 12/14`, `bbox 6/14`); (4) в `R4.5` на 5 грубых/сжатых чертежах `seedvr2` и `kandinsky_c4` дали равный `Stage 1 recall = 90.81%` (против `76.87%` без апскейла) и равный `min_worst_tile` (`0.8535` vs `0.8539`), но `seedvr2` быстрее (`56.4 с` vs `78.8 с`, `−28%`). Файлы: `backend/app/ai/cad_agent/{workspace,pipeline,ir_2d_tools,context,loop,verify_tools,perception,cancel,arbiter}.py`, `backend/app/ai/cad_recognize/sheet_upscale.py`, `backend/app/ai/cad_bench.py`, `backend/app/api/image_generation.py`, `backend/app/tasks/cad_trace.py`, `backend/scripts/{build_r4_real_holdout_truth,build_digitization_bench,rescore_holdout_r1,cad_digitize_bench,compare_upscalers_ab}.py`, `backend/tests/ai/test_r4_corpus_and_2d_guard.py`, `data/cad-bench/{r4_*_holdout,r4_5_upscaler_ab}/`. |

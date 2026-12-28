@@ -256,6 +256,133 @@ _SEEDVR2_REQUIRED_NODES = (
 )
 
 
+_KANDINSKY_IMAGESR_REQUIRED_NODES = (
+    "KandinskyImageSRScheduler",
+    "ImageScaleBy",
+    "SplitImageToTileList",
+    "ImageMergeTileList",
+    "ColorTransfer",
+    "SamplerCustomAdvanced",
+)
+
+
+def has_kandinsky_imagesr_support(object_info: dict | None) -> bool:
+    """True when the ComfyUI server exposes Kandinsky ImageSR 2.0 nodes and weights."""
+    if not isinstance(object_info, dict):
+        return False
+    if any(node not in object_info for node in _KANDINSKY_IMAGESR_REQUIRED_NODES):
+        return False
+    from app.ai.comfyui_models import auto_resolve_models
+
+    _, missing = auto_resolve_models(build_kandinsky_imagesr_workflow("in.png", 2), object_info)
+    return len(missing) == 0
+
+
+def build_kandinsky_imagesr_workflow(
+    image_name: str,
+    scale: int,
+    *,
+    creativity: float = 2.0,
+    tile_size: int = 1024,
+    overlap: int = 256,
+    use_tiling: bool = True,
+) -> dict:
+    """Build verified Kandinsky ImageSR 2.0 single-step Euler tiled upscale graph (R4.5)."""
+    scale_f = float(max(1, int(scale)))
+    sched_scale = min(4.0, max(1.0, scale_f))
+    return {
+        "3": {"class_type": "LoadImage", "inputs": {"image": image_name}},
+        "9": {
+            "class_type": "SaveImage",
+            "inputs": {"filename_prefix": "cad_upscale/kandinsky_sr", "images": ["24:18", 0]},
+        },
+        "24:1": {
+            "class_type": "UNETLoader",
+            "inputs": {
+                "unet_name": "Kandinsky-ImageSR-2.0-INT8-ConvRot.safetensors",
+                "weight_dtype": "default",
+            },
+        },
+        "24:2": {"class_type": "VAELoader", "inputs": {"vae_name": "ae.safetensors"}},
+        "24:4": {"class_type": "PrimitiveFloat", "inputs": {"value": scale_f}},
+        "24:5": {"class_type": "PrimitiveInt", "inputs": {"value": int(overlap)}},
+        "24:11": {
+            "class_type": "KandinskyImageSRScheduler",
+            "inputs": {"scale": sched_scale, "creativity": float(creativity)},
+        },
+        "24:6": {
+            "class_type": "ImageScaleBy",
+            "inputs": {
+                "upscale_method": "bicubic",
+                "scale_by": ["24:4", 0],
+                "image": ["3", 0],
+            },
+        },
+        "24:7": {
+            "class_type": "SplitImageToTileList",
+            "inputs": {
+                "tile_width": int(tile_size),
+                "tile_height": int(tile_size),
+                "overlap": ["24:5", 0],
+                "image": ["24:6", 0],
+            },
+        },
+        "24:19": {
+            "class_type": "ComfySwitchNode",
+            "inputs": {
+                "switch": bool(use_tiling),
+                "on_false": ["24:6", 0],
+                "on_true": ["24:7", 0],
+            },
+        },
+        "24:8": {"class_type": "GetImageSize", "inputs": {"image": ["24:6", 0]}},
+        "24:10": {"class_type": "ConditioningEmpty", "inputs": {}},
+        "24:12": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "24:9": {
+            "class_type": "VAEEncode",
+            "inputs": {"pixels": ["24:19", 0], "vae": ["24:2", 0]},
+        },
+        "24:14": {
+            "class_type": "BasicGuider",
+            "inputs": {"model": ["24:1", 0], "conditioning": ["24:10", 0]},
+        },
+        "24:13": {"class_type": "DisableNoise", "inputs": {}},
+        "24:15": {
+            "class_type": "SamplerCustomAdvanced",
+            "inputs": {
+                "noise": ["24:13", 0],
+                "guider": ["24:14", 0],
+                "sampler": ["24:12", 0],
+                "sigmas": ["24:11", 0],
+                "latent_image": ["24:9", 0],
+            },
+        },
+        "24:16": {
+            "class_type": "VAEDecode",
+            "inputs": {"samples": ["24:15", 0], "vae": ["24:2", 0]},
+        },
+        "24:17": {
+            "class_type": "ImageMergeTileList",
+            "inputs": {
+                "final_width": ["24:8", 0],
+                "final_height": ["24:8", 1],
+                "overlap": ["24:5", 0],
+                "image_list": ["24:16", 0],
+            },
+        },
+        "24:18": {
+            "class_type": "ColorTransfer",
+            "inputs": {
+                "method": "wavelet",
+                "source_stats": "per_frame",
+                "strength": 1.0,
+                "image_target": ["24:17", 0],
+                "image_ref": ["3", 0],
+            },
+        },
+    }
+
+
 def has_seedvr2_support(object_info: dict | None) -> bool:
     """True when the ComfyUI server exposes all SeedVR2 nodes and weights."""
     if not isinstance(object_info, dict):
@@ -467,13 +594,26 @@ def _resolve_graph_models_best_effort(comfy: str, graph: dict) -> dict:
     return graph
 
 
-def run_comfy_upscale(comfy: str, png: bytes, scale: int, *, timeout_s: float = 600) -> bytes:
-    """Увеличить PNG рабочим процессом SeedVR2 в ComfyUI; вернуть PNG результата."""
+def run_comfy_upscale(
+    comfy: str,
+    png: bytes,
+    scale: int,
+    *,
+    timeout_s: float = 600,
+    engine: str = "seedvr2",
+    creativity: float = 2.0,
+) -> bytes:
+    """Увеличить PNG рабочим процессом SeedVR2 или Kandinsky ImageSR 2.0 в ComfyUI."""
     from app.ai.comfyui_client import ComfyUIClient
 
     started = time.monotonic()
     name = _upload(comfy, png)
-    graph = _resolve_graph_models_best_effort(comfy, workflow(name, scale))
+    raw_graph = (
+        build_kandinsky_imagesr_workflow(name, scale, creativity=creativity)
+        if engine == "kandinsky_imagesr_2_0"
+        else workflow(name, scale)
+    )
+    graph = _resolve_graph_models_best_effort(comfy, raw_graph)
     payload = json.dumps({"prompt": graph, "client_id": uuid.uuid4().hex})
     reply = _request(
         f"{comfy}/prompt", data=payload.encode(), headers={"Content-Type": "application/json"}
@@ -557,6 +697,8 @@ def upscale_sheet(
     timeout_s: float = 600,
     max_factor: int = _MAX_FACTOR,
     min_agreement: float = MIN_TILE_AGREEMENT,
+    engine: str = "seedvr2",
+    creativity: float = 2.0,
 ) -> UpscaleResult:
     """Увеличить грубый лист; при любом сомнении вернуть исходник с причиной."""
     import numpy as np
@@ -593,7 +735,16 @@ def upscale_sheet(
                     # Как перед каждым запуском диффузии в Студии: карта одна,
                     # модель ридера занимает её почти целиком (OOM 2026-07-05).
                     gpu_lock.unload_llm_servers()
-                return run_comfy_upscale(comfy, buffer.getvalue(), scale, timeout_s=timeout_s)
+                if engine == "seedvr2":
+                    return run_comfy_upscale(comfy, buffer.getvalue(), scale, timeout_s=timeout_s)
+                return run_comfy_upscale(
+                    comfy,
+                    buffer.getvalue(),
+                    scale,
+                    timeout_s=timeout_s,
+                    engine=engine,
+                    creativity=creativity,
+                )
             except Exception as exc:  # noqa: BLE001 — апскейл не должен ронять оцифровку
                 failures.append(str(exc))
                 logger.warning("cad_upscale_failed", attempt=attempt + 1, error=str(exc)[:300])

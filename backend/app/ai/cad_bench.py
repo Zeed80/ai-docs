@@ -169,25 +169,99 @@ def validate_manifest_contract(
             f"2D corpus must have >= 15 entries with IR/DXF truth, got {len(entries_2d)} (truth={truth_2d_count})"
         )
 
-    holdout_3d = sum(1 for e in entries_3d if e.split == "holdout")
-    holdout_2d = sum(1 for e in entries_2d if e.split == "holdout")
+    holdout_3d_entries = [e for e in entries_3d if e.split == "holdout"]
+    holdout_2d_entries = [e for e in entries_2d if e.split == "holdout"]
+    holdout_3d = len(holdout_3d_entries)
+    holdout_2d = len(holdout_2d_entries)
     if holdout_3d * 3 < len(entries_3d):
         raise ValueError(f"3D holdout split must be >= 1/3, got {holdout_3d}/{len(entries_3d)}")
     if holdout_2d * 3 < len(entries_2d):
         raise ValueError(f"2D holdout split must be >= 1/3, got {holdout_2d}/{len(entries_2d)}")
+
+    def _is_synth(e: BenchEntry) -> bool:
+        return str(e.source or "").startswith("synth-") or str(e.source or "") == "example-drawings"
+
+    def _is_real_scan(e: BenchEntry) -> bool:
+        return str(e.source or "") in ("test-drawings", "real-web")
+
+    holdout_3d_real_bbox = sum(
+        1 for e in holdout_3d_entries if _is_real_scan(e) and e.truth.bbox_mm
+    )
+    holdout_3d_real_step = sum(1 for e in holdout_3d_entries if _is_real_scan(e) and e.truth.step)
+    holdout_3d_synth = sum(1 for e in holdout_3d_entries if _is_synth(e))
+    holdout_2d_real_ir = sum(
+        1 for e in holdout_2d_entries if _is_real_scan(e) and (e.truth.ir_json or e.truth.ir_dxf)
+    )
+    holdout_2d_synth = sum(1 for e in holdout_2d_entries if _is_synth(e))
+
+    if check_files_exist:
+        validate_r4_holdout_contract(manifest)
 
     return {
         "total_entries": len(manifest.entries),
         "count_3d": len(entries_3d),
         "dev_3d": len(entries_3d) - holdout_3d,
         "holdout_3d": holdout_3d,
+        "holdout_3d_real_bbox": holdout_3d_real_bbox,
+        "holdout_3d_real_step": holdout_3d_real_step,
+        "holdout_3d_synth_share": round(holdout_3d_synth / holdout_3d, 4) if holdout_3d else 0.0,
         "truth_3d": truth_3d_count,
         "step_truth_3d": sum(1 for e in entries_3d if e.truth.step),
         "bbox_truth_3d": sum(1 for e in entries_3d if e.truth.bbox_mm),
         "count_2d": len(entries_2d),
         "dev_2d": len(entries_2d) - holdout_2d,
         "holdout_2d": holdout_2d,
+        "holdout_2d_real_ir": holdout_2d_real_ir,
+        "holdout_2d_synth_share": round(holdout_2d_synth / holdout_2d, 4) if holdout_2d else 0.0,
         "truth_2d": truth_2d_count,
+    }
+
+
+def validate_r4_holdout_contract(manifest: BenchManifest) -> dict[str, Any]:
+    """Enforce R4.1 real-sheet holdout truth coverage and <= 50% synthetic cap."""
+
+    def _is_synth(e: BenchEntry) -> bool:
+        return str(e.source or "").startswith("synth-") or str(e.source or "") == "example-drawings"
+
+    def _is_real(e: BenchEntry) -> bool:
+        return str(e.source or "") in ("test-drawings", "real-web")
+
+    h3 = [e for e in manifest.entries if "3d" in e.modes and e.split == "holdout"]
+    h2 = [e for e in manifest.entries if "2d" in e.modes and e.split == "holdout"]
+    if not h3 or not h2:
+        raise ValueError("Holdout must contain both 3D and 2D entries")
+
+    real_3d_bbox = sum(1 for e in h3 if _is_real(e) and e.truth.bbox_mm)
+    real_3d_step = sum(1 for e in h3 if _is_real(e) and e.truth.step)
+    synth_3d = sum(1 for e in h3 if _is_synth(e))
+    real_2d_ir = sum(1 for e in h2 if _is_real(e) and e.truth.ir_json and e.truth.ir_dxf)
+    synth_2d = sum(1 for e in h2 if _is_synth(e))
+
+    if real_3d_bbox < 6:
+        raise ValueError(
+            f"R4.1 requires >= 6 real 3D holdout sheets with bbox_mm, got {real_3d_bbox}"
+        )
+    if real_3d_step < 3:
+        raise ValueError(
+            f"R4.1 requires >= 3 real 3D holdout sheets with STEP truth, got {real_3d_step}"
+        )
+    if synth_3d * 2 > len(h3):
+        raise ValueError(f"R4.1 requires synthetic <= 50% of 3D holdout, got {synth_3d}/{len(h3)}")
+    if real_2d_ir < 4:
+        raise ValueError(
+            f"R4.1 requires >= 4 real 2D holdout scans with IR+DXF truth, got {real_2d_ir}"
+        )
+    if synth_2d * 2 > len(h2):
+        raise ValueError(f"R4.1 requires synthetic <= 50% of 2D holdout, got {synth_2d}/{len(h2)}")
+
+    return {
+        "holdout_3d": len(h3),
+        "real_3d_bbox": real_3d_bbox,
+        "real_3d_step": real_3d_step,
+        "synth_3d_share": round(synth_3d / len(h3), 4),
+        "holdout_2d": len(h2),
+        "real_2d_ir": real_2d_ir,
+        "synth_2d_share": round(synth_2d / len(h2), 4),
     }
 
 

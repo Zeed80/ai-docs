@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import math
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 import cv2
@@ -492,6 +493,89 @@ class _OverlayArgs(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Vector source mutation guard (R4.2)
+# ---------------------------------------------------------------------------
+
+
+async def _guarded_vector_mutation(
+    ws: CadAgentWorkspace,
+    tool_name: str,
+    fn: Callable[[], Awaitable[ToolEnvelope]],
+) -> ToolEnvelope:
+    """Protect clean vector seed geometry by rolling back mutations that drop recall@4px."""
+    src_png = ws.cleaned_sheet_png or ws.prepared_png
+    if not ws.is_vector_source or not src_png:
+        return await fn()
+
+    from app.ai.cad_flat.raster_guard import apply_raster_guard
+    from app.ai.cad_ir.svg_render import render_ir_to_svg
+
+    prev_ir = ensure_working_ir(ws).model_copy(deep=True)
+    prev_recall = (ws.last_overlay_metrics or {}).get("recall_4px")
+    if prev_recall is None:
+        prev_recall = ws.baseline_overlay_recall
+    if prev_recall is None:
+        try:
+            base_guard = apply_raster_guard(prev_ir, src_png, render_ir_to_svg(prev_ir))
+            prev_recall = round(float(base_guard.recall_4px), 4)
+            ws.baseline_overlay_recall = prev_recall
+        except Exception as exc:  # noqa: BLE001
+            ws.add_warning(f"{tool_name} baseline_guard: {type(exc).__name__}: {str(exc)[:160]}")
+            prev_recall = 0.0
+    floor_recall = max(float(ws.baseline_overlay_recall or 0.0), float(prev_recall or 0.0))
+
+    env = await fn()
+    if not env.ok:
+        return env
+
+    cur_ir = ensure_working_ir(ws)
+    try:
+        guard = apply_raster_guard(cur_ir, src_png, render_ir_to_svg(cur_ir))
+        new_recall = round(float(guard.recall_4px), 4)
+    except Exception as exc:  # noqa: BLE001
+        ws.working_ir = prev_ir
+        ws.working_ir_json = None
+        ws.add_warning(f"{tool_name} guard_error: {type(exc).__name__}: {str(exc)[:160]}")
+        return ToolEnvelope(
+            ok=False,
+            summary=f"Правка {tool_name} отклонена и откачена: ошибка проверки геометрии ({type(exc).__name__}).",
+            data={"rolled_back": True, "baseline_recall_4px": floor_recall},
+            warnings=["vector_recall_degraded_rolled_back"],
+        )
+
+    if new_recall < floor_recall - 0.005:
+        ws.working_ir = prev_ir
+        ws.working_ir_json = None
+        ws.add_warning(
+            f"{tool_name}: rolled back vector recall drop {floor_recall:.4f} -> {new_recall:.4f}"
+        )
+        return ToolEnvelope(
+            ok=False,
+            summary=(
+                f"Правка {tool_name} отклонена и откачена: на векторном источнике "
+                f"recall@4px упал с {floor_recall:.1%} до {new_recall:.1%}."
+            ),
+            data={
+                "rolled_back": True,
+                "baseline_recall_4px": floor_recall,
+                "attempted_recall_4px": new_recall,
+            },
+            warnings=["vector_recall_degraded_rolled_back"],
+        )
+
+    ws.last_overlay_metrics = {
+        "recall_4px": new_recall,
+        "precision_4px": round(float(guard.precision_4px), 4),
+        "drift_med_px": round(float(guard.drift_med_px), 2),
+        "unresolved_regions": list((ws.last_overlay_metrics or {}).get("unresolved_regions") or []),
+    }
+    if not isinstance(env.data, dict):
+        env.data = {}
+    env.data["overlay_recall_4px"] = new_recall
+    return env
+
+
+# ---------------------------------------------------------------------------
 # Tool registration
 # ---------------------------------------------------------------------------
 
@@ -933,6 +1017,15 @@ def register_ir_2d_tools(registry: CadToolRegistry) -> None:
             warnings=["missing_texts"] if not res["ok"] else [],
         )
 
+    def _guard_handler(
+        tool_name: str,
+        handler: Callable[[CadAgentWorkspace, BaseModel], Awaitable[ToolEnvelope]],
+    ) -> Callable[[CadAgentWorkspace, BaseModel], Awaitable[ToolEnvelope]]:
+        async def _wrapped(ws: CadAgentWorkspace, args: BaseModel) -> ToolEnvelope:
+            return await _guarded_vector_mutation(ws, tool_name, lambda: handler(ws, args))
+
+        return _wrapped
+
     registry.register(
         CadToolDef(
             name="ir.candidates",
@@ -947,7 +1040,7 @@ def register_ir_2d_tools(registry: CadToolRegistry) -> None:
             name="ir.accept",
             description="Принять выбранные кандидаты сущностей в рабочий 2D CadIR.",
             args_model=_AcceptArgs,
-            handler=_ir_accept,
+            handler=_guard_handler("ir.accept", _ir_accept),
             cost_class="cheap",
         )
     )
@@ -956,7 +1049,7 @@ def register_ir_2d_tools(registry: CadToolRegistry) -> None:
             name="ir.add",
             description="Добавить новые сущности в 2D CadIR с классом линии ГОСТ 2.303.",
             args_model=_AddEntitiesArgs,
-            handler=_ir_add,
+            handler=_guard_handler("ir.add", _ir_add),
             cost_class="cheap",
         )
     )
@@ -965,7 +1058,7 @@ def register_ir_2d_tools(registry: CadToolRegistry) -> None:
             name="ir.update",
             description="Обновить существующую сущность 2D CadIR (координаты, тип линии, текст).",
             args_model=_UpdateEntityArgs,
-            handler=_ir_update,
+            handler=_guard_handler("ir.update", _ir_update),
             cost_class="cheap",
         )
     )
@@ -974,7 +1067,7 @@ def register_ir_2d_tools(registry: CadToolRegistry) -> None:
             name="ir.delete",
             description="Удалить ошибочные/мусорные сущности из 2D CadIR по ID.",
             args_model=_DeleteEntitiesArgs,
-            handler=_ir_delete,
+            handler=_guard_handler("ir.delete", _ir_delete),
             cost_class="cheap",
         )
     )
@@ -992,7 +1085,7 @@ def register_ir_2d_tools(registry: CadToolRegistry) -> None:
             name="ir.add_dimension",
             description="Добавить ассоциативный размер ГОСТ 2.307, привязанный к 1–2 сущностям контура.",
             args_model=_AddDimensionArgs,
-            handler=_ir_add_dimension,
+            handler=_guard_handler("ir.add_dimension", _ir_add_dimension),
             cost_class="cheap",
         )
     )
@@ -1001,7 +1094,7 @@ def register_ir_2d_tools(registry: CadToolRegistry) -> None:
             name="ir.add_hatch",
             description="Добавить штриховку разреза (ГОСТ 2.306) по контуру или внутренней точке.",
             args_model=_AddHatchArgs,
-            handler=_ir_add_hatch,
+            handler=_guard_handler("ir.add_hatch", _ir_add_hatch),
             cost_class="cheap",
         )
     )
@@ -1010,7 +1103,7 @@ def register_ir_2d_tools(registry: CadToolRegistry) -> None:
             name="ir.add_text",
             description="Добавить надпись/ТТ на 2D-лист.",
             args_model=_AddTextArgs,
-            handler=_ir_add_text,
+            handler=_guard_handler("ir.add_text", _ir_add_text),
             cost_class="cheap",
         )
     )
@@ -1028,7 +1121,7 @@ def register_ir_2d_tools(registry: CadToolRegistry) -> None:
             name="ir.snap",
             description="Запустить выборочное выравнивание геометрии (symmetry, orthogonal, circles, dimensions).",
             args_model=_SnapArgs,
-            handler=_ir_snap,
+            handler=_guard_handler("ir.snap", _ir_snap),
             cost_class="cheap",
         )
     )

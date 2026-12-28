@@ -11,7 +11,10 @@ import io
 import math
 from typing import Any
 
+import structlog
 from pydantic import BaseModel, Field
+
+logger = structlog.get_logger(__name__)
 
 from app.ai.cad_agent.build_tools import ensure_runtime_build
 from app.ai.cad_agent.perception import render_coordinate_frame_png
@@ -1549,8 +1552,10 @@ async def run_verify_labels(
     ):
         try:
             await run_verify_reproject_sheet(ws, build_id=rec.build_id)
-        except Exception:  # noqa: BLE001 — handled explicitly below if still missing
-            pass
+        except Exception as exc:  # noqa: BLE001
+            err_msg = f"{type(exc).__name__}: {str(exc)[:180]}"
+            rec.kernel_summary["reprojection_error"] = err_msg
+            ws.add_warning(f"verify.labels reprojection: {type(exc).__name__}: {str(exc)[:160]}")
     reproj_map = rec.kernel_summary.get("reprojection_by_view") or {}
 
     gray: np.ndarray | None = None
@@ -2050,8 +2055,8 @@ def _extract_numeric_tokens(text: str) -> list[float]:
             v = float(m.group(1))
             if v > 0:
                 out.append(v)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            logger.debug("numeric_token_parse_failed", token=m.group(1), error=str(exc)[:80])
     return out
 
 

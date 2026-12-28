@@ -136,6 +136,10 @@ class CadAgentWorkspace:
     last_overlay_metrics: dict[str, Any] = field(default_factory=dict)
     last_dimensions_check: dict[str, Any] = field(default_factory=dict)
     last_texts_check: dict[str, Any] = field(default_factory=dict)
+    # R4.2 / R4.3: vector source protection and structured run warnings
+    is_vector_source: bool = False
+    baseline_overlay_recall: float | None = None
+    run_warnings: list[str] = field(default_factory=list)
     # Transient runtime-only fields (never serialized to Postgres)
     prepared_png: bytes | None = field(default=None, repr=False)
     cleaned_sheet_png: bytes | None = field(default=None, repr=False)
@@ -160,6 +164,13 @@ class CadAgentWorkspace:
         if not valid:
             return None
         return max(valid, key=lambda b: (b.deterministic_score, b.step_index))
+
+    def add_warning(self, msg: str) -> None:
+        """Record a non-empty deduplicated run warning (capped at 100 entries)."""
+        cleaned = str(msg or "").strip()
+        if not cleaned or cleaned in self.run_warnings or len(self.run_warnings) >= 100:
+            return
+        self.run_warnings.append(cleaned)
 
     def get_build(self, build_id: str | None) -> BuildRecord | None:
         if not build_id:
@@ -217,6 +228,13 @@ class CadAgentWorkspace:
             "last_overlay_metrics": dict(self.last_overlay_metrics),
             "last_dimensions_check": dict(self.last_dimensions_check),
             "last_texts_check": dict(self.last_texts_check),
+            "is_vector_source": bool(self.is_vector_source),
+            "baseline_overlay_recall": (
+                float(self.baseline_overlay_recall)
+                if self.baseline_overlay_recall is not None
+                else None
+            ),
+            "run_warnings": list(self.run_warnings),
         }
 
     @classmethod
@@ -287,5 +305,14 @@ class CadAgentWorkspace:
             last_overlay_metrics=dict(data.get("last_overlay_metrics") or {}),
             last_dimensions_check=dict(data.get("last_dimensions_check") or {}),
             last_texts_check=dict(data.get("last_texts_check") or {}),
+            is_vector_source=bool(data.get("is_vector_source", False)),
+            baseline_overlay_recall=(
+                float(data["baseline_overlay_recall"])
+                if data.get("baseline_overlay_recall") is not None
+                else None
+            ),
+            run_warnings=[
+                str(w).strip() for w in (data.get("run_warnings") or []) if str(w or "").strip()
+            ][:100],
             prepared_png=prepared_png,
         )

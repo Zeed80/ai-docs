@@ -61,9 +61,12 @@ _ALLOWED_UPLOAD_TYPES = {
     "image/jpg",
     "image/webp",
     "application/pdf",
+    "application/dxf",
+    "image/vnd.dxf",
+    "image/x-dxf",
     "application/octet-stream",
 }
-_ALLOWED_UPLOAD_EXTS = {"png", "jpg", "jpeg", "webp", "pdf"}
+_ALLOWED_UPLOAD_EXTS = {"png", "jpg", "jpeg", "webp", "pdf", "dxf"}
 _MAX_SOURCE_BYTES = 500 * 1024 * 1024
 
 
@@ -561,7 +564,12 @@ def _normalize_uploaded_raster_orientation(
     """Bake EXIF Orientation into pixel order on upload so every downstream
     consumer (ComfyUI, cleanup CV, CAD digitization, previews) sees upright
     pixels instead of 90°-rotated raw camera rasters."""
-    if ext == "pdf" or content_type == "application/pdf":
+    if ext in ("pdf", "dxf") or content_type in (
+        "application/pdf",
+        "application/dxf",
+        "image/vnd.dxf",
+        "image/x-dxf",
+    ):
         return content, ext, content_type
     try:
         from PIL import Image, ImageOps
@@ -603,6 +611,8 @@ def _detect_source_media_type_and_ext(path: str, data: bytes) -> tuple[str, str]
         return "image/webp", "webp"
     if low.endswith(".pdf"):
         return "application/pdf", "pdf"
+    if low.endswith(".dxf") or (b"SECTION" in data[:512] and b"ENTITIES" in data):
+        return "application/dxf", "dxf"
     return "image/png", "png"
 
 
@@ -617,20 +627,24 @@ async def upload_source(
         raise HTTPException(403, "Недостаточно прав для графической студии")
     if kind not in {"source", "mask"}:
         raise HTTPException(400, "kind должен быть source или mask")
+    ext = "png"
+    if file.filename and "." in file.filename:
+        ext = file.filename.rsplit(".", 1)[-1].lower()[:5]
+    allowed_exts = _ALLOWED_UPLOAD_EXTS if kind == "source" else (_ALLOWED_UPLOAD_EXTS - {"dxf"})
+    if ext not in allowed_exts:
+        raise HTTPException(400, "Поддержаны PNG, JPEG, WebP, PDF и DXF.")
     ctype = (file.content_type or "").split(";")[0].lower()
-    if ctype and ctype not in _ALLOWED_UPLOAD_TYPES:
-        raise HTTPException(400, "Поддержаны PNG, JPEG, WebP и PDF.")
+    allowed_types = set(_ALLOWED_UPLOAD_TYPES)
+    if ext == "dxf" and kind == "source":
+        allowed_types.add("text/plain")
+    if ctype and ctype not in allowed_types:
+        raise HTTPException(400, "Поддержаны PNG, JPEG, WebP, PDF и DXF.")
     content = await file.read()
     if not content:
         raise HTTPException(400, "Пустой файл")
     if len(content) > _MAX_SOURCE_BYTES:
         raise HTTPException(413, "Изображение слишком большое для графической студии.")
-    ext = "png"
-    if file.filename and "." in file.filename:
-        ext = file.filename.rsplit(".", 1)[-1].lower()[:5]
-    if ext not in _ALLOWED_UPLOAD_EXTS:
-        raise HTTPException(400, "Поддержаны PNG, JPEG, WebP и PDF.")
-    upload_ctype = file.content_type or "image/png"
+    upload_ctype = file.content_type or ("application/dxf" if ext == "dxf" else "image/png")
     content, ext, upload_ctype = _normalize_uploaded_raster_orientation(content, ext, upload_ctype)
     path = f"{_SOURCE_PREFIX}/{user.sub}/{uuid.uuid4().hex}.{ext}"
     upload_file(content, path, upload_ctype)

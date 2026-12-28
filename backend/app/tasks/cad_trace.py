@@ -5489,9 +5489,93 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 )
                 vectorize_method = "cad_api"
 
+        def _extract_vector_2d_seed(
+            raw_bytes: bytes,
+            src_paths: list[str],
+            req_params: dict[str, Any],
+            src_sha256: str,
+        ) -> tuple[Any, bytes, dict[str, Any]] | None:
+            """Extract lossless 2D CadIR seed + reference PNG from DXF or vector PDF."""
+            is_dxf_ext = bool(src_paths) and str(src_paths[0]).lower().endswith(".dxf")
+            is_dxf_hdr = bool(raw_bytes) and (
+                b"SECTION" in raw_bytes[:512] and b"ENTITIES" in raw_bytes
+            )
+            if raw_bytes and (is_dxf_ext or is_dxf_hdr) and not raw_bytes.startswith(b"%PDF"):
+                from app.ai.cad_ir.adapters.from_dxf import dxf_to_ir
+                from app.ai.cad_ir.png_render import render_ir_to_png
+                from app.ai.cad_ir.resize import ensure_min_long_side, fit_ir_to_long_side
+
+                vec_ir = dxf_to_ir(raw_bytes)
+                vec_ir = fit_ir_to_long_side(ensure_min_long_side(vec_ir, 1400), 2048)
+                vec_png = render_ir_to_png(vec_ir, keep_raster=None, draw_text=True)
+                return (
+                    vec_ir,
+                    vec_png,
+                    {
+                        "vector_source": "dxf",
+                        "entities_total": len(vec_ir.entities),
+                        "width_px": int(vec_ir.source.image_width),
+                        "height_px": int(vec_ir.source.image_height),
+                    },
+                )
+            if raw_bytes.startswith(b"%PDF"):
+                from app.ai.cad_recognize.pdf_vector_extractor import (
+                    extract_cad_ir_from_vector_pdf,
+                    inspect_pdf_vector_page,
+                )
+
+                _page_idx = int(req_params.get("pdf_page", 0))
+                _pdf_dpi = int(req_params.get("pdf_dpi", 300))
+                _inspection = inspect_pdf_vector_page(raw_bytes, page_index=_page_idx)
+                if _inspection.is_vector_drawing:
+                    vec_ir, vec_png, pdf_vec_report = extract_cad_ir_from_vector_pdf(
+                        raw_bytes,
+                        page_index=_page_idx,
+                        dpi=_pdf_dpi,
+                        source_sha256=src_sha256,
+                        sheet_format_hint=req_params.get("sheet_format") or None,
+                    )
+                    return (
+                        vec_ir,
+                        vec_png,
+                        {
+                            "vector_source": "pdf_vector",
+                            **pdf_vec_report,
+                        },
+                    )
+            return None
+
         _precomputed_vector_reading: Any | None = None
         _pdf_vec_report_for_3d: dict[str, Any] | None = None
+        _vector_2d_seed_ir: Any | None = None
+        _vector_2d_report: dict[str, Any] | None = None
         _skip_vector_raster_prep = False
+        if vectorize_method == "cad_agent_2d":
+            try:
+                _vec2d_res = _extract_vector_2d_seed(
+                    raw_source, source_paths, params, source_sha256
+                )
+            except Exception as exc:  # noqa: BLE001
+                return await _fail(
+                    f"Не удалось извлечь векторный 2D-источник: {type(exc).__name__}: {str(exc)[:200]}"
+                )
+            if _vec2d_res is not None:
+                _vector_2d_seed_ir, _vec2d_png, _vector_2d_report = _vec2d_res
+                content = _vec2d_png
+                _skip_vector_raster_prep = True
+                await _record(
+                    "pipeline.route",
+                    "completed",
+                    (
+                        f"Векторный источник ({_vector_2d_report.get('vector_source')}, "
+                        f"{len(_vector_2d_seed_ir.entities)} сущностей) → прямой seed для cad_agent_2d"
+                    ),
+                    {
+                        "from_method": _vector_2d_report.get("vector_source"),
+                        "to_method": "cad_agent_2d",
+                        **_vector_2d_report,
+                    },
+                )
         if vectorize_method in ("cad_api", "cad_native", "cad_agent") and raw_source.startswith(
             b"%PDF"
         ):
@@ -6165,7 +6249,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     saved_2d_state, prepared_png=content
                 )
 
-            if resumed_2d_ws is None:
+            if resumed_2d_ws is None and _vector_2d_seed_ir is None:
                 await _record(
                     "cad_agent_2d",
                     "started",
@@ -6191,6 +6275,13 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                     return await _fail(
                         f"2D-агент (кандидаты ComfyUI): {type(exc).__name__}: {str(exc)[:240]}"
                     )
+            elif resumed_2d_ws is None and _vector_2d_seed_ir is not None:
+                await _record(
+                    "cad_agent_2d",
+                    "started",
+                    "Запуск 2D-агента поверх точного векторного seed_ir (ComfyUI пропущен)",
+                    dict(_vector_2d_report or {}),
+                )
 
             async def _checkpoint_2d(
                 ws_obj: CadAgentWorkspace, trace_entry: dict[str, Any]
@@ -6226,6 +6317,11 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 res_2d = await run_cad_agent_2d_pipeline(
                     content,
                     raw_svg_bytes=raw_svg_bytes,
+                    seed_ir=_vector_2d_seed_ir,
+                    is_vector_source=bool(
+                        _vector_2d_seed_ir is not None
+                        or (resumed_2d_ws is not None and resumed_2d_ws.is_vector_source)
+                    ),
                     router=ai_router,
                     generation_id=generation_id,
                     digitization_type=digitization_type.normalized,
@@ -6266,7 +6362,9 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             _ih2, _iw2 = (_dec2.shape[0], _dec2.shape[1]) if _dec2 is not None else (1000, 1400)
             _thin2 = 1 if max(_iw2, _ih2) < 2000 else 2
             _thick2 = 2 if max(_iw2, _ih2) < 2000 else 3
-            summary_2d = _json_sanitize(res_2d.summary_dict())
+            summary_2d = _json_sanitize(
+                {**res_2d.summary_dict(), "warnings": list(res_2d.warnings)}
+            )
             if was_cancelled_2d:
                 summary_2d["cancelled_by_operator"] = True
                 clear_cad_agent_cancel(generation_id)

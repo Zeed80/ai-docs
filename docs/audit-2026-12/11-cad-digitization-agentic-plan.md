@@ -713,9 +713,11 @@ flowchart LR
 | R0.1–R0.5 (живой E2E `cad_agent_2d`, откат 2D по умолчанию, изоляция `visibility_timeout`, `D-R0a..D-R0e`) | 2026-12-27 | Живой E2E `cad_agent_2d` `2/2`: `synth_plate_0.png` (unmocked Playwright, `60` шагов, `102` сущности, ревизия `0→1`, `/cad/[id]/editor` SVG ok, `1076.5 с`), `synth_flange_0.png` (боевой `https://localhost`, `52` шага, `199` сущностей, DXF `85.6 КБ` ok, ревизия `0→1`, `852.7 с`). Двусторонние юнит-тесты `37 passed`, `6/6` Playwright | — (инфраструктурный этап R0 до перекалибровки R1–R2) | Исправлены 5 багов рантайма (`D-R0a..D-R0e`: sync `is_cancelled` в 2D, порча `cad_agent_trace` в `_checkpoint_2d`, слот `CAD_SPEC_READ`, heartbeat claim/GPU, мост `drawing_vectorize_bridge`); 2D по умолчанию возвращён на `flat_svg` до R1.4/R5; глобальный `visibility_timeout` возвращён на 3600 с (`run_cad_agent`: `acks_late=False` + `resume_stalled_cad_agents`). Артефакт: `data/cad-bench/r0_3_live_cad_agent_2d_e2e.json`. |
 | R1.1–R1.5 (честная приёмка 3D/2D, перепроекция `SO(3)`, `labels` по месту, калибровка арбитра) | 2026-12-27 | `dev` 3D (44 сборки STEP): `IoU ≥ 0.98` **`24/28 (85.7%)`** (чистые `20/21 = 95.2%`, эталон `8/8 = 100%`), `IoU < 0.90` **`0/15`** ложных `built_verified`. Полный профиль: `206 passed` (вкл. `19/19` двусторонних R1), `cad-kernel-smoke 63/63`, `cad-runner-smoke 17/17`, `emg-regression 4/4`, `ruff` clean | `holdout` 3D (35 сборок STEP, замороженные пороги): `IoU ≥ 0.98` `16/21 (76.2%)` (чистые **`16/17 = 94.1%`**, эталон **`5/5 = 100%`**), `IoU < 0.90` **`0/13`** ложных `built_verified`; `holdout` 2D (6 листов): ложных `built_verified` **`5/6 → 0/6`** | Устранены дефекты `D-R1a..D-R1k` (`flip_v=True`, 6 граней + 6 сечений `sec_*` в `cad-kernel`, `under_major`, оси центров отверстий ГОСТ 2.307, строгий `bind_label_to_view` с кэшем, `_frame_lines` 0.72, независимый 2D-реестр из Stage 1). Живая 3D E2E-проверка на `https://localhost` (`synth_plate_0.png`, `cad_api`, `model-graph` HTTP 200). Артефакты: `data/cad-bench/r1_5_arbiter_eval.json`, `data/cad-bench/r1_live_3d_product_check.json`. |
 
-### 8.1 Итоговый A/B на holdout (P9.1)
+### 8.1 Итоговый A/B на holdout (P9.1 — исторический прогон до R1, 1800 с / 45 шагов)
 
-#### 3D Holdout — сводка (16 листов: 14 деталей, 1 сборка, 1 схема; локальная Strata `strata_nemochonk`)
+> **Историческая пометка (`R4.4`):** таблицы этого раздела (`P6` для 3D и `P8` для 2D) получены **до аудита R1–R4** при лимитах `1800 с` / `45 шагов` (2D) и с метриками до исправления R1 (подмена `labels@place` на `labels_value_found` и тавтологичный 2D-арбитр). Актуальные равноправные прогоны после R1–R4 приведены в разделах **8.4** и **8.6** ниже.
+
+#### 3D Holdout — сводка (16 листов: 14 деталей, 1 сборка, 1 схема; локальная Strata `strata_nemochonk`, до R1)
 
 | Метрика (§5) | `cad_api` (`p0`) | `cad_native` (`p0`) | `cad_agent` (`p6`) |
 |---|---:|---:|---:|
@@ -819,6 +821,35 @@ flowchart LR
 
 - `infra/cad-freecad-runner/{runner,session_worker}.py`, `infra/docker-compose.yml`, `backend/app/ai/cad_agent/build_tools.py`: кольцевой буфер `stderr`, небуферизованный `os.read` + `proto_fd` (`fd 1 → /dev/null`), `RLIMIT_CPU/FSIZE/NOFILE` для сессий, текущий RSS из `/proc/self/statm`, `mem_limit: 4g`, атомарный откат `accepted_steps` + `undo_freecad_session` и инкрементальный дельта-undo (`_UndoDelta`).
 - Проверки: `76/76` юнит/подпроцессных тестов (`test_runner.py`, `test_r3_sandbox_reliability.py`, `test_r2_*`, `test_cad_native*`, `test_cad_agent_*`), `make cad-runner-smoke` **21/21**, `make cad-kernel-smoke` **63/63**, живой E2E `cad_native` (`synth_plate_2.png`, `https://localhost`, `100×12×80 мм`, `/model-graph` 200).
+
+### 8.6 Расширенный реальный holdout (`R4.1–R4.5`) и итоговые решения `R5` (2026-12-28)
+
+**3D Holdout на расширенном эталоне `R4.1` (16 листов: 11 эталонных STEP [7 синт. + 4 реал.], 14 габаритов [7 синт. + 7 реал.], синтетика `43.75% ≤ 50%`):**
+
+| Метод (`r4_*_holdout`) | Собрано (14) | `STEP IoU` (11 эт.) | Габарит `±1%` (14 эт.) | `R1 labels@place` | `kcov` | `R1 Reproj F1` | Честные отказы | Ложных `built_verified` | Ср. время, с |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `cad_api` | `13/14 (92.9%)` | `0.7785` | `7/14 (50.0%)` | `55.2%` | `72.2%` | **`62.9%`** | **`2/2`** | **`0`** | `771.0` |
+| `cad_native` | **`14/14 (100%)`** | **`0.7910`** | `8/14 (57.1%)` | **`61.3%`** | **`80.1%`** | `57.0%` | `0/2` | **`0`** | `954.8` |
+| `views` | `12/14 (85.7%)` | `0.5926` | `6/14 (42.9%)` | `46.8%` | `56.5%` | `60.3%` | `1/2` | **`0`** | **`379.3`** |
+| `cad_agent` | **`14/14 (100%)`** | `0.7088` | **`9/14 (64.3%)`** | `47.5%` | `70.9%` | `62.5%` | **`2/2`** | **`0`** | `4374.4` |
+
+**2D Holdout на расширенном эталоне `R4.1` (12 листов: 6 реальных сканов + 1 DXF + 5 синтетических, синтетика `41.67% ≤ 50%`, без обрезки `1800 с / 45 шагов`):**
+
+| Метод (`r4_*_holdout`) | Успешно / DXF | `labels exact` | `dim agree` | `line class` | `recall@4px` / `prec@4px` | `dxf_threaded_shaft` `r@4px` | Ложных `built_verified` | Ср. время, с |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `flat_svg` | `12/12` / `100%` | `59.4%` | `4.7%` | **`37.8%`** | **`96.1% / 93.4%`** | `97.0%` | `0` | **`233.2`** |
+| `cad_agent_2d` | `11/12` / `100%` | **`78.3%` (+18.9 п.п.)** | **`56.1%` (+51.4 п.п., 11.9×)** | `32.5%` (−5.3 п.п.) | `87.8% / 79.4%` (−8.4 п.п.) | **`99.94%`** (защита R4.2) | **`0`** | `2714.0` |
+
+**A/B апскейлеров `R4.5` (`SeedVR2` vs `kandinsky_imagesr_2_0_upscale_image`, 5 грубых/сжатых чертежей, `data/cad-bench/r4_5_upscaler_ab/summary.json`):**
+
+| Вариант | Применён | Ср. время апскейла, с | `Stage 1 label recall` | `min_worst_tile` (порог `0.72`) |
+|---|---:|---:|---:|---:|
+| `none` (сырой низкого качества) | `0/5` | `0.0` | `76.87%` | `1.0000` |
+| **`seedvr2`** (`seedvr2_7b_int8_convrot`) | `5/5` | **`56.43`** | **`90.81%`** | `0.8535` |
+| `kandinsky_c2` (`creativity=2.0`) | `5/5` | `79.96` | `86.10%` | **`0.8713`** |
+| `kandinsky_c4` (`creativity=4.0`) | `5/5` | `78.83` | **`90.81%`** | `0.8539` |
+
+**Итоговые автономные решения `R5` (2026-12-28):** `3D auto → cad_api`, `2D по умолчанию → flat_svg` (`cad_agent_2d` — явный подрежим), `views` — скрыт в UI, апскейлер по умолчанию — `seedvr2` (`kandinsky_imagesr_2_0` встроен вторым движком в `sheet_upscale.py`). Полный профиль тестов: `237/237` backend CAD pytest (`aiworkspace_test`), `cad-kernel-smoke 63/63`, `cad-runner-smoke 21/21`, `emg-regression 4/4`, frontend `typecheck` + `8/8` Playwright E2E.
 
 ## 9. Решения владельца (2026-12-23)
 
