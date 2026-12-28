@@ -41,6 +41,23 @@ _SPEC_REDRAW_TYPES = {
     "mechanical_assembly",
 }
 
+NON_AGENT_3D_DIGITIZATION_TYPES = frozenset(
+    {
+        "mechanical_assembly",
+        "construction_structure",
+        "architectural_drawing",
+        "mep_systems",
+        "electrical_scheme",
+        "hydraulic_scheme",
+        "pid_scheme",
+    }
+)
+
+
+def is_non_agent_3d_digitization_type(value: str | None) -> bool:
+    """Return True when the digitization type routes to a dedicated non-agent path."""
+    return resolve_digitization_type(value).normalized in NON_AGENT_3D_DIGITIZATION_TYPES
+
 
 @dataclass(frozen=True)
 class DigitizationTypeDecision:

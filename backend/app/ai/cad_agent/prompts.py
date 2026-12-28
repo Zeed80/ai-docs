@@ -132,6 +132,13 @@ def build_cad_agent_initial_user_message(workspace: CadAgentWorkspace) -> str:
         if workspace.digitization_type
         else ""
     )
+    vector_block = ""
+    if workspace.vector_context_notes:
+        vector_block = (
+            "\nТочные векторные данные исходного чертежа (CAD IR, без погрешности OCR — "
+            "используй эти размеры и примитивы напрямую, в `origin` указывай `'label'`):\n"
+            f"{workspace.vector_context_notes}\n"
+        )
     if workspace.start_packet:
         packet_json = json.dumps(workspace.start_packet, ensure_ascii=False)
         return (
@@ -142,6 +149,7 @@ def build_cad_agent_initial_user_message(workspace: CadAgentWorkspace) -> str:
             "НЕ вызывай повторно `sheet.overview`, `views.detect`, `labels.list` или `measure.scale` — "
             "сразу переходи к `methods.read` (или `refuse`, если это сборка/схема) и первому `build.exec` "
             "(строго до шага 10).\n"
+            f"{vector_block}"
             f"Стартовый пакет:\n```json\n{packet_json}\n```"
         )
 
@@ -152,6 +160,6 @@ def build_cad_agent_initial_user_message(workspace: CadAgentWorkspace) -> str:
             f"надписей={len(workspace.label_registry)} (можешь просмотреть через `labels.list` и уточнить через `sheet.zoom`/`labels.read`)."
         )
     return (
-        f"Начни оцифровку листа (режим {workspace.mode}). Паспорт: {passport_str}.{hint}{seed_info} "
+        f"Начни оцифровку листа (режим {workspace.mode}). Паспорт: {passport_str}.{hint}{seed_info}{vector_block} "
         "Сначала вызови `sheet.overview`, чтобы увидеть лист целиком."
     )

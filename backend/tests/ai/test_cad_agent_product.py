@@ -542,3 +542,296 @@ async def test_r0_cad_agent_2d_checkpoint_preserves_dict_trace_entries(
     # Every checkpointed trace entry must be a step dict (never string keys from list(dict))
     for snap in ckpt_snapshots:
         assert all(isinstance(item, dict) and "step" in item and "tool" in item for item in snap)
+
+
+def _make_vector_pdf_bytes() -> bytes:
+    import fitz
+
+    doc = fitz.open()
+    page = doc.new_page(width=842, height=595)
+    shape = page.new_shape()
+    shape.draw_rect(fitz.Rect(56, 14, 828, 581))
+    shape.draw_rect(fitz.Rect(304, 425, 828, 581))
+    for i in range(18):
+        x0 = 120 + i * 20
+        shape.draw_line(fitz.Point(x0, 180), fitz.Point(x0, 320))
+    for j in range(12):
+        y0 = 180 + j * 12
+        shape.draw_line(fitz.Point(120, y0), fitz.Point(480, y0))
+    shape.draw_circle(fitz.Point(620, 250), 65)
+    shape.finish(color=(0, 0, 0), width=1.0)
+    shape.commit()
+    page.insert_text((520, 460), "АБВГ.711141.002", fontsize=12)
+    page.insert_text((260, 165), "Ø40h6", fontsize=10)
+    out = doc.tobytes()
+    doc.close()
+    return out
+
+
+def _make_scanned_pdf_bytes() -> bytes:
+    import io
+
+    import fitz
+    from PIL import Image
+
+    doc = fitz.open()
+    page = doc.new_page(width=842, height=595)
+    buf = io.BytesIO()
+    Image.new("RGB", (1200, 850), color=(250, 250, 250)).save(buf, format="PNG")
+    page.insert_image(page.rect, stream=buf.getvalue())
+    out = doc.tobytes()
+    doc.close()
+    return out
+
+
+@pytest.mark.asyncio
+async def test_r6_0_1_auto_vector_pdf_and_scheme_bypass_gpu_lock_two_sided(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R6.0.1 two-sided: vector PDF & schematic in auto skip GPU lock; scanned PDF & detail wait."""
+    import asyncio
+    import uuid
+    from unittest.mock import AsyncMock
+
+    from app.ai.cad_agent import cancel as cancel_mod
+    from app.tasks import cad_trace
+
+    vec_pdf = _make_vector_pdf_bytes()
+    scanned_pdf = _make_scanned_pdf_bytes()
+
+    # Side 1A: vector PDF in auto MUST NOT acquire agent GPU lock
+    gen_vec_id = str(uuid.uuid4())
+    fake_vec = _FakeGen(vectorize_method="auto")
+    fake_vec.source_image_paths = ["image-gen-src/owner-1/part.pdf"]
+    fake_vec.params = {"vectorize_method": "auto", "source_filename": "part.pdf"}
+
+    monkeypatch.setattr(
+        "app.db.session._get_session_factory",
+        lambda: _make_fake_session_factory(fake_vec),
+    )
+    monkeypatch.setattr("app.storage.download_file", lambda _path: vec_pdf)
+    monkeypatch.setattr(cancel_mod, "acquire_cad_agent_claim", lambda _gid: "claim-vec")
+    monkeypatch.setattr(cancel_mod, "is_cad_agent_cancelled", lambda _gid: False)
+    monkeypatch.setattr(
+        cancel_mod,
+        "acquire_cad_agent_gpu_lock",
+        lambda: (_ for _ in ()).throw(AssertionError("must not acquire GPU lock for vector PDF")),
+    )
+    monkeypatch.setattr(cancel_mod, "clear_cad_agent_cancel", lambda _gid: None)
+    monkeypatch.setattr(cancel_mod, "release_cad_agent_claim", lambda _gid, _tok: None)
+    monkeypatch.setattr(cancel_mod, "release_cad_agent_gpu_lock", lambda _tok: None)
+
+    mock_run = AsyncMock(return_value={"pdf_vector": True})
+    monkeypatch.setattr(cad_trace, "_run", mock_run)
+
+    out_vec = await cad_trace._run_cad_agent_task(gen_vec_id, "tid-vec")
+    assert out_vec == {"pdf_vector": True}
+    mock_run.assert_awaited_once_with(gen_vec_id, "tid-vec")
+
+    # Side 1B: schematic digitization_type in auto MUST NOT acquire agent GPU lock
+    gen_sch_id = str(uuid.uuid4())
+    fake_sch = _FakeGen(vectorize_method="auto")
+    fake_sch.params = {"vectorize_method": "auto", "digitization_type": "pid_scheme"}
+    monkeypatch.setattr(
+        "app.db.session._get_session_factory",
+        lambda: _make_fake_session_factory(fake_sch),
+    )
+    mock_run_sch = AsyncMock(return_value={"flat_svg": True})
+    monkeypatch.setattr(cad_trace, "_run", mock_run_sch)
+
+    out_sch = await cad_trace._run_cad_agent_task(gen_sch_id, "tid-sch")
+    assert out_sch == {"flat_svg": True}
+    mock_run_sch.assert_awaited_once_with(gen_sch_id, "tid-sch")
+
+    # Side 2: scanned PDF and raster mechanical detail in auto MUST wait for GPU lock
+    needs_scan, _ = cad_trace._requires_cad_agent_gpu_lock(
+        "auto",
+        {"source_filename": "scan.pdf"},
+        "image-gen-src/owner-1/scan.pdf",
+        download_fn=lambda _p: scanned_pdf,
+    )
+    assert needs_scan is True
+
+    needs_detail, _ = cad_trace._requires_cad_agent_gpu_lock(
+        "auto",
+        {"digitization_type": "rotation_body", "source_filename": "shaft.png"},
+        "image-gen-src/owner-1/shaft.png",
+        download_fn=lambda _p: (_ for _ in ()).throw(AssertionError("raster should not download")),
+    )
+    assert needs_detail is True
+
+    # Confirm scanned PDF actually hits acquire_cad_agent_gpu_lock and respects cancellation
+    gen_scan_id = str(uuid.uuid4())
+    fake_scan = _FakeGen(vectorize_method="auto")
+    fake_scan.source_image_paths = ["image-gen-src/owner-1/scan.pdf"]
+    fake_scan.params = {"vectorize_method": "auto", "source_filename": "scan.pdf"}
+    gpu_attempts: list[int] = []
+    cancel_iter = iter([False, True])
+
+    monkeypatch.setattr(
+        "app.db.session._get_session_factory",
+        lambda: _make_fake_session_factory(fake_scan),
+    )
+    monkeypatch.setattr("app.storage.download_file", lambda _path: scanned_pdf)
+    monkeypatch.setattr(cancel_mod, "is_cad_agent_cancelled", lambda _gid: next(cancel_iter))
+    monkeypatch.setattr(
+        cancel_mod,
+        "acquire_cad_agent_gpu_lock",
+        lambda: gpu_attempts.append(1) or None,
+    )
+    monkeypatch.setattr(cancel_mod, "refresh_cad_agent_claim", lambda _gid, _tok: None)
+
+    async def _noop_sleep(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _noop_sleep)
+    from app.services import studio_queue
+
+    monkeypatch.setattr(studio_queue, "job_for_generation", AsyncMock(return_value="job-scan"))
+    monkeypatch.setattr(studio_queue, "mark_job_cancelled", AsyncMock(return_value=None))
+
+    out_scan = await cad_trace._run_cad_agent_task(gen_scan_id, "tid-scan")
+    assert out_scan == {"ok": False, "cancelled": True, "reason": "cancelled_before_start"}
+    assert len(gpu_attempts) == 1
+
+
+def test_r6_0_1_bridge_routes_non_agent_digitization_types_to_trace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R6.0.1 bridge: explicit schematic/assembly/construction types go straight to run_cad_trace."""
+    from types import SimpleNamespace
+
+    from app.config import settings
+    from app.services import drawing_vectorize_bridge as bridge
+    from app.tasks import cad_trace
+    from app.tasks.celery_app import celery_app
+
+    monkeypatch.setattr(settings, "app_env", "production")
+    monkeypatch.setitem(celery_app.conf, "task_always_eager", False)
+
+    agent_calls: list[list[str]] = []
+    trace_calls: list[list[str]] = []
+    monkeypatch.setattr(
+        cad_trace.run_cad_agent,
+        "apply_async",
+        lambda args, queue="celery": (
+            agent_calls.append(list(args)) or SimpleNamespace(id="agent-tid")
+        ),
+    )
+    monkeypatch.setattr(
+        cad_trace.run_cad_trace,
+        "apply_async",
+        lambda args, queue="celery": (
+            trace_calls.append(list(args)) or SimpleNamespace(id="trace-tid")
+        ),
+    )
+
+    assert (
+        bridge._enqueue_cad_trace_task(
+            "g-pid", vectorize_method="auto", digitization_type="pid_scheme"
+        )
+        == "trace-tid"
+    )
+    assert (
+        bridge._enqueue_cad_trace_task(
+            "g-asm", vectorize_method="cad_agent", digitization_type="mechanical_assembly"
+        )
+        == "trace-tid"
+    )
+    assert (
+        bridge._enqueue_cad_trace_task(
+            "g-rot", vectorize_method="auto", digitization_type="rotation_body"
+        )
+        == "agent-tid"
+    )
+    assert trace_calls == [["g-pid"], ["g-asm"]]
+    assert agent_calls == [["g-rot"]]
+
+
+def test_r6_0_2_vector_context_and_detected_regions_seed_workspace_two_sided() -> None:
+    """R6.0.2 two-sided: DXF vector context seeds views/labels/scale/notes; raster preserves detected_regions."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from app.ai.cad_agent.pipeline import seed_workspace_from_reading
+    from app.ai.cad_agent.prompts import build_cad_agent_initial_user_message
+    from app.ai.cad_agent.workspace import CadAgentWorkspace
+    from app.ai.cad_api_constructor.vector_context import reading_from_cad_ir
+    from app.ai.cad_ir.adapters.from_dxf import dxf_to_ir
+
+    dxf_path = (
+        Path(__file__).resolve().parents[3]
+        / "cad-dataset-out"
+        / "digitization-bench"
+        / "assets"
+        / "dxf"
+        / "synth_flange_2.dxf"
+    )
+    ir = dxf_to_ir(dxf_path.read_bytes())
+    reading = reading_from_cad_ir(ir)
+
+    # Side 1: lossless DXF vector reading seeds views, coordinate-bound labels, scale, and notes
+    ws_vec = CadAgentWorkspace(generation_id="vec-flange", mode="3d")
+    seed_workspace_from_reading(ws_vec, reading)
+    assert ws_vec.is_vector_source is True
+    assert ws_vec.sheet_px_per_mm is not None and ws_vec.sheet_px_per_mm > 0
+    assert len(ws_vec.view_registry) >= 1
+    assert len(ws_vec.label_registry) >= 1
+    assert all(
+        isinstance(item.get("bbox_px"), list) and len(item["bbox_px"]) == 4
+        for item in ws_vec.label_registry
+    )
+    assert "ТОЧНЫЕ ВЕКТОРНЫЕ ДАННЫЕ" in ws_vec.vector_context_notes
+    init_msg = build_cad_agent_initial_user_message(ws_vec)
+    assert "Точные векторные данные исходного чертежа" in init_msg
+    # Round-trip serialization preserves vector_context_notes
+    restored = CadAgentWorkspace.from_state_dict(ws_vec.to_state_dict())
+    assert restored.vector_context_notes == ws_vec.vector_context_notes
+    assert restored.is_vector_source is True
+
+    # Side 2: raster Stage-1 reading (no vector_mm_per_px) preserves detected_regions without vector flag
+    raster_reading = SimpleNamespace(
+        detected_regions=[
+            {"id": "v1", "bbox_px": [10, 20, 400, 300], "role": "front", "has_hatch": True}
+        ],
+        extracted_labels=["Ø80"],
+        label_registry=[],
+        merged_notes="OCR notes",
+        vector_mm_per_px=None,
+    )
+    ws_ras = CadAgentWorkspace(generation_id="ras-part", mode="3d")
+    seed_workspace_from_reading(ws_ras, raster_reading)
+    assert ws_ras.is_vector_source is False
+    assert ws_ras.vector_context_notes == ""
+    assert len(ws_ras.view_registry) == 1
+    assert ws_ras.view_registry[0].view_id == "v1"
+    assert ws_ras.view_registry[0].has_hatch is True
+
+    # Two-sided DPI stamp scale adjustment for scaled vector PDFs (1:2 vs 1:1 / manual)
+    ir_pdf_half = ir.model_copy(
+        update={
+            "scale": 25.4 / 300.0,
+            "scale_source": "dpi",
+            "sheet": ir.sheet.model_copy(
+                update={"title_block": {**(ir.sheet.title_block or {}), "scale": "1:2"}}
+            ),
+        }
+    )
+    reading_half = reading_from_cad_ir(ir_pdf_half)
+    assert reading_half.vector_mm_per_px is not None
+    assert abs(reading_half.vector_mm_per_px - 2.0 * (25.4 / 300.0)) < 1e-6
+    ws_half = CadAgentWorkspace(generation_id="vec-half", mode="3d")
+    seed_workspace_from_reading(ws_half, reading_half)
+    assert ws_half.sheet_px_per_mm is not None
+    assert abs(ws_half.sheet_px_per_mm - (300.0 / 25.4) * 0.5) < 1e-3
+
+    ir_pdf_one = ir_pdf_half.model_copy(
+        update={
+            "sheet": ir.sheet.model_copy(
+                update={"title_block": {**(ir.sheet.title_block or {}), "scale": "1:1"}}
+            )
+        }
+    )
+    reading_one = reading_from_cad_ir(ir_pdf_one)
+    assert reading_one.vector_mm_per_px is not None
+    assert abs(reading_one.vector_mm_per_px - (25.4 / 300.0)) < 1e-6

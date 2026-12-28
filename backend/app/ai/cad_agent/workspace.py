@@ -138,6 +138,7 @@ class CadAgentWorkspace:
     last_texts_check: dict[str, Any] = field(default_factory=dict)
     # R4.2 / R4.3: vector source protection and structured run warnings
     is_vector_source: bool = False
+    vector_context_notes: str = ""
     baseline_overlay_recall: float | None = None
     run_warnings: list[str] = field(default_factory=list)
     # Transient runtime-only fields (never serialized to Postgres)
@@ -229,6 +230,7 @@ class CadAgentWorkspace:
             "last_dimensions_check": dict(self.last_dimensions_check),
             "last_texts_check": dict(self.last_texts_check),
             "is_vector_source": bool(self.is_vector_source),
+            "vector_context_notes": str(self.vector_context_notes or ""),
             "baseline_overlay_recall": (
                 float(self.baseline_overlay_recall)
                 if self.baseline_overlay_recall is not None
@@ -306,6 +308,7 @@ class CadAgentWorkspace:
             last_dimensions_check=dict(data.get("last_dimensions_check") or {}),
             last_texts_check=dict(data.get("last_texts_check") or {}),
             is_vector_source=bool(data.get("is_vector_source", False)),
+            vector_context_notes=str(data.get("vector_context_notes") or ""),
             baseline_overlay_recall=(
                 float(data["baseline_overlay_recall"])
                 if data.get("baseline_overlay_recall") is not None

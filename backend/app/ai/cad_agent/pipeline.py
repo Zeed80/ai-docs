@@ -105,7 +105,11 @@ def seed_workspace_from_reading(
                 }
             )
 
-    regions = list(getattr(precomputed_reading, "regions", []) or [])
+    regions = list(
+        getattr(precomputed_reading, "detected_regions", None)
+        or getattr(precomputed_reading, "regions", None)
+        or []
+    )
     for idx, reg in enumerate(regions, start=1):
         if not isinstance(reg, dict):
             continue
@@ -120,6 +124,14 @@ def seed_workspace_from_reading(
                     label=str(reg.get("label") or ""),
                 )
             )
+
+    vec_mm_per_px = getattr(precomputed_reading, "vector_mm_per_px", None)
+    if isinstance(vec_mm_per_px, (int, float)) and float(vec_mm_per_px) > 0:
+        ws.is_vector_source = True
+        ws.sheet_px_per_mm = round(1.0 / float(vec_mm_per_px), 5)
+        merged_notes = str(getattr(precomputed_reading, "merged_notes", "") or "").strip()
+        if merged_notes:
+            ws.vector_context_notes = merged_notes[:6000]
 
 
 async def run_cad_agent_pipeline(

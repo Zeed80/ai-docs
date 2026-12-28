@@ -2013,6 +2013,70 @@ def run_cad_trace(self, generation_id: str) -> dict:
     return result
 
 
+_KNOWN_NON_PDF_EXTS = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".dxf",
+    ".dwg",
+)
+
+
+def _requires_cad_agent_gpu_lock(
+    method: str,
+    params: dict[str, Any],
+    source_path: str | None,
+    *,
+    download_fn: Any,
+) -> tuple[bool, str]:
+    """Cheap pre-lock route check (R6.0.1) so fast non-agent inputs never wait on agent GPU lock."""
+    from app.ai.cad_digitization_type import (
+        is_non_agent_3d_digitization_type,
+        resolve_digitization_type,
+    )
+
+    if method not in ("auto", "cad_agent", "cad_agent_2d"):
+        return False, f"non_agent_method:{method}"
+
+    if method in ("auto", "cad_agent") and is_non_agent_3d_digitization_type(
+        params.get("digitization_type")
+    ):
+        norm = resolve_digitization_type(str(params.get("digitization_type") or "auto")).normalized
+        return False, f"non_agent_digitization_type:{norm}"
+
+    if method == "auto" and source_path:
+        src_l = str(source_path).lower()
+        fname_l = str(params.get("source_filename") or "").lower()
+        may_be_pdf = (
+            src_l.endswith(".pdf")
+            or fname_l.endswith(".pdf")
+            or not src_l.endswith(_KNOWN_NON_PDF_EXTS)
+        )
+        if may_be_pdf:
+            try:
+                raw_bytes = download_fn(str(source_path))
+                if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes.startswith(b"%PDF"):
+                    from app.ai.cad_recognize.pdf_vector_extractor import inspect_pdf_vector_page
+
+                    page_idx = int(params.get("pdf_page", 0))
+                    if inspect_pdf_vector_page(
+                        bytes(raw_bytes), page_index=page_idx
+                    ).is_vector_drawing:
+                        return False, "pdf_vector"
+            except Exception as exc:  # noqa: BLE001 — fail closed to agent GPU lock on inspection error
+                logger.debug(
+                    "cad_agent_prelock_pdf_check_skipped",
+                    source_path=str(source_path)[:160],
+                    error=str(exc)[:160],
+                )
+
+    return True, f"agent:{method}"
+
+
 async def _run_cad_agent_task(
     generation_id: str,
     celery_task_id: str | None = None,
@@ -2058,17 +2122,52 @@ async def _run_cad_agent_task(
     gpu_token: str | None = None
     heartbeat_task: asyncio.Task[None] | None = None
     try:
-        # Single-flight GPU wait across celery-worker slots (-c 4 on queue 'celery')
-        while gpu_token is None:
-            if is_cad_agent_cancelled(generation_id):
-                break
-            gpu_token = acquire_cad_agent_gpu_lock()
-            if gpu_token is None:
-                refresh_cad_agent_claim(generation_id, claim_token)
-                await asyncio.sleep(2.0)
-
         gen_uuid = _uuid.UUID(generation_id)
-        if gpu_token is None:
+        async with factory() as db:
+            gen = await db.get(ImageGeneration, gen_uuid)
+            if gen is None:
+                return {"ok": False, "error": "generation_not_found"}
+            params = dict(gen.params or {})
+            owner_sub = gen.owner_sub
+            source_path = (
+                gen.source_image_paths[0] if gen.source_image_paths else None
+            ) or params.get("source_image_path")
+            saved_state = params.get("cad_agent_state")
+            method = str(params.get("vectorize_method") or "cad_agent")
+            mode = "2d" if method == "cad_agent_2d" else "3d"
+
+        if router_override is not None or registry_override is not None:
+            needs_gpu_lock, lock_reason = True, "override"
+        else:
+            needs_gpu_lock, lock_reason = _requires_cad_agent_gpu_lock(
+                method,
+                params,
+                source_path,
+                download_fn=download_file,
+            )
+
+        cancelled_before_start = False
+        if needs_gpu_lock:
+            # Single-flight GPU wait across celery-worker slots (-c 4 on queue 'celery')
+            while gpu_token is None:
+                if is_cad_agent_cancelled(generation_id):
+                    cancelled_before_start = True
+                    break
+                gpu_token = acquire_cad_agent_gpu_lock()
+                if gpu_token is None:
+                    refresh_cad_agent_claim(generation_id, claim_token)
+                    await asyncio.sleep(2.0)
+        else:
+            logger.info(
+                "cad_agent_gpu_lock_bypassed",
+                generation_id=generation_id,
+                method=method,
+                reason=lock_reason,
+            )
+            if is_cad_agent_cancelled(generation_id):
+                cancelled_before_start = True
+
+        if cancelled_before_start or (needs_gpu_lock and gpu_token is None):
             cancel_msg = "Агентная оцифровка отменена оператором до старта"
             async with factory() as db:
                 gen = await db.get(ImageGeneration, gen_uuid)
@@ -2108,14 +2207,6 @@ async def _run_cad_agent_task(
             gen = await db.get(ImageGeneration, gen_uuid)
             if gen is None:
                 return {"ok": False, "error": "generation_not_found"}
-            params = dict(gen.params or {})
-            owner_sub = gen.owner_sub
-            source_path = (
-                gen.source_image_paths[0] if gen.source_image_paths else None
-            ) or params.get("source_image_path")
-            saved_state = params.get("cad_agent_state")
-            method = str(params.get("vectorize_method") or "cad_agent")
-            mode = "2d" if method == "cad_agent_2d" else "3d"
             gen.status = "running"
             if celery_task_id:
                 gen.celery_task_id = celery_task_id
@@ -4719,7 +4810,7 @@ async def _persist_direct_views_emg_and_sheet(
         paths = dict(updated_solid.get("paths") or solid_summary.get("paths") or {})
         artifact_path_fields = {
             f"{kind}_path": paths[kind]
-            for kind in ("step", "iges", "stl", "topology")
+            for kind in ("step", "iges", "stl", "topology", "brep")
             if paths.get(kind)
         }
         if sheet is not None:
@@ -5473,13 +5564,60 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                         {"terminal": True, **pdf_vec_report},
                     )
                     return {"pdf_vector": True, **pdf_vec_report}
+                if digitization_type.normalized in (
+                    "electrical_scheme",
+                    "hydraulic_scheme",
+                    "pid_scheme",
+                ):
+                    await _record(
+                        "pipeline.route",
+                        "completed",
+                        f"Тип «{digitization_type.normalized}» является 2D-схемой — переключено на плоскую 2D-векторизацию (flat_svg)",
+                        {"from_method": "auto", "to_method": "flat_svg"},
+                    )
+                    vectorize_method = "flat_svg"
+                elif (
+                    digitization_type.normalized == "mechanical_assembly"
+                    or digitization_type.normalized in _DOMAIN_READERS
+                ):
+                    await _record(
+                        "pipeline.route",
+                        "completed",
+                        f"Тип «{digitization_type.normalized}» — профильный конвейер чтения без 3D-агента",
+                        {"from_method": "auto", "to_method": "domain_reader"},
+                    )
+                    vectorize_method = "cad_api"
+                else:
+                    await _record(
+                        "pipeline.route",
+                        "completed",
+                        "PDF является сканом без векторных примитивов — переключено на построение 3D через ИИ-агента (cad_agent)",
+                        {"from_method": "auto", "to_method": "cad_agent"},
+                    )
+                    vectorize_method = "cad_agent"
+            elif digitization_type.normalized in (
+                "electrical_scheme",
+                "hydraulic_scheme",
+                "pid_scheme",
+            ):
                 await _record(
                     "pipeline.route",
                     "completed",
-                    "PDF является сканом без векторных примитивов — переключено на построение 3D через ИИ-агента (cad_agent)",
-                    {"from_method": "auto", "to_method": "cad_agent"},
+                    f"Тип «{digitization_type.normalized}» является 2D-схемой — переключено на плоскую 2D-векторизацию (flat_svg)",
+                    {"from_method": "auto", "to_method": "flat_svg"},
                 )
-                vectorize_method = "cad_agent"
+                vectorize_method = "flat_svg"
+            elif (
+                digitization_type.normalized == "mechanical_assembly"
+                or digitization_type.normalized in _DOMAIN_READERS
+            ):
+                await _record(
+                    "pipeline.route",
+                    "completed",
+                    f"Тип «{digitization_type.normalized}» — профильный конвейер чтения без 3D-агента",
+                    {"from_method": "auto", "to_method": "domain_reader"},
+                )
+                vectorize_method = "cad_api"
             else:
                 await _record(
                     "pipeline.route",
@@ -5489,12 +5627,13 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 )
                 vectorize_method = "cad_agent"
 
-            # Persist resolved auto -> cad_agent immediately so UI live trace & watchdog see it
+            # Persist resolved auto route immediately so UI live trace & watchdog see it
             async with factory() as _route_db:
                 _route_gen = await _route_db.get(ImageGeneration, gen_uuid)
                 if _route_gen is not None:
                     _rp = dict(_route_gen.params or {})
-                    _rp["vectorize_method"] = "cad_agent"
+                    if vectorize_method in ("cad_agent", "flat_svg"):
+                        _rp["vectorize_method"] = vectorize_method
                     _rp.setdefault("requested_vectorize_method", "auto")
                     _route_gen.params = _json_sanitize(_rp)
                     await _route_db.commit()
@@ -5815,7 +5954,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
         # spec drafter cannot express yet and as a verification surface, not as
         # the way to reach an exact ЕСКД redraw.
         if (
-            vectorize_method in ("views", "cad_api", "cad_native")
+            vectorize_method in ("views", "cad_api", "cad_native", "cad_agent")
             and digitization_type.normalized == "mechanical_assembly"
         ):
             # Сборка (план, X5/Ф6): по сборочному чертежу 3D сборки не
@@ -5906,6 +6045,7 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             "views",
             "cad_api",
             "cad_native",
+            "cad_agent",
         ) and digitization_type.normalized in (
             "electrical_scheme",
             "hydraulic_scheme",
@@ -6444,7 +6584,10 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
             res_2d_payload = {"cad_agent_2d": True, **summary_2d}
             await _sync_vectorize_result_to_document("cad_agent_2d", res_2d_payload)
             return res_2d_payload
-        if vectorize_method in ("views", "cad_api", "cad_native") and domain_reader is not None:
+        if (
+            vectorize_method in ("views", "cad_api", "cad_native", "cad_agent")
+            and domain_reader is not None
+        ):
             # Строительные и схемы (план, X5/Ф7): у них не B-Rep, а модель
             # здания или системы (EMG). Ридеры `construction_reader` и
             # `system_reader` были, но в /cad не подключены — прогон отказывал.
@@ -7395,8 +7538,8 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
     bind=True,
     name="cad_trace.build_3d_from_ir",
     max_retries=0,
-    soft_time_limit=1800,
-    time_limit=1900,
+    soft_time_limit=14400,
+    time_limit=14700,
 )
 def build_3d_from_ir(
     self,
@@ -7422,7 +7565,7 @@ async def _build_3d_from_ir(
     generation_id: str,
     *,
     actor_sub: str | None = None,
-    method: str = "cad_agent",
+    method: str = "cad_api",
     digitization_type: str | None = None,
 ) -> dict:
     import hashlib as _hashlib
@@ -7444,7 +7587,7 @@ async def _build_3d_from_ir(
 
     factory = _get_session_factory()
     gen_uuid = _uuid.UUID(generation_id)
-    chosen_method = method if method in ("cad_api", "cad_native", "cad_agent") else "cad_agent"
+    chosen_method = method if method in ("cad_api", "cad_native", "cad_agent") else "cad_api"
 
     async with factory() as db:
         gen = await db.get(ImageGeneration, gen_uuid)
@@ -7515,15 +7658,76 @@ async def _build_3d_from_ir(
                     precomputed_reading=precomputed_reading,
                 )
             elif chosen_method == "cad_agent":
-                views_result = await _run_cad_agent_method(
-                    rendered_png,
-                    generation_id,
-                    owner_sub,
-                    _record,
-                    seed_passport=_seed_passport,
-                    digitization_type=digitization_type or gen_params.get("digitization_type"),
-                    precomputed_reading=precomputed_reading,
+                import asyncio as _asyncio
+                import contextlib as _contextlib
+
+                from app.ai.cad_agent.cancel import (
+                    acquire_cad_agent_gpu_lock,
+                    clear_cad_agent_cancel,
+                    is_cad_agent_cancelled,
+                    refresh_cad_agent_gpu_lock,
+                    release_cad_agent_gpu_lock,
                 )
+
+                _gpu_tok: str | None = None
+                _hb_task: _asyncio.Task[None] | None = None
+                try:
+                    while _gpu_tok is None:
+                        if is_cad_agent_cancelled(generation_id):
+                            return {
+                                "ok": False,
+                                "cancelled": True,
+                                "generation_id": generation_id,
+                                "method": chosen_method,
+                                "error": "Построение 3D агентом отменено оператором до старта",
+                            }
+                        _gpu_tok = acquire_cad_agent_gpu_lock()
+                        if _gpu_tok is None:
+                            await _asyncio.sleep(2.0)
+
+                    async def _hb_gpu() -> None:
+                        while True:
+                            await _asyncio.sleep(60.0)
+                            if _gpu_tok:
+                                refresh_cad_agent_gpu_lock(_gpu_tok, ttl_s=600)
+
+                    _hb_task = _asyncio.create_task(_hb_gpu())
+
+                    async def _vec_agent_ckpt(ws_obj: Any, trace_entry: dict[str, Any]) -> None:
+                        async with factory() as _cdb:
+                            _crow = await _cdb.get(ImageGeneration, gen_uuid)
+                            if _crow is None:
+                                return
+                            _cp = dict(_crow.params or {})
+                            _cp["cad_agent_state"] = ws_obj.to_state_dict()
+                            _tl = list(_cp.get("cad_agent_trace") or [])
+                            _tl.append(trace_entry)
+                            _cp["cad_agent_trace"] = _tl[-300:]
+                            _crow.params = _json_sanitize(_cp)
+                            await _cdb.commit()
+
+                    async def _vec_agent_cancelled() -> bool:
+                        return is_cad_agent_cancelled(generation_id)
+
+                    views_result = await _run_cad_agent_method(
+                        rendered_png,
+                        generation_id,
+                        owner_sub,
+                        _record,
+                        seed_passport=_seed_passport,
+                        digitization_type=digitization_type or gen_params.get("digitization_type"),
+                        precomputed_reading=precomputed_reading,
+                        on_checkpoint=_vec_agent_ckpt,
+                        is_cancelled=_vec_agent_cancelled,
+                    )
+                finally:
+                    if _hb_task is not None:
+                        _hb_task.cancel()
+                        with _contextlib.suppress(_asyncio.CancelledError):
+                            await _hb_task
+                    if _gpu_tok is not None:
+                        release_cad_agent_gpu_lock(_gpu_tok)
+                    clear_cad_agent_cancel(generation_id)
             else:
                 views_result = await _run_cad_api_method(
                     rendered_png,
@@ -7541,7 +7745,7 @@ async def _build_3d_from_ir(
         paths = dict(solid.get("paths") or {})
         artifact_path_fields = {
             f"{kind}_path": paths[kind]
-            for kind in ("step", "iges", "stl", "topology")
+            for kind in ("step", "iges", "stl", "topology", "brep")
             if paths.get(kind)
         }
 
@@ -7565,9 +7769,16 @@ async def _build_3d_from_ir(
                 solid.get("label") or candidate.label or "деталь"
             )
             bounds = solid.get("bounds_mm") or {}
-            bx = float(bounds.get("x") or 50.0) if isinstance(bounds, dict) else 50.0
-            by = float(bounds.get("y") or 50.0) if isinstance(bounds, dict) else 50.0
-            bz = float(bounds.get("z") or 20.0) if isinstance(bounds, dict) else 20.0
+            if isinstance(bounds, list) and len(bounds) >= 3:
+                bx = float(bounds[0] or 50.0)
+                by = float(bounds[1] or 50.0)
+                bz = float(bounds[2] or 20.0)
+            elif isinstance(bounds, dict):
+                bx = float(bounds.get("x") or 50.0)
+                by = float(bounds.get("y") or 50.0)
+                bz = float(bounds.get("z") or 20.0)
+            else:
+                bx, by, bz = 50.0, 50.0, 20.0
             if isinstance(views_spec, dict) and (
                 views_spec.get("main_view")
                 or views_spec.get("views")
@@ -7647,12 +7858,29 @@ async def _build_3d_from_ir(
                 or norm_src_sha256,
                 "views_reading": views_result.get("views_reading"),
                 "solid_3d": solid,
+                **(
+                    {"cad_agent_trace": views_result["cad_agent_trace"]}
+                    if views_result.get("cad_agent_trace") is not None
+                    else {}
+                ),
+                **(
+                    {"cad_agent_verdict": views_result["cad_agent_verdict"]}
+                    if views_result.get("cad_agent_verdict") is not None
+                    else {}
+                ),
+                **(
+                    {"cad_agent_state": views_result["cad_agent_state"]}
+                    if views_result.get("cad_agent_state") is not None
+                    else {}
+                ),
                 **({"views_spec": views_spec} if views_spec else {}),
                 **({"spec": active_spec, "spec_source": "vector_ir"} if active_spec else {}),
                 **({"engineering_model_graph": emg_ref} if emg_ref else {}),
                 **artifact_path_fields,
             }
-            gen.params = _json_sanitize(next_params)
+            sanitized_next = _json_sanitize(next_params)
+            assert "brep_zlib_b64" not in _json.dumps(sanitized_next)
+            gen.params = sanitized_next
             gen.status = ImageGenStatus.done
             gen.error = (
                 None

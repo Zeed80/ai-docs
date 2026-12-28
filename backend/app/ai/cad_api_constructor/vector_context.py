@@ -152,6 +152,15 @@ def _detect_pcd_patterns(
 def extract_vector_summary(ir: CadIR) -> dict[str, Any]:
     """Extract lossless metric dimensions, geometry features, views, and notes from CadIR."""
     mm_per_px = float(ir.scale or 0.25)
+    tb = dict((ir.sheet.title_block if ir.sheet else None) or {})
+    if getattr(ir, "scale_source", None) == "dpi":
+        raw_sc = str(tb.get("scale") or "").strip()
+        m_sc = re.match(r"^(\d+(?:[.,]\d+)?)\s*:\s*(\d+(?:[.,]\d+)?)$", raw_sc)
+        if m_sc:
+            num = float(m_sc.group(1).replace(",", "."))
+            den = float(m_sc.group(2).replace(",", "."))
+            if num > 0 and den > 0:
+                mm_per_px = mm_per_px * (den / num)
     contour_boxes: list[tuple[float, float, float, float]] = []
     circles_mm: list[tuple[float, float, float]] = []
     arcs_mm: list[float] = []
@@ -159,13 +168,35 @@ def extract_vector_summary(ir: CadIR) -> dict[str, Any]:
     ann_lines: list[str] = []
     text_lines: list[str] = []
     raw_labels: list[str] = []
+    # Raw coordinate-bound label tuples: (clean_text, [x0, y0, x1, y1], source_kind)
+    located_labels: list[tuple[str, list[float], str]] = []
+    hatch_boxes: list[tuple[float, float, float, float]] = []
     has_axis = False
     has_hatch = False
 
-    def _add_label(tok: str) -> None:
+    def _add_label(
+        tok: str, bbox_px: list[float] | None = None, source_kind: str = "label"
+    ) -> None:
         clean = tok.strip().replace("∅", "Ø").replace("ø", "Ø")
-        if clean and clean not in raw_labels:
+        if not clean:
+            return
+        if clean not in raw_labels:
             raw_labels.append(clean)
+        if bbox_px is not None and len(bbox_px) >= 4:
+            x0, y0, x1, y1 = (float(v) for v in bbox_px[:4])
+            if x1 < x0:
+                x0, x1 = x1, x0
+            if y1 < y0:
+                y0, y1 = y1, y0
+            if (x1 - x0) < 16.0:
+                mx = 0.5 * (x0 + x1)
+                x0, x1 = mx - 8.0, mx + 8.0
+            if (y1 - y0) < 16.0:
+                my = 0.5 * (y0 + y1)
+                y0, y1 = my - 8.0, my + 8.0
+            located_labels.append(
+                (clean, [round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)], source_kind)
+            )
 
     for entity in ir.entities:
         line_cls = getattr(entity, "line_class", None)
@@ -173,6 +204,14 @@ def extract_vector_summary(ir: CadIR) -> dict[str, Any]:
             has_axis = True
         if isinstance(entity, HatchRegion) or line_cls == "hatch":
             has_hatch = True
+            if isinstance(entity, HatchRegion) and entity.boundary:
+                hxs = [p.x for p in entity.boundary]
+                hys = [p.y for p in entity.boundary]
+                hatch_boxes.append((min(hxs), min(hys), max(hxs), max(hys)))
+            elif isinstance(entity, (Segment, Polyline)):
+                hbox = _entity_bbox_px(entity)
+                if hbox is not None:
+                    hatch_boxes.append(hbox)
 
         if isinstance(entity, (Segment, Polyline, Circle, Arc)) and line_cls == "contour":
             box = _entity_bbox_px(entity)
@@ -184,12 +223,22 @@ def extract_vector_summary(ir: CadIR) -> dict[str, Any]:
             cx_mm = round(entity.center.x * mm_per_px, 2)
             cy_mm = round(entity.center.y * mm_per_px, 2)
             circles_mm.append((cx_mm, cy_mm, diam_mm))
+            if line_cls == "contour" and diam_mm >= 1.0:
+                cbox = _entity_bbox_px(entity)
+                if cbox is not None:
+                    _add_label(f"Ø{round(diam_mm, 2):g}", list(cbox), "circle")
         elif isinstance(entity, Arc):
             r_mm = round(entity.radius * mm_per_px, 3)
             arcs_mm.append(r_mm)
         elif isinstance(entity, DimensionEntity):
             val = entity.value_mm
             txt = (entity.text or "").strip()
+            dim_bbox = [
+                min(entity.p1.x, entity.p2.x),
+                min(entity.p1.y, entity.p2.y),
+                max(entity.p1.x, entity.p2.x),
+                max(entity.p1.y, entity.p2.y),
+            ]
             parts: list[str] = [entity.kind]
             if txt:
                 parts.append(repr(txt))
@@ -201,30 +250,54 @@ def extract_vector_summary(ir: CadIR) -> dict[str, Any]:
                 parts.append(f"допуск={entity.tolerance}")
             if entity.thread:
                 parts.append(f"резьба={entity.thread}")
-                _add_label(entity.thread)
+                _add_label(entity.thread, dim_bbox, "dimension")
             dim_lines.append(" ".join(parts))
             if txt:
-                _add_label(txt)
+                _add_label(txt, dim_bbox, "dimension")
             elif val is not None and val >= 1.0:
                 if entity.kind == "diameter":
-                    _add_label(f"Ø{round(float(val), 3):g}")
+                    _add_label(f"Ø{round(float(val), 3):g}", dim_bbox, "dimension")
                 elif entity.kind == "radial":
-                    _add_label(f"R{round(float(val), 3):g}")
+                    _add_label(f"R{round(float(val), 3):g}", dim_bbox, "dimension")
                 else:
-                    _add_label(f"{round(float(val), 3):g}")
+                    _add_label(f"{round(float(val), 3):g}", dim_bbox, "dimension")
         elif isinstance(entity, AnnotationEntity):
             txt = (entity.text or entity.value or "").strip()
             if txt:
                 ann_lines.append(f"{entity.kind}: {txt}")
+                ah = max(12.0, float(entity.height or 12.0))
+                aw = max(24.0, len(txt) * ah * 0.6)
+                abox = [
+                    entity.position.x,
+                    entity.position.y - ah,
+                    entity.position.x + aw,
+                    entity.position.y + 4.0,
+                ]
                 for m in _THREAD_RE.findall(txt):
-                    _add_label(m)
+                    _add_label(m, abox, "annotation")
         elif isinstance(entity, TextEntity):
             txt = (entity.text or "").strip()
             if txt and txt not in text_lines:
                 text_lines.append(txt)
+                th = max(12.0, float(entity.height or 12.0))
+                tw = max(24.0, len(txt) * th * 0.6)
+                if entity.anchor == "middle":
+                    tbox = [
+                        entity.position.x - 0.5 * tw,
+                        entity.position.y - th,
+                        entity.position.x + 0.5 * tw,
+                        entity.position.y + 4.0,
+                    ]
+                else:
+                    tbox = [
+                        entity.position.x,
+                        entity.position.y - th,
+                        entity.position.x + tw,
+                        entity.position.y + 4.0,
+                    ]
                 for pat in (_DIAM_RE, _THREAD_RE, _RAD_RE, _CHAMFER_RE):
                     for m in pat.findall(txt):
-                        _add_label(m)
+                        _add_label(m, tbox, "text")
 
     sheet_w_px = float(ir.source.image_width or 1)
     sheet_h_px = float(ir.source.image_height or 1)
@@ -239,14 +312,70 @@ def extract_vector_summary(ir: CadIR) -> dict[str, Any]:
     for idx, (x0, y0, x1, y1) in enumerate(view_boxes, start=1):
         w_mm = round((x1 - x0) * mm_per_px, 2)
         h_mm = round((y1 - y0) * mm_per_px, 2)
+        view_has_hatch = any(
+            hb[0] <= x1 and hb[2] >= x0 and hb[1] <= y1 and hb[3] >= y0 for hb in hatch_boxes
+        )
         views_info.append({"index": idx, "width_mm": w_mm, "height_mm": h_mm})
         regions.append(
             {
+                "id": f"v{idx}",
+                "role": "front" if idx == 1 else "unknown",
+                "has_hatch": view_has_hatch,
                 "label": f"Вид {idx} ({w_mm:g}×{h_mm:g} мм)",
                 "bbox_px": [round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)],
                 "size_mm": [w_mm, h_mm],
             }
         )
+
+    from app.ai.cad_views.labels import parse_label
+
+    def _match_view_id(bbox: list[float]) -> str | None:
+        cx = 0.5 * (bbox[0] + bbox[2])
+        cy = 0.5 * (bbox[1] + bbox[3])
+        pad = max(24.0, gap_px * 1.5)
+        best_vid: str | None = None
+        best_dist = float("inf")
+        for reg in regions:
+            rx0, ry0, rx1, ry1 = reg["bbox_px"]
+            if (rx0 - pad) <= cx <= (rx1 + pad) and (ry0 - pad) <= cy <= (ry1 + pad):
+                vcx, vcy = 0.5 * (rx0 + rx1), 0.5 * (ry0 + ry1)
+                dist = math.hypot(cx - vcx, cy - vcy)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_vid = str(reg["id"])
+        return best_vid
+
+    label_entries: list[dict[str, Any]] = []
+    seen_entry_keys: set[tuple[str, str | None]] = set()
+    # Prefer explicit dimensions/texts over raw circle fallback when deduplicating per view.
+    priority_order = {"dimension": 0, "text": 1, "annotation": 2, "circle": 3}
+    for clean_tok, bbox_px, src_kind in sorted(
+        located_labels, key=lambda item: priority_order.get(item[2], 9)
+    ):
+        vid = _match_view_id(bbox_px)
+        key = (clean_tok, vid)
+        if key in seen_entry_keys:
+            continue
+        seen_entry_keys.add(key)
+        parsed = parse_label(clean_tok)
+        label_entries.append(
+            {
+                "id": f"vec_{len(label_entries) + 1}",
+                "text": clean_tok,
+                "bbox_px": bbox_px,
+                "bbox_in_zone": bbox_px,
+                "view_id": vid,
+                "kind": parsed.kind,
+                "origin": "label",
+                "parsed": {
+                    "kind": parsed.kind,
+                    "value": parsed.value,
+                    "raw": clean_tok,
+                },
+            }
+        )
+        if len(label_entries) >= 160:
+            break
 
     circle_groups: dict[float, int] = defaultdict(int)
     for _, _, d in circles_mm:
@@ -260,7 +389,6 @@ def extract_vector_summary(ir: CadIR) -> dict[str, Any]:
     for pat in pcd_patterns:
         _add_label(f"Ø{pat['pcd_mm']:g}")
 
-    tb = dict(ir.sheet.title_block or {})
     notes_sections: list[str] = [
         "=== ТОЧНЫЕ ВЕКТОРНЫЕ ДАННЫЕ ЧЕРТЕЖА (DXF/PDF CAD IR — без ошибок OCR) ===",
         f"Масштаб координат IR: {mm_per_px:.4f} мм/px, формат: {ir.sheet.format or tb.get('sheet_format') or 'не указан'}",
@@ -311,6 +439,7 @@ def extract_vector_summary(ir: CadIR) -> dict[str, Any]:
         "title_block": tb,
         "vector_notes": vector_notes,
         "labels": raw_labels[:160],
+        "label_entries": label_entries,
     }
 
 
@@ -322,6 +451,7 @@ def reading_from_cad_ir(
 ) -> SheetReading:
     """Build a ``SheetReading`` directly from ``CadIR`` without Stage-1 VLM calls."""
     from app.ai.cad_api_constructor.pipeline import (
+        LabelRegistry,
         SheetReading,
         _encode_pil_png,
         _extract_labels_from_notes,
@@ -359,4 +489,6 @@ def reading_from_cad_ir(
         ],
         is_scheme=False,
         vlm_model_name=vlm_model_name or _resolve_cad_vlm_model(),
+        label_registry=LabelRegistry.from_dict(summary["label_entries"]),
+        vector_mm_per_px=float(summary["mm_per_px"]),
     )

@@ -767,6 +767,7 @@ async def generate(
         str(gen.id),
         body.operation,
         vectorize_method=(gen.params or {}).get("vectorize_method"),
+        digitization_type=(gen.params or {}).get("digitization_type"),
     )
     if task_id:
         job.celery_task_id = task_id
@@ -782,20 +783,27 @@ def _enqueue(
     operation: str = "edit",
     *,
     vectorize_method: str | None = None,
+    digitization_type: str | None = None,
 ) -> str | None:
     try:
+        from app.ai.cad_digitization_type import is_non_agent_3d_digitization_type
         from app.config import settings
         from app.tasks.celery_app import celery_app
 
         if settings.app_env == "test" and celery_app.conf.task_always_eager:
             return None
         if operation == "vectorize":
-            if (vectorize_method or "auto") in ("auto", "cad_agent", "cad_agent_2d"):
+            eff_method = vectorize_method or "auto"
+            non_agent_type = eff_method in (
+                "auto",
+                "cad_agent",
+            ) and is_non_agent_3d_digitization_type(digitization_type)
+            if eff_method in ("auto", "cad_agent", "cad_agent_2d") and not non_agent_type:
                 from app.tasks.cad_trace import run_cad_agent
 
                 task = run_cad_agent.apply_async(args=[generation_id], queue="celery")
             else:
-                # CPU-only deterministic trace — general queue, not the GPU studio lane.
+                # CPU-only deterministic trace / non-agent domain path — never waits on agent GPU lock.
                 from app.tasks.cad_trace import run_cad_trace
 
                 task = run_cad_trace.apply_async(args=[generation_id], queue="celery")

@@ -116,13 +116,28 @@ part_03 0,21, p008 0,59; `cad_api`/`cad_native` — 0,23…0,88. Средние 
 только локальная модель; время не ограничивать; автономно, решения — в журнал). Порядок: R6.0 → R6.4.
 
 ### R6.0. Маршрутизация (сразу)
-- [ ] **R6.0.1** `auto` не должен ждать GPU-блокировку агента до решения о маршруте. Вариант:
+- [x] **R6.0.1** `auto` не должен ждать GPU-блокировку агента до решения о маршруте. Вариант:
   в `_run_cad_agent_task` для `auto` сначала выполнять дешёвую классификацию входа (векторный PDF —
   `inspect_pdf_vector_page`; тип оцифровки — схема) и, если путь не агентный, запускать `_run` **без**
   GPU-блокировки агента (или ставить `run_cad_trace`). Блокировку брать только перед реальным
   агентным циклом. Тест: векторный PDF в `auto` при занятой блокировке завершается без ожидания.
-- [ ] **R6.0.2** Живая проверка `_build_3d_from_ir` с `cad_agent` на DXF и векторном PDF; если
+  *(Выполнено 2026-12-28: добавлен `_requires_cad_agent_gpu_lock` в `cad_trace.py` до `acquire_cad_agent_gpu_lock()`,
+  добавлен `is_non_agent_3d_digitization_type` в `cad_digitization_type.py` и передача `digitization_type` в `_enqueue` /
+  `drawing_vectorize_bridge.py`, исправлена потеря маршрутизации не-3D типов для `auto`/`cad_agent` в `_run`;
+  живая проверка на 1:1 векторном PDF `synth_flange_2` при удерживаемом `cad_agent_gpu_lock` — **2,04 с**, `pdf_vector`, 165 сущностей;
+  двусторонний тест `test_r6_0_1_auto_vector_pdf_and_scheme_bypass_gpu_lock_two_sided` зелёный.)*
+- [x] **R6.0.2** Живая проверка `_build_3d_from_ir` с `cad_agent` на DXF и векторном PDF; если
   агент не работает с векторным входом — вернуть умолчание `cad_api` для этого пути.
+  *(Выполнено 2026-12-28: исправлены молчаливые потери `detected_regions` в `seed_workspace_from_reading`,
+  координатного `LabelRegistry` и `vector_context_notes` в `vector_context.py`, масштаба `scale_source="dpi"` по штампу `a:b`,
+  а также GPU-замок/чекпоинты/артефакты `brep` в `_build_3d_from_ir`. Живой тест на `synth_flange_2`:
+  на DXF `cad_agent` сошёлся за 584 с (26 шагов, 1 сборка, `IoU = 1,0000`, продуктовый `build_status = built_verified`,
+  офлайн `r1_independent_status = built_verified`), но на 1:1 векторном PDF без правил R6.1 не завершился за 1802 с (50+ шагов, 2 сборки).
+  По правилу R6.0.2 умолчание `_build_3d_from_ir` / `build-3d-from-ir` возвращено на `cad_api` (явный `cad_agent` и глобальный
+  3D `auto -> cad_agent` сохранены). Контрольный живой прогон дефолтного `cad_api`: DXF — **342,38 с**, 2 раунда, `IoU = 1,0000`
+  (`build_status = preview_review_required`, `r1_independent_status = built_verified`); 1:1 векторный PDF — **501,57 с**, 2 раунда,
+  `IoU = 1,0000` (`build_status = preview_review_required`, `r1_independent_status = preview_review_required`).
+  Артефакт: `data/cad-bench/r6_0_live_routing_and_vector3d.json`.)*
 
 ### R6.1. Сходимость агента (главное для метода по умолчанию)
 - [ ] **R6.1.1** Правило остановки для модели + детектор в цикле: если детерминированные проверки
@@ -168,4 +183,7 @@ part_03 0,21, p008 0,59; `cad_api`/`cad_native` — 0,23…0,88. Средние 
 
 | Дата | Решение | Обоснование |
 |---|---|---|
-| | | |
+| 2026-12-28 | R6.0.1: классификация `auto` (векторный PDF `inspect_pdf_vector_page` и не-3D `digitization_type`) выполняется в `_run_cad_agent_task` **до** `acquire_cad_agent_gpu_lock()`, а явные не-3D типы в `_enqueue` / `drawing_vectorize_bridge` сразу идут в `run_cad_trace`. | Исключает многочасовое ожидание быстрых путей (`pdf_vector` 2,04 с, схемы `flat_svg`, сборки, строительные планы) за очередью 3D-агента, не ослабляя single-flight GPU-замок для реальных агентных прогонов (проверено двусторонним тестом и живым прогоном под удерживаемым замком). |
+| 2026-12-28 | R6.0.1 (найденный дефект): добавлен `"cad_agent"` в ветки `mechanical_assembly`, 2D-схем (`flat_svg`) и `_DOMAIN_READERS` в `_run`, а в ветке `auto` не-3D типы больше не перезаписывают `params.vectorize_method = "cad_agent"`. | После коммита `5c7047ee` схемы, сборки и строительные планы при `auto` или дефолтном `cad_agent` перестали попадать в свои профильные конвейеры и уходили в 3D FreeCAD-агента. |
+| 2026-12-28 | R6.0.2 (найденные молчаливые потери): `seed_workspace_from_reading` читает `detected_regions` (ранее читал отсутствующее `.regions`), `vector_context.py` передаёт координатный `LabelRegistry`, `vector_mm_per_px` с учётом масштаба штампа `a:b` при `scale_source="dpi"` и `vector_context_notes` в `CadAgentWorkspace` / стартовый промпт. | Устранена молчаливая потеря регионов видов Stage 1 и точного векторного контекста DXF/PDF; на реальном `synth_flange_2.dxf` это позволило `cad_agent` сойтись за 26 шагов с `IoU = 1,0000` и `built_verified` в продуктовом статусе. |
+| 2026-12-28 | R6.0.2: умолчание `_build_3d_from_ir` / `build-3d-from-ir` (API и кнопка на `/cad/[id]`) возвращено на `cad_api`; явный `method="cad_agent"` (с GPU-замком, чекпоинтами и 4-часовыми лимитами) и глобальный 3D `auto -> cad_agent` сохранены. | На 1:1 векторном PDF `extract_cad_ir_from_vector_pdf` отдаёт неразмеченные полилинии без семантических окружностей/размеров, из-за чего `cad_agent` до R6.1 не сходится за 1800+ с, тогда как дефолтный `cad_api` даёт `IoU = 1,0000` на обоих входах (DXF 342 с, 1:1 PDF 502 с). |

@@ -57,14 +57,20 @@ def _enqueue_cad_trace_task(
     generation_id: str,
     *,
     vectorize_method: str | None = None,
+    digitization_type: str | None = None,
 ) -> str | None:
     try:
+        from app.ai.cad_digitization_type import is_non_agent_3d_digitization_type
         from app.config import settings
         from app.tasks.celery_app import celery_app
 
         if settings.app_env == "test" and celery_app.conf.task_always_eager:
             return None
-        if (vectorize_method or "auto") in ("auto", "cad_agent", "cad_agent_2d"):
+        eff_method = vectorize_method or "auto"
+        non_agent_type = eff_method in ("auto", "cad_agent") and is_non_agent_3d_digitization_type(
+            digitization_type
+        )
+        if eff_method in ("auto", "cad_agent", "cad_agent_2d") and not non_agent_type:
             from app.tasks.cad_trace import run_cad_agent
 
             task = run_cad_agent.apply_async(args=[generation_id], queue="celery")
@@ -146,7 +152,11 @@ async def enqueue_drawing_vectorization_async(
         db.add(gen)
         await db.flush()
         job = await studio_queue.create_image_job(db, gen, title=title)
-        task_id = _enqueue_cad_trace_task(str(gen.id), vectorize_method=vectorize_method)
+        task_id = _enqueue_cad_trace_task(
+            str(gen.id),
+            vectorize_method=vectorize_method,
+            digitization_type=digitization_type,
+        )
         if task_id:
             gen.celery_task_id = task_id
             job.celery_task_id = task_id
@@ -265,7 +275,11 @@ def enqueue_drawing_vectorization_sync(
         db.add(job)
         db.flush()
 
-        task_id = _enqueue_cad_trace_task(str(gen.id), vectorize_method=vectorize_method)
+        task_id = _enqueue_cad_trace_task(
+            str(gen.id),
+            vectorize_method=vectorize_method,
+            digitization_type=digitization_type,
+        )
         if task_id:
             gen.celery_task_id = task_id
             job.celery_task_id = task_id

@@ -363,6 +363,7 @@ class SheetReading:
     incomplete_reading: bool = False
     zone_b64s: list[str] = field(default_factory=list)
     label_registry: LabelRegistry = field(default_factory=LabelRegistry)
+    vector_mm_per_px: float | None = None
 
 
 def _envelope_penalty(disc_list: list[str]) -> int:
