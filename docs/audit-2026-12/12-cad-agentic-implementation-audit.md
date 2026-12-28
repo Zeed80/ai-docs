@@ -343,18 +343,34 @@ holdout (условие §9.3 плана не проверено).
   - Автономное решение по критериям R5 записано в §5: `3D auto` остаётся `cad_api` (`IoU 0.9145` против `0.8862`, `Δ = −0.0283 < −0.01`, и в `5.7×` быстрее); `views` остаётся скрытым в UI (уступает `cad_agent` по всем классам, кроме одиночного `synth_housing_2`, при провалах на фото и `part_05_krishka_gost`). Повторная сверка после расширения реального эталона в `R4.1`.
 
 ### R3. Надёжность песочницы
-- [ ] **R3.1** Вычитывать `stderr` сессии отдельным потоком в кольцевой буфер; при «неожиданной
-  строке» в `stdout` — дочитывать до строки с префиксом ответа (или закрывать сессию), а не
-  оставлять ответ в канале; в `session_worker` перенаправить файловый дескриптор 1 в `/dev/null`
-  на время `exec` и писать ответы в отдельный дескриптор.
-- [ ] **R3.2** `preexec_fn` с `RLIMIT_CPU/FSIZE/NOFILE` для сессий; лимит памяти по текущему RSS
-  (`/proc/self/statm`), а не `ru_maxrss`; `mem_limit` runner согласовать с
-  `MAX_CONCURRENT × MAX_SESSION_RSS`.
-- [ ] **R3.3** `build.exec`: запись шага в `accepted_steps` только после успешной компиляции
-  (или откат шага в сессии через `undo` при ошибке компиляции).
-- [ ] **R3.4** Undo — хранить копии только изменённых объектов, глубина по памяти.
-- Тесты: `infra/cad-freecad-runner/test_runner.py` (шумный stderr, печать FreeCAD в stdout,
-  рассинхрон), `make cad-runner-smoke`.
+- [x] **R3.1** Вычитывание `stderr` и изоляция протокола `stdout` (`infra/cad-freecad-runner/runner.py`,
+  `session_worker.py`): в `_LiveSession` запущен daemon-поток `_drain_stderr` в кольцевой буфер
+  (`deque(maxlen=64)`, чтение порциями `4096` Б — не блокируется на `>300 КБ` вывода без `\n`);
+  чтение `stdout` переведено на небуферизованный `os.read(fd, 8192)` + `bytearray` с дочитыванием
+  до `__RESP__` (`read_prefixed_line`, закрытие и удаление сессии при `>64` посторонних строках
+  или ошибке JSON — исключён сдвиг ответов на 1 и дедлок `select()` с `TextIOWrapper`);
+  в `session_worker.py` `fd 1` перенаправлен в `/dev/null`, ответы пишутся в дублированный `proto_fd`.
+- [x] **R3.2** Лимиты сессий и память (`runner.py`, `session_worker.py`, `infra/docker-compose.yml`):
+  добавлен `preexec_fn=_make_session_limits()` (`RLIMIT_CPU=900 с`, `RLIMIT_FSIZE=64 МиБ`,
+  `RLIMIT_NOFILE=128`); проверка памяти переведена с монотонного `ru_maxrss` на текущий RSS из
+  `/proc/self/statm` (`_current_rss_kb()` + `gc.collect()` и обрезка старого undo); `mem_limit`
+  контейнера `cad-freecad-runner` согласован с `2 × 1,4 ГБ + запас` → **`4g`** (`4294967296` Б)
+  с явными `CAD_RUNNER_MAX_CONCURRENCY=2` и `CAD_RUNNER_MAX_SESSION_RSS_KB=1400000`.
+- [x] **R3.3** Атомарность `accepted_steps` (`session_worker.py`, `build_tools.py`): в
+  `session_worker.py` несвязный/невалидный `result` отклоняется сразу в `exec` с откатом `ns`;
+  в `ensure_runtime_build` при отказе компиляции `cad-kernel` автоматически откатываются
+  нескомпилированные шаги и в `ws.accepted_steps`, и в живой сессии FreeCAD через
+  `undo_freecad_session`, с восстановлением `ws.current_build_id`.
+- [x] **R3.4** Инкрементальный `undo` (`session_worker.py`): `_UndoDelta` хранит только
+  `added_keys` и копии реально изменённых/удалённых переменных (`previous_values`, нетронутые
+  `Part.Shape` сбрасываются сразу после `exec`), глубина ограничена и по числу (`25`), и по
+  памяти (`CAD_RUNNER_MAX_UNDO_BYTES = 256 МиБ` + давление RSS `> 80%`).
+- Тесты и живая проверка: `infra/cad-freecad-runner/test_runner.py` + `backend/tests/ai/test_r3_sandbox_reliability.py`
+  (`76/76 passed`, включая двусторонние тесты `>300 КБ stderr` + шумный `stdout` + рассинхрон +
+  `RLIMIT_*` + откат `accepted_steps`), `make cad-runner-smoke` (**`21/21 passed`** под gVisor `runsc`),
+  `make cad-kernel-smoke` (**`63/63 passed`**), живой E2E `cad_native` на `https://localhost`
+  (`synth_plate_2.png`: `status=done`, `built=True`, `100×12×80 мм`, `/model-graph` 200,
+  `/cad-model-outputs` 200, `data/cad-bench/r3_live_cad_native_runner_check.json`).
 
 ### R4. Корпус, честность метрик, чистка
 - [ ] **R4.1** Holdout: ≥ 6 реальных листов с эталонным габаритом и ≥ 3 — с эталонным STEP
@@ -393,3 +409,4 @@ holdout (условие §9.3 плана не проверено).
 | 2026-12-27 | **R1.5:** зафиксировать откалиброванные на `dev` пороги честного арбитра `ArbiterThresholds(min_label_share=0.65, min_reproject_supported=0.70, min_reproject_explained=0.45, max_extent_rel_error=0.045)` с правосторонним `flip_v=True`, проверкой недобора `under_major > 0.062` по базовому масштабу листа и строгой привязкой надписей по собственной размерной линии. | На `dev` (44 сборки STEP): `IoU ≥ 0.98` → `24/28 (85.7%)` `built_verified` (чистые `20/21 = 95.2%`), `IoU < 0.90` → `0/15` ложных `built_verified`. На замороженном `holdout` (35 сборок 3D + 6 листов 2D): 3D `IoU < 0.90` → `0/13` ложных `built_verified`, чистый 3D `IoU ≥ 0.98` → `16/17 (94.1%)` (общий `16/21 = 76.2%`, зашумлённые фото стола честно отправляются на проверку), 2D → `0/6` ложных `built_verified` (было `5/6`). Файлы: `backend/app/ai/cad_agent/{arbiter,verify_tools,perception,ir_2d_tools,pipeline,workspace}.py`, `backend/app/ai/cad_views/sheet_reading.py`, `infra/cad-kernel/server.py`, `backend/scripts/calibrate_r1_5_arbiter.py`, `backend/tests/ai/test_r1_honest_acceptance.py`, `data/cad-bench/r1_5_arbiter_eval.json`. |
 | 2026-12-27 | **R2.1–R2.5 + D-R2a..f:** внедрён детерминированный стартовый пакет 0-го хода, авто-масштаб `measure.*` (без `1.0`), кэш `sheet.zoom`, проверяемые стражи «сборка до шага 10» + «пересборка после 8 шагов чтения», ленивая компиляция `cad_native` (0 вызовов `cad-kernel` на `build.exec`/`build.inspect`), резерв вывода `12288` токенов (`≥ 8192` на код после `reasoning_budget_tokens ≤ 4096`), отмена активного `cad_agent` при `DELETE /api/image-gen/{id}` и `--method views` в `cad_digitize_bench.py`. | В живом 3D E2E (`synth_shaft_0.png`, `https://localhost`): `29` шагов / `1275.2 с` (вместо `173` шагов / `4518 с` в §3.8), `built_verified`, `first_build_step=6`, `overview/views.detect=0/0`, `/model-graph` 200. На `dev`-срезе (`r2_5_cad_agent_dev` vs `p5_cad_agent_dryrun_v2`): `built=4/4`, `honest_refusal=1/1`, `0` ложных `built_verified`, `mean_step_iou=0.8825` (было `0.8799`), `synth_plate_0_photo` `77 → 29` шагов (`1726 → 519 с`, `IoU=1.0`, `built_verified`), `1c411279_p003` `7 → 2` шага. Файлы: `backend/app/ai/cad_agent/{workspace,perception,prompts,loop,pipeline,tools,build_tools,arbiter}.py`, `backend/app/ai/agent_config.py`, `backend/app/ai/cad_views/extrude_body.py`, `backend/app/api/image_generation.py`, `backend/scripts/cad_digitize_bench.py`, `backend/tests/ai/test_r2_agent_efficiency.py`. |
 | 2026-12-28 | **R2.6 (предварительное решение R5 до R4.1):** оставить `3D auto → cad_api`, оставить `views` скрытым в UI; `cad_agent` и `cad_native` сохраняются как явные методы в UI/API. | Равноправный 4-методный holdout по единым метрикам R1 (`r2_6_{cad_api,cad_native,views,cad_agent}_holdout`, `0` ложных `built_verified` у всех 4 методов): `cad_agent` обогнал `cad_api` по собираемости (`14/14` vs `13/14`) и габариту `±1%` (`7/8 = 87.5%` vs `5/8 = 62.5%`), не потерял ни одного листа и честно отказался на `2/2` не-деталях, но уступил по среднему `STEP IoU` (`0.8862` vs `0.9145`, `Δ = −0.0283`, ниже порога R5 `−0.01`, в основном на `synth_housing_2_photo` `0.573` vs `0.758`) при времени `4374 с` vs `771 с`. Метод `views` показал `built=12/14`, `IoU=0.7323`, `honest_refusal=1/2` — проиграл `cad_agent` на фланцах, валах, фото и реальных крышках (лучше лишь на одном чистом `synth_housing_2`: `0.985` vs `0.646`). Итоговая перепроверка R5 будет выполнена после добавления реальных эталонов `R4.1`. Файлы: `backend/scripts/cad_digitize_bench.py`, `backend/scripts/rescore_holdout_r1.py`, `data/cad-bench/r2_6_*_holdout/`. |
+| 2026-12-28 | **R3.1–R3.4:** усилена надёжность песочницы `cad-freecad-runner` без ослабления gVisor/AST-изоляции: поток вычитки `stderr`, небуферизованный `os.read` + изоляция `proto_fd` (`fd 1 → /dev/null`), `RLIMIT_CPU/FSIZE/NOFILE` для сессий, текущий RSS из `/proc/self/statm`, `mem_limit: 4g` (`2 × 1,4 ГБ + запас`), атомарный откат `accepted_steps` + `undo_freecad_session` и инкрементальный дельта-undo по памяти. | Двусторонние тесты (`test_runner.py`, `test_r3_sandbox_reliability.py`): `76/76 passed` (включая обнаруженный и устранённый дедлок `select()` + `TextIOWrapper` при многострочном `stdout`); живой `make cad-runner-smoke` под `runsc`: `21/21 passed`; `make cad-kernel-smoke`: `63/63 passed`; живой E2E `cad_native` на `https://localhost` (`synth_plate_2.png`, `100×12×80 мм`, `/model-graph` 200). Файлы: `infra/cad-freecad-runner/{runner,session_worker,test_runner}.py`, `infra/docker-compose.yml`, `backend/app/ai/cad_agent/build_tools.py`, `backend/scripts/cad_runner_smoke.py`, `backend/tests/ai/test_r3_sandbox_reliability.py`. |

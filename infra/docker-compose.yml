@@ -455,7 +455,11 @@ services:
       - /tmp:size=256m,mode=1777
     security_opt:
       - no-new-privileges:true
-    mem_limit: 2g
+    environment:
+      # R3.2: Align mem_limit (4g) with MAX_CONCURRENT (2) * MAX_SESSION_RSS (1.4 GB) + headroom
+      CAD_RUNNER_MAX_CONCURRENCY: "2"
+      CAD_RUNNER_MAX_SESSION_RSS_KB: "1400000"
+    mem_limit: 4g
     cpus: 2.0
     pids_limit: 128
     healthcheck:

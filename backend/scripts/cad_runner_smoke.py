@@ -331,6 +331,88 @@ def _check_stateful_session() -> None:
             undo_ok,
             f"vol={res_obj.get('volume_mm3')}",
         )
+
+        # R3.1: Heavy Python stdout prints do not desync protocol framing
+        st_noise, d_noise = _request(
+            "POST",
+            f"/session/{sid}/exec",
+            {
+                "code": 'for i in range(400):\n    print("NOISE_LINE_" + str(i))\nuntouched_big = Part.makeBox(50, 50, 50)\nresult = Part.makeBox(20, 20, 20)',
+                "step_name": "noisy_and_big",
+            },
+        )
+        ok_noise = (
+            st_noise == 200
+            and isinstance(d_noise, dict)
+            and d_noise.get("ok") is True
+            and d_noise.get("step_count") == 2
+            and int(d_noise.get("rss_kb") or 0) > 0
+        )
+        check(
+            "R3.1/R3.2 noisy stdout stays synced and reports live /proc/self/statm rss_kb",
+            ok_noise,
+            f"HTTP {st_noise}, steps={d_noise.get('step_count') if isinstance(d_noise, dict) else d_noise}, rss_kb={d_noise.get('rss_kb') if isinstance(d_noise, dict) else None}",
+        )
+
+        # R3.3: Disconnected-solid result rejected and rolled back atomically in session
+        st_disc, d_disc = _request(
+            "POST",
+            f"/session/{sid}/exec",
+            {
+                "code": "result = Part.makeCompound([Part.makeBox(10,10,10), Part.makeBox(10,10,10, Vector(100,0,0))])",
+                "step_name": "bad_compound",
+            },
+        )
+        ok_disc = (
+            st_disc == 200
+            and isinstance(d_disc, dict)
+            and d_disc.get("ok") is False
+            and d_disc.get("step_count") == 2
+            and "несвязных тел" in str(d_disc.get("error") or "")
+        )
+        check(
+            "R3.3 disconnected-solid result rejected and rolled back atomically",
+            ok_disc,
+            f"steps={d_disc.get('step_count') if isinstance(d_disc, dict) else d_disc}, err={str(d_disc.get('error', ''))[:100]}",
+        )
+
+        # R3.4: Incremental undo stores ONLY modified variable (`result`), NOT `untouched_big`
+        st_inc, d_inc = _request(
+            "POST",
+            f"/session/{sid}/exec",
+            {
+                "code": "result = Part.makeBox(30, 30, 30)",
+                "step_name": "modify_only_result",
+            },
+        )
+        ok_inc = (
+            st_inc == 200
+            and isinstance(d_inc, dict)
+            and d_inc.get("ok") is True
+            and d_inc.get("undo_saved_vars") == 1
+        )
+        check(
+            "R3.4 incremental delta undo saves only modified var (undo_saved_vars==1)",
+            ok_inc,
+            f"undo_saved_vars={d_inc.get('undo_saved_vars') if isinstance(d_inc, dict) else d_inc}, est_bytes={d_inc.get('undo_est_bytes') if isinstance(d_inc, dict) else None}",
+        )
+
+        st_u2, d_u2 = _request("POST", f"/session/{sid}/undo", {"steps": 1})
+        objs_u2 = d_u2.get("objects") or [] if isinstance(d_u2, dict) else []
+        res_u2 = next((o for o in objs_u2 if o.get("name") == "result"), {})
+        big_u2 = next((o for o in objs_u2 if o.get("name") == "untouched_big"), {})
+        ok_u2 = (
+            st_u2 == 200
+            and isinstance(d_u2, dict)
+            and d_u2.get("ok") is True
+            and abs(float(res_u2.get("volume_mm3") or 0.0) - 8000.0) < 1.0
+            and abs(float(big_u2.get("volume_mm3") or 0.0) - 125000.0) < 1.0
+        )
+        check(
+            "R3.4 incremental undo restores result (8000 mm3) while preserving untouched_big (125000 mm3)",
+            ok_u2,
+            f"result={res_u2.get('volume_mm3')}, untouched_big={big_u2.get('volume_mm3')}",
+        )
     finally:
         st_del, _ = _request("DELETE", f"/session/{sid}", timeout=10.0)
         check("stateful session delete cleans up", st_del == 200, f"HTTP {st_del}")

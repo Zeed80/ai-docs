@@ -265,6 +265,44 @@ async def ensure_runtime_build(
         rec.error = err
         rec.kernel_summary["compile_error"] = err
         rec.kernel_summary["compiled"] = False
+        # R3.3: Roll back uncompiled cad_native steps in both ws.accepted_steps and the live
+        # FreeCAD session so session state and accepted_steps never diverge on compile failure.
+        if rec.engine == "cad_native" and rec.build_id == ws.current_build_id:
+            prev_compiled = next(
+                (
+                    b
+                    for b in reversed(ws.builds)
+                    if b.build_id != rec.build_id
+                    and b.ok
+                    and b.engine == "cad_native"
+                    and b.kernel_summary.get("compiled") is True
+                ),
+                None,
+            )
+            target_step_count = (
+                int(prev_compiled.kernel_summary.get("accepted_step_count") or 0)
+                if prev_compiled is not None
+                else 0
+            )
+            rollback_n = max(0, len(ws.accepted_steps) - target_step_count)
+            if rollback_n > 0:
+                if ws.native_session_id:
+                    from app.ai.cad_native.runner_client import (
+                        delete_freecad_session,
+                        undo_freecad_session,
+                    )
+
+                    try:
+                        undo_res = await undo_freecad_session(
+                            ws.native_session_id, steps=rollback_n
+                        )
+                    except Exception:  # noqa: BLE001 — fall back to closing session for clean replay
+                        undo_res = {"ok": False}
+                    if not undo_res.get("ok"):
+                        await delete_freecad_session(ws.native_session_id)
+                        ws.native_session_id = None
+                del ws.accepted_steps[target_step_count:]
+            ws.current_build_id = prev_compiled.build_id if prev_compiled is not None else None
         if ws.best_build_id == rec.build_id:
             nxt = ws.best_so_far
             ws.best_build_id = nxt.build_id if nxt is not None else None
@@ -274,6 +312,7 @@ async def ensure_runtime_build(
         rec.kernel_summary.update(payload["brep_summary"])
     rec.kernel_summary.pop("compile_error", None)
     rec.kernel_summary["compiled"] = True
+    rec.kernel_summary["accepted_step_count"] = len(ws.accepted_steps)
     ws.runtime_builds[rec.build_id] = payload
     return rec, payload, ""
 
@@ -303,6 +342,7 @@ def _register_compiled_build(
     bid = f"b{len(ws.builds) + 1}"
     summary = dict(payload.get("brep_summary") or {})
     summary["compiled"] = True
+    summary["accepted_step_count"] = len(ws.accepted_steps)
     rec = BuildRecord(
         build_id=bid,
         step_index=ws.completed_steps + 1,
@@ -346,6 +386,7 @@ def _register_lazy_native_build(
         "threads": [],
         "has_bore": bool(measurements.get("inner_cylinder_diameters_mm")),
         "compiled": False,
+        "accepted_step_count": len(ws.accepted_steps),
     }
     rec = BuildRecord(
         build_id=bid,
@@ -493,6 +534,8 @@ def register_build_tools(registry: CadToolRegistry) -> None:
                 res = await exec_freecad_session(sid, args.code, step_name=args.step_name)
 
             if not res.get("ok"):
+                if res.get("session_closed"):
+                    ws.native_session_id = None
                 return ToolEnvelope(
                     ok=False,
                     summary=f"Шаг cad_native отклонён (состояние сохранено): {str(res.get('error') or '')[:260]}",
@@ -659,6 +702,8 @@ def register_build_tools(registry: CadToolRegistry) -> None:
 
             res = await undo_freecad_session(ws.native_session_id, steps=pop_n)
             if not res.get("ok"):
+                if res.get("session_closed"):
+                    ws.native_session_id = None
                 return ToolEnvelope(
                     ok=False,
                     summary=f"Ошибка отката сессии: {res.get('error')}",

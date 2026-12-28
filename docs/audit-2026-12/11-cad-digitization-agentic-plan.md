@@ -815,6 +815,11 @@ flowchart LR
 - `views` выиграл на одном чистом корпусе `synth_housing_2` (`0.985` vs `0.646`), но провалил сборку `part_05_krishka_gost` и `synth_housing_2_photo`, деградировал на `synth_flange_2_photo` (`0.362`) и не отказался от сборки `5bc5f05e_p021`.
 - По критериям R5 (до расширения реальных эталонов в `R4.1`): `3D auto` остаётся `cad_api`, `views` остаётся скрытым в UI.
 
+### 8.5 Надёжность песочницы FreeCAD (`R3.1–R3.4`, 2026-12-28)
+
+- `infra/cad-freecad-runner/{runner,session_worker}.py`, `infra/docker-compose.yml`, `backend/app/ai/cad_agent/build_tools.py`: кольцевой буфер `stderr`, небуферизованный `os.read` + `proto_fd` (`fd 1 → /dev/null`), `RLIMIT_CPU/FSIZE/NOFILE` для сессий, текущий RSS из `/proc/self/statm`, `mem_limit: 4g`, атомарный откат `accepted_steps` + `undo_freecad_session` и инкрементальный дельта-undo (`_UndoDelta`).
+- Проверки: `76/76` юнит/подпроцессных тестов (`test_runner.py`, `test_r3_sandbox_reliability.py`, `test_r2_*`, `test_cad_native*`, `test_cad_agent_*`), `make cad-runner-smoke` **21/21**, `make cad-kernel-smoke` **63/63**, живой E2E `cad_native` (`synth_plate_2.png`, `https://localhost`, `100×12×80 мм`, `/model-graph` 200).
+
 ## 9. Решения владельца (2026-12-23)
 
 1. **Облако — нет.** Вся разработка и оценка — на локальной модели в Strata. Основание:

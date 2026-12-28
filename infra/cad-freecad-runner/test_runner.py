@@ -175,3 +175,117 @@ def test_session_ast_gate_and_limits_without_freecad() -> None:
     finally:
         for sid in created_sids:
             client.delete(f"/session/{sid}")
+
+
+def test_r3_1_noisy_stderr_and_stdout_desync_two_sided() -> None:
+    """R3.1: >256 KB stderr + stray stdout lines recover with zero shift; runaway stdout closes session."""
+    import subprocess
+    import sys
+    import tempfile
+    import time
+
+    # 1) Positive recovery side: worker floods 300 KB stderr + prints 4 stray stdout lines per RPC
+    worker_ok_code = r"""
+import json, sys
+sys.stdout.write("__SESSION_READY__\n")
+sys.stdout.flush()
+seq = 0
+for raw in sys.stdin:
+    req = json.loads(raw)
+    if req.get("cmd") == "quit":
+        break
+    seq += 1
+    # Write >300 KB to stderr (both newline-delimited and long chunks without newlines)
+    sys.stderr.write(("OCC_WARN_" * 100 + "\n") * 200)
+    sys.stderr.write("X" * 150_000)
+    sys.stderr.flush()
+    # Write stray non-protocol stdout noise before the framed __RESP__
+    for i in range(4):
+        sys.stdout.write(f"C_LEVEL_NOISE_{seq}_{i}\n")
+    sys.stdout.write("__RESP__" + json.dumps({"ok": True, "seq": seq}) + "\n")
+    sys.stdout.flush()
+"""
+    scratch = tempfile.mkdtemp(prefix="fc_r3_1_ok_")
+    proc = subprocess.Popen(
+        [sys.executable, "-c", worker_ok_code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    sess = _MOD._LiveSession("r3_1_ok", proc, scratch)
+    try:
+        ready, _noise, _reason = sess.read_prefixed_line(_MOD._SESSION_READY_LINE, 5.0, exact=True)
+        assert ready == _MOD._SESSION_READY_LINE
+
+        t0 = time.monotonic()
+        r1 = _MOD._session_rpc(sess, {"cmd": "ping"}, timeout_s=5.0)
+        r2 = _MOD._session_rpc(sess, {"cmd": "ping"}, timeout_s=5.0)
+        assert time.monotonic() - t0 < 4.0, "stderr flood must never deadlock"
+        assert r1 == {"ok": True, "seq": 1}
+        assert r2 == {"ok": True, "seq": 2}
+        # Give daemon stderr thread a brief moment to flush ring buffer
+        time.sleep(0.05)
+        assert "X" in sess.stderr_tail(2000)
+    finally:
+        sess.close()
+
+    # 2) Negative side: runaway stdout garbage (>64 lines without __RESP__) closes & evicts session
+    worker_bad_code = r"""
+import json, sys
+sys.stdout.write("__SESSION_READY__\n")
+sys.stdout.flush()
+for raw in sys.stdin:
+    for i in range(100):
+        sys.stdout.write(f"GARBAGE_{i}\n")
+    sys.stdout.flush()
+"""
+    scratch_bad = tempfile.mkdtemp(prefix="fc_r3_1_bad_")
+    proc_bad = subprocess.Popen(
+        [sys.executable, "-c", worker_bad_code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    sess_bad = _MOD._LiveSession("r3_1_bad", proc_bad, scratch_bad)
+    with _MOD._SESSIONS_LOCK:
+        _MOD._SESSIONS["r3_1_bad"] = sess_bad
+    try:
+        ready_b, _, _ = sess_bad.read_prefixed_line(_MOD._SESSION_READY_LINE, 5.0, exact=True)
+        assert ready_b == _MOD._SESSION_READY_LINE
+        r_bad = _MOD._session_rpc(sess_bad, {"cmd": "ping"}, timeout_s=5.0)
+        assert r_bad["ok"] is False
+        assert r_bad.get("session_closed") is True
+        with _MOD._SESSIONS_LOCK:
+            assert "r3_1_bad" not in _MOD._SESSIONS
+    finally:
+        sess_bad.close()
+
+
+def test_r3_2_session_preexec_rlimits_applied() -> None:
+    """R3.2: Session worker preexec_fn enforces RLIMIT_CPU, RLIMIT_FSIZE (64 MiB), RLIMIT_NOFILE (128)."""
+    import json
+    import subprocess
+    import sys
+
+    probe = r"""
+import json, resource
+print(json.dumps({
+    "cpu": resource.getrlimit(resource.RLIMIT_CPU),
+    "fsize": resource.getrlimit(resource.RLIMIT_FSIZE),
+    "nofile": resource.getrlimit(resource.RLIMIT_NOFILE),
+}))
+"""
+    out = subprocess.check_output(
+        [sys.executable, "-c", probe],
+        preexec_fn=_MOD._make_session_limits(),
+        text=True,
+        timeout=5.0,
+    )
+    lims = json.loads(out)
+    assert lims["cpu"][0] >= 300 and lims["cpu"][0] == lims["cpu"][1]
+    assert lims["fsize"] == [64 * 1024 * 1024, 64 * 1024 * 1024]
+    assert lims["nofile"] == [128, 128]

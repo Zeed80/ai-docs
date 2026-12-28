@@ -7,6 +7,7 @@ No FreeCAD modules are imported at top level so unit tests can import
 from __future__ import annotations
 
 import ast
+import collections
 import json
 import os
 import resource
@@ -488,8 +489,22 @@ import uuid
 
 SESSION_WORKER_PATH = Path(__file__).resolve().parent / "session_worker.py"
 SESSION_TTL_S = int(os.environ.get("CAD_RUNNER_SESSION_TTL_S", "1800"))
+SESSION_CPU_LIMIT_S = max(300, int(os.environ.get("CAD_RUNNER_SESSION_CPU_LIMIT_S", "900")))
 _SESSION_READY_LINE = "__SESSION_READY__"
 _SESSION_RESP_PREFIX = "__RESP__"
+_MAX_STDERR_RING_CHUNKS = 64
+_MAX_UNEXPECTED_STDOUT_LINES = 64
+
+
+def _make_session_limits():
+    """Build a preexec_fn applying RLIMIT_CPU/FSIZE/NOFILE to stateful session workers (R3.2)."""
+
+    def _apply() -> None:
+        resource.setrlimit(resource.RLIMIT_CPU, (SESSION_CPU_LIMIT_S, SESSION_CPU_LIMIT_S))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 1024 * 1024, 64 * 1024 * 1024))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
+
+    return _apply
 
 
 class _LiveSession:
@@ -499,6 +514,104 @@ class _LiveSession:
         self.scratch_dir = scratch_dir
         self.last_used = time.monotonic()
         self.lock = threading.Lock()
+        # R3.1: Drain stderr continuously into a bounded ring buffer so >=64 KB of
+        # OpenCascade/FreeCAD warnings never deadlock the session subprocess.
+        self._stderr_lock = threading.Lock()
+        self._stderr_ring: collections.deque[str] = collections.deque(
+            maxlen=_MAX_STDERR_RING_CHUNKS
+        )
+        self._stderr_thread: threading.Thread | None = None
+        self._stdout_buf = bytearray()
+        if getattr(proc, "stderr", None) is not None:
+            self._stderr_thread = threading.Thread(
+                target=self._drain_stderr,
+                name=f"fc-stderr-{session_id[:8]}",
+                daemon=True,
+            )
+            self._stderr_thread.start()
+
+    def _drain_stderr(self) -> None:
+        stream = getattr(self.proc, "stderr", None)
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.readline(4096)
+                if not chunk:
+                    break
+                with self._stderr_lock:
+                    self._stderr_ring.append(chunk[:1024])
+        except Exception:  # noqa: BLE001 — reader exits cleanly when pipe closes
+            return
+
+    def stderr_tail(self, max_chars: int = 2000) -> str:
+        with self._stderr_lock:
+            joined = "".join(self._stderr_ring)
+        return joined[-max_chars:]
+
+    def read_line_with_timeout(self, timeout_s: float) -> str | None:
+        """Read one UTF-8 line from proc.stdout using unbuffered os.read + internal bytearray.
+
+        Avoids the classic select() + TextIOWrapper deadlock where multiple lines arrive
+        in one read and subsequent lines sit buffered in user space invisible to select().
+        """
+        stream = getattr(self.proc, "stdout", None)
+        if stream is None:
+            return None
+        nl_idx = self._stdout_buf.find(b"\n")
+        if nl_idx != -1:
+            raw_line = bytes(self._stdout_buf[: nl_idx + 1])
+            del self._stdout_buf[: nl_idx + 1]
+            return raw_line.decode("utf-8", errors="replace")
+
+        fd = stream.fileno()
+        deadline = time.monotonic() + timeout_s
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            ready, _, _ = select.select([fd], [], [], min(0.5, remaining))
+            if not ready:
+                continue
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                if self._stdout_buf:
+                    raw_line = bytes(self._stdout_buf)
+                    self._stdout_buf.clear()
+                    return raw_line.decode("utf-8", errors="replace")
+                return None
+            self._stdout_buf.extend(chunk)
+            nl_idx = self._stdout_buf.find(b"\n")
+            if nl_idx != -1:
+                raw_line = bytes(self._stdout_buf[: nl_idx + 1])
+                del self._stdout_buf[: nl_idx + 1]
+                return raw_line.decode("utf-8", errors="replace")
+
+    def read_prefixed_line(
+        self,
+        prefix: str,
+        timeout_s: float,
+        *,
+        exact: bool = False,
+        max_noise_lines: int = _MAX_UNEXPECTED_STDOUT_LINES,
+    ) -> tuple[str | None, list[str], str]:
+        """Drain stray stdout lines until a protocol-framed line arrives (R3.1)."""
+        deadline = time.monotonic() + timeout_s
+        noise: list[str] = []
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, noise, "timeout"
+            raw = self.read_line_with_timeout(remaining)
+            if raw is None:
+                return None, noise, "timeout_or_eof"
+            s = raw.strip()
+            if (s == prefix) if exact else s.startswith(prefix):
+                return s, noise, ""
+            if s:
+                noise.append(s[:200])
+            if len(noise) >= max_noise_lines:
+                return None, noise, "too_many_unexpected_lines"
 
     def close(self) -> None:
         try:
@@ -510,6 +623,11 @@ class _LiveSession:
                 with contextlib.suppress(Exception):
                     self.proc.wait(timeout=3)
         finally:
+            for stream_name in ("stdin", "stdout", "stderr"):
+                st = getattr(self.proc, stream_name, None)
+                if st is not None:
+                    with contextlib.suppress(Exception):
+                        st.close()
             shutil.rmtree(self.scratch_dir, ignore_errors=True)
 
 
@@ -542,6 +660,33 @@ def _read_line_with_timeout(stream: Any, timeout_s: float) -> str | None:
             return line if line else None
 
 
+def _read_prefixed_line(
+    stream: Any,
+    prefix: str,
+    timeout_s: float,
+    *,
+    exact: bool = False,
+    max_noise_lines: int = _MAX_UNEXPECTED_STDOUT_LINES,
+) -> tuple[str | None, list[str], str]:
+    """Drain stray stdout lines until a protocol-framed line arrives (R3.1)."""
+    deadline = time.monotonic() + timeout_s
+    noise: list[str] = []
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, noise, "timeout"
+        raw = _read_line_with_timeout(stream, remaining)
+        if raw is None:
+            return None, noise, "timeout_or_eof"
+        s = raw.strip()
+        if (s == prefix) if exact else s.startswith(prefix):
+            return s, noise, ""
+        if s:
+            noise.append(s[:200])
+        if len(noise) >= max_noise_lines:
+            return None, noise, "too_many_unexpected_lines"
+
+
 def _session_rpc(
     sess: _LiveSession,
     payload: dict[str, Any],
@@ -550,30 +695,60 @@ def _session_rpc(
 ) -> dict[str, Any]:
     with sess.lock:
         if sess.proc.poll() is not None or sess.proc.stdin is None or sess.proc.stdout is None:
-            return {"ok": False, "error": "Процесс сессии FreeCAD завершился"}
+            err_tail = sess.stderr_tail(600).strip()
+            return {
+                "ok": False,
+                "session_closed": True,
+                "error": (
+                    f"Процесс сессии FreeCAD завершился: {err_tail}"
+                    if err_tail
+                    else "Процесс сессии FreeCAD завершился"
+                ),
+            }
         sess.last_used = time.monotonic()
         try:
             sess.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
             sess.proc.stdin.flush()
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": f"Ошибка записи в сессию FreeCAD: {exc}"}
-
-        line = _read_line_with_timeout(sess.proc.stdout, timeout_s)
-        if line is None:
             sess.close()
             with _SESSIONS_LOCK:
                 _SESSIONS.pop(sess.session_id, None)
             return {
                 "ok": False,
-                "error": f"Превышен лимит времени выполнения шага ({timeout_s:.0f} с); сессия закрыта",
+                "session_closed": True,
+                "error": f"Ошибка записи в сессию FreeCAD: {exc}",
             }
-        line = line.strip()
-        if not line.startswith(_SESSION_RESP_PREFIX):
-            return {"ok": False, "error": f"Неожиданный ответ сессии: {line[:200]}"}
+
+        matched, noise, reason = sess.read_prefixed_line(
+            _SESSION_RESP_PREFIX,
+            timeout_s,
+            exact=False,
+        )
+        if matched is None:
+            err_tail = sess.stderr_tail(800).strip()
+            sess.close()
+            with _SESSIONS_LOCK:
+                _SESSIONS.pop(sess.session_id, None)
+            if reason == "too_many_unexpected_lines":
+                detail = f"Рассинхрон stdout сессии ({len(noise)} посторонних строк: {noise[0][:120]}); сессия закрыта"
+            else:
+                detail = (
+                    f"Превышен лимит времени выполнения шага ({timeout_s:.0f} с); сессия закрыта"
+                )
+            if err_tail:
+                detail = f"{detail} | stderr: {err_tail[:400]}"
+            return {"ok": False, "session_closed": True, "error": detail}
         try:
-            return json.loads(line[len(_SESSION_RESP_PREFIX) :])
+            return json.loads(matched[len(_SESSION_RESP_PREFIX) :])
         except json.JSONDecodeError as exc:
-            return {"ok": False, "error": f"Некорректный JSON от session_worker: {exc}"}
+            sess.close()
+            with _SESSIONS_LOCK:
+                _SESSIONS.pop(sess.session_id, None)
+            return {
+                "ok": False,
+                "session_closed": True,
+                "error": f"Некорректный JSON от session_worker (сессия закрыта): {exc}",
+            }
 
 
 class SessionExecRequest(BaseModel):
@@ -616,22 +791,20 @@ def create_session() -> dict[str, Any]:
             stderr=subprocess.PIPE,
             text=True,
             start_new_session=True,
+            preexec_fn=_make_session_limits(),  # noqa: PLW1509 — single-worker uvicorn sandbox (R3.2)
             env=env,
         )
-        ready = _read_line_with_timeout(proc.stdout, 20.0)
-        if not ready or ready.strip() != _SESSION_READY_LINE:
-            err = ""
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            shutil.rmtree(scratch, ignore_errors=True)
+        sid = uuid.uuid4().hex
+        sess = _LiveSession(sid, proc, scratch)
+        ready, _noise, _reason = sess.read_prefixed_line(_SESSION_READY_LINE, 20.0, exact=True)
+        if not ready:
+            err = sess.stderr_tail(600).strip()
+            sess.close()
             raise HTTPException(
                 status_code=500,
                 detail=f"Не удалось запустить session_worker FreeCAD: {err[:300]}",
             )
-        sid = uuid.uuid4().hex
-        _SESSIONS[sid] = _LiveSession(sid, proc, scratch)
+        _SESSIONS[sid] = sess
     return {"ok": True, "session_id": sid, "ttl_s": SESSION_TTL_S}
 
 
