@@ -1402,9 +1402,9 @@ capabilities:
       скан/фото чертежа в РЕДАКТИРУЕМЫЙ CAD-формат (3D-модель + чертёж ЕСКД или
       2D DXF/DWG + CAD IR) — БЕЗ диффузии. Передай operation="vectorize",
       source_document_ids/source_image_paths и опционально params.vectorize_method:
-      "auto" (PDF-вектор → pdf_vector, растр → cad_api), 3D ("cad_api",
-      "cad_native", "cad_agent" — пошаговый агент с живой сессией FreeCAD и
-      детерминированным арбитром) или 2D ("cad_agent_2d" — перечерчивание по
+      "auto" (PDF-вектор → pdf_vector, растр → cad_agent), 3D ("cad_agent" —
+      пошаговый агент с живой сессией FreeCAD и детерминированным арбитром,
+      "cad_api", "cad_native") или 2D ("cad_agent_2d" — перечерчивание по
       ЕСКД с ассоциативными размерами, "flat_svg" — быстрая копия листа).
       Асинхронно — проверяй get. Спорные места попадают в очередь review,
       человек правит их в студии; результат содержит отчёт валидации.

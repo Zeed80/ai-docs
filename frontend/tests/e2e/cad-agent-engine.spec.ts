@@ -316,7 +316,7 @@ test("selects cad_agent on /cad and renders trace, verdict, assumptions, and can
   const engineSelect = page.getByRole("combobox", { name: "Метод оцифровки" });
   await expect(engineSelect).toBeVisible();
   await expect(engineSelect.locator('option[value="cad_agent"]')).toHaveCount(1);
-  await engineSelect.selectOption("cad_agent");
+  // Owner decision 2026-12-28: 3D mode defaults to cad_agent on load
   await expect(engineSelect).toHaveValue("cad_agent");
 
   const scanInput = page.locator('input[type="file"][multiple]');

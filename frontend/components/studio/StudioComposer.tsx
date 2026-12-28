@@ -58,7 +58,7 @@ type StudioComposerPrefs = {
   techMode?: boolean;
   mode?: "image" | "tech" | "vector";
   vectorSheetFormat?: "" | "A4" | "A3" | "A2" | "A1" | "A0";
-  vectorMethod?: "cad_api" | "cad_agent_2d" | "flat_svg" | "views";
+  vectorMethod?: "cad_agent" | "cad_api" | "cad_agent_2d" | "flat_svg" | "views";
   digitizationType?: DigitizationType;
   vectorDescription?: string;
   vectorLandscape?: boolean;
@@ -154,15 +154,17 @@ export default function StudioComposer({
     "" | "A4" | "A3" | "A2" | "A1" | "A0"
   >(prefs.vectorSheetFormat ?? "");
   // Migrate any legacy saved method ("spec", "trace", "graph", "views") into
-  // "cad_api"; keep explicit 2D methods ("cad_agent_2d", "flat_svg").
+  // "cad_agent" (default 3D per owner decision 2026-12-28); keep explicit methods.
   const [vectorMethod, setVectorMethod] = useState<
-    "cad_api" | "cad_agent_2d" | "flat_svg"
+    "cad_agent" | "cad_api" | "cad_agent_2d" | "flat_svg"
   >(
     prefs.vectorMethod === "flat_svg"
       ? "flat_svg"
       : prefs.vectorMethod === "cad_agent_2d"
         ? "cad_agent_2d"
-        : "cad_api",
+        : prefs.vectorMethod === "cad_api"
+          ? "cad_api"
+          : "cad_agent",
   );
   const [digitizationType, setDigitizationType] = useState<DigitizationType>(
     DIGITIZATION_TYPE_OPTIONS.some(
@@ -662,7 +664,11 @@ export default function StudioComposer({
         (input.params as Record<string, unknown>).vlm_dimensions = true;
         (input.params as Record<string, unknown>).vlm_lines = true;
       }
-      if (hasSource && method === "cad_api" && vectorAutoUpscale !== null) {
+      if (
+        hasSource &&
+        (method === "cad_agent" || method === "cad_api") &&
+        vectorAutoUpscale !== null
+      ) {
         (input.params as Record<string, unknown>).auto_upscale =
           vectorAutoUpscale;
       }
@@ -1325,7 +1331,7 @@ export default function StudioComposer({
           )}
           <p className="text-[11px] text-zinc-400">{t("vector_cleanup_tip")}</p>
 
-          {/* Unified digitization mode: 3D ("cad_api") or 2D ("cad_agent_2d" / "flat_svg"). */}
+          {/* Unified digitization mode: 3D ("cad_agent" / "cad_api") or 2D ("flat_svg" / "cad_agent_2d"). */}
           {(sourceFile || sourceGenerationId) && (
             <label className="block">
               <span className="text-xs text-zinc-400">
@@ -1335,11 +1341,16 @@ export default function StudioComposer({
                 value={vectorMethod}
                 onChange={(e) =>
                   setVectorMethod(
-                    e.target.value as "cad_api" | "cad_agent_2d" | "flat_svg",
+                    e.target.value as
+                      | "cad_agent"
+                      | "cad_api"
+                      | "cad_agent_2d"
+                      | "flat_svg",
                   )
                 }
                 className="mt-1 w-full rounded bg-zinc-900 border border-white/10 p-2 text-sm text-zinc-200"
               >
+                <option value="cad_agent">{t("method_cad_agent")}</option>
                 <option value="cad_api">{t("method_cad_api")}</option>
                 <option value="flat_svg">{t("method_flat_svg_copy")}</option>
                 <option value="cad_agent_2d">{t("method_cad_agent_2d")}</option>
@@ -1347,7 +1358,8 @@ export default function StudioComposer({
             </label>
           )}
 
-          {(sourceFile || sourceGenerationId) && vectorMethod === "cad_api" && (
+          {(sourceFile || sourceGenerationId) &&
+            (vectorMethod === "cad_agent" || vectorMethod === "cad_api") && (
             <label className="block">
               <span className="text-xs text-zinc-400">
                 {t("digitization_type")}
@@ -1462,7 +1474,7 @@ export default function StudioComposer({
           )}
 
           {(sourceFile || sourceGenerationId) &&
-            vectorMethod === "cad_api" &&
+            (vectorMethod === "cad_agent" || vectorMethod === "cad_api") &&
             vectorAutoUpscale !== null && (
               <label className="flex items-center gap-2 text-xs text-zinc-300">
                 <input

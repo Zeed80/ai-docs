@@ -2130,7 +2130,7 @@ async def _run_cad_agent_task(
         if (
             router_override is None
             and registry_override is None
-            and method in ("cad_agent", "cad_agent_2d")
+            and method in ("auto", "cad_agent", "cad_agent_2d")
         ):
             try:
                 return await _run(generation_id, celery_task_id)
@@ -2342,7 +2342,7 @@ async def _resume_stalled_cad_agents_async(*, stale_after_s: int = 180) -> dict[
         )
         for gen in rows:
             params = dict(gen.params or {})
-            if params.get("vectorize_method") not in ("cad_agent", "cad_agent_2d"):
+            if params.get("vectorize_method") not in ("auto", "cad_agent", "cad_agent_2d"):
                 continue
             checked += 1
             gen_id = str(gen.id)
@@ -5476,18 +5476,28 @@ async def _run(generation_id: str, task_id: str | None) -> dict:
                 await _record(
                     "pipeline.route",
                     "completed",
-                    "PDF является сканом без векторных примитивов — переключено на построение 3D через CAD API (FreeCAD)",
-                    {"from_method": "auto", "to_method": "cad_api"},
+                    "PDF является сканом без векторных примитивов — переключено на построение 3D через ИИ-агента (cad_agent)",
+                    {"from_method": "auto", "to_method": "cad_agent"},
                 )
-                vectorize_method = "cad_api"
+                vectorize_method = "cad_agent"
             else:
                 await _record(
                     "pipeline.route",
                     "completed",
-                    "Растровый чертёж — переключено на построение 3D через CAD API (FreeCAD)",
-                    {"from_method": "auto", "to_method": "cad_api"},
+                    "Растровый чертёж — переключено на построение 3D через ИИ-агента (cad_agent)",
+                    {"from_method": "auto", "to_method": "cad_agent"},
                 )
-                vectorize_method = "cad_api"
+                vectorize_method = "cad_agent"
+
+            # Persist resolved auto -> cad_agent immediately so UI live trace & watchdog see it
+            async with factory() as _route_db:
+                _route_gen = await _route_db.get(ImageGeneration, gen_uuid)
+                if _route_gen is not None:
+                    _rp = dict(_route_gen.params or {})
+                    _rp["vectorize_method"] = "cad_agent"
+                    _rp.setdefault("requested_vectorize_method", "auto")
+                    _route_gen.params = _json_sanitize(_rp)
+                    await _route_db.commit()
 
         def _extract_vector_2d_seed(
             raw_bytes: bytes,
@@ -7412,7 +7422,7 @@ async def _build_3d_from_ir(
     generation_id: str,
     *,
     actor_sub: str | None = None,
-    method: str = "cad_api",
+    method: str = "cad_agent",
     digitization_type: str | None = None,
 ) -> dict:
     import hashlib as _hashlib
@@ -7434,7 +7444,7 @@ async def _build_3d_from_ir(
 
     factory = _get_session_factory()
     gen_uuid = _uuid.UUID(generation_id)
-    chosen_method = method if method in ("cad_native", "cad_agent") else "cad_api"
+    chosen_method = method if method in ("cad_api", "cad_native", "cad_agent") else "cad_agent"
 
     async with factory() as db:
         gen = await db.get(ImageGeneration, gen_uuid)

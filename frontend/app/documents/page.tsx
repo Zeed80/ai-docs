@@ -2443,7 +2443,7 @@ function UploadPanel({
                   className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
                 >
                   <option value="auto">
-                    Авто (PDF-вектор → 2D DXF · Растр → CAD API 3D + ТП)
+                    Авто (PDF-вектор → 2D DXF · Растр → Агент CAD 3D + ТП)
                   </option>
                   <option value="cad_api">
                     3D-модель + параметры ТП (CAD API)

@@ -64,7 +64,7 @@ def _enqueue_cad_trace_task(
 
         if settings.app_env == "test" and celery_app.conf.task_always_eager:
             return None
-        if vectorize_method in ("cad_agent", "cad_agent_2d"):
+        if (vectorize_method or "auto") in ("auto", "cad_agent", "cad_agent_2d"):
             from app.tasks.cad_trace import run_cad_agent
 
             task = run_cad_agent.apply_async(args=[generation_id], queue="celery")

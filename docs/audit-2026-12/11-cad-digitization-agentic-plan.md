@@ -849,7 +849,7 @@ flowchart LR
 | `kandinsky_c2` (`creativity=2.0`) | `5/5` | `79.96` | `86.10%` | **`0.8713`** |
 | `kandinsky_c4` (`creativity=4.0`) | `5/5` | `78.83` | **`90.81%`** | `0.8539` |
 
-**Итоговые автономные решения `R5` (2026-12-28):** `3D auto → cad_api`, `2D по умолчанию → flat_svg` (`cad_agent_2d` — явный подрежим), `views` — скрыт в UI, апскейлер по умолчанию — `seedvr2` (`kandinsky_imagesr_2_0` встроен вторым движком в `sheet_upscale.py`). Полный профиль тестов: `237/237` backend CAD pytest (`aiworkspace_test`), `cad-kernel-smoke 63/63`, `cad-runner-smoke 21/21`, `emg-regression 4/4`, frontend `typecheck` + `8/8` Playwright E2E.
+**Итоговые автономные решения `R5` (2026-12-28) и решение владельца по 3D `auto`:** по решению владельца от 2026-12-28 **3D `auto` (и 3D по умолчанию в UI) переведён на `cad_agent`** как основное направление дальнейшего развития (`cad_api` и `cad_native` сохранены явным выбором, векторный PDF в `auto` по-прежнему идёт на `pdf_vector`); `2D по умолчанию` остаётся `flat_svg` (`cad_agent_2d` — явный подрежим), `views` — скрыт в UI, апскейлер по умолчанию — `seedvr2` (`kandinsky_imagesr_2_0` встроен вторым движком в `sheet_upscale.py`). Полный профиль тестов: `237/237` backend CAD pytest (`aiworkspace_test`), `cad-kernel-smoke 63/63`, `cad-runner-smoke 21/21`, `emg-regression 4/4`, frontend `typecheck` + `8/8` Playwright E2E.
 
 ## 9. Решения владельца (2026-12-23)
 

@@ -23,7 +23,7 @@ description: "Редактирование 2D-чертежей ЕСКД и 3D-м
    - Откатить ошибку: `restore_revision` с `target_revision`.
    - Создать деталь с нуля: `create_blank_part` (`base_kind="extrude"|"revolve"`, габариты в мм, `title`).
    - Построить 3D-модель по уже импортированному векторному чертежу (DXF, DWG, векторный PDF / `CAD IR`): `build_3d_from_ir` (`generation_id`, опционально `method="cad_api"|"cad_native"|"cad_agent"`).
-   - Запустить новую оцифровку скана/фото: `image_studio(action="generate", operation="vectorize", source_document_ids=[...], params={"vectorize_method": "auto"|"cad_api"|"cad_native"|"cad_agent"|"cad_agent_2d"|"flat_svg"})` (по умолчанию в `auto` растр идёт на `cad_api`; в 2D по умолчанию используется `flat_svg`, а для перечерчивания по ЕСКД можно явно выбрать `cad_agent_2d`).
+   - Запустить новую оцифровку скана/фото: `image_studio(action="generate", operation="vectorize", source_document_ids=[...], params={"vectorize_method": "auto"|"cad_agent"|"cad_api"|"cad_native"|"cad_agent_2d"|"flat_svg"})` (по умолчанию в `auto` и в 3D-режиме растр идёт на `cad_agent`; в 2D по умолчанию используется `flat_svg`, а для перечерчивания по ЕСКД можно явно выбрать `cad_agent_2d`).
 5. Ответ write-операций содержит `rebuild_task_id`. Дождись завершения пересборки через `cad_editor(action="get_task_status", task_id=...)` (до статуса `SUCCESS` или `FAILURE`), и только потом сообщай пользователю результат и ссылку `/cad/<generation_id>/editor`.
 
 ## 3. Порядок работы с 2D-чертежом (CAD IR)

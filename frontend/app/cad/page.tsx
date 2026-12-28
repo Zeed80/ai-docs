@@ -79,13 +79,13 @@ export default function CadListPage() {
   const [digitizeSheetFormat, setDigitizeSheetFormat] = useState<
     "" | SheetFormat
   >("");
-  // 3D mode defaults to "cad_api" (Hermes-style FreeCAD API constructor),
-  // with "cad_native" and "cad_agent"; 2D defaults to "flat_svg" (sheet copy),
-  // with explicit "cad_agent_2d" (ESKD redraw) per R0.4.
+  // 3D mode defaults to "cad_agent" (session FreeCAD AI agent per owner decision 2026-12-28),
+  // with explicit "cad_api" and "cad_native"; 2D defaults to "flat_svg" (sheet copy),
+  // with explicit "cad_agent_2d" (ESKD redraw) per R0.4/R5.
   const [build3d, setBuild3d] = useState(true);
   const [engine3d, setEngine3d] = useState<
     "cad_api" | "cad_native" | "cad_agent"
-  >("cad_api");
+  >("cad_agent");
   const [engine2d, setEngine2d] = useState<"flat_svg" | "cad_agent_2d">(
     "flat_svg",
   );
@@ -426,9 +426,9 @@ export default function CadListPage() {
               aria-label={t("vectorize_method")}
               className="rounded border border-white/15 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200"
             >
+              <option value="cad_agent">{t("method_cad_agent")}</option>
               <option value="cad_api">{t("method_cad_api")}</option>
               <option value="cad_native">{t("method_cad_native")}</option>
-              <option value="cad_agent">{t("method_cad_agent")}</option>
             </select>
           ) : (
             <select

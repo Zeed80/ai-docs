@@ -376,12 +376,12 @@ def test_r0_drawing_vectorize_bridge_routes_agent_methods_two_sided(
     assert (
         bridge._enqueue_cad_trace_task("g-agent-2d", vectorize_method="cad_agent_2d") == "agent-tid"
     )
+    assert bridge._enqueue_cad_trace_task("g-auto", vectorize_method="auto") == "agent-tid"
     assert bridge._enqueue_cad_trace_task("g-api", vectorize_method="cad_api") == "trace-tid"
     assert bridge._enqueue_cad_trace_task("g-flat", vectorize_method="flat_svg") == "trace-tid"
-    assert bridge._enqueue_cad_trace_task("g-auto", vectorize_method="auto") == "trace-tid"
 
-    assert agent_calls == [["g-agent-3d"], ["g-agent-2d"]]
-    assert trace_calls == [["g-api"], ["g-flat"], ["g-auto"]]
+    assert agent_calls == [["g-agent-3d"], ["g-agent-2d"], ["g-auto"]]
+    assert trace_calls == [["g-api"], ["g-flat"]]
 
 
 @pytest.mark.asyncio
