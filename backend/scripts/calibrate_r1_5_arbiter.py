@@ -29,25 +29,6 @@ MANIFEST_PATH = REPO_ROOT / "cad-dataset-out" / "digitization-bench" / "manifest
 BENCH_DIR = REPO_ROOT / "data" / "cad-bench"
 
 
-def _make_label_registry(raw_labels: list[Any]) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for idx, item in enumerate(raw_labels or [], start=1):
-        txt = str(item.get("text") if isinstance(item, dict) else item).strip()
-        if not txt:
-            continue
-        p = parse_label(txt)
-        out.append(
-            {
-                "id": f"L{idx}",
-                "text": txt,
-                "kind": p.kind,
-                "value": p.value,
-                "origin": "label",
-            }
-        )
-    return out
-
-
 def _make_brep_summary(rep: dict[str, Any]) -> dict[str, Any]:
     bm = rep.get("bounds_mm")
     if isinstance(bm, dict):
@@ -79,17 +60,21 @@ def _load_prepared_png(entry: dict[str, Any]) -> tuple[bytes, str, str]:
     return prep_bytes, raw_sha, prep_sha
 
 
-def _load_cached_stage1_labels(
+def _load_cached_stage1_reading(
     raw_sha: str,
     prep_sha: str,
     *,
     width: int,
     height: int,
-) -> list[dict[str, Any]]:
-    """Load largest non-empty cached Stage 1 LabelRegistry (with real bbox_px) if present."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Load largest non-empty cached Stage 1 reading (real LabelRegistry + regions + title_block).
+
+    Never substitutes manifest ground-truth labels (R6.3.1).
+    """
     readings_dir = BENCH_DIR / "_cache" / "readings"
     if not readings_dir.is_dir():
-        return []
+        return [], [], {}
+    best_data: dict[str, Any] = {}
     best_reg: list[dict[str, Any]] = []
     for sha in (prep_sha, raw_sha):
         for p in sorted(readings_dir.glob(f"*_{sha}.json")):
@@ -100,8 +85,9 @@ def _load_cached_stage1_labels(
             raw_reg = data.get("label_registry") or []
             if isinstance(raw_reg, list) and len(raw_reg) > len(best_reg):
                 best_reg = raw_reg
+                best_data = data
     if not best_reg:
-        return []
+        return [], [], {}
     out: list[dict[str, Any]] = []
     for idx, item in enumerate(best_reg, start=1):
         if not isinstance(item, dict):
@@ -130,7 +116,13 @@ def _load_cached_stage1_labels(
                 float(bn[3]) * height / 1000.0,
             ]
         out.append(d)
-    return out
+    regions = list(best_data.get("detected_regions") or [])
+    title_block = (
+        dict(best_data.get("title_block") or {})
+        if isinstance(best_data.get("title_block"), dict)
+        else {}
+    )
+    return out, regions, title_block
 
 
 async def _eval_3d_step(
@@ -142,19 +134,42 @@ async def _eval_3d_step(
     old_status: str,
     scale_xyz: tuple[float, float, float] = (1.0, 1.0, 1.0),
     thresholds: ArbiterThresholds | None = None,
-    use_stage1_cache: bool = False,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     png_bytes, raw_sha, prep_sha = _load_prepared_png(entry)
     gray = cv2.imdecode(np.frombuffer(png_bytes, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
     assert gray is not None
     h, w = gray.shape[:2]
 
-    views = detect_sheet_views(gray)
-    label_reg: list[dict[str, Any]] = []
-    if use_stage1_cache:
-        label_reg = _load_cached_stage1_labels(raw_sha, prep_sha, width=w, height=h)
+    label_reg, cached_regions, _title_block = _load_cached_stage1_reading(
+        raw_sha, prep_sha, width=w, height=h
+    )
     if not label_reg:
-        label_reg = _make_label_registry(list((entry.get("truth") or {}).get("labels") or []))
+        # R6.3.1: never leak manifest ground-truth labels into arbiter calibration.
+        return None
+
+    views = detect_sheet_views(gray)
+    if cached_regions:
+        parsed_views: list[ViewEntry] = []
+        for idx, reg in enumerate(cached_regions, start=1):
+            if not isinstance(reg, dict):
+                continue
+            bbox = reg.get("bbox") or reg.get("bbox_px")
+            if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                continue
+            parsed_views.append(
+                ViewEntry(
+                    view_id=str(reg.get("id") or reg.get("view_id") or f"v{idx}"),
+                    role=str(reg.get("role") or "unknown"),
+                    bbox_px=[int(round(float(x))) for x in bbox],
+                    has_hatch=bool(reg.get("has_hatch")),
+                    scale=float(reg["scale"])
+                    if isinstance(reg.get("scale"), (int, float))
+                    else None,
+                )
+            )
+        if parsed_views:
+            views = parsed_views
+
     cand, rep = await cad_kernel.step_to_brep_candidate(
         step_bytes, scale_xyz=scale_xyz, label=f"{source_tag}_{entry['id']}"
     )
@@ -301,8 +316,29 @@ async def main() -> int:
     entries_by_id = {str(e["id"]): e for e in manifest.get("entries") or []}
     th = ArbiterThresholds()
 
-    # 1. DEV calibration set (truth ideal + +5% stretched + saved dev bench builds with STEP truth)
+    # 1. DEV calibration set (only sheets with real Stage-1 reading cache — R6.3.1)
     dev_rows: list[dict[str, Any]] = []
+    excluded_without_stage1_cache: list[dict[str, Any]] = []
+
+    def _record_or_exclude(
+        target: list[dict[str, Any]],
+        res: dict[str, Any] | None,
+        *,
+        entry: dict[str, Any],
+        source_tag: str,
+    ) -> None:
+        if res is None:
+            excluded_without_stage1_cache.append(
+                {
+                    "id": str(entry["id"]),
+                    "split": str(entry.get("split") or ""),
+                    "source": source_tag,
+                    "reason": "missing_stage1_reading_cache",
+                }
+            )
+        else:
+            target.append(res)
+
     dev_synth = [
         e
         for e in manifest.get("entries") or []
@@ -310,7 +346,8 @@ async def main() -> int:
     ]
     for e in dev_synth:
         step_bytes = (REPO_ROOT / str(e["truth"]["step"])).read_bytes()
-        dev_rows.append(
+        _record_or_exclude(
+            dev_rows,
             await _eval_3d_step(
                 entry=e,
                 step_bytes=step_bytes,
@@ -318,9 +355,12 @@ async def main() -> int:
                 step_iou=1.0,
                 old_status="n/a",
                 thresholds=th,
-            )
+            ),
+            entry=e,
+            source_tag="dev_ideal_truth",
         )
-        dev_rows.append(
+        _record_or_exclude(
+            dev_rows,
             await _eval_3d_step(
                 entry=e,
                 step_bytes=step_bytes,
@@ -329,7 +369,9 @@ async def main() -> int:
                 old_status="n/a",
                 scale_xyz=(1.05, 1.05, 1.0),
                 thresholds=th,
-            )
+            ),
+            entry=e,
+            source_tag="dev_stretched_5pct",
         )
 
     for tag in ("p0_cad_api_dev", "p0_cad_native_dev", "p5_cad_agent_dryrun_v2"):
@@ -339,7 +381,8 @@ async def main() -> int:
             step_file = BENCH_DIR / tag / f"{eid}.step"
             if not entry or not step_file.is_file() or rec.get("step_iou") is None:
                 continue
-            dev_rows.append(
+            _record_or_exclude(
+                dev_rows,
                 await _eval_3d_step(
                     entry=entry,
                     step_bytes=step_file.read_bytes(),
@@ -347,23 +390,32 @@ async def main() -> int:
                     step_iou=float(rec["step_iou"]),
                     old_status=str(rec.get("build_status") or ""),
                     thresholds=th,
-                    use_stage1_cache=True,
-                )
+                ),
+                entry=entry,
+                source_tag=tag,
             )
 
     dev_summary = _summarize_3d(dev_rows)
     print(f"[DEV 3D SUMMARY] {json.dumps(dev_summary, ensure_ascii=False)}", flush=True)
 
-    # 2. HOLDOUT evaluation set (frozen thresholds!)
+    # 2. HOLDOUT evaluation set (frozen thresholds, strictly Stage-1 cached readings!)
     holdout_3d_rows: list[dict[str, Any]] = []
-    for tag in ("p6_cad_agent_holdout", "p0_cad_api_holdout", "p0_cad_native_holdout"):
+    for tag in (
+        "r6_1_cad_agent_holdout",
+        "r6_2_cad_api_holdout",
+        "r6_2_cad_native_holdout",
+        "p6_cad_agent_holdout",
+        "p0_cad_api_holdout",
+        "p0_cad_native_holdout",
+    ):
         saved = _load_saved_records(tag)
         for eid, rec in saved.items():
             entry = entries_by_id.get(eid)
             step_file = BENCH_DIR / tag / f"{eid}.step"
             if not entry or not step_file.is_file() or rec.get("step_iou") is None:
                 continue
-            holdout_3d_rows.append(
+            _record_or_exclude(
+                holdout_3d_rows,
                 await _eval_3d_step(
                     entry=entry,
                     step_bytes=step_file.read_bytes(),
@@ -371,11 +423,12 @@ async def main() -> int:
                     step_iou=float(rec["step_iou"]),
                     old_status=str(rec.get("build_status") or ""),
                     thresholds=th,
-                    use_stage1_cache=True,
-                )
+                ),
+                entry=entry,
+                source_tag=tag,
             )
 
-    # Also evaluate unseen holdout synthetic truth.step (ideal vs +5% stretched)
+    # Also evaluate unseen holdout truth.step (ideal vs +5% stretched) with real Stage-1 cache only
     holdout_synth = [
         e
         for e in manifest.get("entries") or []
@@ -383,7 +436,8 @@ async def main() -> int:
     ]
     for e in holdout_synth:
         step_bytes = (REPO_ROOT / str(e["truth"]["step"])).read_bytes()
-        holdout_3d_rows.append(
+        _record_or_exclude(
+            holdout_3d_rows,
             await _eval_3d_step(
                 entry=e,
                 step_bytes=step_bytes,
@@ -391,9 +445,12 @@ async def main() -> int:
                 step_iou=1.0,
                 old_status="n/a",
                 thresholds=th,
-            )
+            ),
+            entry=e,
+            source_tag="holdout_ideal_truth",
         )
-        holdout_3d_rows.append(
+        _record_or_exclude(
+            holdout_3d_rows,
             await _eval_3d_step(
                 entry=e,
                 step_bytes=step_bytes,
@@ -402,7 +459,9 @@ async def main() -> int:
                 old_status="n/a",
                 scale_xyz=(1.05, 1.05, 1.0),
                 thresholds=th,
-            )
+            ),
+            entry=e,
+            source_tag="holdout_stretched_5pct",
         )
 
     holdout_3d_summary = _summarize_3d(holdout_3d_rows)
@@ -437,6 +496,10 @@ async def main() -> int:
             "min_reproject_explained": th.min_reproject_explained,
             "max_extent_rel_error": th.max_extent_rel_error,
         },
+        "stage1_cache_required": True,
+        "truth_labels_fallback_removed": True,
+        "excluded_without_stage1_cache_count": len(excluded_without_stage1_cache),
+        "excluded_without_stage1_cache": excluded_without_stage1_cache,
         "dev_3d_summary": dev_summary,
         "holdout_3d_summary": holdout_3d_summary,
         "holdout_2d_summary": holdout_2d_summary,

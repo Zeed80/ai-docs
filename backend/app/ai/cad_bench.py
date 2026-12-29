@@ -46,10 +46,60 @@ class BenchTruth(BaseModel):
     """Ground-truth references for a single benchmark entry."""
 
     step: str | None = None
+    step_confirmed: bool | None = None
+    line_class_auto: bool | None = None
     bbox_mm: list[float] | None = None
     labels: list[dict[str, Any] | str] | None = None
     ir_dxf: str | None = None
     ir_json: str | None = None
+
+
+_REAL_SCAN_SOURCES: frozenset[str] = frozenset({"test-drawings", "real-web"})
+_UNCONFIRMED_REAL_STEP_IDS: frozenset[str] = frozenset(
+    {"part_03_vtulka_gost", "4264de9f_p008", "4264de9f_p081", "c8d8313e_p006"}
+)
+_AUTO_2D_LINE_CLASS_IDS: frozenset[str] = frozenset(
+    {
+        "part_03_vtulka_gost",
+        "part_05_krishka_gost",
+        "4264de9f_p008",
+        "4264de9f_p081",
+        "4264de9f_p076",
+        "793539cc_p013",
+    }
+)
+
+
+def is_step_truth_confirmed(rec: dict[str, Any] | BenchEntry) -> bool:
+    """Return False when a 3D STEP ground truth has not yet been confirmed by a human (R6.3.2)."""
+    if isinstance(rec, BenchEntry):
+        if rec.truth.step_confirmed is not None:
+            return bool(rec.truth.step_confirmed)
+        if not rec.truth.step:
+            return True
+        return str(rec.source or "") not in _REAL_SCAN_SOURCES
+    flag = rec.get("step_truth_confirmed")
+    if isinstance(flag, bool):
+        return flag
+    src = str(rec.get("source") or "")
+    if src:
+        return src not in _REAL_SCAN_SOURCES
+    return str(rec.get("id") or "") not in _UNCONFIRMED_REAL_STEP_IDS
+
+
+def is_line_class_auto_truth(rec: dict[str, Any] | BenchEntry) -> bool:
+    """Return True when a 2D truth's line_class labels came from automatic OpenCV classification (R6.3.3)."""
+    if isinstance(rec, BenchEntry):
+        if rec.truth.line_class_auto is not None:
+            return bool(rec.truth.line_class_auto)
+        return str(rec.source or "") in _REAL_SCAN_SOURCES
+    flag = rec.get("line_class_auto_truth")
+    if isinstance(flag, bool):
+        return flag
+    src = str(rec.get("source") or "")
+    if src:
+        return src in _REAL_SCAN_SOURCES
+    return str(rec.get("id") or "") in _AUTO_2D_LINE_CLASS_IDS
 
 
 class BenchEntry(BaseModel):
@@ -971,6 +1021,14 @@ def aggregate_bench_records(
             for r in step_recs
             if r.get("built") and isinstance(r.get("step_iou"), (int, float))
         ]
+        confirmed_step_recs = [r for r in step_recs if is_step_truth_confirmed(r)]
+        unconfirmed_step_truth_count = len(step_recs) - len(confirmed_step_recs)
+        ious_confirmed = [
+            float(r["step_iou"])
+            if r.get("built") and isinstance(r.get("step_iou"), (int, float))
+            else 0.0
+            for r in confirmed_step_recs
+        ]
         bbox_recs = [r for r in details if (r.get("bbox_match") or {}).get("has_truth")]
         bbox_ok = sum(1 for r in bbox_recs if (r.get("bbox_match") or {}).get("match_1pct"))
         lap_vals = [
@@ -1032,8 +1090,10 @@ def aggregate_bench_records(
             "r1_verified_count": r1_verified_count,
             "false_product_verified_count": false_product_verified_count,
             "step_truth_count": len(step_recs),
+            "unconfirmed_step_truth_count": unconfirmed_step_truth_count,
             "mean_step_iou_all": _mean(ious_all, 4),
             "mean_step_iou_built": _mean(ious_built, 4),
+            "mean_step_iou_confirmed_only": _mean(ious_confirmed, 4),
             "bbox_truth_count": len(bbox_recs),
             "bbox_match_1pct_count": bbox_ok,
             "bbox_match_1pct_rate": round(bbox_ok / len(bbox_recs), 4) if bbox_recs else None,
@@ -1069,6 +1129,18 @@ def aggregate_bench_records(
         for r in records
         if isinstance((r.get("metrics_2d") or {}).get("line_class_accuracy"), (int, float))
     ]
+    auto_lc_recs = [
+        r
+        for r in records
+        if isinstance((r.get("metrics_2d") or {}).get("line_class_accuracy"), (int, float))
+        and is_line_class_auto_truth(r)
+    ]
+    confirmed_lc_vals = [
+        float((r.get("metrics_2d") or {}).get("line_class_accuracy"))
+        for r in records
+        if isinstance((r.get("metrics_2d") or {}).get("line_class_accuracy"), (int, float))
+        and not is_line_class_auto_truth(r)
+    ]
     r4_vals = [
         float(r["recall_4px"]) for r in records if isinstance(r.get("recall_4px"), (int, float))
     ]
@@ -1089,6 +1161,8 @@ def aggregate_bench_records(
         "mean_label_recall_exact": _mean(lbl_vals, 4),
         "mean_dimension_agreement_share": _mean(dim_vals, 4),
         "mean_line_class_accuracy": _mean(lc_vals, 4),
+        "auto_line_class_truth_count": len(auto_lc_recs),
+        "mean_line_class_accuracy_confirmed": _mean(confirmed_lc_vals, 4),
         "mean_recall_4px": _mean(r4_vals, 4),
         "mean_precision_4px": _mean(p4_vals, 4),
         "dxf_roundtrip_rate": round(dxf_ok / len(records), 4) if records else None,
@@ -1154,6 +1228,20 @@ def render_summary_markdown(
                     f"| {summary.get('honest_refusal_count')}/{summary.get('honest_refusal_total')} "
                     f"| {_fmt_num(summary.get('mean_elapsed_s'), 1)} s |"
                 ),
+            ]
+        )
+        unconf_cnt = int(summary.get("unconfirmed_step_truth_count") or 0)
+        if unconf_cnt > 0:
+            lines.append("")
+            lines.append(
+                f"> Примечание (R6.3.2): {unconf_cnt} из {summary.get('step_truth_count')} STEP-эталонов — "
+                f"реальные листы со статусом **эталон не подтверждён** (карточки сверки: "
+                f"`docs/audit-2026-12/14-r6-3-real-step-truth-cards.md`); "
+                f"IoU только по подтверждённым синтетическим эталонам: "
+                f"**{_fmt_num(summary.get('mean_step_iou_confirmed_only'), 4)}**."
+            )
+        lines.extend(
+            [
                 "",
                 "## Per-Sheet Results",
                 "",
@@ -1186,15 +1274,22 @@ def render_summary_markdown(
             )
             prod_st = str(r.get("build_status") or "-")
             off_st = str(r.get("r1_independent_status") or "-")
+            iou_s = _fmt_num(r.get("step_iou"), 4)
+            if isinstance(r.get("step_iou"), (int, float)) and not is_step_truth_confirmed(r):
+                iou_s = f"{iou_s} (эталон не подтверждён)"
             lines.append(
                 f"| `{r.get('id')}` | {r.get('class_hint')} | {r.get('kind')} | {built_s} "
                 f"| {r.get('turns') if r.get('turns') is not None else '-'} | {b_cnt} | {z_cnt} "
-                f"| {_fmt_num(r.get('step_iou'), 4)} | {_fmt_bool(bm.get('match_1pct'))} "
+                f"| {iou_s} | {_fmt_bool(bm.get('match_1pct'))} "
                 f"| {_fmt_pct(lap.get('share'))} | {_fmt_pct(rp.get('f1'))} "
                 f"| `{prod_st}` | `{off_st}` | {_fmt_bool(ho.get('ok'))} "
                 f"| {_fmt_num(r.get('elapsed_s'), 1)} |"
             )
     else:
+        auto_lc_cnt = int(summary.get("auto_line_class_truth_count") or 0)
+        lc_agg_s = _fmt_pct(summary.get("mean_line_class_accuracy"))
+        if auto_lc_cnt > 0 and lc_agg_s != "-":
+            lc_agg_s = f"{lc_agg_s} (вкл. против автоматической разметки)"
         lines.extend(
             [
                 "## Aggregate Metrics (2D)",
@@ -1207,12 +1302,24 @@ def render_summary_markdown(
                     f"| {summary.get('r1_verified_count', 0)}/{summary.get('sheet_count')} "
                     f"| {_fmt_pct(summary.get('mean_label_recall_exact'))} "
                     f"| {_fmt_pct(summary.get('mean_dimension_agreement_share'))} "
-                    f"| {_fmt_pct(summary.get('mean_line_class_accuracy'))} "
+                    f"| {lc_agg_s} "
                     f"| {_fmt_pct(summary.get('mean_recall_4px'))} "
                     f"| {_fmt_pct(summary.get('mean_precision_4px'))} "
                     f"| {_fmt_pct(summary.get('dxf_roundtrip_rate'))} "
                     f"| {_fmt_num(summary.get('mean_elapsed_s'), 1)} s |"
                 ),
+            ]
+        )
+        if auto_lc_cnt > 0:
+            lines.append("")
+            lines.append(
+                f"> Примечание (R6.3.3): на {auto_lc_cnt} реальных 2D-листах метрика `line_class` измеряется "
+                f"**против автоматической разметки** OpenCV-эталона (не ручной истины); "
+                f"`line_class` только по синтетическим 2D-эталонам: "
+                f"**{_fmt_pct(summary.get('mean_line_class_accuracy_confirmed'))}**."
+            )
+        lines.extend(
+            [
                 "",
                 "## Per-Sheet Results",
                 "",
@@ -1224,11 +1331,15 @@ def render_summary_markdown(
             m2 = r.get("metrics_2d") or {}
             prod_st = str(r.get("build_status") or "-")
             off_st = str(r.get("r1_independent_status") or "-")
+            lc_val = m2.get("line_class_accuracy")
+            lc_s = _fmt_pct(lc_val)
+            if isinstance(lc_val, (int, float)) and is_line_class_auto_truth(r):
+                lc_s = f"{lc_s} (против автоматической разметки)"
             lines.append(
                 f"| `{r.get('id')}` | {r.get('class_hint')} | {_fmt_bool(r.get('ok'))} "
                 f"| {_fmt_pct(m2.get('label_recall_exact'))} "
                 f"| {_fmt_pct(m2.get('dimension_agreement_share'))} "
-                f"| {_fmt_pct(m2.get('line_class_accuracy'))} "
+                f"| {lc_s} "
                 f"| {_fmt_pct(r.get('recall_4px'))} | {_fmt_pct(r.get('precision_4px'))} "
                 f"| {_fmt_bool(r.get('dxf_roundtrip_ok'))} | `{prod_st}` | `{off_st}` "
                 f"| {_fmt_num(r.get('elapsed_s'), 1)} |"
@@ -1317,12 +1428,17 @@ def render_diff_markdown(
             status = "REGRESSED" if regressed else ("IMPROVED" if improved else "SAME")
             if regressed:
                 regressions.append(sid)
+            iou_cell = f"{_fmt_num(b_iou, 3)} → {_fmt_num(c_iou, 3)}"
+            if (
+                isinstance(b_iou, (int, float)) or isinstance(c_iou, (int, float))
+            ) and not is_step_truth_confirmed(c or b):
+                iou_cell = f"{iou_cell} (эталон не подтверждён)"
             rows.append(
                 f"| `{sid}` | {c.get('split') or b.get('split') or '-'} "
                 f"| {c.get('class_hint') or b.get('class_hint') or '-'} "
                 f"| {_fmt_bool(b.get('built'))} → {_fmt_bool(c.get('built'))} "
                 f"| {b.get('turns') if b.get('turns') is not None else '-'} → {c.get('turns') if c.get('turns') is not None else '-'} "
-                f"| {_fmt_num(b_iou, 3)} → {_fmt_num(c_iou, 3)} "
+                f"| {iou_cell} "
                 f"| {_fmt_bool(b_bbox)} → {_fmt_bool(c_bbox)} "
                 f"| {_fmt_pct(b_lap)} → {_fmt_pct(c_lap)} "
                 f"| {_fmt_pct(b_rp)} → {_fmt_pct(c_rp)} "
@@ -1358,12 +1474,17 @@ def render_diff_markdown(
             status = "REGRESSED" if regressed else ("IMPROVED" if improved else "SAME")
             if regressed:
                 regressions.append(sid)
+            lc_cell = f"{_fmt_pct(b_lc)} → {_fmt_pct(c_lc)}"
+            if (
+                isinstance(b_lc, (int, float)) or isinstance(c_lc, (int, float))
+            ) and is_line_class_auto_truth(c or b):
+                lc_cell = f"{lc_cell} (против автоматической разметки)"
             rows.append(
                 f"| `{sid}` | {c.get('split') or b.get('split') or '-'} "
                 f"| {c.get('class_hint') or b.get('class_hint') or '-'} "
                 f"| {_fmt_pct(b_lbl)} → {_fmt_pct(c_lbl)} "
                 f"| {_fmt_pct(b_dim)} → {_fmt_pct(c_dim)} "
-                f"| {_fmt_pct(b_lc)} → {_fmt_pct(c_lc)} "
+                f"| {lc_cell} "
                 f"| {_fmt_pct(b_r4)} → {_fmt_pct(c_r4)} "
                 f"| {_fmt_num(b.get('elapsed_s'), 1)} → {_fmt_num(c.get('elapsed_s'), 1)} "
                 f"| **{status}** |"

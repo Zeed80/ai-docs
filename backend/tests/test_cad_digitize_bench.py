@@ -537,3 +537,159 @@ def test_r6_2_2_write_summary_falls_back_to_per_sheet_baseline_jsons(tmp_path: P
     diff_md = (curr_dir / "diff_vs_r4_base.md").read_text(encoding="utf-8")
     assert "24 → 8" in diff_md
     assert "`preview_review_required` → `built_verified`" in diff_md
+
+
+def test_r6_3_1_calibration_has_no_truth_labels_leak_and_excludes_uncached(tmp_path: Path) -> None:
+    """R6.3.1: calibrate_r1_5_arbiter must never substitute truth.labels; uncached sheets return None."""
+    import asyncio
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "calibrate_r1_5_arbiter.py"
+    src = script_path.read_text(encoding="utf-8")
+    # Strict static guard: no fallback to manifest truth.labels
+    assert 'get("labels")' not in src
+    assert "['labels']" not in src
+    assert "_make_label_registry" not in src
+
+    spec = importlib.util.spec_from_file_location("calibrate_r1_5_arbiter_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Create a tiny valid PNG with no Stage-1 cache in tmp_path
+    import cv2
+    import numpy as np
+
+    img = np.full((120, 160, 3), 255, dtype=np.uint8)
+    png_path = tmp_path / "uncached_sheet.png"
+    cv2.imwrite(str(png_path), img)
+    orig_bench_dir = mod.BENCH_DIR
+    orig_repo_root = mod.REPO_ROOT
+    try:
+        mod.BENCH_DIR = tmp_path / "bench"
+        mod.REPO_ROOT = tmp_path
+        entry = {
+            "id": "uncached_test",
+            "split": "dev",
+            "path": "uncached_sheet.png",
+            "truth": {"labels": [{"text": "Ø50"}, {"text": "100"}]},
+        }
+        res = asyncio.run(
+            mod._eval_3d_step(
+                entry=entry,
+                step_bytes=b"ISO-10303-21;",
+                source_tag="dev_ideal_truth",
+                step_iou=1.0,
+                old_status="n/a",
+            )
+        )
+        assert res is None
+    finally:
+        mod.BENCH_DIR = orig_bench_dir
+        mod.REPO_ROOT = orig_repo_root
+
+
+def test_r6_3_2_and_r6_3_3_truth_markers_two_sided() -> None:
+    """R6.3.2 & R6.3.3: unconfirmed real STEP and auto 2D line_class are marked; confirmed synthetics are not."""
+    from app.ai.cad_bench import render_summary_markdown
+
+    recs_3d = [
+        {
+            "id": "4264de9f_p081",
+            "split": "holdout",
+            "source": "real-web",
+            "class_hint": "housing",
+            "kind": "detail",
+            "expect_refusal": False,
+            "built": True,
+            "has_step_truth": True,
+            "step_truth_confirmed": False,
+            "step_iou": 0.9219,
+            "turns": 110,
+            "build_status": "built_verified",
+            "r1_independent_status": "preview_review_required",
+            "bbox_match": {"has_truth": True, "match_1pct": True},
+            "labels_at_place": {"share": None, "kcov_share": 0.8},
+            "reprojection": {"f1": 0.39},
+            "honest_outcome": {"ok": True},
+            "elapsed_s": 4000.0,
+        },
+        {
+            "id": "synth_flange_2",
+            "split": "holdout",
+            "source": "synth-cad",
+            "class_hint": "flange",
+            "kind": "detail",
+            "expect_refusal": False,
+            "built": True,
+            "has_step_truth": True,
+            "step_truth_confirmed": True,
+            "step_iou": 1.0,
+            "turns": 8,
+            "build_status": "built_verified",
+            "r1_independent_status": "built_verified",
+            "bbox_match": {"has_truth": True, "match_1pct": True},
+            "labels_at_place": {"share": 1.0, "kcov_share": 1.0},
+            "reprojection": {"f1": 0.84},
+            "honest_outcome": {"ok": True},
+            "elapsed_s": 555.0,
+        },
+    ]
+    agg_3d = aggregate_bench_records(recs_3d, mode="3d")
+    assert agg_3d["unconfirmed_step_truth_count"] == 1
+    assert agg_3d["mean_step_iou_confirmed_only"] == 1.0
+    md_3d = render_summary_markdown(
+        recs_3d, agg_3d, tag="r6_test_3d", method="cad_agent", split="holdout", mode="3d"
+    )
+    assert "0.9219 (эталон не подтверждён)" in md_3d
+    assert "| `synth_flange_2` |" in md_3d
+    assert "1.0000 (эталон не подтверждён)" not in md_3d
+
+    recs_2d = [
+        {
+            "id": "4264de9f_p008",
+            "split": "holdout",
+            "source": "real-web",
+            "class_hint": "sleeve",
+            "ok": True,
+            "line_class_auto_truth": True,
+            "metrics_2d": {
+                "label_recall_exact": 0.8,
+                "dimension_agreement_share": 0.85,
+                "line_class_accuracy": 0.72,
+            },
+            "recall_4px": 0.91,
+            "precision_4px": 0.88,
+            "dxf_roundtrip_ok": True,
+            "build_status": "preview_review_required",
+            "r1_independent_status": "preview_review_required",
+            "elapsed_s": 120.0,
+        },
+        {
+            "id": "synth_plate_2",
+            "split": "holdout",
+            "source": "synth-cad",
+            "class_hint": "plate",
+            "ok": True,
+            "line_class_auto_truth": False,
+            "metrics_2d": {
+                "label_recall_exact": 0.95,
+                "dimension_agreement_share": 0.98,
+                "line_class_accuracy": 0.96,
+            },
+            "recall_4px": 0.99,
+            "precision_4px": 0.98,
+            "dxf_roundtrip_ok": True,
+            "build_status": "built_verified",
+            "r1_independent_status": "built_verified",
+            "elapsed_s": 80.0,
+        },
+    ]
+    agg_2d = aggregate_bench_records(recs_2d, mode="2d")
+    assert agg_2d["auto_line_class_truth_count"] == 1
+    assert agg_2d["mean_line_class_accuracy_confirmed"] == 0.96
+    md_2d = render_summary_markdown(
+        recs_2d, agg_2d, tag="r6_test_2d", method="flat_svg", split="holdout", mode="2d"
+    )
+    assert "72.0% (против автоматической разметки)" in md_2d
+    assert "96.0% (против автоматической разметки)" not in md_2d
