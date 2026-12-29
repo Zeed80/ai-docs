@@ -960,7 +960,7 @@ def resolve_sheet_px_per_mm(
                                 best_sp = sp
                         if best_sp is not None:
                             cand_s = best_sp.length / fval
-                            if 0.4 <= cand_s <= 25.0:
+                            if 0.4 <= cand_s <= 80.0:
                                 w_vote = 4.5 if best_sp.length >= 60.0 else 2.5
                                 scale_votes.append(
                                     (
@@ -982,7 +982,7 @@ def resolve_sheet_px_per_mm(
                             continue
                         for sp in valid_spans:
                             cand_s = sp.length / fval
-                            if 0.4 <= cand_s <= 25.0:
+                            if 0.4 <= cand_s <= 80.0:
                                 scale_votes.append(
                                     (
                                         cand_s,
@@ -1033,7 +1033,7 @@ def resolve_sheet_px_per_mm(
                     all_measured_spans.append(span_px)
                     for fval in view_vals:
                         cand_s = span_px / fval
-                        if 0.5 <= cand_s <= 25.0:
+                        if 0.5 <= cand_s <= 80.0:
                             scale_votes.append(
                                 (
                                     cand_s,
@@ -1081,7 +1081,7 @@ def resolve_sheet_px_per_mm(
             default=0.0,
         )
         in_range_vals = [
-            fval for fval, *_ in labels_info if v_max <= 0.0 or (0.30 <= (v_max / fval) <= 32.0)
+            fval for fval, *_ in labels_info if v_max <= 0.0 or (0.30 <= (v_max / fval) <= 85.0)
         ]
         l_max = max(in_range_vals, default=max((fval for fval, *_ in labels_info), default=0.0))
         plausible_votes = dedup_votes
@@ -1089,6 +1089,18 @@ def resolve_sheet_px_per_mm(
             filt = [it for it in dedup_votes if 0.65 * l_max <= (v_max / it[0]) <= 2.2 * l_max]
             if filt:
                 plausible_votes = filt
+        # When title-block GOST scale + ISO paper aspect yields a clear physical scale band,
+        # prefer votes agreeing with it if at least 2 distinct dimension/contour votes exist there.
+        stamp_band_est = _stamp_px_per_mm(ws, w, h)
+        if stamp_band_est is not None and stamp_band_est > 0.0:
+            band_votes = [
+                it
+                for it in plausible_votes
+                if 0.55 * stamp_band_est <= it[0] <= 1.80 * stamp_band_est
+            ]
+            distinct_band = {(round(it[3], 1), it[4]) for it in band_votes}
+            if len(distinct_band) >= 2:
+                plausible_votes = band_votes
 
         # Consensus clustering within +/-2.5% relative band with Top-K Major-Label Coverage
         unique_vals = sorted({round(fval, 2) for fval, *_ in labels_info})
@@ -1140,7 +1152,7 @@ def resolve_sheet_px_per_mm(
                 gost_cands = [
                     (float(max(w, h)) / fmt_w) * ratio
                     for fmt_w in (297.0, 420.0)
-                    for ratio in (0.2, 0.25, 0.4, 0.5, 1.0, 2.0, 2.5, 4.0)
+                    for ratio in (0.2, 0.25, 0.4, 0.5, 1.0, 2.0, 2.5, 4.0, 5.0)
                 ]
                 near_gost = [gs for gs in gost_cands if abs(px_per_mm - gs) <= 0.038 * gs]
                 if near_gost:

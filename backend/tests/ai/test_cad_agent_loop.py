@@ -500,3 +500,270 @@ async def test_r6_1_3_perception_guard_suppresses_image_on_second_firing_two_sid
     _, env_after = await reg.invoke("sheet.zoom", {}, ws)
     assert env_after.image_b64 == "AAAA"
     assert "perception_image_suppressed_until_rebuild" not in env_after.warnings
+
+
+@pytest.mark.asyncio
+async def test_r6_4_stagnation_verifies_latest_build_before_selecting_best_two_sided(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R6.4 two-sided: auto-finalize must run full R1 checks on both best_so_far and latest_ok
+    before picking the winner — never silently discarding a better unverified latest build,
+    and never granting built_verified to a worse latest build."""
+    from app.ai.cad_agent import verify_tools
+    from app.ai.cad_agent.arbiter import evaluate_agent_outcome_async
+    from app.ai.cad_agent.tools import ToolEnvelope
+    from app.ai.cad_agent.workspace import BuildRecord, CadAgentWorkspace, ViewEntry
+
+    def _build_ws(b2_is_good: bool) -> CadAgentWorkspace:
+        ws = CadAgentWorkspace(
+            generation_id="r6-4-select",
+            mode="3d",
+            prepared_png=b"PNG",
+            view_registry=[ViewEntry(view_id="v1", role="front", bbox_px=[0, 0, 100, 100])],
+            label_registry=[{"id": "L1", "text": "Ø50", "kind": "diameter", "value": 50.0}],
+        )
+        # b1 only had partial envelope score (0.20), never reprojected
+        b1 = BuildRecord(
+            build_id="b1",
+            step_index=10,
+            ok=True,
+            deterministic_score=0.20,
+            kernel_summary={
+                "solid_count": 1,
+                "envelope_verification": {"ok": True, "hard_discrepancies": []},
+            },
+        )
+        # b2 is newer and unverified (deterministic_score=0.0)
+        b2 = BuildRecord(
+            build_id="b2",
+            step_index=30,
+            ok=True,
+            deterministic_score=0.0,
+            kernel_summary={"solid_count": 1},
+        )
+        ws.register_build(b1)
+        ws.register_build(b2)
+        ws.best_build_id = "b1"
+        ws.runtime_builds["b1"] = {"candidate": object(), "b2_is_good": b2_is_good}
+        ws.runtime_builds["b2"] = {"candidate": object(), "b2_is_good": b2_is_good}
+        return ws
+
+    async def _fake_reproject(ws: CadAgentWorkspace, build_id: str | None = None) -> ToolEnvelope:
+        rec = ws.get_build(build_id)
+        assert rec is not None
+        b2_is_good = bool(ws.runtime_builds[rec.build_id]["b2_is_good"])
+        if rec.build_id == "b1":
+            f1, sup, exp, ext = (0.35, 0.45, 0.30, 0.18) if b2_is_good else (0.90, 0.92, 0.88, 0.01)
+        else:
+            f1, sup, exp, ext = (0.92, 0.95, 0.90, 0.01) if b2_is_good else (0.25, 0.30, 0.20, 0.25)
+        rec.kernel_summary["reprojection_by_view"] = {
+            "v1": {
+                "ok": True,
+                "scale_verified": True,
+                "f1": f1,
+                "body_supported": sup,
+                "sheet_explained": exp,
+                "extent_rel_error": ext,
+                "extent_ok": ext <= 0.045,
+            }
+        }
+        verify_tools._update_deterministic_score(ws, rec)
+        return ToolEnvelope(ok=True, summary="reproj")
+
+    async def _fake_labels(ws: CadAgentWorkspace, build_id: str | None = None) -> ToolEnvelope:
+        rec = ws.get_build(build_id)
+        assert rec is not None
+        b2_is_good = bool(ws.runtime_builds[rec.build_id]["b2_is_good"])
+        good = (rec.build_id == "b2") if b2_is_good else (rec.build_id == "b1")
+        share = 1.0 if good else 0.25
+        rec.kernel_summary["label_verification"] = {
+            "measurable_total": 4,
+            "label_share": share,
+            "labels_value_found_total": 4,
+            "labels_value_found_count": 4 if good else 1,
+            "labels_value_found_share": share,
+        }
+        verify_tools._update_deterministic_score(ws, rec)
+        return ToolEnvelope(ok=True, summary="labels")
+
+    async def _fake_envelope(ws: CadAgentWorkspace, build_id: str | None = None) -> ToolEnvelope:
+        rec = ws.get_build(build_id)
+        assert rec is not None
+        rec.kernel_summary["envelope_verification"] = {"ok": True, "hard_discrepancies": []}
+        verify_tools._update_deterministic_score(ws, rec)
+        return ToolEnvelope(ok=True, summary="env")
+
+    monkeypatch.setattr(verify_tools, "run_verify_reproject_sheet", _fake_reproject)
+    monkeypatch.setattr(verify_tools, "run_verify_labels", _fake_labels)
+    monkeypatch.setattr(verify_tools, "run_verify_envelope", _fake_envelope)
+
+    # Side A: unverified b2 is genuinely better -> arbiter evaluates both and selects b2 (built_verified)
+    ws_a = _build_ws(b2_is_good=True)
+    v_a = await evaluate_agent_outcome_async(
+        ws_a, requested_build_id=None, stop_reason="converged_stagnation_auto_finalize"
+    )
+    assert v_a.selected_build_id == "b2"
+    assert v_a.build_status == "built_verified"
+
+    # Side B: unverified b2 is genuinely worse -> arbiter keeps b1 and rejects b2
+    ws_b = _build_ws(b2_is_good=False)
+    v_b = await evaluate_agent_outcome_async(
+        ws_b, requested_build_id=None, stop_reason="converged_stagnation_auto_finalize"
+    )
+    assert v_b.selected_build_id == "b1"
+    assert v_b.build_status == "built_verified"
+
+
+@pytest.mark.asyncio
+async def test_r6_4_unlocated_labels_threshold_stale_registry_and_newer_build_upgrade_two_sided(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R6.4 two-sided truthfulness guards:
+    1) When measurable_total == 0, unlocated labels_value_found_share requires >= 90% (not 65%).
+    2) Stale label_verification (registry_len < len(label_registry)) blocks check_ready_to_finalize.
+    3) Explicit finalize(build_id='b1') upgrades to newer b2 if b2 is strictly better on full R1,
+       and keeps b1 if b2 is worse."""
+    from app.ai.cad_agent import verify_tools
+    from app.ai.cad_agent.arbiter import (
+        check_ready_to_finalize,
+        evaluate_agent_outcome,
+        evaluate_agent_outcome_async,
+    )
+    from app.ai.cad_agent.tools import ToolEnvelope
+    from app.ai.cad_agent.workspace import BuildRecord, CadAgentWorkspace, ViewEntry
+
+    def _make_unlocated_ws(vfound_share: float, *, reg_len: int = 2) -> CadAgentWorkspace:
+        ws = CadAgentWorkspace(
+            generation_id="r6-4-unloc",
+            mode="3d",
+            prepared_png=b"PNG",
+            view_registry=[ViewEntry(view_id="v1", role="front", bbox_px=[0, 0, 100, 100])],
+            label_registry=[
+                {"id": "L1", "text": "Ø50", "kind": "diameter", "value": 50.0},
+                {"id": "L2", "text": "20", "kind": "linear", "value": 20.0},
+            ],
+        )
+        rec = BuildRecord(
+            build_id="b1",
+            step_index=10,
+            ok=True,
+            deterministic_score=0.80,
+            kernel_summary={
+                "solid_count": 1,
+                "envelope_verification": {"ok": True, "hard_discrepancies": []},
+                "label_verification": {
+                    "registry_len": reg_len,
+                    "measurable_total": 0,
+                    "label_share": 1.0,
+                    "labels_value_found_count": int(round(vfound_share * 14)),
+                    "labels_value_found_total": 14,
+                    "labels_value_found_share": vfound_share,
+                },
+                "reprojection_by_view": {
+                    "v1": {
+                        "ok": True,
+                        "scale_verified": True,
+                        "body_supported": 0.90,
+                        "sheet_explained": 0.75,
+                        "f1": 0.82,
+                        "extent_rel_error": 0.01,
+                        "extent_ok": True,
+                    }
+                },
+            },
+        )
+        ws.register_build(rec)
+        return ws
+
+    # Side 1A: measurable_total==0 and vfound=0.7857 (<0.90) -> rejected!
+    ws_low = _make_unlocated_ws(0.7857)
+    v_low = evaluate_agent_outcome(ws_low, requested_build_id="b1")
+    assert v_low.build_status == "preview_review_required"
+    assert any(b["code"] == "LABEL_VALUE_NOT_IN_BREP" for b in v_low.blockers)
+    assert check_ready_to_finalize(ws_low)[0] is False
+
+    # Side 1B: measurable_total==0 and vfound=0.9286 (>=0.90) -> built_verified!
+    ws_high = _make_unlocated_ws(0.9286)
+    v_high = evaluate_agent_outcome(ws_high, requested_build_id="b1")
+    assert v_high.build_status == "built_verified"
+    assert check_ready_to_finalize(ws_high)[0] is True
+
+    # Side 2: adding a new label makes label_verification stale -> ready=False
+    ws_high.label_registry.append({"id": "L3", "text": "18", "kind": "linear", "value": 18.0})
+    assert check_ready_to_finalize(ws_high)[0] is False
+
+    # Side 3: explicit finalize(build_id='b1') upgrades to newer better b2, keeps b1 if b2 is worse
+    def _make_upgrade_ws(b2_better: bool) -> CadAgentWorkspace:
+        ws = CadAgentWorkspace(
+            generation_id="r6-4-upg",
+            mode="3d",
+            prepared_png=b"PNG",
+            view_registry=[ViewEntry(view_id="v1", role="front", bbox_px=[0, 0, 100, 100])],
+            label_registry=[{"id": "L1", "text": "Ø50", "kind": "diameter", "value": 50.0}],
+        )
+        b1 = BuildRecord(build_id="b1", step_index=10, ok=True, kernel_summary={"solid_count": 1})
+        b2 = BuildRecord(build_id="b2", step_index=20, ok=True, kernel_summary={"solid_count": 1})
+        ws.register_build(b1)
+        ws.register_build(b2)
+        ws.runtime_builds["b1"] = {"candidate": object(), "b2_better": b2_better}
+        ws.runtime_builds["b2"] = {"candidate": object(), "b2_better": b2_better}
+        return ws
+
+    async def _fake_reproj(ws: CadAgentWorkspace, build_id: str | None = None) -> ToolEnvelope:
+        rec = ws.get_build(build_id)
+        assert rec is not None
+        b2_better = bool(ws.runtime_builds[rec.build_id]["b2_better"])
+        good = (rec.build_id == "b2") if b2_better else (rec.build_id == "b1")
+        f1, sup, exp, ext = (0.91, 0.94, 0.88, 0.01) if good else (0.76, 0.85, 0.68, 0.02)
+        rec.kernel_summary["reprojection_by_view"] = {
+            "v1": {
+                "ok": True,
+                "scale_verified": True,
+                "f1": f1,
+                "body_supported": sup,
+                "sheet_explained": exp,
+                "extent_rel_error": ext,
+                "extent_ok": True,
+            }
+        }
+        verify_tools._update_deterministic_score(ws, rec)
+        return ToolEnvelope(ok=True, summary="reproj")
+
+    async def _fake_lbls(ws: CadAgentWorkspace, build_id: str | None = None) -> ToolEnvelope:
+        rec = ws.get_build(build_id)
+        assert rec is not None
+        b2_better = bool(ws.runtime_builds[rec.build_id]["b2_better"])
+        good = (rec.build_id == "b2") if b2_better else (rec.build_id == "b1")
+        vf = 0.95 if good else 0.78
+        rec.kernel_summary["label_verification"] = {
+            "registry_len": len(ws.label_registry),
+            "measurable_total": 0,
+            "label_share": 1.0,
+            "labels_value_found_count": 19 if good else 15,
+            "labels_value_found_total": 20,
+            "labels_value_found_share": vf,
+        }
+        verify_tools._update_deterministic_score(ws, rec)
+        return ToolEnvelope(ok=True, summary="labels")
+
+    async def _fake_env(ws: CadAgentWorkspace, build_id: str | None = None) -> ToolEnvelope:
+        rec = ws.get_build(build_id)
+        assert rec is not None
+        rec.kernel_summary["envelope_verification"] = {"ok": True, "hard_discrepancies": []}
+        verify_tools._update_deterministic_score(ws, rec)
+        return ToolEnvelope(ok=True, summary="env")
+
+    monkeypatch.setattr(verify_tools, "run_verify_reproject_sheet", _fake_reproj)
+    monkeypatch.setattr(verify_tools, "run_verify_labels", _fake_lbls)
+    monkeypatch.setattr(verify_tools, "run_verify_envelope", _fake_env)
+
+    ws_up = _make_upgrade_ws(b2_better=True)
+    v_up = await evaluate_agent_outcome_async(ws_up, requested_build_id="b1")
+    assert v_up.selected_build_id == "b2"
+    assert v_up.build_status == "built_verified"
+    assert any("arbiter_upgraded_to_newer_build:b1->b2" in w for w in v_up.warnings)
+
+    ws_keep = _make_upgrade_ws(b2_better=False)
+    v_keep = await evaluate_agent_outcome_async(ws_keep, requested_build_id="b1")
+    assert v_keep.selected_build_id == "b1"
+    assert v_keep.build_status == "built_verified"

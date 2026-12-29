@@ -693,3 +693,11 @@ def test_r6_3_2_and_r6_3_3_truth_markers_two_sided() -> None:
     )
     assert "72.0% (против автоматической разметки)" in md_2d
     assert "96.0% (против автоматической разметки)" not in md_2d
+
+
+def test_r6_4_cad_kernel_compare_step_iou_has_coplanar_guard() -> None:
+    """R6.4: infra/cad-kernel/server.py compare_step_iou guards against OCC 0.0 coplanar degeneracy."""
+    kernel_srv = Path(__file__).resolve().parents[2] / "infra" / "cad-kernel" / "server.py"
+    src = kernel_srv.read_text(encoding="utf-8")
+    assert "def _robust_common_volume(" in src
+    assert "1.1e-3, 1.3e-3, -1.7e-3" in src

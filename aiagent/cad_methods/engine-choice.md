@@ -23,7 +23,7 @@ signals:
    - разъёмные и литые корпуса, сложные кронштейны с наклонными рёбрами, полостями, полуцилиндрическими постелями;
    - лофты (`Part.makeLoft`), протяжки по 3D-траектории (`makePipeShell`), криволинейные контуры из дуг и сплайнов, многошаговые булевы операции (`build.boolean` + `build.objects` + `build.undo`);
    - случаи, когда `cad_api` не поддерживает нужную ориентацию выреза или сложный пересечённый профиль.
-3. **Справка по синтаксису:** не угадывай названия методов — вызови `build.api_help(topic="cad_api" | "freecad_part" | "booleans" | "revolve_loft" | "threads_pmi")`.
+3. **Правила песочницы `cad_native` и справка по синтаксису:** в `cad_native` уже импортированы `FreeCAD` (`App`), `Part`, `Vector` (`FreeCAD.Vector`), `Rotation`, `Matrix`, `Placement`, `math` — **не пиши `Part.Vector(...)`** (используй `Vector(x, y, z)` или `App.Vector(x, y, z)`) и **не вызывай `App.newDocument` / `App.activeDocument`** (запрещены песочницей); итоговую `Part.Shape` присваивай напрямую в `result = ...`, паспорт детали в `PART = {...}`. Не угадывай названия методов — вызови `build.api_help(topic="cad_api" | "freecad_part" | "booleans" | "revolve_loft" | "threads_pmi")`.
 
 ## Какие инструменты использовать
 

@@ -534,3 +534,109 @@ async def test_loop_closes_native_session_on_exit(monkeypatch: pytest.MonkeyPatc
     assert res.verdict.build_status == "refused"
     assert closed == ["sess-cleanup-1"]
     assert ws.native_session_id is None
+
+
+@pytest.mark.asyncio
+async def test_r6_4_2_reproject_sheet_records_unaligned_views_two_sided(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R6.4.2 (defect 2.8): views with no admissible GOST basis or unscored projection
+    must be recorded explicitly in reprojection_by_view as ok=False with reason,
+    never silently omitted."""
+    import io
+
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    from app.ai.cad_agent import verify_tools
+    from app.ai.cad_agent.workspace import ViewEntry
+    from app.services import cad_kernel
+
+    # Synthetic white sheet with two dark rectangular view contours (v1=front, v2=left)
+    img = np.full((600, 1000), 255, dtype=np.uint8)
+    cv2.rectangle(img, (80, 120), (380, 320), 0, 4)
+    cv2.rectangle(img, (540, 120), (740, 320), 0, 4)
+    buf = io.BytesIO()
+    Image.fromarray(img).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    def _rect_poly(w: float, h: float) -> dict[str, Any]:
+        return {
+            "visible": [
+                {
+                    "type": "polyline",
+                    "points": [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h], [0.0, 0.0]],
+                }
+            ]
+        }
+
+    fake_proj = {
+        "ortho_xz": _rect_poly(30.0, 20.0),
+        "ortho_neg_xz": _rect_poly(30.0, 20.0),
+        "ortho_xy": _rect_poly(30.0, 20.0),
+        "ortho_neg_xy": _rect_poly(30.0, 20.0),
+        "ortho_yz": _rect_poly(20.0, 20.0),
+        "ortho_neg_yz": _rect_poly(20.0, 20.0),
+    }
+
+    async def _fake_project_candidate(_cand: Any, views: tuple[str, ...] = ()) -> dict[str, Any]:
+        return {k: fake_proj[k] for k in views if k in fake_proj}
+
+    monkeypatch.setattr(cad_kernel, "project_candidate", _fake_project_candidate)
+
+    def _make_ws() -> CadAgentWorkspace:
+        ws = CadAgentWorkspace(
+            generation_id="r6-4-2",
+            sheet_width_px=1000,
+            sheet_height_px=600,
+            prepared_png=png_bytes,
+            sheet_px_per_mm=10.0,
+            view_registry=[
+                ViewEntry(view_id="v1", role="front", bbox_px=[60, 100, 400, 340], scale=10.0),
+                ViewEntry(view_id="v2", role="left", bbox_px=[520, 100, 760, 340], scale=10.0),
+            ],
+        )
+        rec = BuildRecord(
+            build_id="b1",
+            step_index=1,
+            ok=True,
+            kernel_summary={
+                "solid_count": 1,
+                "bounds_mm": [30.0, 20.0, 20.0],
+                "envelope_verification": {"ok": True, "hard_discrepancies": []},
+                "label_verification": {
+                    "measurable_total": 2,
+                    "label_share": 1.0,
+                    "labels_value_found_total": 2,
+                    "labels_value_found_count": 2,
+                    "labels_value_found_share": 1.0,
+                },
+            },
+        )
+        ws.register_build(rec)
+        ws.runtime_builds["b1"] = {"candidate": object(), "brep_summary": rec.kernel_summary}
+        return ws
+
+    # Side A (valid): both v1 and v2 align cleanly -> ok=True on both, built_verified
+    ws_ok = _make_ws()
+    env_ok = await verify_tools.run_verify_reproject_sheet(ws_ok, build_id="b1")
+    assert env_ok.ok
+    rm_ok = env_ok.data["reprojection_by_view"]
+    assert rm_ok["v1"]["ok"] is True and rm_ok["v2"]["ok"] is True
+    assert "unaligned_views" not in env_ok.warnings
+    assert evaluate_agent_outcome(ws_ok, requested_build_id="b1").build_status == "built_verified"
+
+    # Side B (corrupted): v2 has no admissible GOST relative basis -> MUST NOT be dropped!
+    monkeypatch.setattr(verify_tools, "_gost_relative_bases", lambda *_a, **_kw: [])
+    ws_bad = _make_ws()
+    env_bad = await verify_tools.run_verify_reproject_sheet(ws_bad, build_id="b1")
+    rm_bad = env_bad.data["reprojection_by_view"]
+    assert "v2" in rm_bad
+    assert rm_bad["v2"]["ok"] is False
+    assert rm_bad["v2"]["reason"] == "no_admissible_gost_basis"
+    assert "НЕ СОВМЕЩЁН" in env_bad.summary
+    assert "unaligned_views" in env_bad.warnings
+    verdict_bad = evaluate_agent_outcome(ws_bad, requested_build_id="b1")
+    assert verdict_bad.build_status == "preview_review_required"
+    assert any(b.get("code") == "REPROJECT_UNALIGNED" for b in verdict_bad.blockers)

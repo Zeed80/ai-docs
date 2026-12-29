@@ -1004,7 +1004,11 @@ def register_build_tools(registry: CadToolRegistry) -> None:
     for tdef in (
         CadToolDef(
             name="build.exec",
-            description="Выполнить шаг построения в живой сессии FreeCAD (cad_native) или накопительном CadBuilder (cad_api).",
+            description=(
+                "Выполнить шаг построения в живой сессии FreeCAD (cad_native) или накопительном CadBuilder (cad_api). "
+                "В cad_native доступны FreeCAD/App, Part, Vector (не Part.Vector!), math; newDocument/activeDocument "
+                "запрещены песочницей — итоговую Part.Shape присваивай в result, паспорт в PART."
+            ),
             args_model=_ExecArgs,
             handler=_build_exec,
             cost_class="kernel",

@@ -51,6 +51,7 @@ class ArbiterThresholds:
     """Acceptance thresholds for ``built_verified`` (calibrated on dev in R1.5)."""
 
     min_label_share: float = 0.65
+    min_unlocated_value_found_share: float = 0.90
     min_reproject_supported: float = 0.70
     min_reproject_explained: float = 0.45
     max_extent_rel_error: float = 0.045
@@ -227,11 +228,16 @@ def evaluate_agent_outcome(
         val_share = float(lv.get("labels_value_found_share") or 0.0)
         if val_total > 0:
             has_label_check = True
-            if val_share < th.min_label_share:
-                reasons.append(
-                    f"Доля размеров листа, найденных в B-Rep, {val_share:.0%} "
-                    f"ниже порога {th.min_label_share:.0%}"
+            eff_val_min = (
+                th.min_label_share if measurable_total > 0 else th.min_unlocated_value_found_share
+            )
+            if val_share < eff_val_min:
+                qual = (
+                    f"ниже порога {eff_val_min:.0%}"
+                    if measurable_total > 0
+                    else f"ниже строгого порога {eff_val_min:.0%} (без привязки надписей к геометрическому месту)"
                 )
+                reasons.append(f"Доля размеров листа, найденных в B-Rep, {val_share:.0%} {qual}")
                 blockers.append(
                     {
                         "code": "LABEL_VALUE_NOT_IN_BREP",
@@ -240,7 +246,7 @@ def evaluate_agent_outcome(
                         "label_id": None,
                         "detail": (
                             f"found={lv.get('labels_value_found_count', 0)}/{val_total} "
-                            f"({val_share:.1%})"
+                            f"({val_share:.1%}, min={eff_val_min:.0%}, measurable={measurable_total})"
                         ),
                     }
                 )
@@ -660,8 +666,13 @@ def check_ready_to_finalize(
     reproj_map = ks.get("reprojection_by_view")
     if not (isinstance(reproj_map, dict) and reproj_map):
         return False, None, ""
-    if workspace.label_registry and not isinstance(ks.get("label_verification"), dict):
-        return False, None, ""
+    if workspace.label_registry:
+        lv = ks.get("label_verification")
+        if not isinstance(lv, dict):
+            return False, None, ""
+        reg_len = lv.get("registry_len")
+        if isinstance(reg_len, int) and reg_len != len(workspace.label_registry):
+            return False, None, ""
 
     verdict = evaluate_agent_outcome(
         workspace,
@@ -679,6 +690,65 @@ def check_ready_to_finalize(
             "не делая лишних вырезов и не записывая стандартные правила ЕСКД в note.assumption.",
         )
     return False, None, ""
+
+
+async def run_full_r1_checks_for_build(
+    workspace: CadAgentWorkspace,
+    target: BuildRecord,
+    *,
+    force_refresh: bool = False,
+) -> bool:
+    """Compile (if lazy) and run full deterministic R1 verification on ``target``.
+
+    Updates ``target.deterministic_score`` and returns True if ``target`` remains valid.
+    """
+    if target.build_id not in workspace.runtime_builds and (
+        target.kernel_summary.get("compiled") is False or bool(target.code.strip())
+    ):
+        from app.ai.cad_agent.build_tools import ensure_runtime_build
+
+        _rec, rt, compile_err = await ensure_runtime_build(workspace, target.build_id)
+        if rt is None and compile_err:
+            target.ok = False
+            target.error = compile_err
+            target.kernel_summary["compile_error"] = compile_err
+            target.deterministic_score = 0.0
+            return False
+
+    if target.build_id not in workspace.runtime_builds:
+        return bool(target.ok)
+
+    from app.ai.cad_agent.verify_tools import (
+        run_verify_envelope,
+        run_verify_labels,
+        run_verify_reproject_sheet,
+    )
+
+    ks = target.kernel_summary or {}
+    # R1.1: Always run sheet-wide multi-view reprojection FIRST so R1.2 label verification
+    # has exact 3D view orientations and sheet scale. Never swallow errors silently.
+    need_reproj = (
+        force_refresh
+        or not isinstance(ks.get("reprojection_by_view"), dict)
+        or not ks.get("reprojection_by_view")
+    )
+    if (
+        need_reproj
+        and workspace.prepared_png
+        and workspace.runtime_builds.get(target.build_id, {}).get("candidate") is not None
+    ):
+        try:
+            target.kernel_summary.pop("reprojection_error", None)
+            await run_verify_reproject_sheet(workspace, build_id=target.build_id)
+        except Exception as exc:  # noqa: BLE001 — record explicitly as blocker/warning
+            target.kernel_summary["reprojection_error"] = f"{type(exc).__name__}: {str(exc)[:180]}"
+    if workspace.label_registry and (
+        force_refresh or not isinstance(target.kernel_summary.get("label_verification"), dict)
+    ):
+        await run_verify_labels(workspace, build_id=target.build_id)
+    if force_refresh or not isinstance(target.kernel_summary.get("envelope_verification"), dict):
+        await run_verify_envelope(workspace, build_id=target.build_id)
+    return bool(target.ok)
 
 
 async def evaluate_agent_outcome_async(
@@ -705,61 +775,84 @@ async def evaluate_agent_outcome_async(
             thresholds=thresholds,
         )
 
-    chosen = _select_build(workspace, requested_build_id)
-    if (
-        chosen is not None
-        and chosen.build_id not in workspace.runtime_builds
-        and (chosen.kernel_summary.get("compiled") is False or bool(chosen.code.strip()))
-    ):
-        from app.ai.cad_agent.build_tools import ensure_runtime_build
-
-        _rec, rt, compile_err = await ensure_runtime_build(workspace, chosen.build_id)
-        if rt is None and compile_err:
-            chosen.ok = False
-            chosen.error = compile_err
-            chosen.kernel_summary["compile_error"] = compile_err
-            alt = _select_build(workspace, None)
-            if (
-                alt is not None
-                and alt.build_id != chosen.build_id
-                and alt.build_id not in workspace.runtime_builds
-                and (alt.kernel_summary.get("compiled") is False or bool(alt.code.strip()))
-            ):
-                _rec2, rt2, err2 = await ensure_runtime_build(workspace, alt.build_id)
-                if rt2 is not None:
-                    chosen = alt
-                elif err2:
-                    alt.ok = False
-                    alt.error = err2
-                    alt.kernel_summary["compile_error"] = err2
-
-    if chosen is not None and (chosen.build_id in workspace.runtime_builds):
-        from app.ai.cad_agent.verify_tools import (
-            run_verify_envelope,
-            run_verify_labels,
-            run_verify_reproject_sheet,
-        )
-
-        # R1.1: Always run sheet-wide multi-view reprojection FIRST so R1.2 label verification
-        # has exact 3D view orientations and sheet scale. Never swallow errors silently.
-        if (
-            workspace.prepared_png
-            and workspace.runtime_builds.get(chosen.build_id, {}).get("candidate") is not None
-        ):
-            try:
-                chosen.kernel_summary.pop("reprojection_error", None)
-                await run_verify_reproject_sheet(workspace, build_id=chosen.build_id)
-            except Exception as exc:  # noqa: BLE001 — record explicitly as blocker/warning
-                chosen.kernel_summary["reprojection_error"] = (
-                    f"{type(exc).__name__}: {str(exc)[:180]}"
-                )
-        if workspace.label_registry:
-            await run_verify_labels(workspace, build_id=chosen.build_id)
-        await run_verify_envelope(workspace, build_id=chosen.build_id)
+    effective_requested = requested_build_id
+    if effective_requested:
+        chosen = _select_build(workspace, effective_requested)
+        if chosen is not None:
+            ok_chosen = await run_full_r1_checks_for_build(workspace, chosen, force_refresh=True)
+            if not ok_chosen:
+                alt = _select_build(workspace, None)
+                if alt is not None and alt.build_id != chosen.build_id:
+                    await run_full_r1_checks_for_build(workspace, alt, force_refresh=True)
+                    effective_requested = alt.build_id
+            else:
+                # R6.4: If newer ok builds exist after the explicitly finalized build, evaluate
+                # up to the last 2 newer builds on equal R1 footing so a genuinely better recent
+                # build (passing built_verified or >= +0.02 higher full-R1 score) is not discarded.
+                newer = [b for b in workspace.builds if b.ok and b.step_index > chosen.step_index][
+                    -2:
+                ]
+                if newer:
+                    v_chosen = evaluate_agent_outcome(
+                        workspace,
+                        requested_build_id=chosen.build_id,
+                        stop_reason=stop_reason,
+                        thresholds=thresholds,
+                    )
+                    best_newer: BuildRecord | None = None
+                    best_newer_verified = False
+                    for nb in newer:
+                        if not await run_full_r1_checks_for_build(
+                            workspace, nb, force_refresh=True
+                        ):
+                            continue
+                        v_nb = evaluate_agent_outcome(
+                            workspace,
+                            requested_build_id=nb.build_id,
+                            stop_reason=stop_reason,
+                            thresholds=thresholds,
+                        )
+                        nb_ver = v_nb.build_status == "built_verified"
+                        if best_newer is None or (nb_ver, nb.deterministic_score, nb.step_index) > (
+                            best_newer_verified,
+                            best_newer.deterministic_score,
+                            best_newer.step_index,
+                        ):
+                            best_newer = nb
+                            best_newer_verified = nb_ver
+                    if best_newer is not None:
+                        chosen_ver = v_chosen.build_status == "built_verified"
+                        should_upgrade = (best_newer_verified and not chosen_ver) or (
+                            best_newer_verified == chosen_ver
+                            and best_newer.deterministic_score >= chosen.deterministic_score + 0.02
+                        )
+                        if should_upgrade:
+                            workspace.add_warning(
+                                f"arbiter_upgraded_to_newer_build:{chosen.build_id}->{best_newer.build_id}"
+                            )
+                            workspace.best_build_id = best_newer.build_id
+                            effective_requested = best_newer.build_id
+    else:
+        # R6.4: When auto-finalizing without an explicit finalize(build_id=...), verify
+        # both best_so_far and the latest ok builds on equal R1 footing before selecting!
+        valid_builds = [b for b in workspace.builds if b.ok]
+        candidates: list[BuildRecord] = []
+        seen_ids: set[str] = set()
+        for cand in (workspace.best_so_far, *valid_builds[-2:]):
+            if cand is not None and cand.ok and cand.build_id not in seen_ids:
+                seen_ids.add(cand.build_id)
+                candidates.append(cand)
+        for cand in candidates:
+            await run_full_r1_checks_for_build(workspace, cand, force_refresh=True)
+        surviving = [b for b in workspace.builds if b.ok]
+        if surviving:
+            best_after = max(surviving, key=lambda b: (b.deterministic_score, b.step_index))
+            workspace.best_build_id = best_after.build_id
+            effective_requested = best_after.build_id
 
     return evaluate_agent_outcome(
         workspace,
-        requested_build_id=requested_build_id,
+        requested_build_id=effective_requested,
         stop_reason=stop_reason,
         thresholds=thresholds,
     )

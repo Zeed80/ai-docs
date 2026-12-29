@@ -269,3 +269,49 @@ async def test_r6_1_2_zoom_cache_union_coverage_and_resolution_two_sided() -> No
     assert e_wide.data["cached"] is False
     _, e_sharp = await reg.invoke("sheet.zoom", {"bbox": [600, 600, 900, 900], "scale": 1.0}, ws)
     assert e_sharp.data["cached"] is False and e_sharp.image_b64 is not None
+
+
+def test_r6_4_1_resolve_sheet_px_per_mm_enlargement_vs_1to1_two_sided() -> None:
+    """R6.4.1: GOST 2.302 4:1 enlargement sheet (~45.7 px/mm on 4800x3400 A3) must not be
+    truncated by the old 25 px/mm cap, while 1:1 sheets (~11.4 px/mm) remain accurate."""
+    import cv2
+    import numpy as np
+
+    from app.ai.cad_agent.perception import resolve_sheet_px_per_mm
+    from app.ai.cad_agent.workspace import CadAgentWorkspace, ViewEntry
+
+    # Side A: 4:1 enlargement on 4800x3400 A3 sheet -> 24 mm part spans ~1097 px (~45.7 px/mm)
+    gray_4to1 = np.full((3400, 4800), 255, dtype=np.uint8)
+    cv2.rectangle(gray_4to1, (500, 600), (1597, 1331), 0, 8)  # 1097x731 px (24x16 mm @ 45.7 px/mm)
+    ws_4to1 = CadAgentWorkspace(
+        generation_id="r6-4-1-4to1",
+        sheet_width_px=4800,
+        sheet_height_px=3400,
+        seed_passport={"scale": "4:1", "sheet_format": "A3"},
+        view_registry=[ViewEntry(view_id="v1", role="front", bbox_px=[460, 560, 1640, 1370])],
+        label_registry=[
+            {"id": "L1", "text": "24", "kind": "linear", "value": 24.0, "view_id": "v1"},
+            {"id": "L2", "text": "Ø16", "kind": "diameter", "value": 16.0, "view_id": "v1"},
+        ],
+    )
+    info_4to1 = resolve_sheet_px_per_mm(ws_4to1, gray_4to1)
+    assert info_4to1["px_per_mm"] is not None
+    assert info_4to1["px_per_mm"] == pytest.approx(45.71, rel=0.05)
+
+    # Side B: 1:1 sheet on 3508x2480 A4 -> 100x60 mm part spans 1181x709 px (~11.81 px/mm)
+    gray_1to1 = np.full((2480, 3508), 255, dtype=np.uint8)
+    cv2.rectangle(gray_1to1, (400, 400), (1581, 1109), 0, 8)
+    ws_1to1 = CadAgentWorkspace(
+        generation_id="r6-4-1-1to1",
+        sheet_width_px=3508,
+        sheet_height_px=2480,
+        seed_passport={"scale": "1:1", "sheet_format": "A4"},
+        view_registry=[ViewEntry(view_id="v1", role="front", bbox_px=[360, 360, 1620, 1150])],
+        label_registry=[
+            {"id": "L1", "text": "100", "kind": "linear", "value": 100.0, "view_id": "v1"},
+            {"id": "L2", "text": "60", "kind": "linear", "value": 60.0, "view_id": "v1"},
+        ],
+    )
+    info_1to1 = resolve_sheet_px_per_mm(ws_1to1, gray_1to1)
+    assert info_1to1["px_per_mm"] is not None
+    assert info_1to1["px_per_mm"] == pytest.approx(11.81, rel=0.05)

@@ -4575,12 +4575,29 @@ def compare_step_iou(request: CompareStepIouRequest) -> dict[str, Any]:
 
     truth_vol = float(truth.Volume)
     pred_vol = float(pred.Volume)
+    min_vol = min(truth_vol, pred_vol)
     t_bb = truth.BoundBox
     t_center = t_bb.Center
     try:
         t_com = truth.CenterOfMass
     except Exception:  # noqa: BLE001
         t_com = t_center
+
+    def _robust_common_volume(a: Part.Shape, b: Part.Shape) -> float:
+        """Compute intersection volume, guarding against OCC coplanar/coaxial seam 0.0 degeneracy."""
+        vol = 0.0
+        try:
+            vol = float(a.common(b).Volume)
+        except Exception:  # noqa: BLE001
+            vol = 0.0
+        if vol <= 0.05 * min_vol:
+            try:
+                b_jit = b.copy()
+                b_jit.translate(App.Vector(1.1e-3, 1.3e-3, -1.7e-3))
+                vol = max(vol, float(a.common(b_jit).Volume))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        return max(0.0, min(min_vol, vol))
 
     best_iou = -1.0
     best_bbox_err = float("inf")
@@ -4602,10 +4619,7 @@ def compare_step_iou(request: CompareStepIouRequest) -> dict[str, Any]:
 
         aligned = rot.copy()
         aligned.translate(t_center - r_bb.Center)
-        try:
-            inter = float(truth.common(aligned).Volume)
-        except Exception:  # noqa: BLE001
-            continue
+        inter = _robust_common_volume(truth, aligned)
         union = truth_vol + pred_vol - inter
         iou = max(0.0, min(1.0, inter / union)) if union > 1e-6 else 0.0
         if (iou, -bbox_err) > (best_iou, -best_bbox_err):
@@ -4628,9 +4642,9 @@ def compare_step_iou(request: CompareStepIouRequest) -> dict[str, Any]:
             r_com = cand_rot.CenterOfMass
             aligned = cand_rot.copy()
             aligned.translate(t_com - r_com)
-            inter = float(truth.common(aligned).Volume)
         except Exception:  # noqa: BLE001
             continue
+        inter = _robust_common_volume(truth, aligned)
         union = truth_vol + pred_vol - inter
         com_iou = max(0.0, min(1.0, inter / union)) if union > 1e-6 else 0.0
         if (com_iou, -cand_bbox_err) > (best_iou, -best_bbox_err):

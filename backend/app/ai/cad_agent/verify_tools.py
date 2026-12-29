@@ -973,6 +973,7 @@ async def run_verify_reproject_sheet(
                     int,
                 ],
             ],
+            dict[str, str],
         ]
     ] = []
     other_views = [v for v in geom_views if v.view_id != main_view.view_id and v.view_id in preps]
@@ -1000,6 +1001,7 @@ async def run_verify_reproject_sheet(
                 tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]], str, int
             ],
         ] = {main_view.view_id: (main_basis, p_m, rot_m)}
+        stage1_unaligned: dict[str, str] = {}
         total_r = r_m
         for ov in other_views:
             ov_sec = bool(
@@ -1016,13 +1018,30 @@ async def run_verify_reproject_sheet(
             if best_ov[0] >= 0:
                 assign[ov.view_id] = (best_ov[1], best_ov[2], best_ov[3])
                 total_r += best_ov[0]
-        ranked_orientations.append((total_r / max(1, len(assign)), main_basis, assign))
+            else:
+                stage1_unaligned[ov.view_id] = "no_admissible_gost_basis"
+        ranked_orientations.append(
+            (total_r / max(1, len(preps)), main_basis, assign, stage1_unaligned)
+        )
 
     if not ranked_orientations:
+        unaligned_empty = {
+            v.view_id: {
+                "ok": False,
+                "scale_verified": True,
+                "build_id": rec.build_id,
+                "view_id": v.view_id,
+                "reason": failed_views.get(v.view_id, {}).get("reason", "empty_projection"),
+            }
+            for v in geom_views
+        }
+        rec.kernel_summary["reprojection_by_view"] = unaligned_empty
+        _update_deterministic_score(ws, rec)
         return ToolEnvelope(
             ok=False,
             summary="Проекция модели оказалась пустой.",
-            warnings=["empty_projection"],
+            data={"reprojection_by_view": unaligned_empty},
+            warnings=["empty_projection", "unaligned_views"],
         )
 
     ranked_orientations.sort(key=lambda item: -item[0])
@@ -1033,10 +1052,11 @@ async def run_verify_reproject_sheet(
     best_solution: dict[str, Any] | None = None
     view_by_id = {v.view_id: v for v in geom_views}
 
-    for _rough, main_basis, assign in top_orientations:
+    for _rough, main_basis, assign, s1_unaligned in top_orientations:
         for sm in scale_mults:
             eff_px_per_mm = base_px_per_mm * sm
             per_view_res: dict[str, dict[str, Any]] = {}
+            per_view_unaligned: dict[str, str] = dict(s1_unaligned)
             resolved_assign: dict[
                 str,
                 tuple[
@@ -1085,6 +1105,7 @@ async def run_verify_reproject_sheet(
                         best_scored = scored_c
                         best_pname = cand_p
                 if best_scored is None:
+                    per_view_unaligned[vid] = "projection_unscored"
                     continue
                 resolved_assign[vid] = (v_basis, best_pname, r90)
                 per_view_res[vid] = {
@@ -1096,7 +1117,7 @@ async def run_verify_reproject_sheet(
                     "n_hat": list(v_basis[2]),
                 }
                 f1_sum += float(best_scored["f1"])
-            avg_f1 = f1_sum / max(1, len(per_view_res))
+            avg_f1 = f1_sum / max(1, len(preps))
             if best_solution is None or avg_f1 > best_solution["avg_f1"]:
                 best_solution = {
                     "avg_f1": avg_f1,
@@ -1105,6 +1126,7 @@ async def run_verify_reproject_sheet(
                     "px_per_mm": eff_px_per_mm,
                     "assign": resolved_assign,
                     "per_view": per_view_res,
+                    "unaligned": per_view_unaligned,
                 }
 
     assert best_solution is not None
@@ -1163,6 +1185,18 @@ async def run_verify_reproject_sheet(
             "missed_sheet_boxes_px": vres["missed_sheet_boxes_px"],
         }
 
+    # R6.4.2: Never silently drop any geometry view from reproj_map.
+    best_unaligned: dict[str, str] = dict(best_solution.get("unaligned") or {})
+    for v in geom_views:
+        if v.view_id not in reproj_map:
+            reproj_map[v.view_id] = {
+                "ok": False,
+                "scale_verified": True,
+                "build_id": rec.build_id,
+                "view_id": v.view_id,
+                "reason": best_unaligned.get(v.view_id, "view_unaligned"),
+            }
+
     rec.kernel_summary["reprojection_by_view"] = reproj_map
     rec.kernel_summary["sheet_orientation"] = {
         "main_view_id": main_view.view_id,
@@ -1177,11 +1211,17 @@ async def run_verify_reproject_sheet(
     new_score = _update_deterministic_score(ws, rec)
 
     focus = reproj_map.get(target_overlay_vid) or next(iter(reproj_map.values()))
-    summary_parts = [
-        f"{vid}: supp={m.get('body_supported', 0):.0%}/expl={m.get('sheet_explained', 0):.0%}"
-        for vid, m in reproj_map.items()
-        if m.get("ok")
-    ]
+    summary_parts: list[str] = []
+    has_unaligned = False
+    for vid, m in reproj_map.items():
+        if m.get("ok"):
+            part = f"{vid}: supp={m.get('body_supported', 0):.0%}/expl={m.get('sheet_explained', 0):.0%}"
+            if m.get("extent_ok") is False:
+                part += f" [габарит Δ={float(m.get('extent_rel_error') or 0):.1%}>4.5%]"
+            summary_parts.append(part)
+        else:
+            has_unaligned = True
+            summary_parts.append(f"{vid}: НЕ СОВМЕЩЁН ({m.get('reason') or 'view_unaligned'})")
     return ToolEnvelope(
         ok=True,
         summary=(
@@ -1194,6 +1234,7 @@ async def run_verify_reproject_sheet(
             "sheet_orientation": rec.kernel_summary["sheet_orientation"],
             "deterministic_score": new_score,
         },
+        warnings=["unaligned_views"] if has_unaligned else [],
         image_b64=framed_b64,
     )
 
@@ -1816,6 +1857,7 @@ async def run_verify_labels(
     label_share = (len(matched) / measurable_total) if measurable_total > 0 else 1.0
     data = {
         "build_id": rec.build_id,
+        "registry_len": len(ws.label_registry),
         "measurable_total": measurable_total,
         "matched_count": len(matched),
         "missed_count": len(missed),

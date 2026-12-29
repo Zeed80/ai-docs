@@ -16,6 +16,7 @@ from app.ai.cad_agent.arbiter import (
     ArbiterVerdict,
     check_ready_to_finalize,
     evaluate_agent_outcome_async,
+    run_full_r1_checks_for_build,
 )
 from app.ai.cad_agent.budget import CadAgentBudget
 from app.ai.cad_agent.context import compact_context, count_images_in_messages
@@ -370,10 +371,35 @@ async def run_cad_agent_loop(
                     )
                     if stagnation_k > 0 and workspace.last_score_improvement_step > 0:
                         if steps_stagnant >= 2 * stagnation_k and not has_unverified_recent_build:
-                            workspace.add_warning(
-                                f"auto_finalized_after_{steps_stagnant}_stagnant_steps"
-                            )
-                            auto_finalize_now = True
+                            # R6.4: Before auto-finalizing, verify latest_ok if it lacks full R1 checks;
+                            # if it genuinely improves best_verified_score, reset stagnation instead of stopping.
+                            if latest_ok is not None and (
+                                not isinstance(latest_ks.get("reprojection_by_view"), dict)
+                                or not latest_ks.get("reprojection_by_view")
+                                or (
+                                    bool(workspace.label_registry)
+                                    and not isinstance(latest_ks.get("label_verification"), dict)
+                                )
+                                or not isinstance(latest_ks.get("envelope_verification"), dict)
+                            ):
+                                await run_full_r1_checks_for_build(workspace, latest_ok)
+                                curr_best_score = max(
+                                    (
+                                        float(b.deterministic_score or 0.0)
+                                        for b in workspace.builds
+                                        if b.ok
+                                    ),
+                                    default=0.0,
+                                )
+                                if curr_best_score >= workspace.best_verified_score + 0.005:
+                                    workspace.best_verified_score = round(curr_best_score, 4)
+                                    workspace.last_score_improvement_step = next_step
+                                    steps_stagnant = 0
+                            if steps_stagnant >= 2 * stagnation_k:
+                                workspace.add_warning(
+                                    f"auto_finalized_after_{steps_stagnant}_stagnant_steps"
+                                )
+                                auto_finalize_now = True
                         elif steps_stagnant >= stagnation_k and (
                             steps_stagnant == stagnation_k
                             or (steps_stagnant - stagnation_k) % 10 == 0
