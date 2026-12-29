@@ -141,6 +141,9 @@ class CadAgentWorkspace:
     vector_context_notes: str = ""
     baseline_overlay_recall: float | None = None
     run_warnings: list[str] = field(default_factory=list)
+    # R6.1.1: convergence stagnation tracker persisted across checkpoints
+    best_verified_score: float = 0.0
+    last_score_improvement_step: int = 0
     # Transient runtime-only fields (never serialized to Postgres)
     prepared_png: bytes | None = field(default=None, repr=False)
     cleaned_sheet_png: bytes | None = field(default=None, repr=False)
@@ -237,6 +240,8 @@ class CadAgentWorkspace:
                 else None
             ),
             "run_warnings": list(self.run_warnings),
+            "best_verified_score": round(float(self.best_verified_score), 4),
+            "last_score_improvement_step": int(self.last_score_improvement_step),
         }
 
     @classmethod
@@ -317,5 +322,7 @@ class CadAgentWorkspace:
             run_warnings=[
                 str(w).strip() for w in (data.get("run_warnings") or []) if str(w or "").strip()
             ][:100],
+            best_verified_score=float(data.get("best_verified_score") or 0.0),
+            last_score_improvement_step=int(data.get("last_score_improvement_step") or 0),
             prepared_png=prepared_png,
         )

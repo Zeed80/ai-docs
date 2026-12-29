@@ -828,12 +828,25 @@ async def _eval_3d_entry(
                 generation_id=f"r1_eval_{entry.id}",
             )
 
-        eff_build_status = str(getattr(res, "build_status", "") or "")
-        if method != "cad_agent" and built:
-            if bool(getattr(res, "degraded", False)):
-                eff_build_status = "preview_review_required"
-            else:
-                eff_build_status = r1_independent_status
+        eff_build_status = str(
+            getattr(res, "build_status", "")
+            or (
+                "preview_review_required"
+                if getattr(res, "degraded", False)
+                else ("built_unverified" if built else "blocked")
+            )
+        )
+        agent_trace_list = list(getattr(res, "agent_trace", []) or [])
+        builds_count = sum(
+            1
+            for t in agent_trace_list
+            if isinstance(t, dict)
+            and t.get("tool") in ("build.exec", "build.run", "build.boolean", "build.patch")
+            and t.get("ok") is True
+        )
+        zooms_count = sum(
+            1 for t in agent_trace_list if isinstance(t, dict) and t.get("tool") == "sheet.zoom"
+        )
         honest_outcome = score_honest_outcome(
             entry=entry,
             built=built,
@@ -877,9 +890,11 @@ async def _eval_3d_entry(
             "honest_outcome": honest_outcome,
             "code": str(res.code or ""),
             "turns": int(res.turns or 0),
+            "builds_count": builds_count,
+            "zooms_count": zooms_count,
             "methods_read": list(getattr(res, "methods_read", []) or []),
             "agent_engine": str(getattr(res, "engine", "") or ""),
-            "agent_trace": list(getattr(res, "agent_trace", []) or []),
+            "agent_trace": agent_trace_list,
             "llm_calls_count": llm_calls,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
@@ -1490,10 +1505,23 @@ def _write_run_outputs(
         encoding="utf-8",
     )
     if baseline:
-        base_summary_path = out_root / baseline / "summary.json"
-        if base_summary_path.is_file():
-            base_data = json.loads(base_summary_path.read_text(encoding="utf-8"))
-            base_records = list(base_data.get("records") or [])
+        base_dir = out_root / baseline
+        base_summary_path = base_dir / "summary.json"
+        if base_dir.is_dir():
+            base_records: list[dict[str, Any]] = []
+            if base_summary_path.is_file():
+                base_data = json.loads(base_summary_path.read_text(encoding="utf-8"))
+                base_records = list(base_data.get("records") or [])
+            if not base_records:
+                for p in sorted(base_dir.glob("*.json")):
+                    if p.name == "summary.json" or not p.is_file():
+                        continue
+                    try:
+                        rec = json.loads(p.read_text(encoding="utf-8"))
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if isinstance(rec, dict) and rec.get("id"):
+                        base_records.append(rec)
             curr_ids = {str(r.get("id")) for r in records}
             if curr_ids and len(curr_ids) < len(base_records):
                 base_records = [r for r in base_records if str(r.get("id")) in curr_ids]

@@ -127,12 +127,23 @@ class CadToolRegistry:
                 warnings=["tool_exception"],
             )
 
-        # R2.4: Verifiable first-build-before-step-10 rule for 3D runs (model prompt rule, not geometry heuristic)
+        # R2.4 + R6.1.3: First-build-before-step-10 & post-build perception spiral guard
         _perception_prefixes = ("sheet.", "views.", "labels.", "measure.", "methods.")
+        _mutating_build_tools = (
+            "build.exec",
+            "build.boolean",
+            "build.undo",
+            "build.run",
+            "build.patch",
+            "build.reset",
+        )
         has_build = bool(
             workspace.builds
             or workspace.accepted_steps
-            or any(str(s.get("tool") or "").startswith("build.") for s in workspace.step_history)
+            or any(
+                str(s.get("tool") or "") in _mutating_build_tools and s.get("ok") is True
+                for s in workspace.step_history
+            )
         )
         if (
             workspace.mode == "3d"
@@ -142,30 +153,67 @@ class CadToolRegistry:
         ):
             if "no_build_after_10_steps" not in env.warnings:
                 env.warnings.append("no_build_after_10_steps")
-            warn_ru = (
-                f"Выполнено {workspace.completed_steps} шагов без построения build.*! "
-                "Немедленно построй базовое тело через build.exec или build.run "
-                "(либо вызови refuse при невозможности 3D) и проверь через verify.reproject."
-            )
+            if workspace.completed_steps >= 11:
+                if "perception_image_suppressed_until_rebuild" not in env.warnings:
+                    env.warnings.append("perception_image_suppressed_until_rebuild")
+                env.image_b64 = None
+                env.data["image_suppressed"] = True
+                env.data["workspace_summary"] = {
+                    "best_build_id": None,
+                    "labels_count": len(workspace.label_registry),
+                    "views_count": len(workspace.view_registry),
+                }
+                warn_ru = (
+                    f"Выполнено {workspace.completed_steps} шагов без единой сборки — "
+                    "подача изображений восприятия приостановлена. Немедленно построй базовое "
+                    "тело через build.exec / build.run либо вызови refuse."
+                )
+            else:
+                warn_ru = (
+                    f"Выполнено {workspace.completed_steps} шагов без построения build.*! "
+                    "Немедленно построй базовое тело через build.exec или build.run "
+                    "(либо вызови refuse при невозможности 3D) и проверь через verify.reproject."
+                )
             env.data["build_overdue_warning"] = warn_ru
             env.summary = f"{env.summary} [ПРЕДУПРЕЖДЕНИЕ: {warn_ru}]"
         elif workspace.mode == "3d" and has_build and tool.name.startswith(_perception_prefixes):
-            # D-R2f: Break post-build perception spirals (e.g. 20+ reads/zooms without rebuilding or finalizing)
-            perception_since_build = 0
+            # R6.1.3: Count perception steps since the last successful MUTATING build tool
+            # (read-only build.inspect/api_help/render and failed build.exec do NOT reset the streak).
+            prev_perception_since_rebuild = 0
             for st in reversed(workspace.step_history):
                 tname = str(st.get("tool") or "")
-                if tname.startswith("build."):
+                if tname in _mutating_build_tools and st.get("ok") is True:
                     break
                 if tname.startswith(_perception_prefixes):
-                    perception_since_build += 1
-            if perception_since_build >= 8:
+                    prev_perception_since_rebuild += 1
+            streak = prev_perception_since_rebuild + 1
+            if streak >= 8:
                 if "no_rebuild_after_8_perception_steps" not in env.warnings:
                     env.warnings.append("no_rebuild_after_8_perception_steps")
-                warn_ru = (
-                    f"После последней сборки выполнено {perception_since_build + 1} шагов "
-                    "чтения/замеров без обновления 3D-модели! Примени уточнения через "
-                    "build.exec / build.run и проверь verify.reproject, либо вызови finalize."
-                )
+                if streak >= 9:
+                    # Second+ firing: suppress image and return compact workspace summary
+                    if "perception_image_suppressed_until_rebuild" not in env.warnings:
+                        env.warnings.append("perception_image_suppressed_until_rebuild")
+                    env.image_b64 = None
+                    env.data["image_suppressed"] = True
+                    best_rec = workspace.best_so_far
+                    env.data["workspace_summary"] = {
+                        "best_build_id": best_rec.build_id if best_rec else None,
+                        "deterministic_score": best_rec.deterministic_score if best_rec else 0.0,
+                        "labels_count": len(workspace.label_registry),
+                        "views_count": len(workspace.view_registry),
+                    }
+                    warn_ru = (
+                        f"Повторное срабатывание стража чтения ({streak} шагов восприятия подряд "
+                        "без пересборки): изображение не отправлено. Перейди к build.exec / "
+                        "build.run для обновления модели либо вызови finalize."
+                    )
+                else:
+                    warn_ru = (
+                        f"После последней пересборки выполнено {streak} шагов "
+                        "чтения/замеров без обновления 3D-модели! Примени уточнения через "
+                        "build.exec / build.run и проверь verify.reproject, либо вызови finalize."
+                    )
                 env.data["rebuild_overdue_warning"] = warn_ru
                 env.summary = f"{env.summary} [ПРЕДУПРЕЖДЕНИЕ: {warn_ru}]"
 
@@ -188,9 +236,18 @@ class _ReadMethodArgs(BaseModel):
 
 
 class _NoteAssumptionArgs(BaseModel):
-    parameter: str = Field(..., description="Название параметра, которого нет на чертеже")
+    parameter: str = Field(
+        ...,
+        description=(
+            "Название реально отсутствующего размера (НЕ стандартное правило ГОСТ 2.307 вроде "
+            "сквозного отверстия, фазы 0° на осях симметрии, фасок из ТТ или замыкающего звена цепи)"
+        ),
+    )
     value: float | str = Field(..., description="Принятое значение (в мм или текстом)")
-    reason: str = Field(..., description="Почему размер пришлось принять без явной надписи")
+    reason: str = Field(
+        ...,
+        description="Почему размер невозможно получить ни из надписей/ТТ, ни из цепей, ни из measure.*",
+    )
 
 
 class _AskOperatorArgs(BaseModel):
@@ -367,7 +424,11 @@ def build_default_core_registry(*, router: Any | None = None) -> CadToolRegistry
     reg.register(
         CadToolDef(
             name="note.assumption",
-            description="Зафиксировать допущение для размера, которого нет на чертеже (origin=guessed).",
+            description=(
+                "ТОЛЬКО для реально отсутствующего размера (ставит блокер ручной проверки GUESSED_ASSUMPTION). "
+                "НЕ вызывай для правил ГОСТ 2.307: сквозных отверстий без 'гл.', отверстий на осях симметрии (0°) "
+                "и равномерных массивов 360°/N, замыкающих звеньев цепи, фасок из ТТ, справочных размеров (*) и measure.*."
+            ),
             args_model=_NoteAssumptionArgs,
             handler=_handle_note_assumption,
             cost_class="cheap",
@@ -442,7 +503,10 @@ def build_default_2d_registry(*, router: Any | None = None) -> CadToolRegistry:
     reg.register(
         CadToolDef(
             name="note.assumption",
-            description="Зафиксировать допущение для элемента, которого нет на чертеже (origin=guessed).",
+            description=(
+                "ТОЛЬКО для реально отсутствующего элемента/размера (ставит блокер ручной проверки). "
+                "НЕ вызывай для стандартных правил ГОСТ 2.307 и справочных размеров (*)."
+            ),
             args_model=_NoteAssumptionArgs,
             handler=_handle_note_assumption,
             cost_class="cheap",

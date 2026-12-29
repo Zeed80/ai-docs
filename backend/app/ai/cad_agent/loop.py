@@ -14,6 +14,7 @@ import structlog
 
 from app.ai.cad_agent.arbiter import (
     ArbiterVerdict,
+    check_ready_to_finalize,
     evaluate_agent_outcome_async,
 )
 from app.ai.cad_agent.budget import CadAgentBudget
@@ -132,6 +133,7 @@ async def run_cad_agent_loop(
     thinking: bool | None = None,
     thinking_level: Literal["low", "medium", "high", "max", "xhigh"] | None = None,
     max_output_tokens: int = 12288,
+    stagnation_k: int = 25,
     on_checkpoint: CheckpointFn | None = None,
     is_cancelled: CancelCheckFn | None = None,
 ) -> CadAgentRunResult:
@@ -328,6 +330,104 @@ async def run_cad_agent_loop(
                 }
             )
 
+            # R6.1.1: Convergence check (ready-to-finalize hint + K/2K stagnation detector)
+            ready_hint = ""
+            stagnation_warning = ""
+            auto_finalize_now = False
+            if workspace.terminal_action is None:
+                _ready_ok, _ready_bid, ready_hint = check_ready_to_finalize(workspace)
+
+                if workspace.mode == "3d" and workspace.best_so_far is not None:
+                    curr_best_score = max(
+                        (float(b.deterministic_score or 0.0) for b in workspace.builds if b.ok),
+                        default=0.0,
+                    )
+                    if (
+                        workspace.last_score_improvement_step == 0
+                        or curr_best_score >= workspace.best_verified_score + 0.005
+                    ):
+                        workspace.best_verified_score = round(curr_best_score, 4)
+                        workspace.last_score_improvement_step = next_step
+
+                    steps_stagnant = next_step - workspace.last_score_improvement_step
+                    latest_ok = max(
+                        (b for b in workspace.builds if b.ok),
+                        key=lambda b: b.step_index,
+                        default=None,
+                    )
+                    latest_ks = (latest_ok.kernel_summary or {}) if latest_ok is not None else {}
+                    has_unverified_recent_build = (
+                        latest_ok is not None
+                        and (next_step - int(latest_ok.step_index or 0)) <= 3
+                        and (
+                            not isinstance(latest_ks.get("reprojection_by_view"), dict)
+                            or not latest_ks.get("reprojection_by_view")
+                            or (
+                                bool(workspace.label_registry)
+                                and not isinstance(latest_ks.get("label_verification"), dict)
+                            )
+                        )
+                    )
+                    if stagnation_k > 0 and workspace.last_score_improvement_step > 0:
+                        if steps_stagnant >= 2 * stagnation_k and not has_unverified_recent_build:
+                            workspace.add_warning(
+                                f"auto_finalized_after_{steps_stagnant}_stagnant_steps"
+                            )
+                            auto_finalize_now = True
+                        elif steps_stagnant >= stagnation_k and (
+                            steps_stagnant == stagnation_k
+                            or (steps_stagnant - stagnation_k) % 10 == 0
+                        ):
+                            best_bid = workspace.best_so_far.build_id
+                            rem = max(1, 2 * stagnation_k - steps_stagnant)
+                            stagnation_warning = (
+                                f"[СТАГНАЦИЯ СХОДИМОСТИ] Оценка лучшей сборки ({best_bid}, "
+                                f"score={workspace.best_verified_score:.3f}) не улучшалась "
+                                f"{steps_stagnant} шагов. Если существенных правок геометрии "
+                                f"больше нет — вызови finalize(build_id='{best_bid}', ...); "
+                                f"через {rem} шагов без улучшения прогон завершится автоматически "
+                                f"с лучшей сборкой {best_bid}."
+                            )
+                elif workspace.mode == "2d" and (
+                    workspace.last_texts_check
+                    or workspace.last_dimensions_check
+                    or workspace.last_overlay_metrics
+                ):
+                    parts_2d: list[float] = []
+                    if isinstance(workspace.last_texts_check.get("exact_share"), (int, float)):
+                        parts_2d.append(float(workspace.last_texts_check["exact_share"]))
+                    if isinstance(
+                        workspace.last_dimensions_check.get("agreement_share"), (int, float)
+                    ):
+                        parts_2d.append(float(workspace.last_dimensions_check["agreement_share"]))
+                    if isinstance(workspace.last_overlay_metrics.get("recall_4px"), (int, float)):
+                        parts_2d.append(float(workspace.last_overlay_metrics["recall_4px"]))
+                    curr_2d = sum(parts_2d) / len(parts_2d) if parts_2d else 0.0
+                    if (
+                        workspace.last_score_improvement_step == 0
+                        or curr_2d >= workspace.best_verified_score + 0.005
+                    ):
+                        workspace.best_verified_score = round(curr_2d, 4)
+                        workspace.last_score_improvement_step = next_step
+                    steps_stagnant = next_step - workspace.last_score_improvement_step
+                    if stagnation_k > 0 and workspace.last_score_improvement_step > 0:
+                        if steps_stagnant >= 2 * stagnation_k:
+                            workspace.add_warning(
+                                f"auto_finalized_after_{steps_stagnant}_stagnant_steps"
+                            )
+                            auto_finalize_now = True
+                        elif steps_stagnant >= stagnation_k and (
+                            steps_stagnant == stagnation_k
+                            or (steps_stagnant - stagnation_k) % 10 == 0
+                        ):
+                            rem = max(1, 2 * stagnation_k - steps_stagnant)
+                            stagnation_warning = (
+                                f"[СТАГНАЦИЯ СХОДИМОСТИ] Оценка 2D-чертежа "
+                                f"(score={workspace.best_verified_score:.3f}) не улучшалась "
+                                f"{steps_stagnant} шагов — вызови finalize; через {rem} шагов "
+                                "без улучшения прогон завершится автоматически."
+                            )
+
             # Append assistant turn + tool response to conversation history
             if tool_protocol == "native" and resp.proposed_tool_calls:
                 messages.append(
@@ -346,6 +446,10 @@ async def run_cad_agent_loop(
                 payload_text = json.dumps(env.to_public_dict(), ensure_ascii=False)
                 if soft_warning:
                     payload_text += f"\n[ПРЕДУПРЕЖДЕНИЕ] {soft_warning}"
+                if ready_hint:
+                    payload_text += f"\n{ready_hint}"
+                if stagnation_warning:
+                    payload_text += f"\n{stagnation_warning}"
                 payload_text += f"\n{budget.status_footer()}"
                 tool_parts: list[TextPart | ImagePart] = [TextPart(text=payload_text)]
                 if env.image_b64:
@@ -366,6 +470,10 @@ async def run_cad_agent_loop(
                 )
                 if soft_warning:
                     payload_text += f"\n[ПРЕДУПРЕЖДЕНИЕ] {soft_warning}"
+                if ready_hint:
+                    payload_text += f"\n{ready_hint}"
+                if stagnation_warning:
+                    payload_text += f"\n{stagnation_warning}"
                 payload_text += f"\n{budget.status_footer()}"
                 if env.image_b64:
                     messages.append(
@@ -382,6 +490,10 @@ async def run_cad_agent_loop(
 
             if on_checkpoint is not None:
                 await on_checkpoint(workspace, trace_entry)
+
+            if auto_finalize_now:
+                stop_reason = "converged_stagnation_auto_finalize"
+                break
 
             if workspace.terminal_action is not None:
                 stop_reason = str(workspace.terminal_action.get("action") or "terminal")

@@ -140,6 +140,53 @@ def _box_iou(a: list[float] | tuple[float, ...], b: list[float] | tuple[float, .
     return inter / (area_a + area_b - inter)
 
 
+def compute_rect_union_coverage(
+    target_box: list[int] | list[float] | tuple[float, ...],
+    prev_boxes: list[list[float]] | list[list[int]],
+) -> float:
+    """Return exact fraction (0.0..1.0) of ``target_box`` covered by the union of ``prev_boxes`` (R6.1.2)."""
+    tx0, ty0, tx1, ty1 = (float(v) for v in target_box[:4])
+    target_area = max(0.0, tx1 - tx0) * max(0.0, ty1 - ty0)
+    if target_area <= 0.0 or not prev_boxes:
+        return 0.0
+
+    clipped: list[tuple[float, float, float, float]] = []
+    xs_set: set[float] = {tx0, tx1}
+    ys_set: set[float] = {ty0, ty1}
+    for pb in prev_boxes:
+        if not (isinstance(pb, (list, tuple)) and len(pb) >= 4):
+            continue
+        cx0 = max(tx0, float(pb[0]))
+        cy0 = max(ty0, float(pb[1]))
+        cx1 = min(tx1, float(pb[2]))
+        cy1 = min(ty1, float(pb[3]))
+        if cx1 > cx0 and cy1 > cy0:
+            clipped.append((cx0, cy0, cx1, cy1))
+            xs_set.add(cx0)
+            xs_set.add(cx1)
+            ys_set.add(cy0)
+            ys_set.add(cy1)
+
+    if not clipped:
+        return 0.0
+
+    xs = np.array(sorted(xs_set), dtype=np.float64)
+    ys = np.array(sorted(ys_set), dtype=np.float64)
+    covered = np.zeros((len(ys) - 1, len(xs) - 1), dtype=bool)
+    for cx0, cy0, cx1, cy1 in clipped:
+        ix0 = int(np.searchsorted(xs, cx0))
+        ix1 = int(np.searchsorted(xs, cx1))
+        iy0 = int(np.searchsorted(ys, cy0))
+        iy1 = int(np.searchsorted(ys, cy1))
+        if iy1 > iy0 and ix1 > ix0:
+            covered[iy0:iy1, ix0:ix1] = True
+
+    dx = np.diff(xs)
+    dy = np.diff(ys)
+    covered_area = float(np.sum((dy[:, None] * dx[None, :]) * covered))
+    return min(1.0, max(0.0, covered_area / target_area))
+
+
 def _rebind_labels_to_views(ws: CadAgentWorkspace) -> None:
     valid_vids = {v.view_id for v in ws.view_registry}
     geom_views = [v for v in ws.view_registry if v.role not in ("title_block", "notes", "ignore")]
@@ -1706,50 +1753,77 @@ def register_perception_tools(
                     )
         views_in_bbox = [v.view_id for v in ws.view_registry if _box_iou(v.bbox_px, req_box) > 0.05]
 
-        # R2.3: Check zoom_cache for previously fetched overlapping crop (IoU >= 0.85 or >=92% contained)
-        req_area = max(1.0, float((x1 - x0) * (y1 - y0)))
+        # R6.1.2: Content-based zoom cache using exact union coverage (>=85%) at comparable resolution
+        def _effective_zoom_res(box: list[float] | list[int], scale: float) -> float:
+            w_box = max(1.0, float(box[2]) - float(box[0]))
+            h_box = max(1.0, float(box[3]) - float(box[1]))
+            return min(float(scale), 1024.0 / max(w_box, h_box))
+
+        req_eff_res = _effective_zoom_res(req_box, req_scale)
+        qualifying_prevs: list[dict[str, Any]] = []
         for prev in ws.zoom_cache:
             pbox = prev.get("bbox_px")
             if not (isinstance(pbox, list) and len(pbox) == 4):
                 continue
             if int(prev.get("rotate") or 0) != req_rot:
                 continue
-            if req_scale > 1.15 * float(prev.get("scale") or 1.0):
+            prev_scale = float(prev.get("scale") or 1.0)
+            prev_eff = float(prev.get("eff_res") or _effective_zoom_res(pbox, prev_scale))
+            if req_eff_res > 1.15 * prev_eff:
                 continue
-            iou = _box_iou(pbox, req_box)
-            ix = max(0.0, min(float(x1), float(pbox[2])) - max(float(x0), float(pbox[0])))
-            iy = max(0.0, min(float(y1), float(pbox[3])) - max(float(y0), float(pbox[1])))
-            contained_share = (ix * iy) / req_area
-            if iou >= 0.85 or contained_share >= 0.92:
-                prev_id = str(prev.get("zoom_id") or "zoom_cached")
-                prev_step = prev.get("step")
-                lbl_preview = (
-                    ", ".join(str(item["text"]) for item in labels_in_bbox[:25])
-                    if labels_in_bbox
-                    else "нет надписей в реестре (при необходимости вызови labels.read)"
-                )
-                return ToolEnvelope(
-                    ok=True,
-                    summary=(
-                        f"Повторный вырез [{x0},{y0},{x1},{y1}] совпадает с {prev_id} (шаг {prev_step}) — "
-                        f"новое изображение не отправлено. Виды: {views_in_bbox or ['нет']}; "
-                        f"надписи ({len(labels_in_bbox)}): {lbl_preview}."
-                    ),
-                    data={
-                        "zoom_id": prev_id,
-                        "cached": True,
-                        "cached_from_step": prev_step,
-                        "cached_bbox_px": list(pbox),
-                        "bbox_px": req_box,
-                        "scale": req_scale,
-                        "rotate": req_rot,
-                        "labels_in_bbox": labels_in_bbox,
-                        "views_in_bbox": views_in_bbox,
-                    },
-                    image_b64=None,
-                    image_ref=prev_id,
-                    warnings=["zoom_cache_hit"],
-                )
+            qualifying_prevs.append(prev)
+
+        union_cov = compute_rect_union_coverage(req_box, [p["bbox_px"] for p in qualifying_prevs])
+        single_hit_prev: dict[str, Any] | None = None
+        for prev in qualifying_prevs:
+            if _box_iou(prev["bbox_px"], req_box) >= 0.85:
+                single_hit_prev = prev
+                break
+
+        if single_hit_prev is not None or union_cov >= 0.85:
+            covering = [
+                prev
+                for prev in qualifying_prevs
+                if compute_rect_union_coverage(req_box, [prev["bbox_px"]]) > 0.01
+            ]
+            ref_prev = single_hit_prev or (covering[-1] if covering else qualifying_prevs[-1])
+            prev_id = str(ref_prev.get("zoom_id") or "zoom_cached")
+            prev_step = ref_prev.get("step")
+            covering_ids = [str(p.get("zoom_id") or "") for p in covering if p.get("zoom_id")]
+            lbl_preview = (
+                ", ".join(str(item["text"]) for item in labels_in_bbox[:25])
+                if labels_in_bbox
+                else "нет надписей в реестре (при необходимости вызови labels.read)"
+            )
+            cov_desc = (
+                f"покрыт объединением прошлых вырезов ({', '.join(covering_ids[:6])}) на {union_cov:.0%}"
+                if len(covering_ids) > 1 and single_hit_prev is None
+                else f"совпадает с {prev_id} (шаг {prev_step}, покрытие {union_cov:.0%})"
+            )
+            return ToolEnvelope(
+                ok=True,
+                summary=(
+                    f"Повторный вырез [{x0},{y0},{x1},{y1}] {cov_desc} — "
+                    f"новое изображение не отправлено. Виды: {views_in_bbox or ['нет']}; "
+                    f"надписи ({len(labels_in_bbox)}): {lbl_preview}."
+                ),
+                data={
+                    "zoom_id": prev_id,
+                    "cached": True,
+                    "cached_from_step": prev_step,
+                    "cached_bbox_px": list(ref_prev["bbox_px"]),
+                    "covering_zoom_ids": covering_ids or [prev_id],
+                    "union_coverage": round(float(union_cov), 4),
+                    "bbox_px": req_box,
+                    "scale": req_scale,
+                    "rotate": req_rot,
+                    "labels_in_bbox": labels_in_bbox,
+                    "views_in_bbox": views_in_bbox,
+                },
+                image_b64=None,
+                image_ref=prev_id,
+                warnings=["zoom_cache_hit"],
+            )
 
         crop = pil_rgb.crop((x0, y0, x1, y1))
         if args.scale > 1.01:
@@ -1772,6 +1846,7 @@ def register_perception_tools(
                 "step": ws.completed_steps + 1,
                 "bbox_px": req_box,
                 "scale": req_scale,
+                "eff_res": round(req_eff_res, 4),
                 "rotate": req_rot,
                 "labels_count": len(labels_in_bbox),
                 "views": views_in_bbox,

@@ -395,8 +395,14 @@ def evaluate_agent_outcome(
             warnings.append(f"Замечание модели: {txt}")
 
     # 6. Early stop — R1.3: warning always; blocker ONLY if checks are below threshold/incomplete
+    #    R6.1.1: stagnation auto-finalize is an honest convergence stop (warning, never a budget blocker)
     verified_evidence = has_reproj_check or (has_label_check and not workspace.prepared_png)
-    if stop_reason in ("max_steps_exceeded", "time_budget_exceeded", "cancelled_by_operator"):
+    if stop_reason == "converged_stagnation_auto_finalize":
+        warnings.append(
+            f"Автофинализация по сходимости: оценка лучшей сборки {chosen.build_id} "
+            f"({chosen.deterministic_score:.3f}) перестала улучшаться."
+        )
+    elif stop_reason in ("max_steps_exceeded", "time_budget_exceeded", "cancelled_by_operator"):
         stop_msg = (
             f"Прогон остановлен досрочно ({stop_reason}); выбрана лучшая сборка {chosen.build_id}"
         )
@@ -521,7 +527,10 @@ def evaluate_2d_arbiter(
     blockers: list[dict[str, Any]] = []
 
     # R1.4: stop on step/time limit or operator cancel is ALWAYS a blocker in 2D
-    if stop_reason in ("max_steps_exceeded", "time_budget_exceeded", "cancelled_by_operator"):
+    # R6.1.1: stagnation auto-finalize records honest warning without budget blocker
+    if stop_reason == "converged_stagnation_auto_finalize":
+        warnings.append("Автофинализация 2D по сходимости: оценка перестала улучшаться.")
+    elif stop_reason in ("max_steps_exceeded", "time_budget_exceeded", "cancelled_by_operator"):
         detail = f"2D-агент остановлен досрочно ({stop_reason}) без штатной финализации"
         review_reasons.append(detail)
         blockers.append({"code": stop_reason.upper(), "detail": detail})
@@ -616,6 +625,60 @@ def evaluate_2d_arbiter(
         + "; ".join(review_reasons[:3]),
         metrics=metrics,
     )
+
+
+def check_ready_to_finalize(
+    workspace: CadAgentWorkspace,
+    *,
+    thresholds: ArbiterThresholds | None = None,
+) -> tuple[bool, str | None, str]:
+    """Return ``(ready, build_id, hint_ru)`` when deterministic checks have passed arbiter thresholds (R6.1.1)."""
+    if workspace.terminal_action is not None:
+        return False, None, ""
+
+    if workspace.mode == "2d":
+        if not (
+            workspace.last_texts_check
+            and workspace.last_dimensions_check
+            and workspace.last_overlay_metrics
+        ):
+            return False, None, ""
+        v2d = evaluate_2d_arbiter(workspace, stop_reason="")
+        if v2d.build_status == "built_verified":
+            return (
+                True,
+                "ir_2d",
+                "[ГОТОВО К ЗАВЕРШЕНИЮ] 2D-чертёж прошёл все пороги арбитра (тексты, размеры, наложение). "
+                "Если пропущенных элементов не осталось — сразу вызывай finalize.",
+            )
+        return False, None, ""
+
+    best = workspace.best_so_far
+    if best is None or not best.ok:
+        return False, None, ""
+    ks = best.kernel_summary or {}
+    reproj_map = ks.get("reprojection_by_view")
+    if not (isinstance(reproj_map, dict) and reproj_map):
+        return False, None, ""
+    if workspace.label_registry and not isinstance(ks.get("label_verification"), dict):
+        return False, None, ""
+
+    verdict = evaluate_agent_outcome(
+        workspace,
+        requested_build_id=best.build_id,
+        stop_reason="",
+        thresholds=thresholds,
+    )
+    if verdict.build_status == "built_verified":
+        return (
+            True,
+            best.build_id,
+            f"[ГОТОВО К ЗАВЕРШЕНИЮ] Сборка {best.build_id} прошла все детерминированные пороги арбитра "
+            "(перепроекция по видам, надписи на месте, габариты). Если на чертеже не осталось "
+            f"заведомо пропущенных элементов — сразу вызывай finalize(build_id='{best.build_id}', summary=...), "
+            "не делая лишних вырезов и не записывая стандартные правила ЕСКД в note.assumption.",
+        )
+    return False, None, ""
 
 
 async def evaluate_agent_outcome_async(

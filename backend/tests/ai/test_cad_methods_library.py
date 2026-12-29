@@ -169,3 +169,22 @@ async def test_run_cad_agent_pipeline_refusal_end_to_end() -> None:
     assert out.build_status == "refused"
     assert out.sheet_kind == "scheme"
     assert out.turns == 1
+
+
+def test_r6_1_4_eskd_non_assumptions_documented_in_methods_and_prompt() -> None:
+    """R6.1.4: ESKD non-assumption rules (GOST 2.307) are documented in methods, prompt, and tool schema."""
+    u_txt = read_method("underdetermined-and-refusal") or ""
+    d_txt = read_method("dimension-chains") or ""
+    for txt in (u_txt, d_txt):
+        assert "ГОСТ 2.307" in txt
+        assert "сквозн" in txt.lower()
+        assert "0°" in txt
+        assert "справоч" in txt.lower()
+        assert "ТТ" in txt
+
+    reg = build_default_core_registry()
+    na_tool = next(t for t in reg.list_tools() if t.name == "note.assumption")
+    assert "ГОСТ 2.307" in na_tool.description
+    prompt = build_cad_agent_system_prompt(reg, tool_protocol="native", mode="3d")
+    assert "ГОТОВО К ЗАВЕРШЕНИЮ" in prompt
+    assert "ГОСТ 2.307" in prompt

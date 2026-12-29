@@ -992,6 +992,32 @@ def aggregate_bench_records(
         turns_vals = [
             float(r["turns"]) for r in records if isinstance(r.get("turns"), (int, float))
         ]
+        turns_sorted = sorted(turns_vals)
+        median_turns: float | None = None
+        if turns_sorted:
+            mid = len(turns_sorted) // 2
+            median_turns = round(
+                turns_sorted[mid]
+                if len(turns_sorted) % 2 == 1
+                else 0.5 * (turns_sorted[mid - 1] + turns_sorted[mid]),
+                2,
+            )
+        max_turns = int(max(turns_sorted)) if turns_sorted else None
+        product_verified_count = sum(
+            1 for r in details if r.get("build_status") == "built_verified"
+        )
+        r1_verified_count = sum(
+            1 for r in details if r.get("r1_independent_status") == "built_verified"
+        )
+        false_product_verified_count = sum(
+            1
+            for r in records
+            if r.get("build_status") == "built_verified"
+            and (
+                bool(r.get("expect_refusal"))
+                or (isinstance(r.get("step_iou"), (int, float)) and float(r["step_iou"]) < 0.85)
+            )
+        )
         total_tokens = sum(
             int(r.get("total_tokens") or 0)
             for r in records
@@ -1002,6 +1028,9 @@ def aggregate_bench_records(
             "detail_count": len(details),
             "built_count": built_count,
             "built_rate": round(built_count / len(details), 4) if details else None,
+            "product_verified_count": product_verified_count,
+            "r1_verified_count": r1_verified_count,
+            "false_product_verified_count": false_product_verified_count,
             "step_truth_count": len(step_recs),
             "mean_step_iou_all": _mean(ious_all, 4),
             "mean_step_iou_built": _mean(ious_built, 4),
@@ -1017,6 +1046,8 @@ def aggregate_bench_records(
             if refusal_cases
             else None,
             "mean_turns": _mean(turns_vals, 2),
+            "median_turns": median_turns,
+            "max_turns": max_turns,
             "total_tokens": total_tokens,
             "mean_elapsed_s": _mean(elapsed_vals, 1),
             "total_elapsed_s": round(sum(elapsed_vals), 1),
@@ -1047,10 +1078,14 @@ def aggregate_bench_records(
         if isinstance(r.get("precision_4px"), (int, float))
     ]
     dxf_ok = sum(1 for r in records if r.get("dxf_roundtrip_ok"))
+    prod_ver_2d = sum(1 for r in records if r.get("build_status") == "built_verified")
+    r1_ver_2d = sum(1 for r in records if r.get("r1_independent_status") == "built_verified")
     return {
         "sheet_count": len(records),
         "ok_count": ok_count,
         "ok_rate": round(ok_count / len(records), 4) if records else None,
+        "product_verified_count": prod_ver_2d,
+        "r1_verified_count": r1_ver_2d,
         "mean_label_recall_exact": _mean(lbl_vals, 4),
         "mean_dimension_agreement_share": _mean(dim_vals, 4),
         "mean_line_class_accuracy": _mean(lc_vals, 4),
@@ -1103,23 +1138,27 @@ def render_summary_markdown(
             [
                 "## Aggregate Metrics (3D)",
                 "",
-                "| built | IoU (all / built) | bbox ±1% | labels@place | kcov | reproj F1 | honest refusal/review | mean time |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| built | prod verified (`build_status`) | offline verified (`r1_independent_status`) | false prod verified | IoU (all / built) | bbox ±1% | labels@place | kcov | reproj F1 | median/max turns | honest refusal/review | mean time |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
                 (
                     f"| {summary.get('built_count')}/{summary.get('detail_count')} ({_fmt_pct(summary.get('built_rate'))}) "
+                    f"| {summary.get('product_verified_count', 0)}/{summary.get('detail_count')} "
+                    f"| {summary.get('r1_verified_count', 0)}/{summary.get('detail_count')} "
+                    f"| {summary.get('false_product_verified_count', 0)} "
                     f"| {_fmt_num(summary.get('mean_step_iou_all'), 4)} / {_fmt_num(summary.get('mean_step_iou_built'), 4)} "
                     f"| {summary.get('bbox_match_1pct_count')}/{summary.get('bbox_truth_count')} ({_fmt_pct(summary.get('bbox_match_1pct_rate'))}) "
                     f"| {_fmt_pct(summary.get('mean_labels_at_place'))} "
                     f"| {_fmt_pct(summary.get('mean_kcov'))} "
                     f"| {_fmt_pct(summary.get('mean_reproject_f1'))} "
+                    f"| {_fmt_num(summary.get('median_turns'), 1)} / {summary.get('max_turns') or '-'} "
                     f"| {summary.get('honest_refusal_count')}/{summary.get('honest_refusal_total')} "
                     f"| {_fmt_num(summary.get('mean_elapsed_s'), 1)} s |"
                 ),
                 "",
                 "## Per-Sheet Results",
                 "",
-                "| id | class | kind | built | IoU | bbox ±1% | labels@place | kcov | reproj F1 | honest | time (s) |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| id | class | kind | built | turns | builds | zooms | IoU | bbox ±1% | labels@place | reproj F1 | prod (`build_status`) | offline (`r1_independent_status`) | honest | time (s) |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for r in records:
@@ -1128,11 +1167,31 @@ def render_summary_markdown(
             rp = r.get("reprojection") or {}
             ho = r.get("honest_outcome") or {}
             built_s = "refused" if r.get("refused") else _fmt_bool(r.get("built"))
+            tr = r.get("agent_trace") or []
+            b_cnt = (
+                r.get("builds_count")
+                if isinstance(r.get("builds_count"), int)
+                else sum(
+                    1
+                    for t in tr
+                    if isinstance(t, dict)
+                    and t.get("tool") in ("build.exec", "build.run", "build.boolean", "build.patch")
+                    and t.get("ok") is True
+                )
+            )
+            z_cnt = (
+                r.get("zooms_count")
+                if isinstance(r.get("zooms_count"), int)
+                else sum(1 for t in tr if isinstance(t, dict) and t.get("tool") == "sheet.zoom")
+            )
+            prod_st = str(r.get("build_status") or "-")
+            off_st = str(r.get("r1_independent_status") or "-")
             lines.append(
                 f"| `{r.get('id')}` | {r.get('class_hint')} | {r.get('kind')} | {built_s} "
+                f"| {r.get('turns') if r.get('turns') is not None else '-'} | {b_cnt} | {z_cnt} "
                 f"| {_fmt_num(r.get('step_iou'), 4)} | {_fmt_bool(bm.get('match_1pct'))} "
-                f"| {_fmt_pct(lap.get('share'))} | {_fmt_pct(lap.get('kcov_share'))} "
-                f"| {_fmt_pct(rp.get('f1'))} | {_fmt_bool(ho.get('ok'))} "
+                f"| {_fmt_pct(lap.get('share'))} | {_fmt_pct(rp.get('f1'))} "
+                f"| `{prod_st}` | `{off_st}` | {_fmt_bool(ho.get('ok'))} "
                 f"| {_fmt_num(r.get('elapsed_s'), 1)} |"
             )
     else:
@@ -1140,10 +1199,12 @@ def render_summary_markdown(
             [
                 "## Aggregate Metrics (2D)",
                 "",
-                "| ok | labels exact | dim agree | line class | recall@4px | prec@4px | DXF ok | mean time |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| ok | prod verified (`build_status`) | offline verified (`r1_independent_status`) | labels exact | dim agree | line class | recall@4px | prec@4px | DXF ok | mean time |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
                 (
                     f"| {summary.get('ok_count')}/{summary.get('sheet_count')} "
+                    f"| {summary.get('product_verified_count', 0)}/{summary.get('sheet_count')} "
+                    f"| {summary.get('r1_verified_count', 0)}/{summary.get('sheet_count')} "
                     f"| {_fmt_pct(summary.get('mean_label_recall_exact'))} "
                     f"| {_fmt_pct(summary.get('mean_dimension_agreement_share'))} "
                     f"| {_fmt_pct(summary.get('mean_line_class_accuracy'))} "
@@ -1155,19 +1216,22 @@ def render_summary_markdown(
                 "",
                 "## Per-Sheet Results",
                 "",
-                "| id | class | ok | labels exact | dim agree | line class | recall@4px | prec@4px | DXF | time (s) |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| id | class | ok | labels exact | dim agree | line class | recall@4px | prec@4px | DXF | prod (`build_status`) | offline (`r1_independent_status`) | time (s) |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for r in records:
             m2 = r.get("metrics_2d") or {}
+            prod_st = str(r.get("build_status") or "-")
+            off_st = str(r.get("r1_independent_status") or "-")
             lines.append(
                 f"| `{r.get('id')}` | {r.get('class_hint')} | {_fmt_bool(r.get('ok'))} "
                 f"| {_fmt_pct(m2.get('label_recall_exact'))} "
                 f"| {_fmt_pct(m2.get('dimension_agreement_share'))} "
                 f"| {_fmt_pct(m2.get('line_class_accuracy'))} "
                 f"| {_fmt_pct(r.get('recall_4px'))} | {_fmt_pct(r.get('precision_4px'))} "
-                f"| {_fmt_bool(r.get('dxf_roundtrip_ok'))} | {_fmt_num(r.get('elapsed_s'), 1)} |"
+                f"| {_fmt_bool(r.get('dxf_roundtrip_ok'))} | `{prod_st}` | `{off_st}` "
+                f"| {_fmt_num(r.get('elapsed_s'), 1)} |"
             )
     return "\n".join(lines) + "\n"
 
@@ -1190,10 +1254,11 @@ def render_diff_markdown(
 
     if mode == "3d":
         header = (
-            "| id | split | class | built (base→curr) | IoU (base→curr) | bbox±1% (base→curr) "
-            "| labels@place (base→curr) | reproj (base→curr) | time (s) | status |"
+            "| id | split | class | built (base→curr) | turns (base→curr) | IoU (base→curr) | bbox±1% (base→curr) "
+            "| labels@place (base→curr) | reproj (base→curr) | prod `build_status` (base→curr) "
+            "| offline `r1_independent` (base→curr) | time (s) | status |"
         )
-        sep = "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        sep = "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
         for sid in all_ids:
             b = base_by_id.get(sid) or {}
             c = curr_by_id.get(sid) or {}
@@ -1256,10 +1321,13 @@ def render_diff_markdown(
                 f"| `{sid}` | {c.get('split') or b.get('split') or '-'} "
                 f"| {c.get('class_hint') or b.get('class_hint') or '-'} "
                 f"| {_fmt_bool(b.get('built'))} → {_fmt_bool(c.get('built'))} "
+                f"| {b.get('turns') if b.get('turns') is not None else '-'} → {c.get('turns') if c.get('turns') is not None else '-'} "
                 f"| {_fmt_num(b_iou, 3)} → {_fmt_num(c_iou, 3)} "
                 f"| {_fmt_bool(b_bbox)} → {_fmt_bool(c_bbox)} "
                 f"| {_fmt_pct(b_lap)} → {_fmt_pct(c_lap)} "
                 f"| {_fmt_pct(b_rp)} → {_fmt_pct(c_rp)} "
+                f"| `{b.get('build_status') or '-'}` → `{c.get('build_status') or '-'}` "
+                f"| `{b.get('r1_independent_status') or '-'}` → `{c.get('r1_independent_status') or '-'}` "
                 f"| {_fmt_num(b.get('elapsed_s'), 1)} → {_fmt_num(c.get('elapsed_s'), 1)} "
                 f"| **{status}** |"
             )

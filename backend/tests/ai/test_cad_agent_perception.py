@@ -222,3 +222,50 @@ async def test_p3_4_all_measure_tools_return_overlays_and_measured_origin() -> N
     assert cont_env.data.get("origin") == "measured"
     cont_img = _decode_b64_png(cont_env.image_b64)
     assert max(cont_img.size) <= 1024
+
+
+@pytest.mark.asyncio
+async def test_r6_1_2_zoom_cache_union_coverage_and_resolution_two_sided() -> None:
+    """R6.1.2 two-sided: union >=85% hits cache; <85% or higher-res close-up into wide crop misses."""
+    import io
+
+    from PIL import Image
+
+    from app.ai.cad_agent.perception import compute_rect_union_coverage, register_perception_tools
+    from app.ai.cad_agent.tools import CadToolRegistry
+    from app.ai.cad_agent.workspace import CadAgentWorkspace
+
+    # Exact union math: two 55% halves cover 100% of [0, 0, 200, 100]
+    assert compute_rect_union_coverage(
+        [0, 0, 200, 100], [[0, 0, 110, 100], [90, 0, 200, 100]]
+    ) == pytest.approx(1.0)
+    assert compute_rect_union_coverage([0, 0, 200, 100], [[0, 0, 80, 100]]) == pytest.approx(0.4)
+
+    buf = io.BytesIO()
+    Image.new("RGB", (2048, 2048), (255, 255, 255)).save(buf, format="PNG")
+    ws = CadAgentWorkspace(generation_id="r6-1-2", mode="3d", prepared_png=buf.getvalue())
+    reg = CadToolRegistry()
+    register_perception_tools(reg)
+
+    # Fetch two overlapping 55% halves of [0, 0, 200, 100]
+    _, e1 = await reg.invoke("sheet.zoom", {"bbox": [0, 0, 110, 100], "scale": 1.0}, ws)
+    _, e2 = await reg.invoke("sheet.zoom", {"bbox": [90, 0, 200, 100], "scale": 1.0}, ws)
+    assert e1.data["cached"] is False and e1.image_b64 is not None
+    assert e2.data["cached"] is False and e2.image_b64 is not None
+
+    # Side 1: requesting [0, 0, 200, 100] is 100% covered by zoom_1 U zoom_2 -> cache hit!
+    _, e_union = await reg.invoke("sheet.zoom", {"bbox": [0, 0, 200, 100], "scale": 1.0}, ws)
+    assert e_union.data["cached"] is True
+    assert e_union.image_b64 is None
+    assert e_union.data["union_coverage"] >= 0.85
+    assert "zoom_cache_hit" in e_union.warnings
+
+    # Side 2A: genuinely uncovered region -> cache miss with real image
+    _, e_new = await reg.invoke("sheet.zoom", {"bbox": [100, 0, 400, 100], "scale": 1.0}, ws)
+    assert e_new.data["cached"] is False and e_new.image_b64 is not None
+
+    # Side 2B: wide crop [0, 0, 2048, 2048] (eff_res=0.5) MUST NOT block sharp close-up [600, 600, 900, 900] (eff_res=1.0)
+    _, e_wide = await reg.invoke("sheet.zoom", {"bbox": [0, 0, 2048, 2048], "scale": 1.0}, ws)
+    assert e_wide.data["cached"] is False
+    _, e_sharp = await reg.invoke("sheet.zoom", {"bbox": [600, 600, 900, 900], "scale": 1.0}, ws)
+    assert e_sharp.data["cached"] is False and e_sharp.image_b64 is not None

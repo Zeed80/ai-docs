@@ -275,3 +275,228 @@ async def test_budget_hard_stop_selects_best_so_far_and_stagnation_warns() -> No
     assert res.verdict.selected_build_id == "b1"
     assert res.verdict.build_status == "preview_review_required"
     assert any(b["code"] == "MAX_STEPS_EXCEEDED" for b in res.verdict.blockers)
+
+
+def _make_verified_workspace(
+    *, stretch_pct: float = 0.0, hole_deleted: bool = False, label_deleted: bool = False
+):
+    from app.ai.cad_agent.workspace import BuildRecord, CadAgentWorkspace, ViewEntry
+
+    ws = CadAgentWorkspace(generation_id="r6-1-test", mode="3d")
+    ws.view_registry = [
+        ViewEntry(view_id="v1", bbox_px=[0, 0, 500, 500], role="front"),
+        ViewEntry(view_id="v2", bbox_px=[550, 0, 750, 500], role="side"),
+    ]
+    ws.label_registry = [{"id": "l1", "text": "Ø100", "kind": "diameter", "value": 100.0}]
+    ext_err = round(abs(stretch_pct) / 100.0, 4)
+    sheet_expl = 0.32 if hole_deleted else 0.82
+    lbl_share = 0.50 if label_deleted else 1.0
+    rec = BuildRecord(
+        build_id="b1",
+        step_index=4,
+        ok=True,
+        deterministic_score=0.92
+        if (stretch_pct == 0.0 and not hole_deleted and not label_deleted)
+        else 0.45,
+        kernel_summary={
+            "solid_count": 1,
+            "envelope_verification": {"ok": True, "critical_discrepancies": [], "warnings": []},
+            "label_verification": {
+                "measurable_total": 2,
+                "label_share": lbl_share,
+                "labels_value_found_total": 2,
+                "labels_value_found_share": lbl_share,
+                "missed": [{"id": "l1", "text": "Ø100", "reason": "missing"}]
+                if label_deleted
+                else [],
+            },
+            "reprojection_by_view": {
+                "v1": {
+                    "ok": True,
+                    "scale_verified": True,
+                    "body_supported": 0.95,
+                    "sheet_explained": sheet_expl,
+                    "f1": 0.88 if not hole_deleted else 0.48,
+                    "extent_rel_error": ext_err,
+                    "extent_ok": ext_err <= 0.045,
+                },
+                "v2": {
+                    "ok": True,
+                    "scale_verified": True,
+                    "body_supported": 0.92,
+                    "sheet_explained": 0.80,
+                    "f1": 0.85,
+                    "extent_rel_error": ext_err,
+                    "extent_ok": ext_err <= 0.045,
+                },
+            },
+        },
+    )
+    ws.register_build(rec)
+    return ws
+
+
+def test_r6_1_1_ready_to_finalize_and_stagnation_two_sided() -> None:
+    """R6.1.1 two-sided: valid body signals ready & auto-finalizes verified; corrupted bodies never do."""
+    from app.ai.cad_agent.arbiter import check_ready_to_finalize, evaluate_agent_outcome
+
+    # Side 1: valid body passes all thresholds -> ready_to_finalize=True & stagnation auto-finalize=built_verified
+    ws_ok = _make_verified_workspace()
+    ready, bid, hint = check_ready_to_finalize(ws_ok)
+    assert ready is True
+    assert bid == "b1"
+    assert "ГОТОВО К ЗАВЕРШЕНИЮ" in hint
+
+    v_ok = evaluate_agent_outcome(
+        ws_ok, requested_build_id="b1", stop_reason="converged_stagnation_auto_finalize"
+    )
+    assert v_ok.build_status == "built_verified"
+    assert v_ok.blockers == []
+    assert any("Автофинализация по сходимости" in w for w in v_ok.warnings)
+
+    # Side 2A: stretched +5% body -> ready=False, auto-finalize=preview_review_required (0 false verified)
+    ws_stretch = _make_verified_workspace(stretch_pct=5.2)
+    ready_s, _, _ = check_ready_to_finalize(ws_stretch)
+    assert ready_s is False
+    v_s = evaluate_agent_outcome(
+        ws_stretch, requested_build_id="b1", stop_reason="converged_stagnation_auto_finalize"
+    )
+    assert v_s.build_status == "preview_review_required"
+    assert any(b["code"] == "REPROJECT_SCALE_MISMATCH" for b in v_s.blockers)
+
+    # Side 2B: deleted hole -> ready=False, auto-finalize=preview_review_required
+    ws_hole = _make_verified_workspace(hole_deleted=True)
+    assert check_ready_to_finalize(ws_hole)[0] is False
+    v_h = evaluate_agent_outcome(
+        ws_hole, requested_build_id="b1", stop_reason="converged_stagnation_auto_finalize"
+    )
+    assert v_h.build_status == "preview_review_required"
+    assert any(b["code"] == "REPROJECT_MISSED_SHEET" for b in v_h.blockers)
+
+    # Side 2C: deleted label -> ready=False, auto-finalize=preview_review_required
+    ws_lbl = _make_verified_workspace(label_deleted=True)
+    assert check_ready_to_finalize(ws_lbl)[0] is False
+    v_l = evaluate_agent_outcome(
+        ws_lbl, requested_build_id="b1", stop_reason="converged_stagnation_auto_finalize"
+    )
+    assert v_l.build_status == "preview_review_required"
+    assert any(b["code"] == "LABEL_NOT_IN_BREP" for b in v_l.blockers)
+
+
+@pytest.mark.asyncio
+async def test_r6_1_1_loop_stagnation_warns_at_k_and_autofinalizes_at_2k() -> None:
+    """R6.1.1 loop: warns at K stagnant steps and auto-finalizes at 2K with honest stop_reason."""
+    from typing import Any
+
+    from pydantic import BaseModel
+
+    from app.ai.cad_agent.loop import run_cad_agent_loop
+    from app.ai.cad_agent.tools import CadToolDef, CadToolRegistry, ToolEnvelope
+    from app.ai.schemas import AIResponse, AITask, ProposedToolCall
+
+    ws = _make_verified_workspace()
+
+    class _NoArgs(BaseModel):
+        pass
+
+    async def _noop_handler(_a: Any, _w: Any) -> ToolEnvelope:
+        return ToolEnvelope(ok=True, summary="listed")
+
+    reg = CadToolRegistry()
+    reg.register(
+        CadToolDef(
+            name="methods.list",
+            description="noop",
+            args_model=_NoArgs,
+            handler=_noop_handler,
+        )
+    )
+
+    seen_messages: list[str] = []
+
+    class _SpinRouter:
+        async def run(self, req: Any) -> AIResponse:
+            for m in req.messages:
+                if isinstance(m.content, str):
+                    seen_messages.append(m.content)
+            return AIResponse(
+                task=AITask.CAD_SPEC_READ,
+                text="",
+                model="mock",
+                provider="strata",
+                proposed_tool_calls=[ProposedToolCall(id="c", name="methods_list", arguments={})],
+            )
+
+    res = await run_cad_agent_loop(
+        ws,
+        router=_SpinRouter(),
+        registry=reg,
+        max_steps=50,
+        budget_s=600.0,
+        stagnation_k=3,
+        tool_protocol="native",
+        thinking=False,
+    )
+    # Step 1 records initial best_verified_score; 2*K = 6 stagnant steps later -> step 7 auto-finalizes
+    assert res.stop_reason == "converged_stagnation_auto_finalize"
+    assert res.total_steps == 7
+    assert res.verdict.build_status == "built_verified"
+    assert any("СТАГНАЦИЯ СХОДИМОСТИ" in msg for msg in seen_messages)
+    assert any("ГОТОВО К ЗАВЕРШЕНИЮ" in msg for msg in seen_messages)
+
+
+@pytest.mark.asyncio
+async def test_r6_1_3_perception_guard_suppresses_image_on_second_firing_two_sided() -> None:
+    """R6.1.3 two-sided: 8th perception step warns with image; 9th suppresses image; build.inspect doesn't reset."""
+    from typing import Any
+
+    from pydantic import BaseModel
+
+    from app.ai.cad_agent.tools import CadToolDef, CadToolRegistry, ToolEnvelope
+    from app.ai.cad_agent.workspace import BuildRecord, CadAgentWorkspace
+
+    class _NoArgs(BaseModel):
+        pass
+
+    async def _fake_zoom(_a: Any, _w: Any) -> ToolEnvelope:
+        return ToolEnvelope(ok=True, summary="crop ok", image_b64="AAAA")
+
+    reg = CadToolRegistry()
+    reg.register(
+        CadToolDef(
+            name="sheet.zoom",
+            description="fake zoom",
+            args_model=_NoArgs,
+            handler=_fake_zoom,
+        )
+    )
+
+    ws = CadAgentWorkspace(generation_id="r6-1-3", mode="3d")
+    ws.register_build(BuildRecord(build_id="b1", step_index=1, ok=True, deterministic_score=0.5))
+    ws.step_history = [
+        {"step": 1, "tool": "build.exec", "ok": True, "summary": "b1"},
+        *[{"step": i, "tool": "sheet.zoom", "ok": True, "summary": "z"} for i in range(2, 9)],
+        # Read-only build.inspect and failed build.exec MUST NOT reset the perception streak
+        {"step": 9, "tool": "build.inspect", "ok": True, "summary": "inspected"},
+        {"step": 10, "tool": "build.exec", "ok": False, "summary": "syntax error"},
+    ]
+
+    # 8th perception step since last ok mutating build -> 1st firing: warning WITH image preserved
+    _, env8 = await reg.invoke("sheet.zoom", {}, ws)
+    assert "no_rebuild_after_8_perception_steps" in env8.warnings
+    assert "perception_image_suppressed_until_rebuild" not in env8.warnings
+    assert env8.image_b64 == "AAAA"
+
+    # Record 8th perception step, then 9th perception step -> 2nd firing: image suppressed!
+    ws.step_history.append({"step": 11, "tool": "sheet.zoom", "ok": True, "summary": "z8"})
+    _, env9 = await reg.invoke("sheet.zoom", {}, ws)
+    assert "perception_image_suppressed_until_rebuild" in env9.warnings
+    assert env9.image_b64 is None
+    assert env9.data.get("image_suppressed") is True
+    assert env9.data.get("workspace_summary", {}).get("best_build_id") == "b1"
+
+    # Side 2: successful mutating build.exec resets streak -> next zoom returns full image
+    ws.step_history.append({"step": 12, "tool": "build.exec", "ok": True, "summary": "b2"})
+    _, env_after = await reg.invoke("sheet.zoom", {}, ws)
+    assert env_after.image_b64 == "AAAA"
+    assert "perception_image_suppressed_until_rebuild" not in env_after.warnings

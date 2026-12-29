@@ -424,3 +424,116 @@ def test_real_corpus_manifest_contract_if_present() -> None:
     assert stats["count_2d"] >= 15
     assert stats["holdout_3d"] * 3 >= stats["count_3d"]
     assert stats["holdout_2d"] * 3 >= stats["count_2d"]
+
+
+def test_r6_2_2_bench_reports_show_both_product_and_offline_statuses() -> None:
+    """R6.2.2: summary & diff Markdown explicitly separate product build_status and offline r1_independent_status."""
+    from app.ai.cad_bench import render_summary_markdown
+
+    recs = [
+        {
+            "id": "synth_flange_2",
+            "split": "holdout",
+            "class_hint": "flange",
+            "kind": "detail",
+            "expect_refusal": False,
+            "built": True,
+            "has_step_truth": True,
+            "step_iou": 1.0,
+            "turns": 18,
+            "builds_count": 1,
+            "zooms_count": 2,
+            "build_status": "built_verified",
+            "r1_independent_status": "built_verified",
+            "bbox_match": {"has_truth": True, "match_1pct": True},
+            "labels_at_place": {"share": 1.0, "kcov_share": 1.0},
+            "reprojection": {"f1": 0.92},
+            "honest_outcome": {"ok": True},
+            "elapsed_s": 180.0,
+        },
+        {
+            "id": "part_bad",
+            "split": "holdout",
+            "class_hint": "shaft",
+            "kind": "detail",
+            "expect_refusal": False,
+            "built": True,
+            "has_step_truth": True,
+            "step_iou": 0.42,
+            "turns": 60,
+            "builds_count": 3,
+            "zooms_count": 5,
+            "build_status": "preview_review_required",
+            "r1_independent_status": "preview_review_required",
+            "bbox_match": {"has_truth": True, "match_1pct": False},
+            "labels_at_place": {"share": 0.3, "kcov_share": 0.4},
+            "reprojection": {"f1": 0.4},
+            "honest_outcome": {"ok": True},
+            "elapsed_s": 400.0,
+        },
+    ]
+    agg = aggregate_bench_records(recs, mode="3d")
+    assert agg["median_turns"] == 39.0
+    assert agg["product_verified_count"] == 1
+    assert agg["r1_verified_count"] == 1
+    assert agg["false_product_verified_count"] == 0
+
+    md = render_summary_markdown(
+        recs, agg, tag="r6_1_test", method="cad_agent", split="holdout", mode="3d"
+    )
+    assert "prod (`build_status`)" in md
+    assert "offline (`r1_independent_status`)" in md
+    assert "`built_verified`" in md
+    assert "`preview_review_required`" in md
+
+    diff_md = render_diff_markdown(recs, recs, curr_tag="r6_1", base_tag="r4", mode="3d")
+    assert "prod `build_status`" in diff_md
+    assert "offline `r1_independent`" in diff_md
+
+
+def test_r6_2_2_write_summary_falls_back_to_per_sheet_baseline_jsons(tmp_path: Path) -> None:
+    """Legacy r4 summary.json lacks 'records'; _write_summary_and_diff must load per-sheet JSONs."""
+    import importlib.util
+    import json
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "cad_digitize_bench.py"
+    spec = importlib.util.spec_from_file_location("cad_digitize_bench_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    base_dir = tmp_path / "r4_base"
+    curr_dir = tmp_path / "r6_curr"
+    base_dir.mkdir()
+    curr_dir.mkdir()
+
+    # Legacy summary.json without 'records'
+    (base_dir / "summary.json").write_text(json.dumps({"total_sheets": 1}), encoding="utf-8")
+    base_rec = {
+        "id": "synth_flange_2",
+        "split": "holdout",
+        "class_hint": "flange",
+        "kind": "detail",
+        "built": True,
+        "turns": 24,
+        "step_iou": 1.0,
+        "build_status": "preview_review_required",
+        "r1_independent_status": "built_verified",
+        "elapsed_s": 900.0,
+    }
+    (base_dir / "synth_flange_2.json").write_text(json.dumps(base_rec), encoding="utf-8")
+
+    curr_rec = dict(base_rec, turns=8, build_status="built_verified", elapsed_s=555.0)
+    mod._write_run_outputs(
+        curr_dir,
+        [curr_rec],
+        tag="r6_curr",
+        method="cad_agent",
+        split="holdout",
+        mode="3d",
+        out_root=tmp_path,
+        baseline="r4_base",
+    )
+    diff_md = (curr_dir / "diff_vs_r4_base.md").read_text(encoding="utf-8")
+    assert "24 → 8" in diff_md
+    assert "`preview_review_required` → `built_verified`" in diff_md

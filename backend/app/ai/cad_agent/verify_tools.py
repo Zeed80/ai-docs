@@ -47,6 +47,8 @@ def resolve_material_density(material: str | None) -> tuple[float, str, bool]:
 
 def _update_deterministic_score(ws: CadAgentWorkspace, rec: BuildRecord) -> float:
     """Recompute deterministic score for ``rec`` from stored verification metrics."""
+    from app.ai.cad_agent.arbiter import _NON_GEOM_VIEW_ROLES
+
     ks = rec.kernel_summary or {}
     if not rec.ok or int(ks.get("solid_count") or 0) != 1:
         rec.deterministic_score = 0.0
@@ -54,20 +56,39 @@ def _update_deterministic_score(ws: CadAgentWorkspace, rec: BuildRecord) -> floa
 
     score = 0.15
     lv = ks.get("label_verification")
-    if isinstance(lv, dict) and lv.get("measurable_total", 0) > 0:
-        score += 0.35 * float(lv.get("label_share") or 0.0)
+    if isinstance(lv, dict):
+        if int(lv.get("measurable_total") or 0) > 0:
+            score += 0.35 * float(lv.get("label_share") or 0.0)
+        elif int(lv.get("labels_value_found_total") or 0) > 0:
+            score += 0.35 * float(lv.get("labels_value_found_share") or 0.0)
+
     reproj_map = ks.get("reprojection_by_view")
     if isinstance(reproj_map, dict) and reproj_map:
-        f1s = [
-            float(v.get("f1") or 0.0)
-            for v in reproj_map.values()
-            if isinstance(v, dict) and v.get("ok")
-        ]
-        if f1s:
-            score += 0.45 * (sum(f1s) / len(f1s))
+        req_vids = [v.view_id for v in ws.view_registry if v.role not in _NON_GEOM_VIEW_ROLES]
+        all_vids = list(dict.fromkeys([*req_vids, *reproj_map.keys()]))
+        if all_vids:
+            total_f1 = 0.0
+            for vid in all_vids:
+                v = reproj_map.get(vid)
+                if not isinstance(v, dict) or not v.get("ok") or v.get("scale_verified") is False:
+                    continue
+                v_f1 = float(v.get("f1") or 0.0)
+                if v.get("extent_ok") is False or float(v.get("extent_rel_error") or 0.0) > 0.045:
+                    v_f1 *= 0.5
+                total_f1 += v_f1
+            score += 0.45 * (total_f1 / len(all_vids))
+
     env = ks.get("envelope_verification")
-    if isinstance(env, dict) and env.get("ok") and not env.get("hard_discrepancies"):
-        score += 0.05
+    if isinstance(env, dict) and env.get("ok"):
+        if "critical_discrepancies" in env:
+            has_crit = bool(env.get("critical_discrepancies"))
+        else:
+            has_crit = any(
+                "критично" in str(x).lower() or "внимание" not in str(x).lower()
+                for x in (env.get("hard_discrepancies") or [])
+            )
+        if not has_crit:
+            score += 0.05
 
     rec.deterministic_score = round(min(1.0, max(0.0, score)), 4)
     prev_best = ws.best_so_far
